@@ -14,7 +14,6 @@ import (
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/modules/prompt"
-	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -25,6 +24,22 @@ var ErrProfileNotFound = errors.New("profile not found")
 var ErrSessionNotFound = errors.New("session not found")
 var ErrInvalidSessionProfile = errors.New("session belongs to another profile")
 var ErrChunkAnalysisEmpty = errors.New("chunk analysis is empty")
+
+// TODO: Remove ChunkStorageClient and ChunkGeminiClient and accept concrete
+// *storage.Client and *gemini.Client directly once worker session cancellation
+// fencing (sessionWorkStorage / sessionWorkGemini) moves to an HTTP RoundTripper.
+type ChunkStorageClient interface {
+	DownloadFile(ctx context.Context, gcsURI, destPath string) error
+	DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error
+	UploadFromFile(ctx context.Context, localPath, objectName string) (string, error)
+	BucketName() string
+}
+
+type ChunkGeminiClient interface {
+	AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
+	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
+	DeleteFile(ctx context.Context, name string) error
+}
 
 var sceneScoreRegex = regexp.MustCompile(`lavfi\.scene_score=([\d.]+)`)
 
@@ -170,8 +185,8 @@ func AnalyzeChunkVideo(
 	ctx context.Context,
 	dbConn *gorm.DB,
 	mediaRunner *media.Runner,
-	storageClient *storage.Client,
-	geminiClient *gemini.Client,
+	storageClient ChunkStorageClient,
+	geminiClient ChunkGeminiClient,
 	profileID uint,
 	sessionID string,
 	localFilePath string,
@@ -188,7 +203,7 @@ func AnalyzeChunkVideo(
 
 	err = storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, fmt.Errorf(": %w", err)
 	}
 
 	waitMotionScore := startMotionProbe(ctx, mediaRunner, localFilePath)
@@ -233,14 +248,14 @@ func AnalyzeChunkVideo(
 
 	if err != nil {
 		logger.Log.Error("Failed to analyze chunk video", zap.Error(err), zap.String("session_id", sessionID), zap.String("file_path", filePath))
-		return "", nil, nil, err
+		return "", nil, usage, err
 	}
 
 	motionScore := waitMotionScore()
 
 	if analysis == "" {
 		logger.Log.Warn("Chunk analysis returned empty output", zap.String("session_id", sessionID), zap.String("file_path", filePath))
-		return "", nil, nil, ErrChunkAnalysisEmpty
+		return "", nil, usage, ErrChunkAnalysisEmpty
 	}
 
 	return analysis, motionScore, usage, nil

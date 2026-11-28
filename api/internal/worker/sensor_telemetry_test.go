@@ -31,6 +31,12 @@ type mockSensorStorageClient struct {
 func (m *mockSensorStorageClient) DownloadFile(ctx context.Context, gcsURI, destPath string) error {
 	return nil
 }
+func (m *mockSensorStorageClient) DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error {
+	return nil
+}
+func (m *mockSensorStorageClient) BucketName() string {
+	return "test-bucket"
+}
 func (m *mockSensorStorageClient) UploadFromFile(ctx context.Context, localPath, objectName string) (string, error) {
 	return "", nil
 }

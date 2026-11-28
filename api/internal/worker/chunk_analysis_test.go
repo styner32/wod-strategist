@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/zap"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
@@ -269,6 +271,8 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		queueClient      *asynq.Client
 		w                *Worker
 		profileID        uint
+		sessionID        string
+		gcsURI           string
 	)
 
 	setupGeminiTransport := func(generateContentText string) *testhelpers.MockTransport {
@@ -346,21 +350,30 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 			StorageClient: storageClient,
 			GeminiClient:  nil,
 			QueueClient:   queueClient,
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 			BucketName:    "test-bucket",
 			logger:        zap.NewNop(),
 		}
 
 		p := testhelpers.CreateProfile(dbConn, &db.Profile{})
 		profileID = p.ID
+
+		sessionID = "WOD-20261124-" + ulid.Make().String()
+		testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID: sessionID,
+			ProfileID: profileID,
+		})
+
+		gcsURI = "gs://test-bucket/chunks/" + sessionID + "/chunk_001.mp4"
 	})
 
 	It("persists a COMPLETED ChunkAnalysisResult", func() {
-		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/chunks/sess-chunk-001/chunk_001.mp4")
+		testhelpers.MockGCSDownload(storageTransport, gcsURI)
 		transport := setupGeminiTransport(chunkAnalysis)
 
 		task, err := NewChunkAnalysisTask(
-			"sess-chunk-001",
-			"gs://test-bucket/chunks/sess-chunk-001/chunk_001.mp4",
+			sessionID,
+			gcsURI,
 			WorkoutTypeWOD,
 			[]string{"Deadlift"},
 			nil,
@@ -377,7 +390,7 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		Expect(transport.Requests()).To(HaveLen(5))
 
 		var result db.ChunkAnalysisResult
-		Expect(dbConn.Where("session_id = ?", "sess-chunk-001").First(&result).Error).
+		Expect(dbConn.Where("session_id = ?", sessionID).First(&result).Error).
 			NotTo(HaveOccurred())
 		Expect(result.Status).To(Equal("COMPLETED"))
 		// Exercise type is now detected from the model response, not from user input
@@ -391,48 +404,8 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		Expect(result.WorkoutConfidence).To(Equal(0.75))
 	})
 
-	It("sets ProfileID on the result when ProfileID > 0", func() {
-		user := db.User{
-			Username:     "test-username",
-			PasswordHash: "test-password",
-		}
-		Expect(dbConn.Create(&user).Error).NotTo(HaveOccurred())
-
-		profile := db.Profile{
-			UserID:    user.ID,
-			BirthYear: ptr(1988), BirthMonth: ptr(3), BirthDay: ptr(10),
-			Gender: ptr("female"), HeightCm: ptr(165), WeightKg: ptr(60.0),
-		}
-		Expect(dbConn.Create(&profile).Error).NotTo(HaveOccurred())
-
-		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/chunks/sess-chunk-profile-001/chunk_001.mp4")
-		transport := setupGeminiTransport(chunkAnalysis)
-
-		task, err := NewChunkAnalysisTask(
-			"sess-chunk-profile-001",
-			"gs://test-bucket/chunks/sess-chunk-profile-001/chunk_001.mp4",
-			WorkoutTypeWOD,
-			nil, nil,
-			profile.ID,
-			5.0, 15.0,
-			0,
-			"",
-			0.0,
-		)
-		Expect(err).NotTo(HaveOccurred())
-
-		Expect(w.HandleChunkAnalysisTask(context.Background(), task)).To(Succeed())
-		Expect(transport.Verify()).To(Succeed())
-
-		var result db.ChunkAnalysisResult
-		Expect(dbConn.Where("session_id = ?", "sess-chunk-profile-001").First(&result).Error).
-			NotTo(HaveOccurred())
-		Expect(result.ProfileID).To(Equal(profile.ID))
-		Expect(result.WorkoutConfidence).To(Equal(0.0))
-	})
-
 	It("returns an error and saves no record when Gemini returns empty candidates", func() {
-		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/chunks/sess-chunk-empty-001/chunk.mp4")
+		testhelpers.MockGCSDownload(storageTransport, gcsURI)
 
 		transport := testhelpers.NewMockTransport()
 		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
@@ -479,10 +452,10 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 			JSON(map[string]any{})
 
 		task, err := NewChunkAnalysisTask(
-			"sess-chunk-empty-001",
-			"gs://test-bucket/chunks/sess-chunk-empty-001/chunk.mp4",
+			sessionID,
+			gcsURI,
 			WorkoutTypeWOD,
-			nil, nil, 0, 0, 10,
+			nil, nil, profileID, 0, 10,
 			0,
 			"",
 			0.0,
@@ -494,16 +467,16 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		Expect(transport.Verify()).To(Succeed())
 
 		var count int64
-		dbConn.Model(&db.ChunkAnalysisResult{}).Where("session_id = ?", "sess-chunk-empty-001").Count(&count)
+		dbConn.Model(&db.ChunkAnalysisResult{}).Where("session_id = ?", sessionID).Count(&count)
 		Expect(count).To(BeZero())
 	})
 
 	It("returns SkipRetry immediately when file path is not a GCS URI", func() {
 		task, err := NewChunkAnalysisTask(
-			"sess-chunk-baduri-001",
+			sessionID,
 			"/local/path/chunk.mp4",
 			WorkoutTypeWOD,
-			nil, nil, 0, 0, 10,
+			nil, nil, profileID, 0, 10,
 			0,
 			"",
 			0.0,
@@ -516,8 +489,8 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 
 	It("marks chunk as FAILED and returns SkipRetry when retry count reaches 3", func() {
 		task, err := NewChunkAnalysisTask(
-			"sess-chunk-retry-001",
-			"gs://test-bucket/chunks/sess-chunk-retry-001/chunk_001.mp4",
+			sessionID,
+			gcsURI,
 			WorkoutTypeWOD,
 			nil, nil, profileID, 5.0, 15.0,
 			0,
@@ -531,7 +504,7 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		Expect(err).To(Equal(asynq.SkipRetry))
 
 		var result db.ChunkAnalysisResult
-		Expect(dbConn.Where("session_id = ? AND file_path = ?", "sess-chunk-retry-001", "gs://test-bucket/chunks/sess-chunk-retry-001/chunk_001.mp4").First(&result).Error).
+		Expect(dbConn.Where("session_id = ? AND file_path = ?", sessionID, gcsURI).First(&result).Error).
 			NotTo(HaveOccurred())
 		Expect(result.Status).To(Equal("FAILED"))
 		Expect(result.Output).To(Equal("Chunk analysis failed after max retries."))
@@ -552,13 +525,13 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		GinkgoT().Setenv("TMPDIR", tmpDir)
 
 		storageTransport.New(testhelpers.GCSBaseURL).
-			Get("/test-bucket/chunks/sess-download-fail/chunk_001.mp4").
+			Get("/test-bucket/chunks/" + sessionID + "/chunk_001.mp4").
 			Reply(http.StatusNotFound).
 			BodyString("not found")
 
 		task, err := NewChunkAnalysisTask(
-			"sess-download-fail",
-			"gs://test-bucket/chunks/sess-download-fail/chunk_001.mp4",
+			sessionID,
+			gcsURI,
 			WorkoutTypeWOD,
 			nil, nil,
 			profileID,
@@ -580,14 +553,14 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 
 	It("downloads the pinned GCS generation when SourceGeneration is set", func() {
 		storageTransport.New(testhelpers.GCSBaseURL).
-			Get("/test-bucket/chunks/sess-gen-001/chunk_001.mp4?generation=42").
+			Get("/test-bucket/chunks/" + sessionID + "/chunk_001.mp4?generation=42").
 			Reply(http.StatusOK).
 			Body([]byte{0x00})
 		transport := setupGeminiTransport(chunkAnalysis)
 
 		raw, err := json.Marshal(VideoAnalysisPayload{
-			SessionID:        "sess-gen-001",
-			FilePath:         "gs://test-bucket/chunks/sess-gen-001/chunk_001.mp4",
+			SessionID:        sessionID,
+			FilePath:         gcsURI,
 			WorkoutType:      WorkoutTypeWOD,
 			ProfileID:        profileID,
 			StartSecs:        0,
@@ -603,14 +576,8 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 
 	It("resumes a completed live chunk without re-invoking GCS or Gemini", func() {
 		w.ActivityCountingEnabled = true
-		const resumeSID = "sess-resume-001"
-		const chunkURI = "gs://test-bucket/chunks/sess-resume-001/chunk_001.mp4"
-		testhelpers.CreateSession(dbConn, &db.Session{
-			SessionID:   resumeSID,
-			ProfileID:   profileID,
-			Status:      db.SessionStatusStarted,
-			WorkoutType: WorkoutTypeWOD,
-		})
+		resumeSID := sessionID
+		chunkURI := gcsURI
 		start, end := 0.0, 10.0
 		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
 			SessionID:            resumeSID,

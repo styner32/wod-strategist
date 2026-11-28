@@ -19,7 +19,6 @@ import (
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/movement"
-	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/inconsolata"
@@ -498,7 +497,7 @@ func drawTrackingBox(src image.Image, box []float64) *image.RGBA {
 	return canvas
 }
 
-func downloadTrackingReference(ctx context.Context, storageClient *storage.Client, object string) []byte {
+func downloadTrackingReference(ctx context.Context, storageClient ChunkStorageClient, object string) []byte {
 	if object == "" || storageClient == nil || storageClient.BucketName() == "" {
 		return nil
 	}
@@ -557,7 +556,7 @@ func renderTrackingReference(ctx context.Context, mediaRunner *media.Runner, vid
 
 // BuildTrackingInputs returns the tracking prompt and reference images for a chunk
 // starting at CaptureStart without waiting on slower prior chunks.
-func BuildTrackingInputs(ctx context.Context, storageClient *storage.Client, priorChunks []db.ChunkAnalysisResult, in TrackingInputParams) (string, [][]byte) {
+func BuildTrackingInputs(ctx context.Context, storageClient ChunkStorageClient, priorChunks []db.ChunkAnalysisResult, in TrackingInputParams) (string, [][]byte) {
 	if !in.Enabled {
 		return "", nil
 	}
@@ -583,7 +582,7 @@ func SaveTrackingReference(
 	ctx context.Context,
 	dbConn *gorm.DB,
 	mediaRunner *media.Runner,
-	storageClient *storage.Client,
+	storageClient ChunkStorageClient,
 	enabled bool,
 	videoPath string,
 	chunk *db.ChunkAnalysisResult,
@@ -622,7 +621,7 @@ func SaveTrackingReference(
 	if err != nil {
 		return
 	}
-	if err := withSessionPublication(ctx, dbConn, chunk.ProfileID, chunk.SessionID, func(tx *gorm.DB) error {
+	if err := db.WithSessionAutomaticWork(ctx, dbConn, chunk.ProfileID, chunk.SessionID, func(tx *gorm.DB) error {
 		return tx.Model(&db.ChunkAnalysisResult{}).Where("id = ?", chunk.ID).Update("target_cues", string(raw)).Error
 	}); err != nil {
 		logger.Log.Warn("tracking reference not recorded", zap.Uint("chunk_id", chunk.ID), zap.Error(err))

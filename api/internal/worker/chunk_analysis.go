@@ -14,7 +14,6 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/session"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
-	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -384,20 +383,25 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return asynq.SkipRetry
 	}
 
+	if err := validateSessionID(p.SessionID); err != nil {
+		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID))
+		return fmt.Errorf("invalid session ID: %w", asynq.SkipRetry)
+	}
+
 	localFilePath, err := createTempFile("chunk", ".mp4")
-	defer func() {
-		os.Remove(localFilePath)
-	}()
 	if err != nil {
 		return err
 	}
+	defer func() {
+		os.Remove(localFilePath)
+	}()
 
 	analysis, motionScore, usage, err := video_analysis.AnalyzeChunkVideo(
 		ctx,
 		w.DB,
 		w.MediaRunner,
-		w.StorageClient.(*storage.Client),
-		w.GeminiClient.(*gemini.Client),
+		w.StorageClient,
+		w.GeminiClient,
 		p.ProfileID, p.SessionID,
 		localFilePath, p.FilePath,
 		p.SourceGeneration, p.StartSecs,
@@ -406,22 +410,24 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 			CaptureFeedbackEnabled:    w.CaptureFeedbackEnabled,
 			ActivityCountingEnabled:   w.ActivityCountingEnabled,
 		})
+
 	if err != nil {
+		if errors.Is(err, video_analysis.ErrInvalidFilePath) ||
+			errors.Is(err, video_analysis.ErrProfileNotFound) ||
+			errors.Is(err, video_analysis.ErrSessionNotFound) ||
+			errors.Is(err, video_analysis.ErrInvalidSessionProfile) {
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+		}
+		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
+			w.logger.Warn("Chunk analysis returned empty output", zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
+			return fmt.Errorf("chunk analysis is empty")
+		}
+		w.logger.Error("Chunk analysis failed", zap.Error(err), zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
 		return fmt.Errorf("failed to analyze chunk video: %w", err)
 	}
 
-	// Save token usage regardless of analysis outcome
+	// Save token usage regardless of analysis outcome.
 	w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
-
-	if err != nil {
-		w.logger.Error("Chunk analysis failed", zap.Error(err), zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
-		return err
-	}
-
-	if analysis == "" {
-		w.logger.Warn("Chunk analysis returned empty output", zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
-		return fmt.Errorf("chunk analysis is empty")
-	}
 
 	liveRaw := analysis
 	analysis = liveBlocks.ReplaceAllString(analysis, "")

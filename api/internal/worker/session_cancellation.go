@@ -151,6 +151,15 @@ func (s *sessionWorkStorage) DownloadFile(ctx context.Context, uri, path string)
 	}
 	return s.StorageClient.DownloadFile(ctx, uri, path)
 }
+func (s *sessionWorkStorage) DownloadFileWithGeneration(ctx context.Context, uri string, generation int64, path string) error {
+	if err := checkSessionWork(ctx); err != nil {
+		return err
+	}
+	return s.StorageClient.DownloadFileWithGeneration(ctx, uri, generation, path)
+}
+func (s *sessionWorkStorage) BucketName() string {
+	return s.StorageClient.BucketName()
+}
 func (s *sessionWorkStorage) UploadFromFile(ctx context.Context, path, object string) (string, error) {
 	if err := checkSessionWork(ctx); err != nil {
 		return "", err

@@ -151,10 +151,12 @@ type HighlightSegment struct {
 // StorageClient is the minimal interface over storage.Client used by handlers.
 type StorageClient interface {
 	DownloadFile(ctx context.Context, gcsURI, destPath string) error
+	DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error
 	UploadFromFile(ctx context.Context, localPath, objectName string) (string, error)
 	ListObjects(ctx context.Context, prefix string) ([]string, error)
 	ObjectAttrs(ctx context.Context, objectName string) (*gcs.ObjectAttrs, error)
 	NewReaderWithGeneration(ctx context.Context, objectName string, gen int64) (io.ReadCloser, error)
+	BucketName() string
 }
 
 // GeminiClient is the minimal interface over gemini.Client used by handlers.
@@ -272,6 +274,7 @@ func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, gemi
 		BucketName:                       bucketName,
 		GeminiClient:                     geminiClient,
 		QueueClient:                      queueClient,
+		MediaRunner:                      media.NewRunner(true, log),
 		logger:                           log,
 		mediaLimiter:                     newMediaCPULimiter(),
 	}
