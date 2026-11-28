@@ -11,11 +11,9 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/session"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
-	"gorm.io/gorm"
 )
 
 const ChunkAnalysisPrompt = `
@@ -349,6 +347,17 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return err
 	}
 
+	profile, session, err := video_analysis.ValidateChunkData(ctx, w.DB, p.ProfileID, p.SessionID, p.FilePath)
+	if err != nil {
+		if errors.Is(err, video_analysis.ErrInvalidFilePath) ||
+			errors.Is(err, video_analysis.ErrProfileNotFound) ||
+			errors.Is(err, video_analysis.ErrSessionNotFound) ||
+			errors.Is(err, video_analysis.ErrInvalidSessionProfile) {
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+		}
+		return fmt.Errorf("failed to validate chunk data: %w", err)
+	}
+
 	retryCount := getRetryCount(ctx)
 
 	w.logger.Info("Processing chunk analysis",
@@ -402,7 +411,7 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		w.MediaRunner,
 		w.StorageClient,
 		w.GeminiClient,
-		p.ProfileID, p.SessionID,
+		profile, session,
 		localFilePath, p.FilePath,
 		p.SourceGeneration, p.StartSecs,
 		p.HeartRateBPM, video_analysis.ChunkAnalysisOptions{
@@ -412,12 +421,6 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		})
 
 	if err != nil {
-		if errors.Is(err, video_analysis.ErrInvalidFilePath) ||
-			errors.Is(err, video_analysis.ErrProfileNotFound) ||
-			errors.Is(err, video_analysis.ErrSessionNotFound) ||
-			errors.Is(err, video_analysis.ErrInvalidSessionProfile) {
-			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
-		}
 		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
 			w.logger.Warn("Chunk analysis returned empty output", zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
 			return fmt.Errorf("chunk analysis is empty")
@@ -499,33 +502,15 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return err
 	}
 
-	if !strings.HasPrefix(p.FilePath, "gs://") {
-		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
-	}
-
-	var profile db.Profile
-	if err := w.DB.WithContext(ctx).Where("id = ?", p.ProfileID).First(&profile).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			w.logger.Error("No profile found", zap.Uint("profile_id", p.ProfileID))
-			return fmt.Errorf("profile not found: %w", asynq.SkipRetry)
+	profile, session, err := video_analysis.ValidateChunkData(ctx, w.DB, p.ProfileID, p.SessionID, p.FilePath)
+	if err != nil {
+		if errors.Is(err, video_analysis.ErrInvalidFilePath) ||
+			errors.Is(err, video_analysis.ErrProfileNotFound) ||
+			errors.Is(err, video_analysis.ErrSessionNotFound) ||
+			errors.Is(err, video_analysis.ErrInvalidSessionProfile) {
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
 		}
-		w.logger.Error("Failed to load profile", zap.Uint("profile_id", p.ProfileID))
-		return fmt.Errorf("failed to load profile: %w", err)
-	}
-
-	var session db.Session
-	if err := w.DB.WithContext(ctx).Where("session_id = ?", p.SessionID).First(&session).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			w.logger.Error("No session found", zap.String("session_id", p.SessionID))
-			return fmt.Errorf("session not found: %w", asynq.SkipRetry)
-		}
-		w.logger.Error("Failed to load session", zap.String("session_id", p.SessionID))
-		return fmt.Errorf("failed to load session: %w", err)
-	}
-
-	if session.ProfileID != p.ProfileID {
-		w.logger.Error("Session belongs to another profile", zap.String("session_id", p.SessionID), zap.Uint("profile_id", p.ProfileID))
-		return fmt.Errorf("session belongs to another profile: %w", asynq.SkipRetry)
+		return fmt.Errorf("failed to validate chunk data: %w", err)
 	}
 
 	retryCount := getRetryCount(ctx)
@@ -570,50 +555,43 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return err
 	}
 
-	err = w.downloadAnalysisInput(ctx, VideoAnalysisPayload{FilePath: p.FilePath, SourceGeneration: p.SourceGeneration}, localFilePath)
+	analysis, motionScoreWithSession, usage, err := video_analysis.AnalyzeChunkVideo(
+		ctx,
+		w.DB,
+		w.MediaRunner,
+		w.StorageClient,
+		w.GeminiClient,
+		profile, session,
+		localFilePath, p.FilePath,
+		p.SourceGeneration, p.StartSecs,
+		p.HeartRateBPM, video_analysis.ChunkAnalysisOptions{
+			TrackingContinuityEnabled: w.TrackingContinuityEnabled,
+			CaptureFeedbackEnabled:    w.CaptureFeedbackEnabled,
+			ActivityCountingEnabled:   w.ActivityCountingEnabled,
+		})
+
 	if err != nil {
-		return fmt.Errorf("failed to download chunk file from GCS: %w", err)
+		if errors.Is(err, video_analysis.ErrInvalidFilePath) ||
+			errors.Is(err, video_analysis.ErrProfileNotFound) ||
+			errors.Is(err, video_analysis.ErrSessionNotFound) ||
+			errors.Is(err, video_analysis.ErrInvalidSessionProfile) {
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+		}
+		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
+			w.logger.Warn("Chunk analysis returned empty output", zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
+			return fmt.Errorf("chunk analysis is empty")
+		}
+		w.logger.Error("Chunk analysis failed", zap.Error(err), zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
+		return fmt.Errorf("failed to analyze chunk video: %w", err)
 	}
-
-	// Start motion probe concurrently with the Gemini API call
-	type probeResult struct {
-		score float64
-		err   error
-	}
-	probeChan := make(chan probeResult, 1)
-	go func() {
-		score, pErr := probeMotionScore(ctx, localFilePath)
-		probeChan <- probeResult{score: score, err: pErr}
-	}()
-
-	prompt := w.buildChunkAnalysisWithSessionPrompt(p, &profile, &session) + w.livePrompt()
-	trackingPrompt, trackingImages := w.trackingInputs(ctx, p.ProfileID, p.SessionID, session.WorkoutType, p.FilePath, p.StartSecs)
-	prompt += trackingPrompt
-
-	analysis, geminiFile, usage, err := w.analyzeChunkVideo(ctx, localFilePath, prompt, gemini.ModelHydrogen4, trackingImages)
-
-	// Wait for motion probe to finish
-	var motionScoreWithSession *float64
-	pRes := <-probeChan
-	if pRes.err == nil {
-		motionScoreWithSession = &pRes.score
-	} else {
-		w.logger.Warn("motion probe failed for chunk analysis with session", zap.Error(pRes.err))
-	}
-
-	if geminiFile != "" {
-		defer func() {
-			w.GeminiClient.DeleteFile(ctx, geminiFile)
-		}()
-	}
-
-	// Save token usage regardless of analysis outcome
-	w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
 
 	if err != nil {
 		w.logger.Error("Chunk analysis failed", zap.Error(err), zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))
 		return err
 	}
+
+	// Save token usage regardless of analysis outcome
+	w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
 
 	if analysis == "" {
 		w.logger.Warn("Chunk analysis returned empty output", zap.String("session_id", p.SessionID), zap.String("file_path", p.FilePath), zap.Int("retry_count", int(retryCount)))

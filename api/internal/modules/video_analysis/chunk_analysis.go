@@ -187,8 +187,8 @@ func AnalyzeChunkVideo(
 	mediaRunner *media.Runner,
 	storageClient ChunkStorageClient,
 	geminiClient ChunkGeminiClient,
-	profileID uint,
-	sessionID string,
+	profile *db.Profile,
+	session *db.Session,
 	localFilePath string,
 	filePath string,
 	sourceGeneration int64,
@@ -196,14 +196,9 @@ func AnalyzeChunkVideo(
 	heartRateBPM int,
 	opts ChunkAnalysisOptions,
 ) (string, *float64, *gemini.TokenUsage, error) {
-	profile, session, err := ValidateChunkData(ctx, dbConn, profileID, sessionID, filePath)
+	err := storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath)
 	if err != nil {
-		return "", nil, nil, err
-	}
-
-	err = storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf(": %w", err)
+		return "", nil, nil, fmt.Errorf("failed to download chunk file from GCS: %w", err)
 	}
 
 	waitMotionScore := startMotionProbe(ctx, mediaRunner, localFilePath)
@@ -211,7 +206,7 @@ func AnalyzeChunkVideo(
 
 	var priorChunks []db.ChunkAnalysisResult
 	if startSecs > 0 {
-		priorChunks = loadCompletedPriorChunks(ctx, dbConn, profileID, sessionID, filePath)
+		priorChunks = loadCompletedPriorChunks(ctx, dbConn, profile.ID, session.SessionID, filePath)
 	}
 
 	trackingPrompt, trackingImages := BuildTrackingInputs(ctx, storageClient, priorChunks, TrackingInputParams{
@@ -247,14 +242,14 @@ func AnalyzeChunkVideo(
 	}
 
 	if err != nil {
-		logger.Log.Error("Failed to analyze chunk video", zap.Error(err), zap.String("session_id", sessionID), zap.String("file_path", filePath))
+		logger.Log.Error("Failed to analyze chunk video", zap.Error(err), zap.String("session_id", session.SessionID), zap.String("file_path", filePath))
 		return "", nil, usage, err
 	}
 
 	motionScore := waitMotionScore()
 
 	if analysis == "" {
-		logger.Log.Warn("Chunk analysis returned empty output", zap.String("session_id", sessionID), zap.String("file_path", filePath))
+		logger.Log.Warn("Chunk analysis returned empty output", zap.String("session_id", session.SessionID), zap.String("file_path", filePath))
 		return "", nil, usage, ErrChunkAnalysisEmpty
 	}
 

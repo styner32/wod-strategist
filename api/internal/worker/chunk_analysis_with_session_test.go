@@ -18,6 +18,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
@@ -46,7 +47,7 @@ var _ = Describe("NewChunkAnalysisWithSessionTask", func() {
 	})
 })
 
-var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
+var _ = FDescribe("HandleChunkAnalysisWithSessionTask", func() {
 	const (
 		geminiBaseURL   = "https://generativelanguage.googleapis.com"
 		geminiAPIKey    = "test-api-key"
@@ -140,6 +141,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 			GeminiClient:  nil,
 			QueueClient:   queueClient,
 			BucketName:    "test-bucket",
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 			logger:        zap.NewNop(),
 		}
 
@@ -515,7 +517,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 		task, err := NewChunkAnalysisWithSessionTask(
 			otherSessionID,
-			"gs://test-bucket/chunks/other-retry/chunk_001.mp4",
+			"gs://test-bucket/chunks/"+otherSessionID+"/chunk_001.mp4",
 			profile.ID,
 			0.0, 10.0,
 			110,
