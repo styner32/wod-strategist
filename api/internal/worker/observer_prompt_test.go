@@ -146,8 +146,8 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		Expect(segPrompt).To(ContainSubstring(`emit activity "rest" with target_confirmed true`))
 
 		livePrompts := []string{
-			wCounting.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}) + wCounting.livePrompt(1),
-			wCounting.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{}, &db.Profile{}, &db.Session{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}) + wCounting.livePrompt(1),
+			wCounting.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}) + wCounting.livePrompt(),
+			wCounting.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{}, &db.Profile{}, &db.Session{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}) + wCounting.livePrompt(),
 		}
 		for _, basePrompt := range []string{
 			wCounting.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}),

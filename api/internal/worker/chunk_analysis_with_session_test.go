@@ -423,14 +423,13 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		})
 
 		raw, err := json.Marshal(VideoAnalysisWithSessionPayload{
-			LiveAnalysisVersion: 1,
-			SessionID:           warmupSessionID,
-			FilePath:            "gs://test-bucket/chunks/warmup-retry/chunk_001.mp4",
-			ProfileID:           profile.ID,
-			StartSecs:           0,
-			EndSecs:             10,
-			HeartRateBPM:        115,
-			WorkoutConfidence:   0.5,
+			SessionID:         warmupSessionID,
+			FilePath:          "gs://test-bucket/chunks/warmup-retry/chunk_001.mp4",
+			ProfileID:         profile.ID,
+			StartSecs:         0,
+			EndSecs:           10,
+			HeartRateBPM:      115,
+			WorkoutConfidence: 0.5,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -487,12 +486,11 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		})
 
 		raw, err := json.Marshal(VideoAnalysisWithSessionPayload{
-			SessionID:           sessionID,
-			FilePath:            chunkURI,
-			ProfileID:           profile.ID,
-			StartSecs:           start,
-			EndSecs:             end,
-			LiveAnalysisVersion: 1,
+			SessionID: sessionID,
+			FilePath:  chunkURI,
+			ProfileID: profile.ID,
+			StartSecs: start,
+			EndSecs:   end,
 		})
 		Expect(err).NotTo(HaveOccurred())
 

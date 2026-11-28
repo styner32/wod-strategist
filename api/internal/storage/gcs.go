@@ -131,27 +131,39 @@ func (c *Client) UploadFile(ctx context.Context, file multipart.File, filename s
 }
 
 func (c *Client) DownloadFile(ctx context.Context, gcsURI, destPath string) error {
+	return c.DownloadFileWithGeneration(ctx, gcsURI, 0, destPath)
+}
+
+func (c *Client) DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error {
 	bucket, object, err := ParseGCSURI(gcsURI)
 	if err != nil {
 		return err
 	}
+	if bucket != c.bucketName {
+		return fmt.Errorf("bucket %q does not match configured bucket %q", bucket, c.bucketName)
+	}
 
-	rc, err := c.client.Bucket(bucket).Object(object).NewReader(ctx)
+	obj := c.client.Bucket(c.bucketName).Object(object)
+	if generation > 0 {
+		obj = obj.Generation(generation)
+	}
+	rc, err := obj.NewReader(ctx)
 	if err != nil {
-		return fmt.Errorf("Object(%q).NewReader: %v", object, err)
+		return fmt.Errorf("Object(%q).NewReader: %w", object, err)
 	}
 	defer rc.Close()
 
 	f, err := os.Create(destPath)
 	if err != nil {
-		return fmt.Errorf("os.Create: %v", err)
+		return fmt.Errorf("os.Create: %w", err)
 	}
-	defer f.Close()
-
-	if _, err := io.Copy(f, rc); err != nil {
-		return fmt.Errorf("io.Copy: %v", err)
+	_, copyErr := io.Copy(f, rc)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("io.Copy: %w", copyErr)
 	}
-	return nil
+	return closeErr
 }
 
 func (c *Client) BucketName() string {

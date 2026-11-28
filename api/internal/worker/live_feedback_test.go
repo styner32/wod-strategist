@@ -41,7 +41,7 @@ var _ = Describe("Live coaching evidence window", func() {
 		w := &Worker{CaptureFeedbackEnabled: true}
 		raw := "[NO_EXERCISE]\n```CAPTURE_ASSESSMENT\n" + `{"state":"needs_adjustment","issue":"dark","evidence":"body silhouette indistinct","advice":{"ko":"조명을 밝혀주세요","en":"Improve lighting"}}` + "\n```"
 		row := db.ChunkAnalysisResult{}
-		w.parseLiveFeedback(raw, 1, 0, &row)
+		w.parseLiveFeedback(raw, 0, &row)
 		Expect(string(row.CaptureAssessment)).To(ContainSubstring("Improve lighting"))
 		Expect(strings.TrimSpace(liveBlocks.ReplaceAllString(raw, ""))).To(Equal("[NO_EXERCISE]"))
 	})
@@ -322,7 +322,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		mockFile("10s")
 		raw := "[NO_EXERCISE]\n```capture_assessment\n" + `{"state":"needs_adjustment","issue":"framing","evidence":"feet outside frame","advice":{"ko":"발끝까지 보이게 해주세요","en":"Include your feet"}}` + "\n```\n```movement_observations\n" + string(liveTestObservations(1, 3)) + "\n```"
 		mockGeneration(raw)
-		payload, _ := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 0, EndSecs: 10, LiveAnalysisVersion: 1})
+		payload, _ := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 0, EndSecs: 10})
 		if sessionAware {
 			Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
 		} else {
@@ -360,7 +360,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		if enabled {
 			transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("current_observations").MatchBodyContains("PRIOR_ASSESSMENT_MUST_STAY_OUT").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": fmt.Sprintf(`{"text":{"ko":"최근 같은 동작과 연결한 안내입니다.","en":"A cue connected to the recent same movement."},"current_chunk_id":%d,"source_chunk_ids":[%d]}`, current.ID, prior.ID)}}}}}})
 		}
-		payload, err := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 10, EndSecs: 11, LiveAnalysisVersion: 1})
+		payload, err := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 10, EndSecs: 11})
 		Expect(err).NotTo(HaveOccurred())
 		if sessionAware {
 			Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
@@ -410,7 +410,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		mockGeneration(fmt.Sprintf(`{"text":{"ko":"연결된 안내","en":"Connected cue"},"current_chunk_id":%d,"source_chunk_ids":[%d]}`, current.ID, prior.ID))
 		payload := VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: current.FilePath, WorkoutType: "wod"}
 		for i := 0; i < 2; i++ {
-			resumed, err := w.resumeLiveChunk(context.Background(), 1, payload)
+			resumed, err := w.resumeLiveChunk(context.Background(), payload)
 			Expect(err).To(Succeed())
 			Expect(resumed).To(BeTrue())
 		}
@@ -428,7 +428,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		current := createRow(10, 20)
 		reply := fmt.Sprintf(`{"text":{"ko":"현재 코칭","en":"Current cue"},"current_chunk_id":%d,"source_chunk_ids":[%d]}`, current.ID, prior.ID)
 		mockGeneration(reply)
-		w.addContextualCoaching(context.Background(), 1, &current)
+		w.addContextualCoaching(context.Background(), &current)
 		var saved db.ChunkAnalysisResult
 		Expect(conn.First(&saved, current.ID).Error).To(Succeed())
 		Expect(saved.Output).To(Equal(current.Output))
@@ -444,7 +444,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		createRow(0, 10)
 		current := createRow(10, 20)
 		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").Reply(400).JSON(map[string]any{"error": map[string]any{"message": "bad response", "code": 400}})
-		w.addContextualCoaching(context.Background(), 1, &current)
+		w.addContextualCoaching(context.Background(), &current)
 		var saved db.ChunkAnalysisResult
 		Expect(conn.First(&saved, current.ID).Error).To(Succeed())
 		Expect(saved.ContextualCoaching).To(BeEmpty())
@@ -541,7 +541,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 
 	It("resumes a saved live chunk without re-running its video analysis", func() {
 		row := createRow(0, 10)
-		payload, err := json.Marshal(VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID, FilePath: row.FilePath, LiveAnalysisVersion: 1})
+		payload, err := json.Marshal(VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID, FilePath: row.FilePath})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.HandleChunkAnalysisTask(context.Background(), asynq.NewTask(TypeChunkAnalysis, payload))).To(Succeed())
 		Expect(transport.Requests()).To(BeEmpty())
@@ -553,7 +553,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 	})
 
 	It("records an all-failed opted-in recording as unassessed instead of zero or unavailable", func() {
-		payload, _ := json.Marshal(VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID, FilePath: "gs://test-bucket/chunk_failed.mp4", StartSecs: 0, EndSecs: 10, LiveAnalysisVersion: 1})
+		payload, _ := json.Marshal(VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID, FilePath: "gs://test-bucket/chunk_failed.mp4", StartSecs: 0, EndSecs: 10})
 		Expect(w.HandleChunkAnalysisTask(WithRetryCount(context.Background(), 3), asynq.NewTask(TypeChunkAnalysis, payload))).To(MatchError(asynq.SkipRetry))
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary

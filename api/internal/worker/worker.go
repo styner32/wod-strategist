@@ -19,6 +19,7 @@ import (
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -83,7 +84,6 @@ func NewSensorTelemetryTask(analysisResultID, profileID uint, requestID string, 
 
 // VideoAnalysisPayload is reused by video analysis, chunk analysis, and merge chunks tasks.
 type VideoAnalysisPayload struct {
-	LiveAnalysisVersion   int   `json:"live_analysis_version,omitempty"`
 	MediaRunID            uint  `json:"media_run_id,omitempty"`
 	MediaDispatchVersion  int64 `json:"media_dispatch_version,omitempty"`
 	RecordingChunkID      uint  `json:"recording_chunk_id,omitempty"`
@@ -108,9 +108,8 @@ type VideoAnalysisPayload struct {
 
 // VideoAnalysisWithSessionPayload is used when session_id is available (when user has selected a session to upload)
 type VideoAnalysisWithSessionPayload struct {
-	LiveAnalysisVersion int   `json:"live_analysis_version,omitempty"`
-	RecordingChunkID    uint  `json:"recording_chunk_id,omitempty"`
-	SourceGeneration    int64 `json:"source_generation,omitempty"`
+	RecordingChunkID uint  `json:"recording_chunk_id,omitempty"`
+	SourceGeneration int64 `json:"source_generation,omitempty"`
 
 	SessionID         string
 	FilePath          string
@@ -225,6 +224,7 @@ type Worker struct {
 	BucketName             string
 	GeminiClient           GeminiClient
 	QueueClient            QueueClient
+	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
 	UseCache               bool // enable context caching for long video analysis
 	PipelineMode           PipelineMode

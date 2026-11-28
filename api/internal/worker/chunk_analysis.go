@@ -13,6 +13,8 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/session"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -344,7 +346,7 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
 	}
 
-	if handled, err := w.resumeLiveChunk(ctx, p.LiveAnalysisVersion, p); handled {
+	if handled, err := w.resumeLiveChunk(ctx, p); handled {
 		return err
 	}
 
@@ -372,7 +374,7 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 			chunkFailed.StartSecs = &p.StartSecs
 			chunkFailed.EndSecs = &p.EndSecs
 		}
-		w.failedLiveObservations(p.LiveAnalysisVersion, chunkFailed)
+		w.failedLiveObservations(chunkFailed)
 		if err := w.persistChunkAnalysisResult(ctx, chunkFailed); err != nil {
 			return fmt.Errorf("failed to record failed chunk analysis result: %w", err)
 		}
@@ -380,15 +382,6 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 			return err
 		}
 		return asynq.SkipRetry
-	}
-
-	if !strings.HasPrefix(p.FilePath, "gs://") {
-		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
-	}
-
-	if err := validateSessionID(p.SessionID); err != nil {
-		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID))
-		return err
 	}
 
 	localFilePath, err := createTempFile("chunk", ".mp4")
@@ -399,40 +392,22 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return err
 	}
 
-	if err := w.downloadAnalysisInput(ctx, VideoAnalysisPayload{FilePath: p.FilePath, SourceGeneration: p.SourceGeneration}, localFilePath); err != nil {
-		return fmt.Errorf("failed to download chunk file from GCS: %w", err)
-	}
-
-	// Start motion probe concurrently with the Gemini API call
-	type probeResult struct {
-		score float64
-		err   error
-	}
-	probeChan := make(chan probeResult, 1)
-	go func() {
-		score, pErr := probeMotionScore(ctx, localFilePath)
-		probeChan <- probeResult{score: score, err: pErr}
-	}()
-
-	prompt := w.buildChunkAnalysisPrompt(p) + w.livePrompt(p.LiveAnalysisVersion)
-	trackingPrompt, trackingImages := w.trackingInputs(ctx, p.ProfileID, p.SessionID, p.WorkoutType, p.FilePath, p.StartSecs)
-	prompt += trackingPrompt
-
-	analysis, geminiFile, usage, err := w.analyzeChunkVideo(ctx, localFilePath, prompt, gemini.ModelHydrogen4, trackingImages)
-
-	// Wait for motion probe to finish
-	var motionScore *float64
-	pRes := <-probeChan
-	if pRes.err == nil {
-		motionScore = &pRes.score
-	} else {
-		w.logger.Warn("motion probe failed for chunk analysis", zap.Error(pRes.err))
-	}
-
-	if geminiFile != "" {
-		defer func() {
-			w.GeminiClient.DeleteFile(ctx, geminiFile)
-		}()
+	analysis, motionScore, usage, err := video_analysis.AnalyzeChunkVideo(
+		ctx,
+		w.DB,
+		w.MediaRunner,
+		w.StorageClient.(*storage.Client),
+		w.GeminiClient.(*gemini.Client),
+		p.ProfileID, p.SessionID,
+		localFilePath, p.FilePath,
+		p.SourceGeneration, p.StartSecs,
+		p.HeartRateBPM, video_analysis.ChunkAnalysisOptions{
+			TrackingContinuityEnabled: w.TrackingContinuityEnabled,
+			CaptureFeedbackEnabled:    w.CaptureFeedbackEnabled,
+			ActivityCountingEnabled:   w.ActivityCountingEnabled,
+		})
+	if err != nil {
+		return fmt.Errorf("failed to analyze chunk video: %w", err)
 	}
 
 	// Save token usage regardless of analysis outcome
@@ -480,10 +455,10 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		chunkResult.EndSecs = &p.EndSecs
 	}
 	duration := 0.0
-	if p.LiveAnalysisVersion == 1 && w.ActivityCountingEnabled {
+	if w.ActivityCountingEnabled {
 		duration = probeVideoDuration(ctx, localFilePath)
 	}
-	w.parseLiveFeedback(liveRaw, p.LiveAnalysisVersion, duration, chunkResult)
+	w.parseLiveFeedback(liveRaw, duration, chunkResult)
 	if err := w.persistChunkAnalysisResult(ctx, chunkResult); err != nil {
 		return fmt.Errorf("failed to save chunk analysis result: %w", err)
 	}
@@ -494,7 +469,7 @@ func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return err
 	}
 	// Bounded recent-window coaching is a separate post-observation result.
-	w.addContextualCoaching(ctx, p.LiveAnalysisVersion, chunkResult)
+	w.addContextualCoaching(ctx, chunkResult)
 
 	w.logger.Info("Chunk analysis completed",
 		zap.String("session_id", p.SessionID),
@@ -514,7 +489,7 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return fmt.Errorf("invalid session ID: %w", asynq.SkipRetry)
 	}
 
-	if handled, err := w.resumeLiveChunk(ctx, p.LiveAnalysisVersion, VideoAnalysisPayload{ProfileID: p.ProfileID, SessionID: p.SessionID, FilePath: p.FilePath}); handled {
+	if handled, err := w.resumeLiveChunk(ctx, VideoAnalysisPayload{ProfileID: p.ProfileID, SessionID: p.SessionID, FilePath: p.FilePath}); handled {
 		return err
 	}
 
@@ -571,7 +546,7 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 			chunkFailed.StartSecs = &p.StartSecs
 			chunkFailed.EndSecs = &p.EndSecs
 		}
-		w.failedLiveObservations(p.LiveAnalysisVersion, chunkFailed)
+		w.failedLiveObservations(chunkFailed)
 		if err := w.persistChunkAnalysisResult(ctx, chunkFailed); err != nil {
 			return fmt.Errorf("failed to record failed chunk analysis result: %w", err)
 		}
@@ -605,7 +580,7 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		probeChan <- probeResult{score: score, err: pErr}
 	}()
 
-	prompt := w.buildChunkAnalysisWithSessionPrompt(p, &profile, &session) + w.livePrompt(p.LiveAnalysisVersion)
+	prompt := w.buildChunkAnalysisWithSessionPrompt(p, &profile, &session) + w.livePrompt()
 	trackingPrompt, trackingImages := w.trackingInputs(ctx, p.ProfileID, p.SessionID, session.WorkoutType, p.FilePath, p.StartSecs)
 	prompt += trackingPrompt
 
@@ -671,10 +646,10 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		chunkResult.EndSecs = &p.EndSecs
 	}
 	duration := 0.0
-	if p.LiveAnalysisVersion == 1 && w.ActivityCountingEnabled {
+	if w.ActivityCountingEnabled {
 		duration = probeVideoDuration(ctx, localFilePath)
 	}
-	w.parseLiveFeedback(liveRaw, p.LiveAnalysisVersion, duration, chunkResult)
+	w.parseLiveFeedback(liveRaw, duration, chunkResult)
 	if err := w.persistChunkAnalysisResult(ctx, chunkResult); err != nil {
 		return fmt.Errorf("failed to save chunk analysis result: %w", err)
 	}
@@ -685,7 +660,7 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return err
 	}
 	// Bounded recent-window coaching is a separate post-observation result.
-	w.addContextualCoaching(ctx, p.LiveAnalysisVersion, chunkResult)
+	w.addContextualCoaching(ctx, chunkResult)
 
 	w.logger.Info("Chunk analysis completed",
 		zap.String("session_id", p.SessionID),

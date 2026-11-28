@@ -10,9 +10,10 @@
   `ENABLE_ACTIVITY_COUNTING` default to false and can be enabled independently.
   Apply the migration before deploying API/worker code. Turn switches on only
   for a controlled evaluation, then roll out after real-video/device acceptance.
-- New mobile `/chunk-complete` calls send `live_analysis_version: 1`. Only these
-  calls get new observations. Old recordings and uploaded-video split analysis
-  are not backfilled. Both original chunk handlers implement the same contract.
+- Worker live feedback, capture assessment, and activity counting run for chunk
+  analyses whenever the worker feature switches above are enabled (without
+  gating on `live_analysis_version: 1`). Old recordings and uploaded-video split
+  analysis are not backfilled. Both original chunk handlers implement the same contract.
 - A completed chunk can still contain `[NO_EXERCISE]` and empty coaching. Inspect
   provider text and activity state before diagnosing delivery failure. Recovery
   observers must treat visible equipment-free warmup, joint rotations, dynamic

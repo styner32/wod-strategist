@@ -623,13 +623,12 @@ var _ = Describe("HandleChunkAnalysisTask", func() {
 		})
 
 		raw, err := json.Marshal(VideoAnalysisPayload{
-			SessionID:           resumeSID,
-			FilePath:            chunkURI,
-			WorkoutType:         WorkoutTypeWOD,
-			ProfileID:           profileID,
-			StartSecs:           start,
-			EndSecs:             end,
-			LiveAnalysisVersion: 1,
+			SessionID:   resumeSID,
+			FilePath:    chunkURI,
+			WorkoutType: WorkoutTypeWOD,
+			ProfileID:   profileID,
+			StartSecs:   start,
+			EndSecs:     end,
 		})
 		Expect(err).NotTo(HaveOccurred())
 

@@ -16,10 +16,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func (w *Worker) resumeLiveChunk(ctx context.Context, version int, p VideoAnalysisPayload) (bool, error) {
-	if version != activity.Version || w.DB == nil {
-		return false, nil
-	}
+func (w *Worker) resumeLiveChunk(ctx context.Context, p VideoAnalysisPayload) (bool, error) {
 	var existing db.ChunkAnalysisResult
 	err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND file_path = ? AND status = ?", p.ProfileID, p.SessionID, p.FilePath, "COMPLETED").Order("id ASC").First(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -32,12 +29,12 @@ func (w *Worker) resumeLiveChunk(ctx context.Context, version int, p VideoAnalys
 		return true, err
 	}
 	// Resume only optional coaching; the saved video observation stays unchanged.
-	w.addContextualCoaching(ctx, version, &existing)
+	w.addContextualCoaching(ctx, &existing)
 	return true, nil
 }
 
-func (w *Worker) failedLiveObservations(version int, row *db.ChunkAnalysisResult) {
-	if version != activity.Version || !w.ActivityCountingEnabled {
+func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
+	if !w.ActivityCountingEnabled {
 		return
 	}
 	duration := 0.0
@@ -87,10 +84,7 @@ movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형
 
 var liveBlocks = regexp.MustCompile("(?is)```(capture_assessment|movement_observations)\\s*\n?(.*?)```")
 
-func (w *Worker) livePrompt(version int) string {
-	if version != activity.Version {
-		return ""
-	}
+func (w *Worker) livePrompt() string {
 	prompt := ""
 	if w.CaptureFeedbackEnabled {
 		prompt += captureAssessmentPrompt
@@ -101,10 +95,7 @@ func (w *Worker) livePrompt(version int) string {
 	return prompt
 }
 
-func (w *Worker) parseLiveFeedback(raw string, version int, duration float64, result *db.ChunkAnalysisResult) {
-	if version != activity.Version {
-		return
-	}
+func (w *Worker) parseLiveFeedback(raw string, duration float64, result *db.ChunkAnalysisResult) {
 	camera := activity.CaptureAssessment{State: "unknown"}
 	observations := activity.Unknown(0, duration, "missing_observations")
 	for _, match := range liveBlocks.FindAllStringSubmatch(raw, -1) {
@@ -229,8 +220,8 @@ func clipText(s string, n int) string {
 	return s
 }
 
-func (w *Worker) addContextualCoaching(ctx context.Context, version int, current *db.ChunkAnalysisResult) {
-	if version != activity.Version || !w.ContextualCoachingEnabled || !coachingEligible(*current) || len(current.ContextualCoaching) > 0 {
+func (w *Worker) addContextualCoaching(ctx context.Context, current *db.ChunkAnalysisResult) {
+	if !w.ContextualCoachingEnabled || !coachingEligible(*current) || len(current.ContextualCoaching) > 0 {
 		return
 	}
 	started := time.Now()
