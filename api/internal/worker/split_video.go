@@ -16,6 +16,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 )
 
@@ -278,22 +279,56 @@ func splitChunkMediaInterval(cursor, probedDuration, totalDuration float64) (flo
 	return start, end
 }
 
+func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string {
+	if w == nil || w.DB == nil {
+		return nil
+	}
+	if profileID == 0 && sessionID != "" {
+		var sess db.Session
+		if err := w.DB.Where("session_id = ?", sessionID).First(&sess).Error; err == nil {
+			profileID = sess.ProfileID
+		}
+	}
+	var cues []string
+	if profileID != 0 {
+		var profile db.Profile
+		if err := w.DB.First(&profile, profileID).Error; err == nil {
+			if text := extractAppearanceText(profile.Appearance); text != "" {
+				cues = append(cues, text)
+			}
+		}
+	}
+	if sessionID != "" {
+		var hint db.SessionAppearanceHint
+		if err := w.DB.Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
+			if text := extractAppearanceText(hint.Hints); text != "" {
+				cues = append(cues, text)
+			}
+		}
+	}
+	return cues
+}
+
 // analyzeChunkInline runs chunk analysis on a local file synchronously.
 // This mirrors the core logic of HandleChunkAnalysisTask but without
 // the queue/unmarshal overhead — the file is already local.
 func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI string, p VideoAnalysisPayload, startSecs, endSecs float64, motionScore *float64) error {
-	prompt := w.buildChunkAnalysisPrompt(VideoAnalysisPayload{
-		SessionID:         p.SessionID,
-		FilePath:          gcsURI,
-		WorkoutType:       p.WorkoutType,
-		Movements:         p.Movements,
-		Injuries:          p.Injuries,
-		ProfileID:         p.ProfileID,
-		StartSecs:         startSecs,
-		EndSecs:           endSecs,
-		HeartRateBPM:      p.HeartRateBPM,
-		WODDescription:    p.WODDescription,
-		WorkoutConfidence: p.WorkoutConfidence,
+	normalizedHints := normalizeMovementHintsForWOD(p.Movements, p.WODDescription)
+	var fitnessLevel string
+	if !IsRecoveryWorkoutType(p.WorkoutType) {
+		fitnessLevel = w.lookupFitnessLevel(p.ProfileID)
+	}
+	prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+		WorkoutType:               p.WorkoutType,
+		FitnessLevel:              fitnessLevel,
+		WODDescription:            p.WODDescription,
+		MovementHints:             p.Movements,
+		Injuries:                  p.Injuries,
+		PersonalProfile:           w.lookupProfileString(p.ProfileID),
+		AppearanceCues:            w.lookupAppearanceCues(p.ProfileID, p.SessionID),
+		HeartRateBPM:              p.HeartRateBPM,
+		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
+		TrackingContinuityEnabled: w.TrackingContinuityEnabled,
 	})
 
 	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(ctx, localPath, prompt, gemini.ModelHydrogen4)

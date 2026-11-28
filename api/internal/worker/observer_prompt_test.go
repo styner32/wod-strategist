@@ -5,7 +5,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/wod-strategist/api/internal/db"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 )
 
@@ -69,13 +69,11 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			var prompt string
 			switch route {
 			case "chunk":
-				prompt = w.buildChunkAnalysisPrompt(VideoAnalysisPayload{HeartRateBPM: 168, WODDescription: "Power Clean"})
-			case "session chunk":
-				prompt = w.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{HeartRateBPM: 168}, &db.Profile{}, &db.Session{WODDescription: "Power Clean"})
+				prompt = promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{HeartRateBPM: 168, WODDescription: "Power Clean"})
 			case "debug chunk":
 				prompt = w.buildChunkDebugReanalysisPrompt(&chunkDebugTarget{HeartRateBPM: 168, WODDescription: "Power Clean"})
 			case "recovery chunk":
-				prompt = w.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup, HeartRateBPM: 168})
+				prompt = promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWarmup, HeartRateBPM: 168})
 			}
 			checkBoundary(prompt)
 			Expect(prompt).To(ContainSubstring("168 bpm"))
@@ -84,7 +82,6 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			Expect(prompt).To(ContainSubstring("이는 피로가 없다는 뜻이 아니라 관찰 단계에서 피로를 판정하지 않았다는 뜻"))
 		},
 		Entry("chunk", "chunk"),
-		Entry("session chunk", "session chunk"),
 		Entry("debug chunk", "debug chunk"),
 		Entry("recovery chunk", "recovery chunk"),
 	)
@@ -118,17 +115,12 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		Expect(prompt).NotTo(ContainSubstring("팁 3가지"))
 	})
 
-	It("keeps observable equipment-free warmup exercise distinct from no exercise on both live routes", func() {
-		prompts := []string{
-			w.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}),
-			w.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{}, &db.Profile{}, &db.Session{WorkoutType: WorkoutTypeWarmup}),
-		}
-		for _, prompt := range prompts {
-			checkBoundary(prompt)
-			Expect(prompt).To(ContainSubstring("기구 없이 수행하는 맨몸 동작"))
-			Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 [NO_EXERCISE]를 출력하지"))
-			Expect(prompt).To(ContainSubstring("운동은 보이지만 정확한 종목이 불명확하면 [EXERCISE: Unknown]"))
-		}
+	It("keeps observable equipment-free warmup exercise distinct from no exercise", func() {
+		prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWarmup})
+		checkBoundary(prompt)
+		Expect(prompt).To(ContainSubstring("기구 없이 수행하는 맨몸 동작"))
+		Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 [NO_EXERCISE]를 출력하지"))
+		Expect(prompt).To(ContainSubstring("운동은 보이지만 정확한 종목이 불명확하면 [EXERCISE: Unknown]"))
 	})
 
 	It("enforces visual takeoff distinction for Box Jump vs Box Step-up and boundary incomplete_cycle rules", func() {
@@ -145,36 +137,32 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		Expect(segPrompt).To(ContainSubstring("두 발이 바닥에서 동시에 떨어져"))
 		Expect(segPrompt).To(ContainSubstring(`emit activity "rest" with target_confirmed true`))
 
-		livePrompts := []string{
-			wCounting.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}) + wCounting.livePrompt(),
-			wCounting.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{}, &db.Profile{}, &db.Session{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}) + wCounting.livePrompt(),
-		}
-		for _, basePrompt := range []string{
-			wCounting.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}),
-			wCounting.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{}, &db.Profile{}, &db.Session{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"}),
-		} {
-			checkBoundary(basePrompt)
-			Expect(basePrompt).To(ContainSubstring("Box Step-up / Box Step-over"))
-		}
-		for _, lp := range livePrompts {
-			Expect(lp).To(ContainSubstring("Box Step-up"))
-			Expect(lp).To(ContainSubstring("reason: incomplete_cycle"))
-		}
+		basePrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"})
+		checkBoundary(basePrompt)
+		Expect(basePrompt).To(ContainSubstring("Box Step-up / Box Step-over"))
+
+		livePrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+			WorkoutType:             WorkoutTypeWOD,
+			WODDescription:          "Box Jump Over",
+			ActivityCountingEnabled: true,
+		})
+		Expect(livePrompt).To(ContainSubstring("Box Step-up"))
+		Expect(livePrompt).To(ContainSubstring("reason: incomplete_cycle"))
 	})
 
 	It("injects TravelingMovementPolicyPrompt only for traveling lunge / Burpee Broad Jump contexts while keeping stationary prompts untouched", func() {
-		stationaryChunk := w.buildChunkAnalysisPrompt(VideoAnalysisPayload{
+		stationaryChunk := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
 			WorkoutType:    WorkoutTypeWOD,
 			WODDescription: "AMRAP 10m:\n12 DB Overhead Lunges\n12 Pull-ups",
-			Movements:      []string{"DB Overhead Lunge", "Pull-up"},
+			MovementHints:  []string{"DB Overhead Lunge", "Pull-up"},
 		})
 		checkBoundary(stationaryChunk)
 		Expect(stationaryChunk).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
 
-		travelingChunk := w.buildChunkAnalysisPrompt(VideoAnalysisPayload{
+		travelingChunk := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
 			WorkoutType:    WorkoutTypeWOD,
 			WODDescription: "For Time:\n200ft Dumbbell Overhead Lunge\n30 Pull-ups",
-			Movements:      []string{"Dumbbell Overhead Lunge", "Pull-up"},
+			MovementHints:  []string{"Dumbbell Overhead Lunge", "Pull-up"},
 		})
 		checkBoundary(travelingChunk)
 		Expect(travelingChunk).To(ContainSubstring("이동형 종목 관찰 규칙"))

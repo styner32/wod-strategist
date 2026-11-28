@@ -47,7 +47,7 @@ var _ = Describe("NewChunkAnalysisWithSessionTask", func() {
 	})
 })
 
-var _ = FDescribe("HandleChunkAnalysisWithSessionTask", func() {
+var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 	const (
 		geminiBaseURL   = "https://generativelanguage.googleapis.com"
 		geminiAPIKey    = "test-api-key"
@@ -533,66 +533,5 @@ var _ = FDescribe("HandleChunkAnalysisWithSessionTask", func() {
 		var count int64
 		Expect(dbConn.Model(&db.ChunkAnalysisResult{}).Where("session_id = ?", otherSessionID).Count(&count).Error).To(Succeed())
 		Expect(count).To(BeZero())
-	})
-})
-
-var _ = Describe("buildChunkAnalysisWithSessionPrompt", func() {
-	It("formats profile attributes and fitness level from the loaded profile without querying DB", func() {
-		w := &Worker{DB: nil, logger: zap.NewNop()}
-		birthYear, birthMonth, birthDay := 1995, 3, 15
-		heightCm := 168
-		weightKg := 58.5
-		gender := "female"
-		injuries := "Left Shoulder"
-
-		prompt := w.buildChunkAnalysisWithSessionPrompt(
-			VideoAnalysisWithSessionPayload{},
-			&db.Profile{
-				BirthYear:    &birthYear,
-				BirthMonth:   &birthMonth,
-				BirthDay:     &birthDay,
-				Gender:       &gender,
-				HeightCm:     &heightCm,
-				WeightKg:     &weightKg,
-				FitnessLevel: "advanced",
-				Injuries:     &injuries,
-			},
-			&db.Session{
-				WorkoutType:    WorkoutTypeWOD,
-				WODDescription: "Fran",
-				MovementHints:  db.JSONDocument(`["Thruster","Pull-up"]`),
-			},
-		)
-
-		Expect(prompt).To(ContainSubstring(LevelPolicyAdvanced))
-		Expect(prompt).To(ContainSubstring("생년월일: 1995년 3월 15일, 성별: 여, 키: 168cm, 몸무게: 58.5kg, 피트니스 레벨: 고급"))
-		Expect(prompt).To(ContainSubstring("Left Shoulder"))
-		Expect(prompt).To(ContainSubstring("Fran"))
-		Expect(prompt).To(ContainSubstring("Thruster, Pull-up"))
-	})
-
-	It("handles a nil profile without panicking", func() {
-		w := &Worker{DB: nil, logger: zap.NewNop()}
-		var prompt string
-		Expect(func() {
-			prompt = w.buildChunkAnalysisWithSessionPrompt(VideoAnalysisWithSessionPayload{}, nil, &db.Session{WorkoutType: WorkoutTypeWOD})
-		}).NotTo(Panic())
-		Expect(prompt).NotTo(ContainSubstring("## 개인 프로필"))
-		Expect(prompt).NotTo(ContainSubstring("## 알려진 부상 사항"))
-	})
-
-	It("applies recovery policy without level policy for warmup and cooldown sessions", func() {
-		w := &Worker{DB: nil, logger: zap.NewNop()}
-		for _, wt := range []string{WorkoutTypeWarmup, WorkoutTypeCooldown} {
-			prompt := w.buildChunkAnalysisWithSessionPrompt(
-				VideoAnalysisWithSessionPayload{},
-				&db.Profile{FitnessLevel: "advanced"},
-				&db.Session{WorkoutType: wt},
-			)
-			Expect(prompt).To(ContainSubstring(RecoveryChunkPolicyPrompt))
-			Expect(prompt).NotTo(ContainSubstring(LevelPolicyAdvanced))
-			Expect(prompt).NotTo(ContainSubstring(LevelPolicyIntermediate))
-			Expect(prompt).NotTo(ContainSubstring(LevelPolicyBeginner))
-		}
 	})
 })

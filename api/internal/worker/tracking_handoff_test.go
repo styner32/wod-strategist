@@ -13,6 +13,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -68,15 +69,20 @@ var _ = Describe("Tracking channel", func() {
 
 	It("emits a single unified target_person instruction without forcing confidence 0.5 when appearance cues are absent", func() {
 		w := &Worker{TrackingContinuityEnabled: true}
-		base := w.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD})
 		trackingPrompt, _ := w.trackingInputs(context.Background(), 1, "WOD-20261026-01ABC", WorkoutTypeWOD, "gs://b/videos/1/WOD-20261026-01ABC/c.mp4", 0)
-		fullPrompt := base + trackingPrompt
+		fullPrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+			WorkoutType:               WorkoutTypeWOD,
+			TrackingContinuityEnabled: true,
+			TrackingPrompt:            trackingPrompt,
+		})
 		Expect(fullPrompt).To(ContainSubstring(`"boxes"`))
 		Expect(fullPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
 		Expect(bytes.Count([]byte(fullPrompt), []byte("```target_person"))).To(Equal(1))
 
-		wDisabled := &Worker{TrackingContinuityEnabled: false}
-		disabledPrompt := wDisabled.buildChunkAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD})
+		disabledPrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+			WorkoutType:               WorkoutTypeWOD,
+			TrackingContinuityEnabled: false,
+		})
 		Expect(bytes.Count([]byte(disabledPrompt), []byte("```target_person"))).To(Equal(1))
 		Expect(disabledPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
 	})
