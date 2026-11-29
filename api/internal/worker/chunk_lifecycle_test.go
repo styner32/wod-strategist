@@ -105,8 +105,10 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 			Expect(err).NotTo(HaveOccurred())
 			task := asynq.NewTask(kind, body)
 			handler := w.HandleChunkAnalysisTask
-			if kind == TypeChunkAnalysisWithSession {
+			if kind == TypeChunkAnalysis || kind == TypeChunkAnalysisWithSession {
 				testhelpers.CreateSession(database, &db.Session{SessionID: sessionID, ProfileID: profile.ID})
+			}
+			if kind == TypeChunkAnalysisWithSession {
 				handler = w.HandleChunkAnalysisWithSessionTask
 			} else if kind == TypeVideoAnalysis {
 				handler = w.HandleVideoAnalysisTask

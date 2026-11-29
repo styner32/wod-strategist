@@ -9,6 +9,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/movement"
 )
 
@@ -81,17 +82,6 @@ const TravelingMovementPolicyPrompt = `
 - Burpee Broad Jump: 고정 스테이션 동작이 아니며, 바닥에 엎드리는 버피 동작 후 두 발 전방 멀리뛰기 착지까지 이어지는 전체 이동 복합 사이클 1회를 movement: "Burpee Broad Jump", unit: "reps"로 기록하세요(Burpee와 Broad Jump로 분리해 이중 기록하지 마세요).
 - 동선 겹침·전경 가림·화각 이탈: 다른 운동자·보행자와 동선이 겹쳐 전경 인물에 대상 인물이 가려지거나 이동 레인 끝에서 화면 밖으로 벗어난 시간은 전경·주변 인물의 정지/운동을 대상 인물의 rest나 exercise로 절대 대체하지 말고 unassessed(reason: "not_visible" 또는 "ambiguous")로 분리하세요.
 `
-
-var allowedVisualFatigueEvidenceTypes = map[string]struct{}{
-	"rep_slowdown":         {},
-	"cadence_loss":         {},
-	"range_of_motion_loss": {},
-	"form_breakdown":       {},
-}
-
-func baseChunkAnalysisPrompt() string {
-	return ChunkAnalysisPrompt + MovementEvidenceRulesPrompt + ObservationOnlyRulesPrompt + SpinalObservationRulesPrompt
-}
 
 func normalizeMovementHintsForWOD(movements []string, wodDescription string) []string {
 	if len(movements) == 0 || strings.TrimSpace(wodDescription) == "" {
@@ -436,76 +426,6 @@ func isExplicitNonExerciseActivity(value string) bool {
 	}
 }
 
-func sanitizeObservedSignals(raw string) string {
-	var values map[string]any
-	if err := json.Unmarshal([]byte(raw), &values); err != nil {
-		return "{}"
-	}
-
-	movement, _ := values["movement"].(string)
-	activityState, _ := values["activity_state"].(string)
-	fatigueEstablished, _ := values["fatigue_visually_established"].(bool)
-
-	if isNonExerciseMovement(movement) || isExplicitNonExerciseActivity(activityState) || strings.EqualFold(strings.TrimSpace(activityState), "unknown") {
-		clearFatigueSignals(values)
-	} else if fatigueEstablished {
-		evidenceTypes := allowedFatigueEvidenceTypes(values["fatigue_evidence_types"])
-		evidence := visualFatigueEvidence(values["fatigue_evidence"])
-		if len(evidenceTypes) == 0 || len(evidence) == 0 {
-			clearFatigueSignals(values)
-		} else {
-			values["fatigue_evidence_types"] = evidenceTypes
-			values["fatigue_evidence"] = evidence
-		}
-	} else if _, present := values["fatigue_visually_established"]; present {
-		clearFatigueSignals(values)
-	}
-
-	clean, err := json.Marshal(values)
-	if err != nil {
-		return "{}"
-	}
-	return string(clean)
-}
-
-func visualFatigueEvidence(value any) []string {
-	result := make([]string, 0)
-	for _, evidence := range stringSlice(value) {
-		normalized := strings.ToLower(evidence)
-		if strings.Contains(normalized, "bpm") ||
-			strings.Contains(normalized, "heart rate") ||
-			strings.Contains(normalized, "heartrate") ||
-			strings.Contains(normalized, "심박") {
-			continue
-		}
-		result = append(result, evidence)
-	}
-	return result
-}
-
-func clearFatigueSignals(values map[string]any) {
-	values["fatigue_visually_established"] = false
-	values["fatigue_evidence_types"] = []string{}
-	values["fatigue_evidence"] = []string{}
-}
-
-func allowedFatigueEvidenceTypes(value any) []string {
-	var allowed []string
-	seen := make(map[string]struct{})
-	for _, candidate := range stringSlice(value) {
-		normalized := strings.ToLower(strings.TrimSpace(candidate))
-		if _, ok := allowedVisualFatigueEvidenceTypes[normalized]; !ok {
-			continue
-		}
-		if _, duplicate := seen[normalized]; duplicate {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		allowed = append(allowed, normalized)
-	}
-	return allowed
-}
-
 func stringSlice(value any) []string {
 	items, ok := value.([]any)
 	if !ok {
@@ -561,7 +481,7 @@ func buildFatigueEvidenceContext(chunks []db.ChunkAnalysisResult) string {
 
 	for _, chunk := range chunks {
 		var values map[string]any
-		if err := json.Unmarshal([]byte(sanitizeObservedSignals(chunk.ObservedSignals)), &values); err != nil || len(values) == 0 {
+		if err := json.Unmarshal([]byte(video_analysis.SanitizeObservedSignals(chunk.ObservedSignals)), &values); err != nil || len(values) == 0 {
 			continue
 		}
 		structuredCount++
@@ -603,7 +523,7 @@ func buildFatigueEvidenceContext(chunks []db.ChunkAnalysisResult) string {
 			aggregates[strings.ToLower(movement)] = aggregate
 		}
 		aggregate.PositiveChunks++
-		for _, evidenceType := range allowedFatigueEvidenceTypes(values["fatigue_evidence_types"]) {
+		for _, evidenceType := range stringSlice(values["fatigue_evidence_types"]) {
 			aggregate.EvidenceTypes[evidenceType] = struct{}{}
 		}
 		for _, observation := range stringSlice(values["fatigue_evidence"]) {

@@ -115,6 +115,13 @@ func runTestPreflight(transport *testhelpers.MockTransport) {
 	transport.New(runTestAPI).Get("/health").Reply(200).JSON(map[string]string{"commit": "release-under-test"})
 }
 
+func runTestCreateSession(transport *testhelpers.MockTransport) {
+	transport.New(runTestAPI).Post("/api/v1/sessions").
+		MatchBodyContains(`"session_id":"` + runTestSessionID + `"`).
+		MatchBodyContains(`"idempotency_key":"` + runTestSessionID + `"`).
+		Reply(200).JSON(map[string]any{"session_id": runTestSessionID, "status": "ACTIVE", "workout_type": "wod"})
+}
+
 func runTestPUT(transport *testhelpers.MockTransport, path string) {
 	expectation := transport.New(runTestStorage).Post(path).Reply(200)
 	expectation.Method = http.MethodPut
@@ -124,7 +131,12 @@ func runTestChunkUpload(transport *testhelpers.MockTransport, m FixtureManifest)
 	for i, chunk := range m.Chunks {
 		transport.New(runTestAPI).Post("/api/v1/upload-url").MatchBodyContains(`"filename":"` + filepath.Base(chunk.File) + `"`).Reply(200).JSON(map[string]string{"upload_url": fmt.Sprintf("%s/chunk-%d?signature=private-signature", runTestStorage, i), "gcs_uri": "gs://" + m.Bucket + "/videos/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)})
 		runTestPUT(transport, fmt.Sprintf("/chunk-%d", i))
-		transport.New(runTestAPI).Post("/api/v1/chunk-complete").MatchBodyContains(`"gcs_uri":"gs://` + m.Bucket + `/videos/10/` + runTestSessionID + `/` + filepath.Base(chunk.File) + `"`).Reply(202).JSON(map[string]any{"session_id": runTestSessionID, "task_id": fmt.Sprintf("chunk-%d", i)})
+		transport.New(runTestAPI).Post("/api/v1/chunk-complete").MatchBodyContains(`"gcs_uri":"gs://` + m.Bucket + `/videos/10/` + runTestSessionID + `/` + filepath.Base(chunk.File) + `"`).Reply(202).JSON(map[string]any{
+			"session_id":        runTestSessionID,
+			"task_id":           fmt.Sprintf("chunk-%d", i),
+			"chunk_id":          fmt.Sprintf("%d", i+1),
+			"source_generation": fmt.Sprintf("%d", 100+i),
+		})
 	}
 	// One observation occurs between the two fixed capture deadlines.
 	transport.New(runTestAPI).Get("/api/v1/chunk-analysis/" + runTestSessionID).Reply(200).JSON(runTestRows(m)[:1])
@@ -174,6 +186,7 @@ var _ = Describe("Live replay execution", func() {
 		opts := runTestOptions(dir, clock)
 		transport := testhelpers.NewMockTransport()
 		runTestPreflight(transport)
+		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
 		runTestSensorUpload(transport)
 		rows := runTestRows(manifest)
@@ -233,7 +246,8 @@ var _ = Describe("Live replay execution", func() {
 			if u.Path == "/api/v1/chunk-complete" {
 				var body map[string]any
 				Expect(json.Unmarshal(request.Body, &body)).To(Succeed())
-				Expect(body["live_analysis_version"]).To(Equal(float64(1)))
+				Expect(body["client_chunk_id"]).To(Equal(fmt.Sprintf("chunk_%03d", chunkIndex+1)))
+				Expect(body["capture_order"]).To(Equal(float64(chunkIndex + 1)))
 				Expect(body["profile_id"]).To(Equal(float64(10)))
 				Expect(body["start_secs"]).To(Equal(float64(chunkIndex)))
 				Expect(body["end_secs"]).To(Equal(float64(chunkIndex + 1)))
@@ -243,6 +257,10 @@ var _ = Describe("Live replay execution", func() {
 				lastComplete, chunkIndex = i, chunkIndex+1
 			}
 		}
+		createSessionIndex := runTestRequestIndex(requests, http.MethodPost, "/api/v1/sessions")
+		firstUploadURLIndex := runTestRequestIndex(requests, http.MethodPost, "/api/v1/upload-url")
+		Expect(createSessionIndex).To(BeNumerically(">=", 0))
+		Expect(createSessionIndex).To(BeNumerically("<", firstUploadURLIndex))
 		sensorPrepare := runTestRequestIndex(requests, http.MethodPost, prefix+"/sensor-upload")
 		sensorComplete := runTestRequestIndex(requests, http.MethodPost, prefix+"/sensor-complete")
 		sensorTimeline := runTestRequestIndex(requests, http.MethodGet, prefix+"/sensor-timeline")
@@ -252,6 +270,13 @@ var _ = Describe("Live replay execution", func() {
 		Expect(runTestRequestIndex(requests, http.MethodPut, "/sensor")).To(BeNumerically("<", sensorComplete))
 		Expect(sensorComplete).To(BeNumerically("<", sensorTimeline))
 		Expect(sensorTimeline).To(BeNumerically("<", mergeIndex))
+		var mergeBody map[string]any
+		Expect(json.Unmarshal(requests[mergeIndex].Body, &mergeBody)).To(Succeed())
+		Expect(mergeBody["expected_chunk_count"]).To(Equal(float64(2)))
+		Expect(mergeBody["chunks"]).To(Equal([]any{
+			map[string]any{"chunk_id": "1", "source_generation": "100"},
+			map[string]any{"chunk_id": "2", "source_generation": "101"},
+		}))
 	})
 
 	DescribeTable("stops before uploading when profile access is rejected",
@@ -281,6 +306,7 @@ var _ = Describe("Live replay execution", func() {
 		opts := runTestOptions(dir, clock)
 		transport := testhelpers.NewMockTransport()
 		runTestPreflight(transport)
+		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
 		runTestSensorUpload(transport)
 		transport.New(runTestAPI).Get("/api/v1/chunk-analysis/" + runTestSessionID).Reply(200).JSON(runTestRows(manifest))
@@ -306,6 +332,7 @@ var _ = Describe("Live replay execution", func() {
 		opts.SensorTimeout = 2 * time.Second
 		transport := testhelpers.NewMockTransport()
 		runTestPreflight(transport)
+		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
 		runTestSensorUpload(transport)
 		for range 2 {

@@ -17,6 +17,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 )
 
@@ -354,16 +355,13 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 	}
 
 	// Extract exercise type and clean output (same as HandleChunkAnalysisTask)
-	detectedExercise := parseChunkExercise(analysis)
-	observedSignals := parseObservedSignals(analysis)
-	cleanOutput := stripExerciseTag(analysis)
-	cleanOutput = stripObservedSignals(cleanOutput)
+	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
 
-	w.saveChunkResultWithContext(ctx, p, gcsURI, startSecs, endSecs, "COMPLETED", detectedExercise, cleanOutput, observedSignals, motionScore, "")
+	w.saveChunkResultWithContext(ctx, p, gcsURI, startSecs, endSecs, "COMPLETED", parsed.ExerciseType, parsed.Output, parsed.ObservedSignals, motionScore, "")
 
 	w.logger.Info("Split chunk analysis completed",
 		zap.String("session_id", p.SessionID),
-		zap.String("detected_exercise", detectedExercise),
+		zap.String("detected_exercise", parsed.ExerciseType),
 		zap.Float64("start_secs", startSecs),
 		zap.Float64("end_secs", endSecs))
 

@@ -1549,48 +1549,6 @@ var _ = Describe("formatSegmentTimestamp", func() {
 })
 
 // ---------------------------------------------------------------------------
-// parseChunkExercise & stripExerciseTag
-// ---------------------------------------------------------------------------
-
-var _ = Describe("parseChunkExercise", func() {
-	It("extracts exercise name from [EXERCISE: ...] tag", func() {
-		Expect(parseChunkExercise("[EXERCISE: Snatch]\nGreat form")).To(Equal("Snatch"))
-		Expect(parseChunkExercise("[EXERCISE: Back Squat]\nKeep it up")).To(Equal("Back Squat"))
-		Expect(parseChunkExercise("[EXERCISE: Pull-up]\nNice kipping")).To(Equal("Pull-up"))
-	})
-
-	It("returns empty string for [NO_EXERCISE]", func() {
-		Expect(parseChunkExercise("[NO_EXERCISE]")).To(BeEmpty())
-		Expect(parseChunkExercise("[NO_EXERCISE]\n")).To(BeEmpty())
-	})
-
-	It("returns empty string when no tag found", func() {
-		Expect(parseChunkExercise("Just some text")).To(BeEmpty())
-	})
-
-	It("is case-insensitive", func() {
-		Expect(parseChunkExercise("[exercise: deadlift]\nFeedback")).To(Equal("deadlift"))
-	})
-})
-
-var _ = Describe("stripExerciseTag", func() {
-	It("removes [EXERCISE: ...] tag and trims", func() {
-		result := stripExerciseTag("[EXERCISE: Snatch]\nGreat form on the pull")
-		Expect(result).To(Equal("Great form on the pull"))
-	})
-
-	It("removes [NO_EXERCISE] tag", func() {
-		result := stripExerciseTag("[NO_EXERCISE]")
-		Expect(result).To(BeEmpty())
-	})
-
-	It("returns original text when no tag present", func() {
-		result := stripExerciseTag("Just feedback text")
-		Expect(result).To(Equal("Just feedback text"))
-	})
-})
-
-// ---------------------------------------------------------------------------
 // mergeSegmentsByMovement
 // ---------------------------------------------------------------------------
 

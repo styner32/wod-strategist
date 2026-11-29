@@ -13,6 +13,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -343,7 +344,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 		Expect(result).To(MatchJSON(`{"overall":null,"form":null,"intensity":null,"consistency":null,"movements":{},"summary":"확인 불가"}`))
 		Expect(workoutObservationPrompt).To(ContainSubstring("Do not produce a session score"))
 		Expect(workoutProgressAssessmentPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, progress, "", "")).To(ContainSubstring("controlled progressive ROM/depth expansion"))
-		Expect(baseChunkAnalysisPrompt()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
+		Expect(promptpkg.BaseChunkAnalysis()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
 	})
 	It("does not treat different labels for one observed repetition as a temporal comparison", func() {
 		in := interval()

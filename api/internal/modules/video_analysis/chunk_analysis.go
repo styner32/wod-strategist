@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,7 +15,6 @@ import (
 	"github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 var ErrInvalidFilePath = errors.New("invalid file path")
@@ -51,88 +49,6 @@ type sessionWorkGuard struct {
 	profileID    uint
 	automatic    bool
 	stillCurrent func(context.Context) (bool, error)
-}
-
-func clipText(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}
-
-func withSessionPublication(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string, fn func(*gorm.DB) error) error {
-	guard, manual := ctx.Value(sessionWorkContextKey{}).(*sessionWorkGuard)
-	if !manual || guard.automatic {
-		return db.WithSessionAutomaticWork(ctx, dbConn, profileID, sessionID, func(tx *gorm.DB) error {
-			// A leased automatic stage can be superseded independently of archive.
-			// Recheck its token while the session fence prevents another claimant
-			// from replacing it between this check and the publication.
-			if guard != nil && guard.stillCurrent != nil {
-				current, err := guard.stillCurrent(context.WithValue(ctx, sessionPublicationTransactionKey{}, tx))
-				if err != nil {
-					return err
-				}
-				if !current {
-					return db.ErrSessionWorkCancelled
-				}
-			}
-			return fn(tx)
-		})
-	}
-	return dbConn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var parent db.AnalysisResult
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", sessionID).First(&parent).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		if err == nil && (parent.ArchivedAt != nil || (profileID != 0 && parent.ProfileID != profileID)) {
-			return db.ErrSessionWorkCancelled
-		}
-		//if err = guard.allowed(ctx); err != nil {
-		//return err
-		//}
-		return fn(tx)
-	})
-}
-
-func isNonExerciseMovement(value string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(value))
-	normalized = strings.NewReplacer("_", " ", "-", " ", "/", " ", "[", " ", "]", " ").Replace(normalized)
-	normalized = strings.Join(strings.Fields(normalized), " ")
-
-	switch normalized {
-	case "", "walk", "walking", "rest", "setup", "rest setup", "recovery", "not exercise", "no exercise", "noexercise", "unknown":
-		return true
-	}
-
-	return strings.HasPrefix(normalized, "rest ") ||
-		strings.HasPrefix(normalized, "setup ") ||
-		strings.HasPrefix(normalized, "recovery ")
-}
-
-func stripJSONFence(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if strings.HasPrefix(raw, "```") {
-		if i := strings.Index(raw, "\n"); i >= 0 {
-			raw = raw[i+1:]
-		}
-		raw = strings.TrimSuffix(strings.TrimSpace(raw), "```")
-	}
-	return strings.TrimSpace(raw)
-}
-
-// createTempFile creates a temporary file with a kernel-generated random name
-// in os.TempDir(). The prefix is used for human readability in debug logs.
-// The caller is responsible for removing the file when done.
-func createTempFile(prefix, ext string) (string, error) {
-	f, err := os.CreateTemp("", prefix+"-*"+ext)
-	if err != nil {
-		return "", fmt.Errorf("failed to create temp file: %w", err)
-	}
-	path := f.Name()
-	f.Close()
-	return path, nil
 }
 
 func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string, filePath string) (*db.Profile, *db.Session, error) {

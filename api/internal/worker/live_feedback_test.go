@@ -21,6 +21,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/sensor"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
@@ -38,11 +39,10 @@ func liveTestRow(id uint, start, end float64) db.ChunkAnalysisResult {
 
 var _ = Describe("Live coaching evidence window", func() {
 	It("keeps differently cased capture metadata out of visible coaching", func() {
-		w := &Worker{CaptureFeedbackEnabled: true}
 		raw := "[NO_EXERCISE]\n```CAPTURE_ASSESSMENT\n" + `{"state":"needs_adjustment","issue":"dark","evidence":"body silhouette indistinct","advice":{"ko":"조명을 밝혀주세요","en":"Improve lighting"}}` + "\n```"
-		row := db.ChunkAnalysisResult{}
-		w.parseLiveFeedback(raw, 0, &row)
-		Expect(string(row.CaptureAssessment)).To(ContainSubstring("Improve lighting"))
+		parsed := video_analysis.ParseChunkResponse(raw, video_analysis.ParseChunkOptions{CaptureFeedbackEnabled: true})
+		Expect(string(parsed.CaptureAssessment)).To(ContainSubstring("Improve lighting"))
+		Expect(parsed.Output).To(BeEmpty())
 		Expect(strings.TrimSpace(liveBlocks.ReplaceAllString(raw, ""))).To(Equal("[NO_EXERCISE]"))
 	})
 

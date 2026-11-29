@@ -88,7 +88,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 
 	DescribeTable("does not reintroduce muscle weakness or effort prescriptions through fitness policy",
 		func(level string) {
-			prompt := baseChunkAnalysisPrompt() + levelPolicyForFitnessLevel(level) + ObservedSignalsPrompt + ObservationOnlyOutputCheckPrompt
+			prompt := promptpkg.BaseChunkAnalysis() + promptpkg.LevelPolicy(level) + promptpkg.ObservedSignalsPrompt + ObservationOnlyOutputCheckPrompt
 			checkBoundary(prompt)
 			Expect(prompt).NotTo(ContainSubstring("피로를 무시"))
 			Expect(prompt).NotTo(ContainSubstring("수행 여유가 있어 보이면"))

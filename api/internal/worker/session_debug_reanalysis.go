@@ -17,6 +17,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -1034,7 +1035,7 @@ func (w *Worker) buildSessionDebugFatigueContext(ctx context.Context, sessionID 
 	}
 	for index := range chunks {
 		var signals map[string]any
-		if json.Unmarshal([]byte(sanitizeObservedSignals(chunks[index].ObservedSignals)), &signals) != nil {
+		if json.Unmarshal([]byte(video_analysis.SanitizeObservedSignals(chunks[index].ObservedSignals)), &signals) != nil {
 			signals = map[string]any{}
 		}
 		for _, correction := range byChunk[chunks[index].ID] {

@@ -44,15 +44,6 @@ func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
 	row.MovementObservations, _ = json.Marshal(activity.Unknown(0, duration, "analysis_failed"))
 }
 
-const captureAssessmentPrompt = `
-## 촬영 환경 (운동 감지 여부와 별개로 항상 출력)
-[NO_EXERCISE]여도 아래 블록은 출력하세요. 현재 영상만 관찰하세요.
-state는 good, needs_adjustment, unknown 중 하나입니다. 운동 자세가 아니라 촬영의 판독 가능성을 평가하세요.
-issue는 tilt, viewpoint, framing, occlusion, dark, backlight 중 가장 중요한 하나입니다.
-조정 필요일 때만 실제로 보이는 근거와 실행 가능한 조언 하나를 ko/en으로 작성하세요.
-영상으로 확인할 수 없는 각도 수치, 이동 거리, 조도는 만들지 마세요. 확신할 수 없으면 unknown입니다.
-` + "```capture_assessment\n" + `{"state":"unknown","advice":{"ko":"","en":""}}` + "\n```\n"
-
 const movementObservationPrompt = `
 ## 수행량 관찰 계약 (운동이 없거나 보이지 않아도 반드시 출력)
 현재 영상에서 직접 관찰한 대상 인물의 동작만 기록하세요. WOD 목표 개수, 과거 개수, 심박수, 코칭으로 채우지 마세요.
@@ -83,53 +74,6 @@ movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형
 ` + "```movement_observations\n" + `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}` + "\n```\n"
 
 var liveBlocks = regexp.MustCompile("(?is)```(capture_assessment|movement_observations)\\s*\n?(.*?)```")
-
-func (w *Worker) livePrompt() string {
-	prompt := ""
-	if w.CaptureFeedbackEnabled {
-		prompt += captureAssessmentPrompt
-	}
-	if w.ActivityCountingEnabled {
-		prompt += movementObservationPrompt
-	}
-	return prompt
-}
-
-func (w *Worker) parseLiveFeedback(raw string, duration float64, result *db.ChunkAnalysisResult) {
-	camera := activity.CaptureAssessment{State: "unknown"}
-	observations := activity.Unknown(0, duration, "missing_observations")
-	for _, match := range liveBlocks.FindAllStringSubmatch(raw, -1) {
-		switch strings.ToLower(match[1]) {
-		case "capture_assessment":
-			var candidate activity.CaptureAssessment
-			if json.Unmarshal([]byte(match[2]), &candidate) != nil {
-				continue
-			}
-			switch candidate.State {
-			case "good":
-				camera = activity.CaptureAssessment{State: "good"}
-			case "needs_adjustment":
-				switch candidate.Issue {
-				case "tilt", "viewpoint", "framing", "occlusion", "dark", "backlight":
-					if strings.TrimSpace(candidate.Evidence) != "" && strings.TrimSpace(candidate.Advice.KO) != "" && strings.TrimSpace(candidate.Advice.EN) != "" && len([]rune(candidate.Advice.KO)) <= 240 && len([]rune(candidate.Advice.EN)) <= 400 {
-						camera = candidate
-					}
-				}
-			}
-		case "movement_observations":
-			observations, _ = activity.Decode([]byte(match[2]), 0, duration)
-		}
-	}
-	if w.CaptureFeedbackEnabled {
-		result.CaptureAssessment, _ = json.Marshal(camera)
-	}
-	if w.ActivityCountingEnabled {
-		if isNonExerciseMovement(result.ExerciseType) && observations.ActivityState == "exercise" {
-			observations = activity.Unknown(0, duration, "conflicting_exercise_state")
-		}
-		result.MovementObservations, _ = json.Marshal(observations)
-	}
-}
 
 type coachingSource struct {
 	GapAfterSecs  float64  `json:"gap_after_secs"`

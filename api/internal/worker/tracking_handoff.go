@@ -18,6 +18,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/movement"
 	"go.uber.org/zap"
 	"golang.org/x/image/font"
@@ -46,10 +47,9 @@ const (
 
 // trackingBox is the target's box at chunk-local second T, in Gemini's
 // normalized [ymin, xmin, ymax, xmax] 0..1000 format (resolution independent).
-type trackingBox struct {
-	T   float64   `json:"t"`
-	Box []float64 `json:"box_2d"`
-}
+type trackingBox = video_analysis.TrackingBox
+
+type targetPersonOutput = video_analysis.TargetPersonOutput
 
 func validTrackingBoxes(in []trackingBox) []trackingBox {
 	out := []trackingBox{}
@@ -116,8 +116,8 @@ func (h trackingHandoff) empty() bool {
 	return len(h.MatchedCues) == 0 && h.FrameRegion == "" && h.Station == "" && h.ActivityState == "" && h.MovementHint == ""
 }
 
-func parseStoredTargetPerson(raw string) (targetPersonOutput, bool) {
-	var tp targetPersonOutput
+func parseStoredTargetPerson(raw string) (video_analysis.TargetPersonOutput, bool) {
+	var tp video_analysis.TargetPersonOutput
 	if strings.TrimSpace(raw) == "" || json.Unmarshal([]byte(raw), &tp) != nil {
 		return tp, false
 	}

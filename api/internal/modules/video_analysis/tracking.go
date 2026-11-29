@@ -627,3 +627,31 @@ func SaveTrackingReference(
 		logger.Log.Warn("tracking reference not recorded", zap.Uint("chunk_id", chunk.ID), zap.Error(err))
 	}
 }
+
+func isNonExerciseMovement(value string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(value))
+	normalized = strings.NewReplacer("_", " ", "-", " ", "/", " ", "[", " ", "]", " ").Replace(normalized)
+	normalized = strings.Join(strings.Fields(normalized), " ")
+
+	switch normalized {
+	case "", "walk", "walking", "rest", "setup", "rest setup", "recovery", "not exercise", "no exercise", "noexercise", "unknown":
+		return true
+	}
+
+	return strings.HasPrefix(normalized, "rest ") ||
+		strings.HasPrefix(normalized, "setup ") ||
+		strings.HasPrefix(normalized, "recovery ")
+}
+
+// createTempFile creates a temporary file with a kernel-generated random name
+// in os.TempDir(). The prefix is used for human readability in debug logs.
+// The caller is responsible for removing the file when done.
+func createTempFile(prefix, ext string) (string, error) {
+	f, err := os.CreateTemp("", prefix+"-*"+ext)
+	if err != nil {
+		return "", fmt.Errorf("failed to create temp file: %w", err)
+	}
+	path := f.Name()
+	f.Close()
+	return path, nil
+}
