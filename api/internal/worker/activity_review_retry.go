@@ -235,7 +235,7 @@ func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool
 
 func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asynq.Task) error {
 	var p activityReviewPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || validateSessionID(p.SessionID) != nil || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
+	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
 	}
 

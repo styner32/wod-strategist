@@ -592,7 +592,7 @@ func (ctl *Controller) enqueueSessionAutomaticTaskWithMetadata(c *gin.Context, s
 	var info *asynq.TaskInfo
 	err := db.WithSessionAutomaticWork(ctx, ctl.db, profileID, sessionID, func(tx *gorm.DB) error {
 		switch task.Type() {
-		case worker.TypeChunkAnalysis, worker.TypeChunkAnalysisWithSession, worker.TypeMergeChunks, worker.TypeVideoAnalysis:
+		case worker.TypeChunkAnalysisWithSession, worker.TypeVideoAnalysis:
 			if err := markLegacyRecordingMediaTx(tx, profileID, sessionID); err != nil {
 				return err
 			}

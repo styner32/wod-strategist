@@ -650,7 +650,7 @@ func (w *Worker) handleActivityReviewTask(ctx context.Context, t *asynq.Task) (t
 
 func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Task) (taskErr error) {
 	var p activityReviewPayload
-	if json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || validateSessionID(p.SessionID) != nil || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
+	if json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
 	}
 	rows, err := w.activityRows(ctx, p.ProfileID, p.SessionID)

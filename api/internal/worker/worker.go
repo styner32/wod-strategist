@@ -26,9 +26,7 @@ import (
 
 const (
 	TypeVideoAnalysis            = "video:analysis"
-	TypeChunkAnalysis            = "chunk:analysis"
 	TypeChunkAnalysisWithSession = "chunk:analysis-with-session"
-	TypeMergeChunks              = "merge:chunks"
 	TypeInjuryAnalysis           = "injury:analysis"
 	TypeGenerateHighlight        = "highlight:generate"
 	TypeVerifyHighlights         = "highlight:verify"
@@ -365,30 +363,6 @@ func (w *Worker) resolveSessionWODDescription(ctx context.Context, sessionID str
 		}
 	}
 	return strings.TrimSpace(payloadWOD)
-}
-
-var (
-	newSessionIDPattern    = regexp.MustCompile(`^[A-Za-z0-9]+-\d{8,12}-[A-Za-z0-9]+$`)
-	legacySessionIDPattern = regexp.MustCompile(`^(P[1-9][0-9]*-)?[A-Za-z0-9]+-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$`)
-	testSessionIDPattern   = regexp.MustCompile(`^(session|test|feedback|limit|paginated|sess|split)[A-Za-z0-9_-]*$`)
-)
-
-// validateSessionID checks that a session ID is safe to use in file paths.
-// Returns a non-retryable error if the session ID contains path separators,
-// dots, or other dangerous/invalid characters.
-func validateSessionID(sessionID string) error {
-	if sessionID == "" {
-		return fmt.Errorf("session ID is empty: %w", asynq.SkipRetry)
-	}
-	if strings.ContainsAny(sessionID, "./\\") {
-		return fmt.Errorf("invalid session ID: contains path traversal or dot characters: %w", asynq.SkipRetry)
-	}
-	if !newSessionIDPattern.MatchString(sessionID) &&
-		!legacySessionIDPattern.MatchString(sessionID) &&
-		!testSessionIDPattern.MatchString(sessionID) {
-		return fmt.Errorf("invalid session ID format: %w", asynq.SkipRetry)
-	}
-	return nil
 }
 
 // createTempFile creates a temporary file with a kernel-generated random name

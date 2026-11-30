@@ -362,20 +362,6 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, t))
 }
 
-func (w *Worker) HandleChunkAnalysisTask(ctx context.Context, t *asynq.Task) error {
-	var p VideoAnalysisPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisTask(workCtx, t))
-}
-
 func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
 	var p VideoAnalysisWithSessionPayload
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
@@ -388,20 +374,6 @@ func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 	}
 	defer done()
 	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisWithSessionTask(workCtx, t))
-}
-
-func (w *Worker) HandleMergeChunksTask(ctx context.Context, t *asynq.Task) error {
-	var p VideoAnalysisPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleMergeChunksTask(workCtx, t))
 }
 
 func (w *Worker) HandleActivityReviewTask(ctx context.Context, t *asynq.Task) error {

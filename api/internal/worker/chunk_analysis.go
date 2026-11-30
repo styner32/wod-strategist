@@ -14,28 +14,6 @@ import (
 	"go.uber.org/zap"
 )
 
-func NewChunkAnalysisTask(sessionID, filePath, workoutType string, movements []string, injuries []string, profileID uint, startSecs, endSecs float64, heartRateBPM int, wodDescription string, workoutConfidence float64) (*asynq.Task, error) {
-	payload := VideoAnalysisPayload{
-		SessionID:         sessionID,
-		FilePath:          filePath,
-		WorkoutType:       NormalizeWorkoutType(workoutType),
-		Movements:         movements,
-		Injuries:          injuries,
-		ProfileID:         profileID,
-		StartSecs:         startSecs,
-		EndSecs:           endSecs,
-		HeartRateBPM:      heartRateBPM,
-		WODDescription:    wodDescription,
-		WorkoutConfidence: workoutConfidence,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return asynq.NewTask(TypeChunkAnalysis, data), nil
-}
-
 func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) (*asynq.Task, error) {
 	payload := VideoAnalysisWithSessionPayload{
 		SessionID:         sessionID,
@@ -55,38 +33,15 @@ func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint,
 }
 
 type chunkAnalysisRequest struct {
-	SessionID               string
-	FilePath                string
-	ProfileID               uint
-	SourceGeneration        int64
-	StartSecs               float64
-	EndSecs                 float64
-	HeartRateBPM            int
-	WorkoutConfidence       float64
-	ValidateLegacySessionID bool
-	RefreshPayload          *VideoAnalysisPayload
-	LogLabel                string
-}
-
-func (w *Worker) handleChunkAnalysisTask(ctx context.Context, t *asynq.Task) error {
-	var p VideoAnalysisPayload
-	if err := json.Unmarshal(t.Payload(), &p); err != nil {
-		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
-	}
-
-	return w.processChunkAnalysis(ctx, chunkAnalysisRequest{
-		SessionID:               p.SessionID,
-		FilePath:                p.FilePath,
-		ProfileID:               p.ProfileID,
-		SourceGeneration:        p.SourceGeneration,
-		StartSecs:               p.StartSecs,
-		EndSecs:                 p.EndSecs,
-		HeartRateBPM:            p.HeartRateBPM,
-		WorkoutConfidence:       p.WorkoutConfidence,
-		ValidateLegacySessionID: true,
-		RefreshPayload:          &p,
-		LogLabel:                "chunk analysis",
-	})
+	SessionID         string
+	FilePath          string
+	ProfileID         uint
+	SourceGeneration  int64
+	StartSecs         float64
+	EndSecs           float64
+	HeartRateBPM      int
+	WorkoutConfidence float64
+	RefreshPayload    *VideoAnalysisPayload
 }
 
 func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
@@ -101,16 +56,14 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 	}
 
 	return w.processChunkAnalysis(ctx, chunkAnalysisRequest{
-		SessionID:               p.SessionID,
-		FilePath:                p.FilePath,
-		ProfileID:               p.ProfileID,
-		SourceGeneration:        p.SourceGeneration,
-		StartSecs:               p.StartSecs,
-		EndSecs:                 p.EndSecs,
-		HeartRateBPM:            p.HeartRateBPM,
-		WorkoutConfidence:       p.WorkoutConfidence,
-		ValidateLegacySessionID: false,
-		LogLabel:                "chunk analysis with session",
+		SessionID:         p.SessionID,
+		FilePath:          p.FilePath,
+		ProfileID:         p.ProfileID,
+		SourceGeneration:  p.SourceGeneration,
+		StartSecs:         p.StartSecs,
+		EndSecs:           p.EndSecs,
+		HeartRateBPM:      p.HeartRateBPM,
+		WorkoutConfidence: p.WorkoutConfidence,
 	})
 }
 
@@ -132,25 +85,18 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 	}
 
 	retryCount := getRetryCount(ctx)
-	w.logger.Info("Processing "+req.LogLabel,
+	w.logger.Info("Processing chunk analysis with session",
 		zap.String("session_id", req.SessionID),
 		zap.String("file_path", req.FilePath),
 		zap.Int("retry_count", int(retryCount)))
 
 	if retryCount >= 3 {
-		w.logger.Error("Max retries reached for "+req.LogLabel+". Marking chunk as FAILED.",
+		w.logger.Error("Max retries reached for chunk analysis with session. Marking chunk as FAILED.",
 			zap.String("session_id", req.SessionID),
 			zap.String("file_path", req.FilePath))
 		return w.markChunkAsFailed(ctx, req.SessionID, req.FilePath,
 			req.ProfileID, req.StartSecs, req.EndSecs,
 			req.HeartRateBPM, req.WorkoutConfidence)
-	}
-
-	if req.ValidateLegacySessionID {
-		if err := validateSessionID(req.SessionID); err != nil {
-			w.logger.Error("Invalid session ID", zap.String("session_id", req.SessionID))
-			return fmt.Errorf("invalid session ID: %w", asynq.SkipRetry)
-		}
 	}
 
 	localFilePath, err := createTempFile("chunk", ".mp4")
@@ -227,6 +173,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 		MotionScore:          motionScore,
 		SkipReason:           "",
 	}
+
 	chunkResult.ProfileID = req.ProfileID
 	if req.StartSecs > 0 || req.EndSecs > 0 {
 		chunkResult.StartSecs = &req.StartSecs
@@ -241,17 +188,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 		video_analysis.SaveTrackingReference(ctx, w.DB, w.MediaRunner, w.StorageClient, localFilePath, chunkResult)
 	}
 
-	refreshPayload := VideoAnalysisPayload{
-		SessionID:      req.SessionID,
-		ProfileID:      req.ProfileID,
-		WorkoutType:    sess.WorkoutType,
-		WODDescription: sess.WODDescription,
-		Movements:      movementHintsFromDocument(sess.MovementHints),
-	}
-	if req.RefreshPayload != nil {
-		refreshPayload = *req.RefreshPayload
-	}
-	if err := w.refreshLiveActivity(ctx, refreshPayload, chunkResult); err != nil {
+	if err := w.refreshLiveActivity(ctx, chunkResult); err != nil {
 		return err
 	}
 	// Bounded recent-window coaching is a separate post-observation result.
@@ -289,7 +226,7 @@ func (w *Worker) markChunkAsFailed(ctx context.Context, sessionID string, filePa
 	if err := w.persistChunkAnalysisResult(ctx, chunkFailed); err != nil {
 		return fmt.Errorf("failed to record failed chunk analysis result: %w", err)
 	}
-	if err := w.refreshLiveActivity(ctx, VideoAnalysisPayload{ProfileID: profileID, SessionID: sessionID}, chunkFailed); err != nil {
+	if err := w.refreshLiveActivity(ctx, chunkFailed); err != nil {
 		return err
 	}
 

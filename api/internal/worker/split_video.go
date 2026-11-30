@@ -157,7 +157,7 @@ func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p 
 				return
 			}
 
-			// Run chunk analysis (reuse the same logic as HandleChunkAnalysisTask)
+			// Run chunk analysis (reuse the same logic as HandleChunkAnalysisWithSessionTask)
 			analysisErr := w.analyzeChunkInline(ctx, path, gcsURI, p, start, end, motionScore)
 			if analysisErr != nil {
 				w.logger.Warn("Chunk analysis failed for split chunk, recording as FAILED",
@@ -311,7 +311,7 @@ func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string
 }
 
 // analyzeChunkInline runs chunk analysis on a local file synchronously.
-// This mirrors the core logic of HandleChunkAnalysisTask but without
+// This mirrors the core logic of HandleChunkAnalysisWithSessionTask but without
 // the queue/unmarshal overhead — the file is already local.
 func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI string, p VideoAnalysisPayload, startSecs, endSecs float64, motionScore *float64) error {
 	normalizedHints := normalizeMovementHintsForWOD(p.Movements, p.WODDescription)
@@ -354,7 +354,7 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		return fmt.Errorf("gemini returned empty analysis")
 	}
 
-	// Extract exercise type and clean output (same as HandleChunkAnalysisTask)
+	// Extract exercise type and clean output (same as HandleChunkAnalysisWithSessionTask)
 	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
 
 	w.saveChunkResultWithContext(ctx, p, gcsURI, startSecs, endSecs, "COMPLETED", parsed.ExerciseType, parsed.Output, parsed.ObservedSignals, motionScore, "")

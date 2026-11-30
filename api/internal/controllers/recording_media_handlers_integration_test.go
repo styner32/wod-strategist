@@ -108,6 +108,15 @@ func (f recordingMediaFixture) createFreshSession(workoutType string) {
 	ExpectWithOffset(1, createResp.Code).To(Equal(http.StatusOK), createResp.Body.String())
 }
 
+func (f recordingMediaFixture) seedFreshSession() {
+	testhelpers.CreateSession(dbConn, &db.Session{
+		ProfileID:   f.profile.ID,
+		SessionID:   f.sessionID,
+		Status:      db.SessionStatusStarted,
+		WorkoutType: "wod",
+	})
+}
+
 var _ = Describe("ChunkComplete", func() {
 	var f recordingMediaFixture
 
@@ -116,6 +125,10 @@ var _ = Describe("ChunkComplete", func() {
 	})
 
 	Context("admission and idempotency", func() {
+		BeforeEach(func() {
+			f.seedFreshSession()
+		})
+
 		It("returns a precise immutable receipt and dispatches preparation and AI once", func() {
 			receipt := f.admit(1, "9007199254740993", true)
 			Expect(receipt.ChunkID).NotTo(BeEmpty())
@@ -124,6 +137,7 @@ var _ = Describe("ChunkComplete", func() {
 			var chunk db.RecordingChunk
 			Expect(dbConn.First(&chunk, receipt.ChunkID).Error).To(Succeed())
 			Expect(chunk.SourceGeneration).To(Equal(int64(9007199254740993)))
+			Expect(chunk.AIType).To(Equal(worker.TypeChunkAnalysisWithSession))
 			Expect(chunk.AIDispatched).To(BeTrue())
 
 			var payload worker.VideoAnalysisPayload
@@ -136,6 +150,7 @@ var _ = Describe("ChunkComplete", func() {
 			pending, err := inspector.ListPendingTasks("default")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pending).To(HaveLen(1))
+			Expect(pending[0].Type).To(Equal(worker.TypeChunkAnalysisWithSession))
 			Expect(f.transport.Verify()).To(Succeed())
 		})
 
@@ -196,6 +211,7 @@ var _ = Describe("ChunkComplete", func() {
 		})
 
 		It("rejects a duplicate client_chunk_id with a different capture interval", func() {
+			f.seedFreshSession()
 			f.admit(1, "1", true)
 
 			body := f.chunkBody(1)
@@ -205,6 +221,7 @@ var _ = Describe("ChunkComplete", func() {
 		})
 
 		It("rejects a different client_chunk_id occupying an existing capture_order", func() {
+			f.seedFreshSession()
 			f.admit(1, "1", true)
 
 			body := f.chunkBody(1)
@@ -353,6 +370,27 @@ var _ = Describe("ChunkComplete", func() {
 			var count int64
 			Expect(dbConn.Model(&db.RecordingMediaRun{}).Where("session_id = ?", f.sessionID).Count(&count).Error).To(Succeed())
 			Expect(count).To(Equal(int64(1)))
+		})
+
+		It("rejects a chunk when no session exists with 409 without persisting media records or enqueuing tasks", func() {
+			f.mockUpload(1, "1", true)
+
+			resp := f.post("/api/v1/chunk-complete", f.chunkBody(1))
+			Expect(resp.Code).To(Equal(http.StatusConflict), resp.Body.String())
+			body := decodeMapBody(resp)
+			Expect(body["error_code"]).To(Equal("RECORDING_MEDIA_CONFLICT"))
+			Expect(body["error"]).To(ContainSubstring("session not found"))
+
+			var runCount, chunkCount int64
+			Expect(dbConn.Model(&db.RecordingMediaRun{}).Where("session_id = ?", f.sessionID).Count(&runCount).Error).To(Succeed())
+			Expect(runCount).To(Equal(int64(0)))
+			Expect(dbConn.Model(&db.RecordingChunk{}).Where("session_id = ?", f.sessionID).Count(&chunkCount).Error).To(Succeed())
+			Expect(chunkCount).To(Equal(int64(0)))
+
+			pending, err := inspector.ListPendingTasks("default")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(BeEmpty())
+			Expect(f.transport.Verify()).To(Succeed())
 		})
 
 		It("rejects a pre-created session owned by another profile with 409", func() {
@@ -573,6 +611,7 @@ var _ = Describe("MergeChunks", func() {
 		})
 
 		It("rejects an omitted tail, wrong order, wrong generation and non-contiguous captures", func() {
+			f.seedFreshSession()
 			first := f.admit(1, "1", true)
 			second := f.admit(2, "2", false)
 
@@ -589,6 +628,7 @@ var _ = Describe("MergeChunks", func() {
 		})
 
 		It("seals an immutable manifest and resumes that same manifest from History", func() {
+			f.seedFreshSession()
 			first := f.admit(1, "1", true)
 			second := f.admit(2, "2", false)
 
@@ -615,6 +655,7 @@ var _ = Describe("MergeChunks", func() {
 		})
 
 		It("requires string receipts and refuses to create a run from merge alone", func() {
+			f.seedFreshSession()
 			body := f.mergeBody(controllers.RecordingMediaChunkReceipt{ChunkID: "1", SourceGeneration: "1"})
 			Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusConflict))
 

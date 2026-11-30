@@ -210,9 +210,7 @@ var _ = Describe("Archived session processing fence", Ordered, func() {
 			handle func(context.Context, *asynq.Task) error
 		}{
 			{TypeVideoAnalysis, generic, w.HandleVideoAnalysisTask},
-			{TypeChunkAnalysis, generic, w.HandleChunkAnalysisTask},
 			{TypeChunkAnalysisWithSession, generic, w.HandleChunkAnalysisWithSessionTask},
-			{TypeMergeChunks, generic, w.HandleMergeChunksTask},
 			{TypeInjuryAnalysis, generic, w.HandleInjuryAnalysisTask},
 			{TypeGenerateHighlight, generic, w.HandleGenerateHighlightTask},
 			{TypeVerifyHighlights, generic, w.HandleVerifyHighlightsTask},

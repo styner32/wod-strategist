@@ -178,11 +178,6 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
 	}
 
-	if err := validateSessionID(p.SessionID); err != nil {
-		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID))
-		return err
-	}
-
 	profileID, err := w.resolveVideoAnalysisProfile(ctx, p.SessionID, p.ProfileID)
 	if err != nil {
 		w.logger.Error("Invalid video analysis profile",

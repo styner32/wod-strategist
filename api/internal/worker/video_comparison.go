@@ -204,11 +204,6 @@ func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, 
 }
 
 func (w *Worker) selectComparisonSource(ctx context.Context, opts VideoComparisonOptions) (db.AnalysisResult, string, *gcs.ObjectAttrs, error) {
-	if opts.SessionID != "" {
-		if err := validateSessionID(opts.SessionID); err != nil {
-			return db.AnalysisResult{}, "", nil, err
-		}
-	}
 	for offset := 0; ; offset += 20 {
 		var rows []db.AnalysisResult
 		query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
@@ -224,9 +219,6 @@ func (w *Worker) selectComparisonSource(ctx context.Context, opts VideoCompariso
 			return db.AnalysisResult{}, "", nil, errors.New("no completed WOD with retained source video found")
 		}
 		for _, row := range rows {
-			if err := validateSessionID(row.SessionID); err != nil {
-				return db.AnalysisResult{}, "", nil, err
-			}
 			uri, err := w.findSourceVideo(ctx, row.ProfileID, row.SessionID)
 			if err != nil {
 				if opts.LatestCompletedWOD && strings.HasPrefix(err.Error(), "no video files found for session ") {

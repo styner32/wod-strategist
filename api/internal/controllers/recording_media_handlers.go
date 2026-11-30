@@ -252,14 +252,16 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 		return nil, nil, err
 	}
 	var task *asynq.Task
-	if sessions > 0 {
-		task, err = worker.NewChunkAnalysisWithSessionTask(req.SessionID, chunk.SourceURI, req.ProfileID, req.StartSecs, req.EndSecs, req.HeartRateBPM, req.WorkoutConfidence)
-	} else {
-		task, err = worker.NewChunkAnalysisTask(req.SessionID, chunk.SourceURI, req.WorkoutType, req.Movements, req.Injuries, req.ProfileID, req.StartSecs, req.EndSecs, req.HeartRateBPM, req.WODDescription, req.WorkoutConfidence)
+
+	if sessions == 0 {
+		return nil, nil, fmt.Errorf("%w: session not found", errRecordingMediaConflict)
 	}
+
+	task, err = worker.NewChunkAnalysisWithSessionTask(req.SessionID, chunk.SourceURI, req.ProfileID, req.StartSecs, req.EndSecs, req.HeartRateBPM, req.WorkoutConfidence)
 	if err != nil {
 		return nil, nil, err
 	}
+
 	var payload map[string]any
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		return nil, nil, err

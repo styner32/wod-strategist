@@ -323,11 +323,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		raw := "[NO_EXERCISE]\n```capture_assessment\n" + `{"state":"needs_adjustment","issue":"framing","evidence":"feet outside frame","advice":{"ko":"발끝까지 보이게 해주세요","en":"Include your feet"}}` + "\n```\n```movement_observations\n" + string(liveTestObservations(1, 3)) + "\n```"
 		mockGeneration(raw)
 		payload, _ := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 0, EndSecs: 10})
-		if sessionAware {
-			Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
-		} else {
-			Expect(w.HandleChunkAnalysisTask(context.Background(), asynq.NewTask(TypeChunkAnalysis, payload))).To(Succeed())
-		}
+		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
 		var saved db.ChunkAnalysisResult
 		Expect(conn.Where("file_path = ?", uri).First(&saved).Error).To(Succeed())
 		Expect(saved.Output).To(BeEmpty())
@@ -337,8 +333,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		// No second text request for [NO_EXERCISE], despite fabricated exercise metadata.
 		Expect(transport.Verify()).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
-	}, Entry("generic", false), Entry("session-aware", true))
-	DescribeTable("adds bounded coaching after independent exercise observation without altering its evidence", func(sessionAware, enabled bool) {
+	}, Entry("session-aware", true))
+
+	DescribeTable("adds bounded coaching after independent exercise observation without altering its evidence", func(enabled bool) {
 		w.ContextualCoachingEnabled = enabled
 		if !hasFfmpeg() {
 			Skip("ffmpeg required")
@@ -362,11 +359,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		}
 		payload, err := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 10, EndSecs: 11})
 		Expect(err).NotTo(HaveOccurred())
-		if sessionAware {
-			Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
-		} else {
-			Expect(w.HandleChunkAnalysisTask(context.Background(), asynq.NewTask(TypeChunkAnalysis, payload))).To(Succeed())
-		}
+		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
 		var saved db.ChunkAnalysisResult
 		Expect(conn.Where("file_path = ?", uri).First(&saved).Error).To(Succeed())
 		Expect(saved.Output).To(ContainSubstring("현재 구간의 자세 안내"))
@@ -403,7 +396,8 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		}
 		Expect(transport.Verify()).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
-	}, Entry("generic enabled", false, true), Entry("session-aware enabled", true, true), Entry("generic disabled", false, false), Entry("session-aware disabled", true, false))
+	}, Entry("session-aware enabled", true), Entry("session-aware disabled", false))
+
 	It("resumes saved observations for optional coaching and skips coaching already saved", func() {
 		prior, current := createRow(0, 10), createRow(10, 20)
 		before := activity.SourceVersion([]db.ChunkAnalysisResult{prior, current})
@@ -541,9 +535,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 
 	It("resumes a saved live chunk without re-running its video analysis", func() {
 		row := createRow(0, 10)
-		payload, err := json.Marshal(VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID, FilePath: row.FilePath})
+		payload, err := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: row.FilePath})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkAnalysisTask(context.Background(), asynq.NewTask(TypeChunkAnalysis, payload))).To(Succeed())
+		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
 		Expect(transport.Requests()).To(BeEmpty())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -554,7 +548,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 
 	It("records an all-failed opted-in recording as unassessed instead of zero or unavailable", func() {
 		payload, _ := json.Marshal(VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID, FilePath: "gs://test-bucket/chunk_failed.mp4", StartSecs: 0, EndSecs: 10})
-		Expect(w.HandleChunkAnalysisTask(WithRetryCount(context.Background(), 3), asynq.NewTask(TypeChunkAnalysis, payload))).To(MatchError(asynq.SkipRetry))
+		Expect(w.HandleChunkAnalysisWithSessionTask(WithRetryCount(context.Background(), 3), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(MatchError(asynq.SkipRetry))
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary
 		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
