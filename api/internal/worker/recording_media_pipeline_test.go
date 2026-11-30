@@ -132,7 +132,7 @@ var _ = Describe("Recording media small pipeline integration", Ordered, func() {
 				RunID: run.ID, CaptureOrder: i + 1, SourceObject: object, SourceURI: "gs://test-bucket/" + object,
 				SourceGeneration: int64(101 + i), SourceBytes: int64(len(body)),
 				CaptureStartSecs: float64(i * 10), CaptureEndSecs: float64((i + 1) * 10),
-				AIType: TypeChunkAnalysis, AIPayload: recordingJSON(payload), AIDispatched: true,
+				AIType: TypeChunkAnalysisWithSession, AIPayload: recordingJSON(payload), AIDispatched: true,
 			})
 			prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID})
 			token, err := w.claimRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, prep.DispatchVersion, "PENDING")

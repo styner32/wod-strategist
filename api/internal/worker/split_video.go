@@ -16,6 +16,8 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 )
 
@@ -40,7 +42,7 @@ const (
 // Each chunk gets a ChunkAnalysisResult record with correct start_secs/end_secs.
 func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p VideoAnalysisPayload) error {
 	// 1. Probe total video duration
-	totalDuration := probeVideoDuration(ctx, videoPath)
+	totalDuration := w.MediaRunner.ProbeVideoDuration(ctx, videoPath)
 	if totalDuration <= 0 {
 		return fmt.Errorf("failed to probe video duration or video is empty")
 	}
@@ -155,7 +157,7 @@ func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p 
 				return
 			}
 
-			// Run chunk analysis (reuse the same logic as HandleChunkAnalysisTask)
+			// Run chunk analysis (reuse the same logic as HandleChunkAnalysisWithSessionTask)
 			analysisErr := w.analyzeChunkInline(ctx, path, gcsURI, p, start, end, motionScore)
 			if analysisErr != nil {
 				w.logger.Warn("Chunk analysis failed for split chunk, recording as FAILED",
@@ -278,25 +280,59 @@ func splitChunkMediaInterval(cursor, probedDuration, totalDuration float64) (flo
 	return start, end
 }
 
+func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string {
+	if w == nil || w.DB == nil {
+		return nil
+	}
+	if profileID == 0 && sessionID != "" {
+		var sess db.Session
+		if err := w.DB.Where("session_id = ?", sessionID).First(&sess).Error; err == nil {
+			profileID = sess.ProfileID
+		}
+	}
+	var cues []string
+	if profileID != 0 {
+		var profile db.Profile
+		if err := w.DB.First(&profile, profileID).Error; err == nil {
+			if text := extractAppearanceText(profile.Appearance); text != "" {
+				cues = append(cues, text)
+			}
+		}
+	}
+	if sessionID != "" {
+		var hint db.SessionAppearanceHint
+		if err := w.DB.Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
+			if text := extractAppearanceText(hint.Hints); text != "" {
+				cues = append(cues, text)
+			}
+		}
+	}
+	return cues
+}
+
 // analyzeChunkInline runs chunk analysis on a local file synchronously.
-// This mirrors the core logic of HandleChunkAnalysisTask but without
+// This mirrors the core logic of HandleChunkAnalysisWithSessionTask but without
 // the queue/unmarshal overhead — the file is already local.
 func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI string, p VideoAnalysisPayload, startSecs, endSecs float64, motionScore *float64) error {
-	prompt := w.buildChunkAnalysisPrompt(VideoAnalysisPayload{
-		SessionID:         p.SessionID,
-		FilePath:          gcsURI,
-		WorkoutType:       p.WorkoutType,
-		Movements:         p.Movements,
-		Injuries:          p.Injuries,
-		ProfileID:         p.ProfileID,
-		StartSecs:         startSecs,
-		EndSecs:           endSecs,
-		HeartRateBPM:      p.HeartRateBPM,
-		WODDescription:    p.WODDescription,
-		WorkoutConfidence: p.WorkoutConfidence,
+	normalizedHints := normalizeMovementHintsForWOD(p.Movements, p.WODDescription)
+	var fitnessLevel string
+	if !IsRecoveryWorkoutType(p.WorkoutType) {
+		fitnessLevel = w.lookupFitnessLevel(p.ProfileID)
+	}
+	prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+		WorkoutType:               p.WorkoutType,
+		FitnessLevel:              fitnessLevel,
+		WODDescription:            p.WODDescription,
+		MovementHints:             p.Movements,
+		Injuries:                  p.Injuries,
+		PersonalProfile:           w.lookupProfileString(p.ProfileID),
+		AppearanceCues:            w.lookupAppearanceCues(p.ProfileID, p.SessionID),
+		HeartRateBPM:              p.HeartRateBPM,
+		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
+		TrackingContinuityEnabled: w.TrackingContinuityEnabled,
 	})
 
-	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(ctx, localPath, prompt, gemini.ModelFlash38)
+	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(ctx, localPath, prompt, gemini.ModelHydrogen4)
 
 	// Clean up Gemini file if uploaded
 	if geminiFile != "" {
@@ -318,17 +354,14 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		return fmt.Errorf("gemini returned empty analysis")
 	}
 
-	// Extract exercise type and clean output (same as HandleChunkAnalysisTask)
-	detectedExercise := parseChunkExercise(analysis)
-	observedSignals := parseObservedSignals(analysis)
-	cleanOutput := stripExerciseTag(analysis)
-	cleanOutput = stripObservedSignals(cleanOutput)
+	// Extract exercise type and clean output (same as HandleChunkAnalysisWithSessionTask)
+	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
 
-	w.saveChunkResultWithContext(ctx, p, gcsURI, startSecs, endSecs, "COMPLETED", detectedExercise, cleanOutput, observedSignals, motionScore, "")
+	w.saveChunkResultWithContext(ctx, p, gcsURI, startSecs, endSecs, "COMPLETED", parsed.ExerciseType, parsed.Output, parsed.ObservedSignals, motionScore, "")
 
 	w.logger.Info("Split chunk analysis completed",
 		zap.String("session_id", p.SessionID),
-		zap.String("detected_exercise", detectedExercise),
+		zap.String("detected_exercise", parsed.ExerciseType),
 		zap.Float64("start_secs", startSecs),
 		zap.Float64("end_secs", endSecs))
 

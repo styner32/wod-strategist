@@ -10,9 +10,10 @@
   `ENABLE_ACTIVITY_COUNTING` default to false and can be enabled independently.
   Apply the migration before deploying API/worker code. Turn switches on only
   for a controlled evaluation, then roll out after real-video/device acceptance.
-- New mobile `/chunk-complete` calls send `live_analysis_version: 1`. Only these
-  calls get new observations. Old recordings and uploaded-video split analysis
-  are not backfilled. Both original chunk handlers implement the same contract.
+- Worker live feedback, capture assessment, and activity counting run for chunk
+  analyses whenever the worker feature switches above are enabled (without
+  gating on `live_analysis_version: 1`). Old recordings and uploaded-video split
+  analysis are not backfilled. Both original chunk handlers implement the same contract.
 - A completed chunk can still contain `[NO_EXERCISE]` and empty coaching. Inspect
   provider text and activity state before diagnosing delivery failure. Recovery
   observers must treat visible equipment-free warmup, joint rotations, dynamic
@@ -125,7 +126,7 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
   retries, a 20-minute task timeout, and 90-second window deadlines. Failed
   windows retain provisional evidence with explicit unassessed coverage.
 - **Frame-Grid Contact Sheet Review (2026-10-22, Option 1 — Single-Chunk Window):**
-  - `HandleActivityReviewTask` probes the downloaded merged video locally via `probeVideoDuration`. When local probing succeeds (`duration > 0`), it skips `GeminiClient.UploadVideo` (0s Files API upload/polling) and analyzes each 30s sliding window (`10s` owned chunk + up to `10s` leading/trailing adjacent context) via `AnalyzeVideoIntervalWithFrameGrids` using `activityReviewFrameGridOptions()` (`FPS=4.0`, `Cols=8`, `Rows=4` = 4 JPEG contact sheets per 30s window, `FormatSecondsBadge: true` burning decimal `%.2fs` media seconds onto each tile, `ThinkingLevel: "MEDIUM"` via `gemini.WithThinkingLevel`, `gemini-3.8-flash`).
+  - `HandleActivityReviewTask` probes the downloaded merged video locally via `probeVideoDuration`. When local probing succeeds (`duration > 0`), it skips `GeminiClient.UploadVideo` (0s Files API upload/polling) and analyzes each 30s sliding window (`10s` owned chunk + up to `10s` leading/trailing adjacent context) via `AnalyzeVideoIntervalWithFrameGrids` using `activityReviewFrameGridOptions()` (`FPS=4.0`, `Cols=8`, `Rows=4` = 4 JPEG contact sheets per 30s window, `FormatSecondsBadge: true` burning decimal `%.2fs` media seconds onto each tile, `ThinkingLevel: "MEDIUM"` via `gemini.WithThinkingLevel`, `gemini-4-hydrogen`).
   - Why: Concurrent `VideoMetadata` slicing on large uploaded Files API videos (`79 MB+`) triggered server-side HTTP 504 `DEADLINE_EXCEEDED` at ~89s on 57.6% (19/33) of windows in the 33-chunk (`327.96s`) Grace benchmark. Switching to 4-sheet Frame-Grid contact sheets reduced input tokens per 30s window by 52.2% (`11,770` -> `5,632` prompt tokens), cut per-window cost by 36% (`$0.078` -> `$0.050`/window), lowered median call latency from `88.78s` to `34.90s`, and achieved `33/33` (100%) single-pass completion with accurate rep detection.
   - Fallback: If `probeVideoDuration` returns `<= 0` (e.g., synthetic non-MP4 test stubs or missing `ffprobe`) or `GenerateFrameGrids` fails with `len(sheets) == 0`, `HandleActivityReviewTask` lazily uploads the video once via `ensureUploaded` (`UploadVideo` + `defer DeleteFile`) and falls back to `AnalyzeSegmentWithModel` (`VideoMetadata`).
 - **Rest-Confidence Skipping & Batch-3 Frame-Grid Grouping (2026-10-26):**

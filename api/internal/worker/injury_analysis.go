@@ -93,11 +93,6 @@ func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) er
 		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
 	}
 
-	if err := validateSessionID(p.SessionID); err != nil {
-		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID))
-		return err
-	}
-
 	// Use two-pass path when a Gemini file URI was passed from video analysis
 	if p.GeminiFileURI != "" {
 		return w.handleInjuryAnalysisWithFile(ctx, p)

@@ -78,11 +78,6 @@ func (w *Worker) handleGenerateHardSubTask(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
 	}
 
-	if err := validateSessionID(p.SessionID); err != nil {
-		w.logger.Error("Invalid session ID for hardsub", zap.String("session_id", p.SessionID))
-		return err
-	}
-
 	ctx, slotWait := withMediaSlotWaitTracker(withWorkerMediaRuntime(ctx, w))
 
 	w.logger.Info("Processing hardsub generation",

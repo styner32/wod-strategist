@@ -70,8 +70,6 @@ type TextParser interface {
 
 type VideoAnalysisTaskFactory func(sessionID, filePath, workoutType string, movements []string, injuries []string, profileID uint, enableTTS bool, wodDescription string) (*asynq.Task, error)
 
-type ChunkAnalysisTaskFactory func(sessionID, filePath, workoutType string, movements []string, injuries []string, profileID uint, startSecs, endSecs float64, heartRateBPM int, wodDescription string, workoutConfidence float64) (*asynq.Task, error)
-
 type HighlightTaskFactory func(sessionID string, profileID uint, maxDuration int) (*asynq.Task, error)
 
 type VerifyHighlightsTaskFactory func(sessionID string) (*asynq.Task, error)
@@ -91,8 +89,6 @@ type Config struct {
 	BucketName              string
 	GitCommit               string
 	NewVideoAnalysisTask    VideoAnalysisTaskFactory
-	NewChunkAnalysisTask    ChunkAnalysisTaskFactory
-	NewMergeChunksTask      VideoAnalysisTaskFactory
 	NewGenerateHighlight    HighlightTaskFactory
 	NewVerifyHighlightsTask VerifyHighlightsTaskFactory
 	NewGenerateHardSub      HardSubTaskFactory
@@ -120,8 +116,6 @@ type Controller struct {
 	bucketName                 string
 	gitCommit                  string
 	newVideoAnalysisTask       VideoAnalysisTaskFactory
-	newChunkAnalysisTask       ChunkAnalysisTaskFactory
-	newMergeChunksTask         VideoAnalysisTaskFactory
 	newGenerateHighlight       HighlightTaskFactory
 	newVerifyHighlightsTask    VerifyHighlightsTaskFactory
 	newGenerateHardSub         HardSubTaskFactory
@@ -144,16 +138,6 @@ func New(config Config) (*Controller, error) {
 	commit := config.GitCommit
 	if commit == "" {
 		commit = defaultGitCommit
-	}
-
-	chunkTaskFactory := config.NewChunkAnalysisTask
-	if chunkTaskFactory == nil {
-		chunkTaskFactory = worker.NewChunkAnalysisTask
-	}
-
-	mergeTaskFactory := config.NewMergeChunksTask
-	if mergeTaskFactory == nil {
-		mergeTaskFactory = worker.NewMergeChunksTask
 	}
 
 	highlightTaskFactory := config.NewGenerateHighlight
@@ -191,8 +175,6 @@ func New(config Config) (*Controller, error) {
 		bucketName:                 config.BucketName,
 		gitCommit:                  commit,
 		newVideoAnalysisTask:       taskFactory,
-		newChunkAnalysisTask:       chunkTaskFactory,
-		newMergeChunksTask:         mergeTaskFactory,
 		newGenerateHighlight:       highlightTaskFactory,
 		newVerifyHighlightsTask:    verifyTaskFactory,
 		newGenerateHardSub:         hardSubFactory,

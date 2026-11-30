@@ -5,10 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"regexp"
-	"sort"
-	"strconv"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -49,7 +45,7 @@ func (w *Worker) resolvePendingChunks(ctx context.Context, p VideoAnalysisPayloa
 				return fmt.Errorf("inspect chunk tasks: %w", err)
 			}
 			for _, task := range tasks {
-				if task.Type != TypeChunkAnalysis && task.Type != TypeChunkAnalysisWithSession {
+				if task.Type != TypeChunkAnalysisWithSession {
 					continue
 				}
 				var chunk VideoAnalysisPayload
@@ -104,59 +100,4 @@ func (w *Worker) resolvePendingChunks(ctx context.Context, p VideoAnalysisPayloa
 		}
 	}
 	return nil
-}
-
-var numberedChunkName = regexp.MustCompile(`(?i)^chunk_(\d+)\.(mp4|mov)$`)
-
-// Prefer capture times. Only explicitly numbered chunk files can safely fall
-// back to filename order; native camera UUIDs do not encode capture order.
-func orderedMergeChunks(gcsChunks []string, records []db.ChunkAnalysisResult) ([]string, error) {
-	byPath := make(map[string]db.ChunkAnalysisResult, len(records))
-	for _, rec := range records {
-		old, exists := byPath[rec.FilePath]
-		if !exists || (old.StartSecs == nil && rec.StartSecs != nil) {
-			byPath[rec.FilePath] = rec
-		}
-	}
-	objects := make([]string, 0, len(gcsChunks))
-	seen := make(map[string]bool)
-	allTimed := true
-	for _, uri := range gcsChunks {
-		if seen[uri] {
-			continue
-		}
-		seen[uri] = true
-		objects = append(objects, uri)
-		if byPath[uri].StartSecs == nil {
-			allTimed = false
-		}
-	}
-	if len(objects) <= 1 {
-		return objects, nil
-	}
-	if allTimed {
-		sort.Slice(objects, func(i, j int) bool {
-			a, b := *byPath[objects[i]].StartSecs, *byPath[objects[j]].StartSecs
-			if a == b {
-				return objects[i] < objects[j]
-			}
-			return a < b
-		})
-		return objects, nil
-	}
-	indices := make(map[string]uint64, len(objects))
-	used := make(map[uint64]bool)
-	for _, uri := range objects {
-		match := numberedChunkName.FindStringSubmatch(filepath.Base(uri))
-		if match == nil {
-			return nil, errors.New("cannot verify original chunk order: capture timestamps are missing")
-		}
-		index, err := strconv.ParseUint(match[1], 10, 64)
-		if err != nil || used[index] {
-			return nil, errors.New("cannot verify original chunk order: ambiguous chunk numbers")
-		}
-		used[index], indices[uri] = true, index
-	}
-	sort.Slice(objects, func(i, j int) bool { return indices[objects[i]] < indices[objects[j]] })
-	return objects, nil
 }

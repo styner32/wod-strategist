@@ -92,12 +92,18 @@ type timelineResponse struct {
 	} `json:"video_mapping"`
 }
 
+type chunkReceipt struct {
+	ChunkID          string `json:"chunk_id"`
+	SourceGeneration string `json:"source_generation"`
+}
+
 type replayRun struct {
-	opts   RunOptions
-	client *replayClient
-	report *RunReport
-	dir    string
-	out    io.Writer
+	opts     RunOptions
+	client   *replayClient
+	report   *RunReport
+	receipts []chunkReceipt
+	dir      string
+	out      io.Writer
 }
 
 func waitContext(ctx context.Context, delay time.Duration) error {
@@ -232,6 +238,28 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}); err != nil {
 		return err
 	}
+	if err = r.stage("create_session", func() error {
+		m := r.report.Fixture
+		var resp struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := api.json(ctx, http.MethodPost, "/sessions", map[string]any{
+			"session_id":      sid,
+			"profile_id":      targetProfileID,
+			"idempotency_key": sid,
+			"workout_type":    "wod",
+			"movements":       m.Movements,
+			"wod_description": m.WODDescription,
+		}, &resp); err != nil {
+			return err
+		}
+		if resp.SessionID != "" && resp.SessionID != sid {
+			return fmt.Errorf("create session returned unexpected session_id %q", resp.SessionID)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	baseEpoch := opts.Now().UnixMilli()
 	raw, err = reidentifyTelemetry(raw, sid, targetProfileID, baseEpoch)
 	if err != nil {
@@ -247,7 +275,10 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 		return err
 	}
 	if err = r.stage("merge", func() error {
-		return api.json(ctx, http.MethodPost, "/merge-chunks", r.workoutBody(), nil)
+		mergeBody := r.workoutBody()
+		mergeBody["expected_chunk_count"] = len(r.receipts)
+		mergeBody["chunks"] = r.receipts
+		return api.json(ctx, http.MethodPost, "/merge-chunks", mergeBody, nil)
 	}); err != nil {
 		return err
 	}
@@ -336,13 +367,19 @@ func (r *replayRun) uploadChunks(ctx context.Context, start time.Time) error {
 			return err
 		}
 		body := r.workoutBody()
+		body["client_chunk_id"] = fmt.Sprintf("chunk_%03d", i+1)
+		body["capture_order"] = i + 1
 		body["gcs_uri"] = upload.GCSURI
-		body["live_analysis_version"] = 1
 		body["start_secs"], body["end_secs"] = chunk.CaptureStartSecs, chunk.CaptureEndSecs
 		body["heart_rate_bpm"] = chunk.HeartRateBPM
-		if err = r.client.json(ctx, http.MethodPost, "/chunk-complete", body, nil); err != nil {
+		var receipt chunkReceipt
+		if err = r.client.json(ctx, http.MethodPost, "/chunk-complete", body, &receipt); err != nil {
 			return err
 		}
+		if receipt.ChunkID == "" || receipt.SourceGeneration == "" {
+			return fmt.Errorf("chunk-complete returned incomplete receipt for chunk %d", i+1)
+		}
+		r.receipts = append(r.receipts, receipt)
 		r.report.Chunks[i].SubmittedAt = r.opts.Now()
 		r.report.Chunks[i].SubmissionDelayMs = r.opts.Now().Sub(due).Milliseconds()
 		fmt.Fprintf(r.out, "  chunk %d/%d submitted, peak HR %d, delay %dms\n", i+1, len(r.report.Fixture.Chunks), chunk.HeartRateBPM, r.report.Chunks[i].SubmissionDelayMs)

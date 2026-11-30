@@ -19,15 +19,14 @@ import (
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
 const (
 	TypeVideoAnalysis            = "video:analysis"
-	TypeChunkAnalysis            = "chunk:analysis"
 	TypeChunkAnalysisWithSession = "chunk:analysis-with-session"
-	TypeMergeChunks              = "merge:chunks"
 	TypeInjuryAnalysis           = "injury:analysis"
 	TypeGenerateHighlight        = "highlight:generate"
 	TypeVerifyHighlights         = "highlight:verify"
@@ -83,7 +82,6 @@ func NewSensorTelemetryTask(analysisResultID, profileID uint, requestID string, 
 
 // VideoAnalysisPayload is reused by video analysis, chunk analysis, and merge chunks tasks.
 type VideoAnalysisPayload struct {
-	LiveAnalysisVersion   int   `json:"live_analysis_version,omitempty"`
 	MediaRunID            uint  `json:"media_run_id,omitempty"`
 	MediaDispatchVersion  int64 `json:"media_dispatch_version,omitempty"`
 	RecordingChunkID      uint  `json:"recording_chunk_id,omitempty"`
@@ -108,9 +106,8 @@ type VideoAnalysisPayload struct {
 
 // VideoAnalysisWithSessionPayload is used when session_id is available (when user has selected a session to upload)
 type VideoAnalysisWithSessionPayload struct {
-	LiveAnalysisVersion int   `json:"live_analysis_version,omitempty"`
-	RecordingChunkID    uint  `json:"recording_chunk_id,omitempty"`
-	SourceGeneration    int64 `json:"source_generation,omitempty"`
+	RecordingChunkID uint  `json:"recording_chunk_id,omitempty"`
+	SourceGeneration int64 `json:"source_generation,omitempty"`
 
 	SessionID         string
 	FilePath          string
@@ -152,10 +149,12 @@ type HighlightSegment struct {
 // StorageClient is the minimal interface over storage.Client used by handlers.
 type StorageClient interface {
 	DownloadFile(ctx context.Context, gcsURI, destPath string) error
+	DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error
 	UploadFromFile(ctx context.Context, localPath, objectName string) (string, error)
 	ListObjects(ctx context.Context, prefix string) ([]string, error)
 	ObjectAttrs(ctx context.Context, objectName string) (*gcs.ObjectAttrs, error)
 	NewReaderWithGeneration(ctx context.Context, objectName string, gen int64) (io.ReadCloser, error)
+	BucketName() string
 }
 
 // GeminiClient is the minimal interface over gemini.Client used by handlers.
@@ -225,6 +224,7 @@ type Worker struct {
 	BucketName             string
 	GeminiClient           GeminiClient
 	QueueClient            QueueClient
+	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
 	UseCache               bool // enable context caching for long video analysis
 	PipelineMode           PipelineMode
@@ -272,6 +272,7 @@ func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, gemi
 		BucketName:                       bucketName,
 		GeminiClient:                     geminiClient,
 		QueueClient:                      queueClient,
+		MediaRunner:                      media.NewRunner(true, log),
 		logger:                           log,
 		mediaLimiter:                     newMediaCPULimiter(),
 	}
@@ -364,30 +365,6 @@ func (w *Worker) resolveSessionWODDescription(ctx context.Context, sessionID str
 	return strings.TrimSpace(payloadWOD)
 }
 
-var (
-	newSessionIDPattern    = regexp.MustCompile(`^[A-Za-z0-9]+-\d{8,12}-[A-Za-z0-9]+$`)
-	legacySessionIDPattern = regexp.MustCompile(`^(P[1-9][0-9]*-)?[A-Za-z0-9]+-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$`)
-	testSessionIDPattern   = regexp.MustCompile(`^(session|test|feedback|limit|paginated|sess|split)[A-Za-z0-9_-]*$`)
-)
-
-// validateSessionID checks that a session ID is safe to use in file paths.
-// Returns a non-retryable error if the session ID contains path separators,
-// dots, or other dangerous/invalid characters.
-func validateSessionID(sessionID string) error {
-	if sessionID == "" {
-		return fmt.Errorf("session ID is empty: %w", asynq.SkipRetry)
-	}
-	if strings.ContainsAny(sessionID, "./\\") {
-		return fmt.Errorf("invalid session ID: contains path traversal or dot characters: %w", asynq.SkipRetry)
-	}
-	if !newSessionIDPattern.MatchString(sessionID) &&
-		!legacySessionIDPattern.MatchString(sessionID) &&
-		!testSessionIDPattern.MatchString(sessionID) {
-		return fmt.Errorf("invalid session ID format: %w", asynq.SkipRetry)
-	}
-	return nil
-}
-
 // createTempFile creates a temporary file with a kernel-generated random name
 // in os.TempDir(). The prefix is used for human readability in debug logs.
 // The caller is responsible for removing the file when done.
@@ -418,33 +395,43 @@ func (w *Worker) lookupProfileString(profileID uint) string {
 	if profileID > 0 && w.DB != nil {
 		var profile db.Profile
 		if err := w.DB.First(&profile, profileID).Error; err == nil {
-			genderKo := "기타"
-			if profile.Gender != nil {
-				switch *profile.Gender {
-				case "male":
-					genderKo = "남"
-				case "female":
-					genderKo = "여"
-				}
-			}
-			levelKo := "중급"
-			switch profile.FitnessLevel {
-			case "beginner":
-				levelKo = "초급"
-			case "advanced":
-				levelKo = "고급"
-			}
-			if profile.BirthYear != nil && profile.BirthMonth != nil && profile.BirthDay != nil &&
-				profile.HeightCm != nil && profile.WeightKg != nil {
-				personalProfile = fmt.Sprintf("생년월일: %d년 %d월 %d일, 성별: %s, 키: %dcm, 몸무게: %.1fkg, 피트니스 레벨: %s",
-					*profile.BirthYear, *profile.BirthMonth, *profile.BirthDay,
-					genderKo, *profile.HeightCm, *profile.WeightKg, levelKo)
-			}
+			personalProfile = w.getDetailFromProfile(&profile)
 		} else {
 			w.logger.Warn("Profile not found, using default", zap.Uint("profile_id", profileID), zap.Error(err))
 		}
 	}
 	return personalProfile
+}
+
+func (w *Worker) getDetailFromProfile(profile *db.Profile) string {
+	if profile == nil {
+		return ""
+	}
+	genderKo := "기타"
+	if profile.Gender != nil {
+		switch *profile.Gender {
+		case "male":
+			genderKo = "남"
+		case "female":
+			genderKo = "여"
+		}
+	}
+
+	levelKo := "중급"
+	switch profile.FitnessLevel {
+	case "beginner":
+		levelKo = "초급"
+	case "advanced":
+		levelKo = "고급"
+	}
+	if profile.BirthYear != nil && profile.BirthMonth != nil && profile.BirthDay != nil &&
+		profile.HeightCm != nil && profile.WeightKg != nil {
+		return fmt.Sprintf("생년월일: %d년 %d월 %d일, 성별: %s, 키: %dcm, 몸무게: %.1fkg, 피트니스 레벨: %s",
+			*profile.BirthYear, *profile.BirthMonth, *profile.BirthDay,
+			genderKo, *profile.HeightCm, *profile.WeightKg, levelKo)
+	}
+
+	return fmt.Sprintf("성별: %s, 피트니스 레벨: %s", genderKo, levelKo)
 }
 
 // lookupFitnessLevel returns the fitness level for the given profile ID.
@@ -474,30 +461,6 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-// probeVideoDuration uses ffprobe to determine the duration of a video file in seconds.
-// Returns 0 if ffprobe is unavailable or the probe fails. Best-effort only.
-func probeVideoDuration(ctx context.Context, filePath string) float64 {
-	var output []byte
-	_, err := runMediaExec(ctx, "probe_video_duration", func(execCtx context.Context) error {
-		var runErr error
-		output, runErr = exec.CommandContext(execCtx, "ffprobe",
-			"-threads", mediaDecoderThreads(execCtx),
-			"-v", "error",
-			"-show_entries", "format=duration",
-			"-of", "default=noprint_wrappers=1:nokey=1",
-			filePath).Output()
-		return runErr
-	})
-	if err != nil {
-		return 0
-	}
-	var duration float64
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(output)), "%f", &duration); err != nil {
-		return 0
-	}
-	return duration
 }
 
 // maxAnalysisVideoSizeBytes is the threshold above which the merge worker

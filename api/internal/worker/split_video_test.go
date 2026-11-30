@@ -11,11 +11,17 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 )
 
 var _ = Describe("server-split media mapping", func() {
+	var runner *media.Runner
+	BeforeEach(func() {
+		runner = media.NewRunner(true, zap.NewNop())
+	})
+
 	It("keeps source presentation times despite MP4 timestamp resets and rejects missing or reordered clips", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg is unavailable")
@@ -32,7 +38,7 @@ var _ = Describe("server-split media mapping", func() {
 		files, err := discoverChunkFiles(directory)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(len(files)).To(BeNumerically(">", 2))
-		duration := probeVideoDuration(ctx, source)
+		duration := runner.ProbeVideoDuration(ctx, source)
 		intervals, err := verifiedSplitMediaIntervals(ctx, source, directory, files, duration)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(intervals[0].Start).To(BeNumerically("~", 0, 1e-6))
@@ -45,7 +51,7 @@ var _ = Describe("server-split media mapping", func() {
 		maxDrift := 0.0
 		for i, name := range files {
 			maxDrift = math.Max(maxDrift, math.Abs(legacyCursor-intervals[i].Start))
-			legacyCursor += probeVideoDuration(ctx, filepath.Join(directory, name))
+			legacyCursor += runner.ProbeVideoDuration(ctx, filepath.Join(directory, name))
 			if i > 0 {
 				Expect(intervals[i-1].End).To(Equal(intervals[i].Start))
 			}

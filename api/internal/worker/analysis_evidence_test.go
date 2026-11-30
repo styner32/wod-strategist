@@ -1,8 +1,6 @@
 package worker
 
 import (
-	"encoding/json"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -21,44 +19,6 @@ var _ = Describe("structured fatigue evidence", func() {
 		Expect(context).To(ContainSubstring("Pull-up"))
 		Expect(context).To(ContainSubstring("2"))
 		Expect(context).To(ContainSubstring("무시하세요"))
-	})
-
-	It("rejects fatigue attached to walking, rest, setup, or recovery", func() {
-		raw := `{"movement":"Walking","activity_state":"walking","fatigue_visually_established":true,"fatigue_evidence_types":["rep_slowdown"],"fatigue_evidence":["걸음이 느려짐"]}`
-
-		var got map[string]any
-		Expect(json.Unmarshal([]byte(sanitizeObservedSignals(raw)), &got)).To(Succeed())
-		Expect(got["fatigue_visually_established"]).To(BeFalse())
-		Expect(got["fatigue_evidence_types"]).To(BeEmpty())
-		Expect(got["fatigue_evidence"]).To(BeEmpty())
-	})
-
-	It("rejects BPM-only fatigue evidence", func() {
-		raw := `{"movement":"Burpee","activity_state":"exercise","fatigue_visually_established":true,"fatigue_evidence_types":["heart_rate"],"fatigue_evidence":["170 bpm"]}`
-
-		var got map[string]any
-		Expect(json.Unmarshal([]byte(sanitizeObservedSignals(raw)), &got)).To(Succeed())
-		Expect(got["fatigue_visually_established"]).To(BeFalse())
-		Expect(got["fatigue_evidence_types"]).To(BeEmpty())
-	})
-
-	It("rejects BPM text even when it is paired with an allowed evidence type", func() {
-		raw := `{"movement":"Burpee","activity_state":"exercise","fatigue_visually_established":true,"fatigue_evidence_types":["rep_slowdown"],"fatigue_evidence":["heart rate reached 170 bpm"]}`
-
-		var got map[string]any
-		Expect(json.Unmarshal([]byte(sanitizeObservedSignals(raw)), &got)).To(Succeed())
-		Expect(got["fatigue_visually_established"]).To(BeFalse())
-		Expect(got["fatigue_evidence"]).To(BeEmpty())
-	})
-
-	It("retains only allowed visible fatigue evidence", func() {
-		raw := `{"movement":"Snatch","activity_state":"exercise","fatigue_visually_established":true,"fatigue_evidence_types":["form_breakdown","heart_rate","form_breakdown"],"fatigue_evidence":["반복마다 허리가 더 굽음"]}`
-
-		var got map[string]any
-		Expect(json.Unmarshal([]byte(sanitizeObservedSignals(raw)), &got)).To(Succeed())
-		Expect(got["fatigue_visually_established"]).To(BeTrue())
-		Expect(got["fatigue_evidence_types"]).To(ConsistOf("form_breakdown"))
-		Expect(got["fatigue_evidence"]).To(ConsistOf("반복마다 허리가 더 굽음"))
 	})
 
 	It("aggregates every structured chunk without using heart rate as evidence", func() {

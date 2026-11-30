@@ -16,10 +16,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func (w *Worker) resumeLiveChunk(ctx context.Context, version int, p VideoAnalysisPayload) (bool, error) {
-	if version != activity.Version || w.DB == nil {
-		return false, nil
-	}
+func (w *Worker) resumeLiveChunk(ctx context.Context, p VideoAnalysisPayload) (bool, error) {
 	var existing db.ChunkAnalysisResult
 	err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND file_path = ? AND status = ?", p.ProfileID, p.SessionID, p.FilePath, "COMPLETED").Order("id ASC").First(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -28,16 +25,16 @@ func (w *Worker) resumeLiveChunk(ctx context.Context, version int, p VideoAnalys
 	if err != nil {
 		return true, err
 	}
-	if err = w.refreshLiveActivity(ctx, p, &existing); err != nil {
+	if err = w.refreshLiveActivity(ctx, &existing); err != nil {
 		return true, err
 	}
 	// Resume only optional coaching; the saved video observation stays unchanged.
-	w.addContextualCoaching(ctx, version, &existing)
+	w.addContextualCoaching(ctx, &existing)
 	return true, nil
 }
 
-func (w *Worker) failedLiveObservations(version int, row *db.ChunkAnalysisResult) {
-	if version != activity.Version || !w.ActivityCountingEnabled {
+func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
+	if !w.ActivityCountingEnabled {
 		return
 	}
 	duration := 0.0
@@ -46,15 +43,6 @@ func (w *Worker) failedLiveObservations(version int, row *db.ChunkAnalysisResult
 	}
 	row.MovementObservations, _ = json.Marshal(activity.Unknown(0, duration, "analysis_failed"))
 }
-
-const captureAssessmentPrompt = `
-## 촬영 환경 (운동 감지 여부와 별개로 항상 출력)
-[NO_EXERCISE]여도 아래 블록은 출력하세요. 현재 영상만 관찰하세요.
-state는 good, needs_adjustment, unknown 중 하나입니다. 운동 자세가 아니라 촬영의 판독 가능성을 평가하세요.
-issue는 tilt, viewpoint, framing, occlusion, dark, backlight 중 가장 중요한 하나입니다.
-조정 필요일 때만 실제로 보이는 근거와 실행 가능한 조언 하나를 ko/en으로 작성하세요.
-영상으로 확인할 수 없는 각도 수치, 이동 거리, 조도는 만들지 마세요. 확신할 수 없으면 unknown입니다.
-` + "```capture_assessment\n" + `{"state":"unknown","advice":{"ko":"","en":""}}` + "\n```\n"
 
 const movementObservationPrompt = `
 ## 수행량 관찰 계약 (운동이 없거나 보이지 않아도 반드시 출력)
@@ -86,59 +74,6 @@ movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형
 ` + "```movement_observations\n" + `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}` + "\n```\n"
 
 var liveBlocks = regexp.MustCompile("(?is)```(capture_assessment|movement_observations)\\s*\n?(.*?)```")
-
-func (w *Worker) livePrompt(version int) string {
-	if version != activity.Version {
-		return ""
-	}
-	prompt := ""
-	if w.CaptureFeedbackEnabled {
-		prompt += captureAssessmentPrompt
-	}
-	if w.ActivityCountingEnabled {
-		prompt += movementObservationPrompt
-	}
-	return prompt
-}
-
-func (w *Worker) parseLiveFeedback(raw string, version int, duration float64, result *db.ChunkAnalysisResult) {
-	if version != activity.Version {
-		return
-	}
-	camera := activity.CaptureAssessment{State: "unknown"}
-	observations := activity.Unknown(0, duration, "missing_observations")
-	for _, match := range liveBlocks.FindAllStringSubmatch(raw, -1) {
-		switch strings.ToLower(match[1]) {
-		case "capture_assessment":
-			var candidate activity.CaptureAssessment
-			if json.Unmarshal([]byte(match[2]), &candidate) != nil {
-				continue
-			}
-			switch candidate.State {
-			case "good":
-				camera = activity.CaptureAssessment{State: "good"}
-			case "needs_adjustment":
-				switch candidate.Issue {
-				case "tilt", "viewpoint", "framing", "occlusion", "dark", "backlight":
-					if strings.TrimSpace(candidate.Evidence) != "" && strings.TrimSpace(candidate.Advice.KO) != "" && strings.TrimSpace(candidate.Advice.EN) != "" && len([]rune(candidate.Advice.KO)) <= 240 && len([]rune(candidate.Advice.EN)) <= 400 {
-						camera = candidate
-					}
-				}
-			}
-		case "movement_observations":
-			observations, _ = activity.Decode([]byte(match[2]), 0, duration)
-		}
-	}
-	if w.CaptureFeedbackEnabled {
-		result.CaptureAssessment, _ = json.Marshal(camera)
-	}
-	if w.ActivityCountingEnabled {
-		if isNonExerciseMovement(result.ExerciseType) && observations.ActivityState == "exercise" {
-			observations = activity.Unknown(0, duration, "conflicting_exercise_state")
-		}
-		result.MovementObservations, _ = json.Marshal(observations)
-	}
-}
 
 type coachingSource struct {
 	GapAfterSecs  float64  `json:"gap_after_secs"`
@@ -173,6 +108,7 @@ func recentCoachingSources(current db.ChunkAnalysisResult, rows []db.ChunkAnalys
 	if !coachingEligible(current) {
 		return nil
 	}
+
 	rows = activity.CanonicalChunks(rows)
 	cutoff, next := *current.StartSecs-60, *current.StartSecs
 	sources := []coachingSource{}
@@ -228,8 +164,8 @@ func clipText(s string, n int) string {
 	return s
 }
 
-func (w *Worker) addContextualCoaching(ctx context.Context, version int, current *db.ChunkAnalysisResult) {
-	if version != activity.Version || !w.ContextualCoachingEnabled || !coachingEligible(*current) || len(current.ContextualCoaching) > 0 {
+func (w *Worker) addContextualCoaching(ctx context.Context, current *db.ChunkAnalysisResult) {
+	if !w.ContextualCoachingEnabled || !coachingEligible(*current) || len(current.ContextualCoaching) > 0 {
 		return
 	}
 	started := time.Now()
@@ -297,35 +233,28 @@ func stripJSONFence(raw string) string {
 
 // The generic recording route may predate a sessions row. Create only the
 // missing session, carrying its original planning context for later chunks.
-func (w *Worker) refreshLiveActivity(ctx context.Context, p VideoAnalysisPayload, result *db.ChunkAnalysisResult) error {
+func (w *Worker) refreshLiveActivity(ctx context.Context, result *db.ChunkAnalysisResult) error {
 	if len(result.MovementObservations) == 0 {
 		return nil
 	}
-	if err := w.ensureWODEvaluationSession(ctx, p); err != nil {
-		return err
-	}
-	hints, _ := json.Marshal(p.Movements)
-	if string(hints) == "null" {
-		hints = []byte("[]")
-	}
-	session := db.Session{SessionID: result.SessionID, ProfileID: result.ProfileID, IdempotencyKey: "live:" + result.SessionID, Status: db.SessionStatusStarted, WorkoutType: p.WorkoutType, WODDescription: p.WODDescription, MovementHints: db.JSONDocument(hints)}
 	reviewNeeded := false
-	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "session_id"}}, DoNothing: true}).Create(&session).Error; err != nil {
-			return err
-		}
+	err := w.withSessionPublication(ctx, result.ProfileID, result.SessionID, func(tx *gorm.DB) error {
+		var session db.Session
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ? AND profile_id = ?", result.SessionID, result.ProfileID).First(&session).Error; err != nil {
 			return fmt.Errorf("activity session: %w", err)
 		}
+
 		var rows []db.ChunkAnalysisResult
 		if err := tx.Where("profile_id = ? AND session_id = ?", result.ProfileID, result.SessionID).Find(&rows).Error; err != nil {
 			return err
 		}
+
 		var stored activity.Summary
 		_ = json.Unmarshal(session.ActivitySummary, &stored)
 		summary := activity.Build(rows, &stored)
 		reviewNeeded = stored.MediaGeneration != "" && stored.SourceVersion != summary.SourceVersion
 		data, _ := json.Marshal(summary)
+
 		return tx.Model(&session).Updates(map[string]any{
 			"activity_summary":               db.JSONDocument(data),
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
@@ -334,6 +263,7 @@ func (w *Worker) refreshLiveActivity(ctx context.Context, p VideoAnalysisPayload
 	if err != nil {
 		return err
 	}
+
 	if reviewNeeded && w.ActivityCountingEnabled {
 		return w.enqueueActivityReview(ctx, VideoAnalysisPayload{ProfileID: result.ProfileID, SessionID: result.SessionID}, fmt.Sprintf("gs://%s/videos/%d/%s/merged.mp4", w.BucketName, result.ProfileID, result.SessionID))
 	}

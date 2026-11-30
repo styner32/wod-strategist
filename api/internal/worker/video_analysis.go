@@ -178,11 +178,6 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
 	}
 
-	if err := validateSessionID(p.SessionID); err != nil {
-		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID))
-		return err
-	}
-
 	profileID, err := w.resolveVideoAnalysisProfile(ctx, p.SessionID, p.ProfileID)
 	if err != nil {
 		w.logger.Error("Invalid video analysis profile",
@@ -638,7 +633,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	mergedAvailable = w.ensureMergedPlaybackVideo(ctx, p, localFilePath)
 
 	// ── Hard duration guardrail (before FFmpeg re-encode & Gemini upload) ──
-	if probedDurationSecs := probeVideoDuration(ctx, localFilePath); probedDurationSecs > maxAnalysisVideoDuration.Seconds() {
+	if probedDurationSecs := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath); probedDurationSecs > maxAnalysisVideoDuration.Seconds() {
 		w.logger.Error("Video duration exceeds maximum analysis limit",
 			zap.String("session_id", p.SessionID),
 			zap.Float64("duration_secs", probedDurationSecs),
@@ -740,7 +735,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	hasIndexedChunks := len(segments) > 0 || len(skippedSegments) > 0
 	var videoDuration, maxEndSecs float64
 	if hasIndexedChunks {
-		videoDuration = probeVideoDuration(ctx, geminiInputPath)
+		videoDuration = w.MediaRunner.ProbeVideoDuration(ctx, geminiInputPath)
 		if videoDuration > 0 {
 			maxEndSecs = w.queryMaxChunkEndSecs(p.SessionID)
 		}
@@ -936,14 +931,14 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			case len(images) > 0:
 				model := ""
 				if flash {
-					model = gemini.ModelFlash38
+					model = gemini.ModelHydrogen4
 				}
 				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
 					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, model, images,
 				)
 			case flash:
 				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModel(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, gemini.ModelFlash38,
+					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
 				)
 			default:
 				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegment(
@@ -1690,7 +1685,7 @@ func (w *Worker) handleVideoAnalysisLegacy(ctx context.Context, p VideoAnalysisP
 		fileSizeBytes = fi.Size()
 	}
 
-	videoDuration := probeVideoDuration(ctx, localFilePath)
+	videoDuration := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
 	w.logger.Info("Probed video duration", zap.Float64("duration_secs", videoDuration))
 
 	if videoDuration > maxAnalysisVideoDuration.Seconds() {

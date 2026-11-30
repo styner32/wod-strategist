@@ -649,9 +649,8 @@ func (w *Worker) handleActivityReviewTask(ctx context.Context, t *asynq.Task) (t
 }
 
 func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Task) (taskErr error) {
-
 	var p activityReviewPayload
-	if json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || validateSessionID(p.SessionID) != nil || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
+	if json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
 	}
 	rows, err := w.activityRows(ctx, p.ProfileID, p.SessionID)
@@ -830,7 +829,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 		return uploaded, nil
 	}
 
-	duration := probeVideoDuration(ctx, local.Name())
+	duration := w.MediaRunner.ProbeVideoDuration(ctx, local.Name())
 	localProbed := duration > 0
 	if !localProbed {
 		up, upErr := ensureUploaded(ctx)
@@ -912,7 +911,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 				useFrameGrid := localProbed && frameGridEligible(segEnd-segStart, gridOpts)
 				if useFrameGrid {
 					raw, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
-						callCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelFlash38, gridOpts,
+						callCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelHydrogen4, gridOpts,
 					)
 				}
 				if !useFrameGrid || (callErr != nil && len(sheets) == 0) {
@@ -930,11 +929,11 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 						segCtx := gemini.WithThinkingLevel(callCtx, "MEDIUM")
 						if len(batchTrackingImages) > 0 {
 							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelFlash38, batchTrackingImages,
+								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, batchTrackingImages,
 							)
 						} else {
 							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModel(
-								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelFlash38,
+								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
 							)
 						}
 					}

@@ -20,6 +20,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/recognitionreview"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -213,16 +214,19 @@ var _ = Describe("recognition review helpers", func() {
 		Expect(*input).To(Equal(int64(10)))
 		Expect(*total).To(Equal(int64(13)))
 	})
+
 	It("re-encodes a precise sub-second clip instead of retaining a full keyframe group", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg unavailable")
 		}
+
+		runner := media.NewRunner(true, zap.NewNop())
 		source := createTinyMP4(GinkgoT())
 		target := filepath.Join(GinkgoT().TempDir(), "bounded.mp4")
-		duration, err := encodeRecognitionClip(context.Background(), source, target, 0.25, 0.75)
+		duration, err := runner.EncodeAccurateClip(context.Background(), source, target, 0.25, 0.75)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(duration).To(BeNumerically("~", 0.5, 0.04))
-		Expect(probeVideoDuration(context.Background(), target)).To(BeNumerically("<", 0.6))
+		Expect(runner.ProbeVideoDuration(context.Background(), target)).To(BeNumerically("<", 0.6))
 		cmd := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "default=noprint_wrappers=1:nokey=1", target)
 		out, err := cmd.Output()
 		Expect(err).NotTo(HaveOccurred())
@@ -279,7 +283,7 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 	seedRun := func(batches []recognitionreview.Batch) db.RecognitionReviewRun {
 		snapshotRaw, _ := json.Marshal(snapshot)
 		batchesRaw, _ := json.Marshal(batches)
-		return testhelpers.CreateRecognitionReviewRun(conn, &db.RecognitionReviewRun{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: "test-source", SourceGeneration: 7, StartSecs: 0.2, EndSecs: 0.8, Model: gemini.ModelArgon4, Snapshot: snapshotRaw, Batches: batchesRaw})
+		return testhelpers.CreateRecognitionReviewRun(conn, &db.RecognitionReviewRun{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: "test-source", SourceGeneration: 7, StartSecs: 0.2, EndSecs: 0.8, Model: gemini.ModelCarbon4, Snapshot: snapshotRaw, Batches: batchesRaw})
 	}
 	seedVideoAndCall := func(run db.RecognitionReviewRun, text string, deleteStatus int) {
 		if !hasFfmpeg() {
@@ -291,7 +295,7 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 		geminiTransport.New(base).Post("/upload/v1beta/files").Reply(http.StatusOK).Header("X-Goog-Upload-Url", base+"/upload-session").JSON(map[string]any{})
 		geminiTransport.New(base).Post("/upload-session").Reply(http.StatusOK).Header("X-Goog-Upload-Status", "final").JSON(map[string]any{"file": map[string]any{"name": "files/diagnostic", "uri": base + "/files/diagnostic"}})
 		geminiTransport.New(base).Get("/v1beta/files/diagnostic").Reply(http.StatusOK).JSON(map[string]any{"name": "files/diagnostic", "uri": base + "/files/diagnostic", "state": "ACTIVE", "videoMetadata": map[string]any{"videoDuration": "0.6s"}})
-		geminiTransport.New(base).Post("/v1beta/models/" + gemini.ModelArgon4 + ":generateContent").MatchBodyContains(`"fileUri":"` + base + `/files/diagnostic"`).Reply(http.StatusOK).JSON(map[string]any{"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}}, "usageMetadata": map[string]any{"promptTokenCount": 11, "candidatesTokenCount": 7, "totalTokenCount": 18}})
+		geminiTransport.New(base).Post("/v1beta/models/" + gemini.ModelCarbon4 + ":generateContent").MatchBodyContains(`"fileUri":"` + base + `/files/diagnostic"`).Reply(http.StatusOK).JSON(map[string]any{"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]any{{"text": text}}}}}, "usageMetadata": map[string]any{"promptTokenCount": 11, "candidatesTokenCount": 7, "totalTokenCount": 18}})
 		geminiTransport.New(base).Delete("/v1beta/files/diagnostic").Reply(deleteStatus).JSON(map[string]any{})
 	}
 	newBatches := func() []recognitionreview.Batch {
@@ -331,7 +335,7 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 			if strings.Contains(request.URL, "/upload-session") {
 				clip := filepath.Join(GinkgoT().TempDir(), "uploaded.mp4")
 				Expect(os.WriteFile(clip, request.Body, 0600)).To(Succeed())
-				Expect(probeVideoDuration(context.Background(), clip)).To(BeNumerically("<", 0.7))
+				Expect(w.MediaRunner.ProbeVideoDuration(context.Background(), clip)).To(BeNumerically("<", 0.7))
 			}
 		}
 		var unchanged db.AnalysisResult
@@ -431,4 +435,5 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 			Expect(u.Query().Get("generation")).To(Equal("7"))
 		}
 	})
+
 })

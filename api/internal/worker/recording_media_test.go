@@ -235,7 +235,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		w.StorageClient = storage
-		ai, err := NewChunkAnalysisTask(run.SessionID, chunk.SourceURI, WorkoutTypeWOD, nil, nil, run.ProfileID, 0, 10, 0, "", 0)
+		ai, err := NewChunkAnalysisWithSessionTask(run.SessionID, chunk.SourceURI, run.ProfileID, 0, 10, 0, 0)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = queue.Enqueue(ai)
 		Expect(err).NotTo(HaveOccurred())
@@ -311,7 +311,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		run.MergedBytes = 1024
 		run.Intervals = recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 10}})
 		Expect(database.Model(&run).Updates(map[string]any{"merged_object": run.MergedObject, "merged_generation": run.MergedGeneration, "merged_bytes": run.MergedBytes, "intervals": run.Intervals}).Error).To(Succeed())
-		ai, err := NewChunkAnalysisTask(run.SessionID, chunk.SourceURI, WorkoutTypeWOD, nil, nil, run.ProfileID, 0, 10, 0, "", 0)
+		ai, err := NewChunkAnalysisWithSessionTask(run.SessionID, chunk.SourceURI, run.ProfileID, 0, 10, 0, 0)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = queue.Enqueue(ai)
 		Expect(err).NotTo(HaveOccurred())

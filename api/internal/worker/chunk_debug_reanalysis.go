@@ -18,6 +18,8 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -584,7 +586,7 @@ func (w *Worker) retainedChunkTimeline(ctx context.Context, sessionID string, pr
 			_ = os.Remove(localPath)
 			return nil, fmt.Errorf("download retained chunk %d: %w", chunk.ID, downloadErr)
 		}
-		duration := probeVideoDuration(ctx, localPath)
+		duration := w.MediaRunner.ProbeVideoDuration(ctx, localPath)
 		_ = os.Remove(localPath)
 		if duration <= 0 {
 			return nil, fmt.Errorf("probe retained chunk %d duration", chunk.ID)
@@ -784,8 +786,8 @@ func (w *Worker) geminiFileStillExists(ctx context.Context, name string) bool {
 }
 
 func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) string {
-	prompt := baseChunkAnalysisPrompt()
-	prompt += levelPolicyForFitnessLevel(w.lookupFitnessLevel(target.ProfileID))
+	prompt := promptpkg.BaseChunkAnalysis()
+	prompt += promptpkg.LevelPolicy(w.lookupFitnessLevel(target.ProfileID))
 	if wod := buildWODContext(target.WODDescription); wod != "" {
 		prompt += wod
 	}
@@ -816,18 +818,18 @@ func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) strin
 - 걷기, 휴식, 준비, 장비 세팅은 [NO_EXERCISE]로 판정하고 피로 동작으로 분류하지 마세요.
 - 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 [EXERCISE: Unknown]을 사용하세요.
 - 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 [NO_EXERCISE]를 사용하세요.`
-	prompt += ObservedSignalsPrompt
+	prompt += promptpkg.ObservedSignalsPrompt
 	prompt += ObservationOnlyOutputCheckPrompt
 	return prompt
 }
 
 func parseChunkDebugCandidate(analysis string) chunkDebugCandidate {
+	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
 	observed := map[string]any{}
-	_ = json.Unmarshal([]byte(parseObservedSignals(analysis)), &observed)
-	output := stripObservedSignals(stripExerciseTag(analysis))
+	_ = json.Unmarshal([]byte(parsed.ObservedSignals), &observed)
 	return chunkDebugCandidate{
-		ExerciseType:    parseChunkExercise(analysis),
-		Output:          output,
+		ExerciseType:    parsed.ExerciseType,
+		Output:          parsed.Output,
 		ObservedSignals: observed,
 	}
 }

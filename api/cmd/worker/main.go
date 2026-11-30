@@ -13,6 +13,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
@@ -104,6 +105,19 @@ func main() {
 	queueClient := asynq.NewClient(redisOpt)
 	defer queueClient.Close()
 
+	if dbConn == nil {
+		logger.Log.Fatal("Database connection is required")
+	}
+	if storageClient == nil {
+		logger.Log.Fatal("Storage client is required")
+	}
+	if geminiClient == nil {
+		logger.Log.Fatal("Gemini client is required")
+	}
+	if queueClient == nil {
+		logger.Log.Fatal("Queue client is required")
+	}
+
 	w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, geminiClient, queueClient, logger.Log)
 	w.QueueInspector = asynq.NewInspector(redisOpt)
 	defer w.QueueInspector.Close()
@@ -114,6 +128,7 @@ func main() {
 	w.ActivityReviewWindowRetryEnabled = worker.BoolPtr(cfg.ActivityReviewWindowRetryEnabled)
 	w.Pass2RestFallbackSplitEnabled = worker.BoolPtr(cfg.Pass2RestFallbackSplitEnabled)
 	w.MediaCPUSlotsEnabled = worker.BoolPtr(cfg.MediaCPUSlotsEnabled)
+	w.MediaRunner = media.NewRunner(cfg.MediaCPUSlotsEnabled, logger.Log)
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
 	w.UseCache = cfg.UseCache
 	w.PipelineMode = worker.PipelineMode(cfg.PipelineMode)
@@ -121,9 +136,7 @@ func main() {
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)
 	mux.HandleFunc(worker.TypeVideoAnalysis, w.HandleVideoAnalysisTask)
-	mux.HandleFunc(worker.TypeChunkAnalysis, w.HandleChunkAnalysisTask)
 	mux.HandleFunc(worker.TypeChunkAnalysisWithSession, w.HandleChunkAnalysisWithSessionTask)
-	mux.HandleFunc(worker.TypeMergeChunks, w.HandleMergeChunksTask)
 	mux.HandleFunc(worker.TypeActivityReview, w.HandleActivityReviewTask)
 	mux.HandleFunc(worker.TypeInjuryAnalysis, w.HandleInjuryAnalysisTask)
 	mux.HandleFunc(worker.TypeGenerateHighlight, w.HandleGenerateHighlightTask)

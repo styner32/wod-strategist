@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -113,7 +112,7 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 		}
 	}()
 	if strings.TrimSpace(run.Model) == "" {
-		run.Model = gemini.ModelArgon4
+		run.Model = gemini.ModelCarbon4
 		if client, ok := w.GeminiClient.(interface{ Model() string }); ok && client.Model() != "" {
 			run.Model = client.Model()
 		}
@@ -159,7 +158,7 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 	if err := w.downloadRecognitionSource(ctx, &run, source); err != nil {
 		return w.retryRecognitionReview(ctx, &run, batches, started, "The preserved original video is unavailable.", err)
 	}
-	duration := probeVideoDuration(ctx, source)
+	duration := w.MediaRunner.ProbeVideoDuration(ctx, source)
 	if duration <= 0 {
 		return w.retryRecognitionReview(ctx, &run, batches, started, "The original video's duration could not be verified.", errors.New("source probe failed"))
 	}
@@ -199,7 +198,7 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 			return err
 		}
 		clip := filepath.Join(temp, fmt.Sprintf("clip-%d.mp4", batch.ID))
-		clipDuration, clipErr := encodeRecognitionClip(ctx, source, clip, batch.StartSecs, batch.EndSecs)
+		clipDuration, clipErr := w.MediaRunner.EncodeAccurateClip(ctx, source, clip, batch.StartSecs, batch.EndSecs)
 		if clipErr == nil {
 			if stat, statErr := os.Stat(clip); statErr == nil {
 				uploadBytes += stat.Size()
@@ -259,40 +258,6 @@ func (w *Worker) downloadRecognitionSource(ctx context.Context, run *db.Recognit
 	}
 	_, copyErr := io.Copy(file, reader)
 	return errors.Join(copyErr, file.Close())
-}
-
-// Accurate seeking followed by re-encoding discards pre-seek keyframe content.
-// Stream-copy trimming is deliberately unsuitable for this bounded AI input.
-func encodeRecognitionClip(ctx context.Context, source, target string, start, end float64) (float64, error) {
-	if start < 0 || end <= start || math.IsNaN(start) || math.IsNaN(end) || math.IsInf(start, 0) || math.IsInf(end, 0) {
-		return 0, errors.New("invalid diagnostic clip interval")
-	}
-	if _, err := runMediaExec(ctx, "encode_recognition_clip", func(execCtx context.Context) error {
-		args := []string{
-			"-ss", fmt.Sprintf("%.9f", start), "-i", source,
-			"-t", fmt.Sprintf("%.9f", end-start), "-map", "0:v:0", "-an",
-			"-vf", "setpts=PTS-STARTPTS", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-		}
-		if mediaThreadsLimited(execCtx) {
-			args = append(args, "-threads", "1")
-		}
-		args = append(args, "-y", target)
-		args = append([]string{"-v", "error", "-nostdin"}, limitMediaCommandThreads(execCtx, args)...)
-		output, runErr := exec.CommandContext(execCtx, "ffmpeg", args...).CombinedOutput()
-		if runErr != nil {
-			return fmt.Errorf("encode diagnostic clip: %w (%s)", runErr, strings.TrimSpace(string(output)))
-		}
-		return nil
-	}); err != nil {
-		return 0, err
-	}
-	duration := probeVideoDuration(ctx, target)
-	if duration <= 0 || duration+0.1 < end-start {
-		return 0, errors.New("diagnostic clip duration could not be verified")
-	}
-	// Video frame quantization can extend the container by a frame. Metadata
-	// still stops at the requested duration, never at the rounded container end.
-	return math.Min(duration, end-start), nil
 }
 
 func (w *Worker) analyzeRecognitionBatch(ctx context.Context, run *db.RecognitionReviewRun, batches []recognitionreview.Batch, index int, clip string, duration float64, prompt string, input recognitionReviewInput, images [][]byte, apiCalls *int) (findings []recognitionreview.Finding, retErr error) {

@@ -64,11 +64,6 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
 	}
 
-	if err := validateSessionID(p.SessionID); err != nil {
-		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID))
-		return err
-	}
-
 	retryCount, ok := asynq.GetRetryCount(ctx)
 	if !ok {
 		retryCount = 0

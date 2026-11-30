@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -23,8 +24,8 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 	var queue *asynq.Client
 	var inspector *asynq.Inspector
 	var transport *testhelpers.MockTransport
-	const sid = "sess-chunk-lifecycle"
-	const uri = "gs://test-bucket/videos/sess-chunk-lifecycle/chunk_001.mp4"
+	var sid string
+	var uri string
 
 	BeforeAll(func() {
 		var err error
@@ -38,6 +39,7 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(sqlDB.Close)
 	})
+
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)
 		testhelpers.FlushRedis()
@@ -47,6 +49,10 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 		w = &Worker{DB: database, QueueClient: queue, QueueInspector: inspector,
 			StorageClient: storageClient, BucketName: "test-bucket", logger: zap.NewNop()}
+
+		sid = "WOD-20260916-" + ulid.Make().String()
+		testhelpers.CreateSession(database, &db.Session{SessionID: sid, ProfileID: profile.ID})
+		uri = "gs://test-bucket/videos/" + sid + "/chunk_001.mp4"
 	})
 
 	DescribeTable("serializes concurrent terminal writes and preserves success", func(seedFailure bool) {
@@ -94,11 +100,13 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 
 	DescribeTable("retries final status persistence after a real database write failure",
 		func(kind string) {
-			p := VideoAnalysisPayload{SessionID: sid, ProfileID: profile.ID, FilePath: uri, StartSecs: 0, EndSecs: 10}
+			sessionID := "WOD-20260916-" + ulid.Make().String()
+			p := VideoAnalysisPayload{SessionID: sessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 0, EndSecs: 10}
 			body, err := json.Marshal(p)
 			Expect(err).NotTo(HaveOccurred())
 			task := asynq.NewTask(kind, body)
-			handler := w.HandleChunkAnalysisTask
+			handler := w.HandleChunkAnalysisWithSessionTask
+			testhelpers.CreateSession(database, &db.Session{SessionID: sessionID, ProfileID: profile.ID})
 			if kind == TypeChunkAnalysisWithSession {
 				handler = w.HandleChunkAnalysisWithSessionTask
 			} else if kind == TypeVideoAnalysis {
@@ -117,21 +125,20 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 			w.DB = database
 			Expect(handler(ctx, task)).To(Equal(asynq.SkipRetry))
 		},
-		Entry("chunk", TypeChunkAnalysis),
 		Entry("chunk with session", TypeChunkAnalysisWithSession),
 		Entry("full video", TypeVideoAnalysis),
 	)
 
 	It("waits for a scheduled chunk even after the orphan grace and many merge retries", func() {
-		chunk, err := NewChunkAnalysisTask(sid, uri, WorkoutTypeWOD, nil, nil, profile.ID, 0, 10, 0, "", 0)
+		chunk, err := NewChunkAnalysisWithSessionTask(sid, uri, profile.ID, 0, 10, 0, 0)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = queue.Enqueue(chunk, asynq.ProcessIn(time.Hour))
 		Expect(err).NotTo(HaveOccurred())
-		testhelpers.MockGCSListObjects(transport, "test-bucket", "videos/"+sid+"/", []string{"videos/" + sid + "/chunk_001.mp4"})
-		body, err := json.Marshal(VideoAnalysisPayload{SessionID: sid, ProfileID: profile.ID,
-			FilePath: "gs://test-bucket/videos/" + sid, MergeRequestedAt: time.Now().Add(-2 * orphanChunkGrace)})
-		Expect(err).NotTo(HaveOccurred())
-		err = w.HandleMergeChunksTask(WithRetryCount(context.Background(), 20), asynq.NewTask(TypeMergeChunks, body))
+		err = w.resolvePendingChunks(context.Background(), VideoAnalysisPayload{
+			SessionID:        sid,
+			ProfileID:        profile.ID,
+			MergeRequestedAt: time.Now().Add(-2 * orphanChunkGrace),
+		}, []string{uri})
 		Expect(err).To(MatchError(ContainSubstring("scheduled")))
 		var count int64
 		Expect(database.Model(&db.ChunkAnalysisResult{}).Count(&count).Error).To(Succeed())
@@ -139,7 +146,7 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 	})
 
 	It("recovers capture times from archived tasks before merging native filenames", func() {
-		malformed, err := queue.Enqueue(asynq.NewTask(TypeChunkAnalysis, []byte("{")), asynq.ProcessIn(time.Hour))
+		malformed, err := queue.Enqueue(asynq.NewTask(TypeChunkAnalysisWithSession, []byte("{")), asynq.ProcessIn(time.Hour))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(inspector.ArchiveTask("default", malformed.ID)).To(Succeed())
 		chunkURI := "gs://test-bucket/videos/" + sid + "/native-camera-uuid.mov"
@@ -148,45 +155,15 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 		info, err := queue.Enqueue(chunk, asynq.ProcessIn(time.Hour))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(inspector.ArchiveTask("default", info.ID)).To(Succeed())
-		// Stop at download to inspect the real handler's state recovery without
-		// making this case depend on another successful FFmpeg round-trip.
-		testhelpers.MockGCSListObjects(transport, "test-bucket", "videos/"+sid+"/", []string{"videos/" + sid + "/native-camera-uuid.mov"})
-		task, err := NewMergeChunksTask(sid, "gs://test-bucket/videos/"+sid, WorkoutTypeWOD, nil, nil, profile.ID, false, "")
-		Expect(err).NotTo(HaveOccurred())
-		err = w.HandleMergeChunksTask(context.Background(), task)
-		Expect(err).To(MatchError(ContainSubstring("failed to download chunk")))
+		Expect(w.resolvePendingChunks(context.Background(), VideoAnalysisPayload{
+			SessionID: sid,
+			ProfileID: profile.ID,
+		}, []string{chunkURI})).To(Succeed())
 		var result db.ChunkAnalysisResult
 		Expect(database.Where("file_path = ?", chunkURI).First(&result).Error).To(Succeed())
 		Expect(result.Status).To(Equal("FAILED"))
 		Expect(*result.StartSecs).To(Equal(10.0))
 		Expect(*result.EndSecs).To(Equal(20.0))
 		Expect(result.HeartRateBPM).To(Equal(120))
-	})
-})
-
-var _ = Describe("orderedMergeChunks", func() {
-	It("deduplicates old rows and orders numeric chunks with a missing middle timestamp", func() {
-		start, end := 0.0, 20.0
-		paths := []string{"chunk_10.mp4", "chunk_2.mp4", "chunk_1.mp4", "chunk_2.mp4"}
-		ordered, err := orderedMergeChunks(paths, []db.ChunkAnalysisResult{
-			{FilePath: "chunk_1.mp4", StartSecs: &start},
-			{FilePath: "chunk_10.mp4", StartSecs: &end},
-			{FilePath: "chunk_2.mp4", Status: "FAILED"},
-			{FilePath: "chunk_2.mp4", Status: "FAILED"},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(ordered).To(Equal([]string{"chunk_1.mp4", "chunk_2.mp4", "chunk_10.mp4"}))
-	})
-	It("uses capture times for native UUID filenames", func() {
-		a, b := 20.0, 10.0
-		ordered, err := orderedMergeChunks([]string{"a.mov", "z.mov"}, []db.ChunkAnalysisResult{
-			{FilePath: "a.mov", StartSecs: &a}, {FilePath: "z.mov", StartSecs: &b},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(ordered).To(Equal([]string{"z.mov", "a.mov"}))
-	})
-	It("rejects guessing the order of untimed native filenames", func() {
-		_, err := orderedMergeChunks([]string{"a.mov", "z.mov"}, nil)
-		Expect(err).To(MatchError(ContainSubstring("cannot verify original chunk order")))
 	})
 })

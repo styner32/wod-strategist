@@ -18,7 +18,9 @@ import (
 	gcs "cloud.google.com/go/storage"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/storage"
+	"go.uber.org/zap"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
@@ -58,6 +60,8 @@ type videoComparisonReport struct {
 // RunVideoComparison is an explicit local experiment. All database access is
 // through read-only transactions; it never enqueues tasks or writes analysis rows.
 func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, bucket string, gc *gemini.Client, opts VideoComparisonOptions) (retErr error) {
+	runner := media.NewRunner(true, zap.NewNop())
+
 	if (opts.SessionID == "") == !opts.LatestCompletedWOD {
 		return errors.New("choose exactly one session selector")
 	}
@@ -70,7 +74,7 @@ func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, 
 	if err := os.Mkdir(opts.OutputDir, 0700); err != nil {
 		return fmt.Errorf("create fresh output directory: %w", err)
 	}
-	report := videoComparisonReport{Version: 1, Model: gemini.ModelFlash38, SDK: "v1.71.0", Cleanup: "not_uploaded", Results: []gemini.VideoModeResult{}}
+	report := videoComparisonReport{Version: 1, Model: gemini.ModelHydrogen4, SDK: "v1.71.0", Cleanup: "not_uploaded", Results: []gemini.VideoModeResult{}}
 	redact := func(s string) string {
 		if opts.APIKey != "" {
 			return strings.ReplaceAll(s, opts.APIKey, "[REDACTED]")
@@ -127,14 +131,15 @@ func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, 
 	}
 	report.Source.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	started = time.Now()
-	report.Source.DurationSeconds = probeVideoDuration(prepCtx, local)
 	report.Source.ProbeSeconds = time.Since(started).Seconds()
+	report.Source.DurationSeconds = runner.ProbeVideoDuration(prepCtx, local)
 	if report.Source.DurationSeconds <= 0 {
 		return errors.New("source has no verified positive video duration")
 	}
 	var prompt string
 	err = conn.WithContext(prepCtx).Transaction(func(tx *gorm.DB) error {
 		w := NewWorker(tx, sc, bucket, nil, nil, nil)
+
 		// Reuse the production index prompt, including its target-identification
 		// context. Neither prior output nor requested repetition totals are labels.
 		prompt = w.buildIndexPrompt(VideoAnalysisPayload{SessionID: selected.SessionID, ProfileID: selected.ProfileID, WorkoutType: WorkoutTypeWOD}, time.Duration(report.Source.DurationSeconds*float64(time.Second)))
@@ -199,11 +204,6 @@ func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, 
 }
 
 func (w *Worker) selectComparisonSource(ctx context.Context, opts VideoComparisonOptions) (db.AnalysisResult, string, *gcs.ObjectAttrs, error) {
-	if opts.SessionID != "" {
-		if err := validateSessionID(opts.SessionID); err != nil {
-			return db.AnalysisResult{}, "", nil, err
-		}
-	}
 	for offset := 0; ; offset += 20 {
 		var rows []db.AnalysisResult
 		query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
@@ -219,9 +219,6 @@ func (w *Worker) selectComparisonSource(ctx context.Context, opts VideoCompariso
 			return db.AnalysisResult{}, "", nil, errors.New("no completed WOD with retained source video found")
 		}
 		for _, row := range rows {
-			if err := validateSessionID(row.SessionID); err != nil {
-				return db.AnalysisResult{}, "", nil, err
-			}
 			uri, err := w.findSourceVideo(ctx, row.ProfileID, row.SessionID)
 			if err != nil {
 				if opts.LatestCompletedWOD && strings.HasPrefix(err.Error(), "no video files found for session ") {

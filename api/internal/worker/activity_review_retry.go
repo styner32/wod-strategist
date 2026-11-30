@@ -235,7 +235,7 @@ func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool
 
 func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asynq.Task) error {
 	var p activityReviewPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || validateSessionID(p.SessionID) != nil || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
+	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
 	}
 
@@ -659,7 +659,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		return uploaded, nil
 	}
 
-	duration := probeVideoDuration(ctx, localPath)
+	duration := w.MediaRunner.ProbeVideoDuration(ctx, localPath)
 	localProbed := duration > 0
 	if !localProbed {
 		up, upErr := ensureUploaded(ctx)
@@ -880,7 +880,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 			callErr error
 		)
 		if framesReady {
-			raw, usage, callErr = w.AnalyzePreparedFrameGrids(callCtx, preparedSheets, prompt, gemini.ModelFlash38, gridOpts)
+			raw, usage, callErr = w.AnalyzePreparedFrameGrids(callCtx, preparedSheets, prompt, gemini.ModelHydrogen4, gridOpts)
 		} else {
 			up, upErr := ensureUploaded(callCtx)
 			if upErr != nil {
@@ -889,11 +889,11 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 				segCtx := gemini.WithThinkingLevel(callCtx, "MEDIUM")
 				if len(trackingImages) > 0 {
 					raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelFlash38, trackingImages,
+						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, trackingImages,
 					)
 				} else {
 					raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModel(
-						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelFlash38,
+						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
 					)
 				}
 			}

@@ -17,6 +17,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -320,7 +321,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 
 		selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
 		if strings.TrimSpace(run.Model) == "" && isUnknownSegment(segment) {
-			selectedModel = gemini.ModelFlash38
+			selectedModel = gemini.ModelHydrogen4
 		}
 		cacheKey := sessionDebugSegmentCacheKey(selectedModel, plannedMode, segment.Start, segment.End, prompt)
 		if cached, ok := reusableSegments[cacheKey]; ok && strings.TrimSpace(cached.Analysis) != "" {
@@ -1034,7 +1035,7 @@ func (w *Worker) buildSessionDebugFatigueContext(ctx context.Context, sessionID 
 	}
 	for index := range chunks {
 		var signals map[string]any
-		if json.Unmarshal([]byte(sanitizeObservedSignals(chunks[index].ObservedSignals)), &signals) != nil {
+		if json.Unmarshal([]byte(video_analysis.SanitizeObservedSignals(chunks[index].ObservedSignals)), &signals) != nil {
 			signals = map[string]any{}
 		}
 		for _, correction := range byChunk[chunks[index].ID] {
@@ -1100,7 +1101,7 @@ func (w *Worker) prepareSessionDebugGeminiFile(ctx context.Context, run *db.Sess
 		return reusableGeminiFile{}, uploadBytes, fmt.Errorf("upload session debug source: %w", err)
 	}
 	if upload.VideoDuration <= 0 {
-		if seconds := probeVideoDuration(ctx, localPath); seconds > 0 {
+		if seconds := w.MediaRunner.ProbeVideoDuration(ctx, localPath); seconds > 0 {
 			upload.VideoDuration = secondsDuration(seconds)
 		}
 	}
@@ -1142,7 +1143,7 @@ func (w *Worker) downloadAndProbeSessionDebugSource(ctx context.Context, sourceU
 		_ = os.Remove(localPath)
 		return 0, "", fmt.Errorf("download session debug source for duration: %w", err)
 	}
-	seconds := probeVideoDuration(ctx, localPath)
+	seconds := w.MediaRunner.ProbeVideoDuration(ctx, localPath)
 	if seconds <= 0 {
 		_ = os.Remove(localPath)
 		return 0, "", errors.New("session debug source duration is unavailable")

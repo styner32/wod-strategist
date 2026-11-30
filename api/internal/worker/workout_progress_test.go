@@ -13,6 +13,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -325,7 +326,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 		transport := testhelpers.NewMockTransport()
 		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{APIKey: "test", HTTPClient: &http.Client{Transport: transport}})
 		Expect(err).NotTo(HaveOccurred())
-		transport.New(base).Post("/v1beta/models/" + gemini.ModelFlash38 + ":generateContent").MatchBodyContains("workout_progress").MatchBodyContains("late catch").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overall":99,"form":80,"intensity":99,"consistency":90,"movements":{"Power Clean":{"form":80},"Background Athlete":{"form":100}},"summary":"점진적 가동범위 확장"}`}}}}}})
+		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("workout_progress").MatchBodyContains("late catch").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overall":99,"form":80,"intensity":99,"consistency":90,"movements":{"Power Clean":{"form":80},"Background Athlete":{"form":100}},"summary":"점진적 가동범위 확장"}`}}}}}})
 		in := interval()
 		in.FormObservations[1].Evidence = "late catch"
 		progress := workoutprogress.Build([]workoutprogress.Interval{in}, nil, "source")
@@ -343,7 +344,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 		Expect(result).To(MatchJSON(`{"overall":null,"form":null,"intensity":null,"consistency":null,"movements":{},"summary":"확인 불가"}`))
 		Expect(workoutObservationPrompt).To(ContainSubstring("Do not produce a session score"))
 		Expect(workoutProgressAssessmentPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, progress, "", "")).To(ContainSubstring("controlled progressive ROM/depth expansion"))
-		Expect(baseChunkAnalysisPrompt()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
+		Expect(promptpkg.BaseChunkAnalysis()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
 	})
 	It("does not treat different labels for one observed repetition as a temporal comparison", func() {
 		in := interval()
