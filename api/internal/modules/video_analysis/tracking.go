@@ -583,49 +583,65 @@ func SaveTrackingReference(
 	dbConn *gorm.DB,
 	mediaRunner *media.Runner,
 	storageClient ChunkStorageClient,
-	enabled bool,
 	videoPath string,
 	chunk *db.ChunkAnalysisResult,
 ) {
-	if !enabled || storageClient == nil || dbConn == nil || chunk == nil || chunk.ID == 0 {
+	if chunk == nil || chunk.ID == 0 {
+		logger.Log.Debug("tracking reference not saved; chunk is nil or ID is 0")
 		return
 	}
+
 	tp, ok := parseStoredTargetPerson(chunk.TargetCues)
 	if !ok || tp.Ambiguous || chunk.TargetConfidence < trackingMinConfidence || len(tp.Boxes) == 0 || tp.ReferenceImage != "" {
+		logger.Log.Debug("tracking reference not saved",
+			zap.Uint("chunk_id", chunk.ID),
+			zap.String("target_cues", chunk.TargetCues))
 		return
 	}
+
 	box, ok := selectTrackingReferenceBox(tp.Boxes, chunk.MovementObservations)
 	if !ok {
+		logger.Log.Warn("tracking reference box not selected",
+			zap.Uint("chunk_id", chunk.ID),
+			zap.String("movement_observations", string(chunk.MovementObservations)))
 		return
 	}
+
 	rendered, err := renderTrackingReference(ctx, mediaRunner, videoPath, box)
 	if err != nil {
 		logger.Log.Warn("tracking reference render failed", zap.Uint("chunk_id", chunk.ID), zap.Error(err))
 		return
 	}
+
 	local, err := createTempFile("tracking-out", ".jpg")
 	if err != nil {
 		return
 	}
 	defer os.Remove(local)
+
 	if err := os.WriteFile(local, rendered, 0o600); err != nil {
 		return
 	}
+
 	object := trackingReferenceObject(chunk.ProfileID, chunk.SessionID, chunk.ID)
 	if _, err := storageClient.UploadFromFile(ctx, local, object); err != nil {
 		logger.Log.Warn("tracking reference upload failed", zap.Uint("chunk_id", chunk.ID), zap.Error(err))
 		return
 	}
+
 	tp.ReferenceImage = object
 	raw, err := json.Marshal(tp)
 	if err != nil {
+		logger.Log.Warn("failed to marshal target cues", zap.Any("target_person", tp), zap.Error(err))
 		return
 	}
+
 	if err := db.WithSessionAutomaticWork(ctx, dbConn, chunk.ProfileID, chunk.SessionID, func(tx *gorm.DB) error {
 		return tx.Model(&db.ChunkAnalysisResult{}).Where("id = ?", chunk.ID).Update("target_cues", string(raw)).Error
 	}); err != nil {
 		logger.Log.Warn("tracking reference not recorded", zap.Uint("chunk_id", chunk.ID), zap.Error(err))
 	}
+	chunk.TargetCues = string(raw)
 }
 
 func isNonExerciseMovement(value string) bool {

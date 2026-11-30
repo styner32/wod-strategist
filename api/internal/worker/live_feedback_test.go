@@ -1039,7 +1039,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			createRow(20, 30),
 			createRow(30, 40),
 		}
-		refObj := trackingReferenceObject(profile.ID, session.SessionID, rows[0].ID)
+		refObj := fmt.Sprintf("videos/%d/%s/tracking/%d.jpg", profile.ID, session.SessionID, rows[0].ID)
 		Expect(conn.Model(&db.ChunkAnalysisResult{}).Where("id = ?", rows[0].ID).Update(
 			"target_cues",
 			fmt.Sprintf(`{"matched_cues":["black tee"],"ambiguous":false,"confidence":0.92,"reference_image":%q}`, refObj),

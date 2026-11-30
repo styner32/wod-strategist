@@ -41,16 +41,6 @@ type ChunkGeminiClient interface {
 
 var sceneScoreRegex = regexp.MustCompile(`lavfi\.scene_score=([\d.]+)`)
 
-type sessionWorkContextKey struct{}
-type sessionPublicationTransactionKey struct{}
-type sessionWorkGuard struct {
-	database     *gorm.DB
-	sessionID    string
-	profileID    uint
-	automatic    bool
-	stillCurrent func(context.Context) (bool, error)
-}
-
 func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string, filePath string) (*db.Profile, *db.Session, error) {
 	if !strings.HasPrefix(filePath, "gs://") {
 		return nil, nil, ErrInvalidFilePath

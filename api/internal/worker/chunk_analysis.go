@@ -237,7 +237,9 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 		return fmt.Errorf("failed to save chunk analysis result: %w", err)
 	}
 	// Tracking channel for the next chunk; never fails this chunk.
-	w.saveTrackingReference(ctx, localFilePath, chunkResult)
+	if w.TrackingContinuityEnabled {
+		video_analysis.SaveTrackingReference(ctx, w.DB, w.MediaRunner, w.StorageClient, localFilePath, chunkResult)
+	}
 
 	refreshPayload := VideoAnalysisPayload{
 		SessionID:      req.SessionID,

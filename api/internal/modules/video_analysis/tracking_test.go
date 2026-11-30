@@ -1,15 +1,47 @@
 package video_analysis
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
+	"os"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/prompt"
 )
+
+type fakeChunkStorage struct {
+	files      map[string][]byte
+	downloaded []string
+}
+
+func (f *fakeChunkStorage) DownloadFile(_ context.Context, gcsURI, destPath string) error {
+	f.downloaded = append(f.downloaded, gcsURI)
+	data, ok := f.files[gcsURI]
+	if !ok {
+		return fmt.Errorf("missing test object %s", gcsURI)
+	}
+	return os.WriteFile(destPath, data, 0o600)
+}
+
+func (f *fakeChunkStorage) DownloadFileWithGeneration(ctx context.Context, gcsURI string, _ int64, destPath string) error {
+	return f.DownloadFile(ctx, gcsURI, destPath)
+}
+
+func (f *fakeChunkStorage) UploadFromFile(_ context.Context, _, objectName string) (string, error) {
+	return "gs://test-bucket/" + objectName, nil
+}
+
+func (f *fakeChunkStorage) BucketName() string {
+	return "test-bucket"
+}
 
 func floatPtr(v float64) *float64 {
 	return &v
@@ -208,6 +240,124 @@ var _ = Describe("BuildTrackingInputs", func() {
 		Expect(promptStr).To(HavePrefix(TrackingOutputPrompt))
 		Expect(promptStr).To(ContainSubstring(`"movement_hint":"Power Clean"`))
 		Expect(imgs).To(BeNil())
+	})
+
+	It("downloads the continuous active reference once without leaking assessment text and prefers active over rest", func() {
+		sessionID := "WOD-20261026-01M5TWZSMV81CW4DPHQY10DW75"
+		activeObj := trackingReferenceObject(1, sessionID, 1)
+		restObj := trackingReferenceObject(1, sessionID, 2)
+
+		var jpegBuf bytes.Buffer
+		Expect(jpeg.Encode(&jpegBuf, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil)).To(Succeed())
+
+		store := &fakeChunkStorage{
+			files: map[string][]byte{
+				"gs://test-bucket/" + activeObj: jpegBuf.Bytes(),
+				"gs://test-bucket/" + restObj:   jpegBuf.Bytes(),
+			},
+		}
+
+		activeRow := db.ChunkAnalysisResult{
+			ID: 1, StartSecs: floatPtr(0), EndSecs: floatPtr(10),
+			Status: "COMPLETED", ExerciseType: "Row",
+			Output:           "keep your back straight",
+			ObservedSignals:  `{"movement":"Row","activity_state":"exercise","form_issues_seen":["rounded back"],"rep_count":12}`,
+			TargetConfidence: 0.9,
+			TargetCues:       fmt.Sprintf(`{"matched_cues":["red shirt"],"ambiguous":false,"confidence":0.9,"station":"rower","reference_image":%q}`, activeObj),
+		}
+		promptStr, imgs := BuildTrackingInputs(context.Background(), store, []db.ChunkAnalysisResult{activeRow}, TrackingInputParams{
+			Enabled: true, WorkoutType: "wod", CaptureStart: 10,
+		})
+		Expect(imgs).To(HaveLen(1))
+		Expect(store.downloaded).To(Equal([]string{"gs://test-bucket/" + activeObj}))
+		Expect(promptStr).To(ContainSubstring(`"movement_hint":"Row"`))
+		Expect(promptStr).To(ContainSubstring(`"station":"rower"`))
+		Expect(promptStr).NotTo(ContainSubstring("keep your back straight"))
+		Expect(promptStr).NotTo(ContainSubstring("rounded back"))
+
+		restRow := db.ChunkAnalysisResult{
+			ID: 2, StartSecs: floatPtr(10), EndSecs: floatPtr(20),
+			Status:               "COMPLETED",
+			ExerciseType:         "",
+			ObservedSignals:      `{}`,
+			MovementObservations: db.NullableJSONDocument(`{"version":1,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`),
+			TargetConfidence:     0.85,
+			TargetCues:           fmt.Sprintf(`{"matched_cues":["shorts"],"ambiguous":false,"confidence":0.85,"station":"floor","reference_image":%q}`, restObj),
+		}
+		store.downloaded = nil
+		withRestPrompt, withRestImgs := BuildTrackingInputs(context.Background(), store, []db.ChunkAnalysisResult{activeRow, restRow}, TrackingInputParams{
+			Enabled: true, WorkoutType: "wod", CaptureStart: 20,
+		})
+		Expect(withRestImgs).To(HaveLen(1))
+		Expect(store.downloaded).To(Equal([]string{"gs://test-bucket/" + activeObj}))
+		Expect(withRestPrompt).NotTo(ContainSubstring(`"activity_state":"rest"`))
+	})
+
+	It("emits a single unified target_person instruction in prompt.BuildChunkAnalysis without forcing confidence 0.5", func() {
+		trackingPrompt, _ := BuildTrackingInputs(context.Background(), nil, nil, TrackingInputParams{
+			Enabled: true, WorkoutType: "wod", CaptureStart: 0,
+		})
+		fullPrompt := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
+			WorkoutType:               "wod",
+			TrackingContinuityEnabled: true,
+			TrackingPrompt:            trackingPrompt,
+		})
+		Expect(fullPrompt).To(ContainSubstring(`"boxes"`))
+		Expect(fullPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
+		Expect(bytes.Count([]byte(fullPrompt), []byte("```target_person"))).To(Equal(1))
+
+		disabledPrompt := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
+			WorkoutType:               "wod",
+			TrackingContinuityEnabled: false,
+		})
+		Expect(bytes.Count([]byte(disabledPrompt), []byte("```target_person"))).To(Equal(1))
+		Expect(disabledPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
+	})
+})
+
+var _ = Describe("buildTrackingHandoff", func() {
+	It("drops cues for uncertain targets, keeps rest activity_state empty, and distinguishes stationary vs traveling lunge", func() {
+		uncertain := buildTrackingHandoff(db.ChunkAnalysisResult{
+			Status: "COMPLETED", ExerciseType: "Row", TargetConfidence: 0.5,
+			TargetCues: `{"matched_cues":["red shirt"],"ambiguous":true,"confidence":0.5,"station":"rower"}`,
+		}, "wod")
+		Expect(uncertain.MatchedCues).To(BeEmpty())
+		Expect(uncertain.Station).To(BeEmpty())
+
+		restHandoff := buildTrackingHandoff(db.ChunkAnalysisResult{
+			Status:               "COMPLETED",
+			ObservedSignals:      `{}`,
+			MovementObservations: db.NullableJSONDocument(`{"version":1,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`),
+			TargetConfidence:     0.95,
+			TargetCues:           `{"matched_cues":["black shirt","red shoes"],"ambiguous":false,"confidence":0.95,"frame_region":"center","station":"barbell"}`,
+		}, "wod")
+		Expect(restHandoff.MatchedCues).To(Equal([]string{"black shirt", "red shoes"}))
+		Expect(restHandoff.Station).To(Equal("barbell"))
+		Expect(restHandoff.ActivityState).To(BeEmpty())
+
+		travelingHandoff := buildTrackingHandoff(db.ChunkAnalysisResult{
+			Status:           "COMPLETED",
+			ExerciseType:     "DB Overhead Walking Lunge",
+			ObservedSignals:  `{"movement":"DB Overhead Walking Lunge","activity_state":"exercise"}`,
+			TargetConfidence: 0.92,
+			TargetCues:       `{"matched_cues":["black shirt"],"ambiguous":false,"confidence":0.92,"frame_region":"left","station":"box"}`,
+		}, "wod")
+		Expect(travelingHandoff.FrameRegion).To(BeEmpty())
+		Expect(travelingHandoff.Station).To(Equal("moving"))
+		travelingPrompt := buildTrackingInputPrompt(travelingHandoff, true, true)
+		Expect(travelingPrompt).To(ContainSubstring("고정 스테이션이 아닌 이동형 동작"))
+		Expect(travelingPrompt).To(ContainSubstring("ambiguous: true"))
+
+		stationaryHandoff := buildTrackingHandoff(db.ChunkAnalysisResult{
+			Status:           "COMPLETED",
+			ExerciseType:     "Lunge",
+			ObservedSignals:  `{"movement":"Lunge","activity_state":"exercise"}`,
+			TargetConfidence: 0.92,
+			TargetCues:       `{"matched_cues":["black shirt"],"ambiguous":false,"confidence":0.92,"frame_region":"left","station":"floor"}`,
+		}, "wod")
+		Expect(stationaryHandoff.FrameRegion).To(Equal("left"))
+		Expect(stationaryHandoff.Station).To(Equal("floor"))
+		Expect(buildTrackingInputPrompt(stationaryHandoff, true, true)).NotTo(ContainSubstring("고정 스테이션이 아닌 이동형 동작"))
 	})
 })
 
