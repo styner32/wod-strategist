@@ -659,7 +659,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		return uploaded, nil
 	}
 
-	duration := probeVideoDuration(ctx, localPath)
+	duration := w.MediaRunner.ProbeVideoDuration(ctx, localPath)
 	localProbed := duration > 0
 	if !localProbed {
 		up, upErr := ensureUploaded(ctx)

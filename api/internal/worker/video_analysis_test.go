@@ -20,6 +20,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -34,7 +35,7 @@ var _ = Describe("buildAnalysisPrompt", func() {
 	var w *Worker
 
 	BeforeEach(func() {
-		w = &Worker{logger: zap.NewNop()}
+		w = &Worker{logger: zap.NewNop(), MediaRunner: media.NewRunner(true, zap.NewNop())}
 	})
 
 	It("uses the WOD prompt and keeps injury context when the workout type is wod", func() {
@@ -153,7 +154,7 @@ var _ = Describe("open-set movement prompts", func() {
 	var w *Worker
 
 	BeforeEach(func() {
-		w = &Worker{logger: zap.NewNop()}
+		w = &Worker{logger: zap.NewNop(), MediaRunner: media.NewRunner(true, zap.NewNop())}
 	})
 
 	It("does not let nearby equipment or background athletes override target motion", func() {
@@ -556,6 +557,7 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 			GeminiClient:  nil, // set per-test via setupGeminiTransport
 			QueueClient:   queueClient,
 			BucketName:    "test-bucket",
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 			logger:        logger,
 		}
 
@@ -1119,6 +1121,7 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 			QueueClient:   queueClient,
 			BucketName:    "test-bucket",
 			UseCache:      true,
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 			logger:        zap.NewNop(),
 		}
 

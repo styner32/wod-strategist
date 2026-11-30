@@ -649,7 +649,6 @@ func (w *Worker) handleActivityReviewTask(ctx context.Context, t *asynq.Task) (t
 }
 
 func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Task) (taskErr error) {
-
 	var p activityReviewPayload
 	if json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || validateSessionID(p.SessionID) != nil || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
@@ -830,7 +829,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 		return uploaded, nil
 	}
 
-	duration := probeVideoDuration(ctx, local.Name())
+	duration := w.MediaRunner.ProbeVideoDuration(ctx, local.Name())
 	localProbed := duration > 0
 	if !localProbed {
 		up, upErr := ensureUploaded(ctx)

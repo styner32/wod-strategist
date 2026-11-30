@@ -586,7 +586,7 @@ func (w *Worker) retainedChunkTimeline(ctx context.Context, sessionID string, pr
 			_ = os.Remove(localPath)
 			return nil, fmt.Errorf("download retained chunk %d: %w", chunk.ID, downloadErr)
 		}
-		duration := probeVideoDuration(ctx, localPath)
+		duration := w.MediaRunner.ProbeVideoDuration(ctx, localPath)
 		_ = os.Remove(localPath)
 		if duration <= 0 {
 			return nil, fmt.Errorf("probe retained chunk %d duration", chunk.ID)

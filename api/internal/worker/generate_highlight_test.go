@@ -18,6 +18,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
@@ -104,12 +105,17 @@ var _ = Describe("buildHighlightGroups", func() {
 })
 
 var _ = Describe("runFFmpegFinalPolish", func() {
+	var runner *media.Runner
+	BeforeEach(func() {
+		runner = media.NewRunner(true, zap.NewNop())
+	})
+
 	It("keeps final playback within the selected source-duration budget", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg not found in PATH")
 		}
 		input := createTinyMP4(GinkgoT())
-		sourceDuration := probeVideoDuration(context.Background(), input)
+		sourceDuration := runner.ProbeVideoDuration(context.Background(), input)
 		Expect(sourceDuration).To(BeNumerically(">", 0))
 		output := GinkgoT().TempDir() + "/polished.mp4"
 
@@ -117,7 +123,7 @@ var _ = Describe("runFFmpegFinalPolish", func() {
 			context.Background(), zap.NewNop(), input, "", output, sourceDuration,
 		)).To(Succeed())
 
-		finalDuration := probeVideoDuration(context.Background(), output)
+		finalDuration := runner.ProbeVideoDuration(context.Background(), output)
 		Expect(finalDuration).To(BeNumerically(">", 0))
 		Expect(finalDuration).To(BeNumerically("<=", sourceDuration+0.25))
 	})

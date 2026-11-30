@@ -1101,7 +1101,7 @@ func (w *Worker) prepareSessionDebugGeminiFile(ctx context.Context, run *db.Sess
 		return reusableGeminiFile{}, uploadBytes, fmt.Errorf("upload session debug source: %w", err)
 	}
 	if upload.VideoDuration <= 0 {
-		if seconds := probeVideoDuration(ctx, localPath); seconds > 0 {
+		if seconds := w.MediaRunner.ProbeVideoDuration(ctx, localPath); seconds > 0 {
 			upload.VideoDuration = secondsDuration(seconds)
 		}
 	}
@@ -1143,7 +1143,7 @@ func (w *Worker) downloadAndProbeSessionDebugSource(ctx context.Context, sourceU
 		_ = os.Remove(localPath)
 		return 0, "", fmt.Errorf("download session debug source for duration: %w", err)
 	}
-	seconds := probeVideoDuration(ctx, localPath)
+	seconds := w.MediaRunner.ProbeVideoDuration(ctx, localPath)
 	if seconds <= 0 {
 		_ = os.Remove(localPath)
 		return 0, "", errors.New("session debug source duration is unavailable")

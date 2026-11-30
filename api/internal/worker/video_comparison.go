@@ -18,7 +18,9 @@ import (
 	gcs "cloud.google.com/go/storage"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/storage"
+	"go.uber.org/zap"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
@@ -58,6 +60,8 @@ type videoComparisonReport struct {
 // RunVideoComparison is an explicit local experiment. All database access is
 // through read-only transactions; it never enqueues tasks or writes analysis rows.
 func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, bucket string, gc *gemini.Client, opts VideoComparisonOptions) (retErr error) {
+	runner := media.NewRunner(true, zap.NewNop())
+
 	if (opts.SessionID == "") == !opts.LatestCompletedWOD {
 		return errors.New("choose exactly one session selector")
 	}
@@ -127,14 +131,15 @@ func RunVideoComparison(ctx context.Context, conn *gorm.DB, sc *storage.Client, 
 	}
 	report.Source.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	started = time.Now()
-	report.Source.DurationSeconds = probeVideoDuration(prepCtx, local)
 	report.Source.ProbeSeconds = time.Since(started).Seconds()
+	report.Source.DurationSeconds = runner.ProbeVideoDuration(prepCtx, local)
 	if report.Source.DurationSeconds <= 0 {
 		return errors.New("source has no verified positive video duration")
 	}
 	var prompt string
 	err = conn.WithContext(prepCtx).Transaction(func(tx *gorm.DB) error {
 		w := NewWorker(tx, sc, bucket, nil, nil, nil)
+
 		// Reuse the production index prompt, including its target-identification
 		// context. Neither prior output nor requested repetition totals are labels.
 		prompt = w.buildIndexPrompt(VideoAnalysisPayload{SessionID: selected.SessionID, ProfileID: selected.ProfileID, WorkoutType: WorkoutTypeWOD}, time.Duration(report.Source.DurationSeconds*float64(time.Second)))

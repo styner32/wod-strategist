@@ -202,7 +202,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 
 	duration := 0.0
 	if w.ActivityCountingEnabled {
-		duration = probeVideoDuration(ctx, localFilePath)
+		duration = w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
 	}
 
 	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{

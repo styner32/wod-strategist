@@ -21,11 +21,11 @@ import (
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
 var _ = Describe("NewMergeChunksTask", func() {
-
 	It("creates a task with the correct payload fields, minute-truncated MergeRequestedAt, and a 1-hour timeout", func() {
 		Expect(mergeChunksTaskTimeout).To(Equal(time.Hour))
 
@@ -56,6 +56,11 @@ var _ = Describe("NewMergeChunksTask", func() {
 })
 
 var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
+	var runner *media.Runner
+	BeforeEach(func() {
+		runner = media.NewRunner(true, zap.NewNop())
+	})
+
 	DescribeTable("detects stream compatibility for FFmpeg concat",
 		func(profiles []chunkStreamProfile, wantNorm bool, wantW, wantH int, wantAudio bool) {
 			gotNorm, gotW, gotH, gotAudio := chunksNeedNormalization(profiles)
@@ -217,7 +222,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Expect(intervals[1].Start).To(Equal(intervals[0].End))
 		Expect(intervals[1].End).To(BeNumerically("~", 4.0, 0.25))
 
-		mergedDuration := probeVideoDuration(ctx, mergedPath)
+		mergedDuration := runner.ProbeVideoDuration(ctx, mergedPath)
 		Expect(mergedDuration).To(BeNumerically("~", intervals[1].End, 0.2))
 
 		// Verify all video frames from BOTH chunks survived (~120 frames at 30fps across 4s).
@@ -411,7 +416,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 
 			// Merged video must match cumulative intervals (~4.0s, neither 25.6x inflated nor 0.17x collapsed)
 			// and carry the canonical 30000 video timescale.
-			mergedDur := probeVideoDuration(ctx, mergedPath)
+			mergedDur := runner.ProbeVideoDuration(ctx, mergedPath)
 			Expect(mergedDur).To(BeNumerically("~", intervals[1].End, 0.15))
 
 			mergedProf, err := probeChunkStreamProfile(ctx, mergedPath)
@@ -487,7 +492,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 
 		// Verify bulk trim routed through normalization (norm_chunk_*) and canonical 30000 timescale.
 		Expect(filepath.Base(localPaths[0])).To(HavePrefix("norm_chunk_"))
-		mergedDur := probeVideoDuration(ctx, mergedPath)
+		mergedDur := runner.ProbeVideoDuration(ctx, mergedPath)
 		Expect(mergedDur).To(BeNumerically("~", intervals[3].End, 0.2))
 
 		mergedProf, err := probeChunkStreamProfile(ctx, mergedPath)
@@ -816,6 +821,7 @@ var _ = Describe("listOriginalChunks", func() {
 		w := &Worker{
 			StorageClient: storageClient,
 			BucketName:    "test-bucket",
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 		}
 
 		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/sess-filter-pure/", []string{
@@ -845,6 +851,7 @@ var _ = Describe("listOriginalChunks", func() {
 		w := &Worker{
 			StorageClient: storageClient,
 			BucketName:    "test-bucket",
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 		}
 
 		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/sess-only-sensor/", []string{
@@ -868,6 +875,7 @@ var _ = Describe("listOriginalChunks", func() {
 		w := &Worker{
 			StorageClient: storageClient,
 			BucketName:    "test-bucket",
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 		}
 
 		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/sess-mixed/", []string{
@@ -920,6 +928,7 @@ var _ = Describe("HandleMergeChunksTask", func() {
 			QueueClient:    queueClient,
 			QueueInspector: inspector,
 			BucketName:     "test-bucket",
+			MediaRunner:    media.NewRunner(true, zap.NewNop()),
 			logger:         zap.NewNop(),
 		}
 	})

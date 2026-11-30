@@ -239,7 +239,7 @@ func (w *Worker) handleMergeChunksTask(ctx context.Context, t *asynq.Task) error
 	// 4.25. Hard duration guardrail: keep merged.mp4 playable in GCS, but skip
 	// expensive analysis re-encode, post-merge activity review, and full-session
 	// Gemini analysis when the merged video exceeds maxAnalysisVideoDuration.
-	mergedDurationSecs := probeVideoDuration(ctx, mergedPath)
+	mergedDurationSecs := w.MediaRunner.ProbeVideoDuration(ctx, mergedPath)
 	if len(mediaIntervals) > 0 && mediaIntervals[len(mediaIntervals)-1].End > mergedDurationSecs {
 		mergedDurationSecs = mediaIntervals[len(mediaIntervals)-1].End
 	}

@@ -489,30 +489,6 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// probeVideoDuration uses ffprobe to determine the duration of a video file in seconds.
-// Returns 0 if ffprobe is unavailable or the probe fails. Best-effort only.
-func probeVideoDuration(ctx context.Context, filePath string) float64 {
-	var output []byte
-	_, err := runMediaExec(ctx, "probe_video_duration", func(execCtx context.Context) error {
-		var runErr error
-		output, runErr = exec.CommandContext(execCtx, "ffprobe",
-			"-threads", mediaDecoderThreads(execCtx),
-			"-v", "error",
-			"-show_entries", "format=duration",
-			"-of", "default=noprint_wrappers=1:nokey=1",
-			filePath).Output()
-		return runErr
-	})
-	if err != nil {
-		return 0
-	}
-	var duration float64
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(output)), "%f", &duration); err != nil {
-		return 0
-	}
-	return duration
-}
-
 // maxAnalysisVideoSizeBytes is the threshold above which the merge worker
 // creates an analysis-grade re-encode before sending to Gemini.
 // Set lower than maxAnalysisFileSizeBytes to give the re-encode room to shrink.

@@ -682,7 +682,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		testhelpers.MockGCSDownloadWithBody(storageTransport, next.FilePath, videoBytes)
 		local := filepath.Join(GinkgoT().TempDir(), "probe.mp4")
 		Expect(os.WriteFile(local, videoBytes, 0o600)).To(Succeed())
-		duration := probeVideoDuration(context.Background(), local)
+		duration := w.MediaRunner.ProbeVideoDuration(context.Background(), local)
 		Expect(duration).To(BeNumerically(">", 0))
 
 		segments, skipped, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{

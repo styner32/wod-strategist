@@ -42,7 +42,7 @@ const (
 // Each chunk gets a ChunkAnalysisResult record with correct start_secs/end_secs.
 func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p VideoAnalysisPayload) error {
 	// 1. Probe total video duration
-	totalDuration := probeVideoDuration(ctx, videoPath)
+	totalDuration := w.MediaRunner.ProbeVideoDuration(ctx, videoPath)
 	if totalDuration <= 0 {
 		return fmt.Errorf("failed to probe video duration or video is empty")
 	}

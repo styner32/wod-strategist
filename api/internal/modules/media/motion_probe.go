@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 var sceneScoreRegex = regexp.MustCompile(`lavfi\.scene_score=([\d.]+)`)
@@ -59,4 +60,28 @@ func parseMotionScore(out []byte) (float64, error) {
 		return 0, fmt.Errorf("no valid scene scores in probe output")
 	}
 	return sum / float64(count), nil
+}
+
+// ProbeVideoDuration uses ffprobe to determine the duration of a video file in seconds.
+// Returns 0 if ffprobe is unavailable or the probe fails. Best-effort only.
+func (r *Runner) ProbeVideoDuration(ctx context.Context, filePath string) float64 {
+	var output []byte
+	_, err := r.Run(ctx, "probe_video_duration", func(execCtx context.Context) error {
+		var runErr error
+		output, runErr = r.FFprobeCommand(execCtx,
+			"-v", "error",
+			"-show_entries", "format=duration",
+			"-of", "default=noprint_wrappers=1:nokey=1",
+			filePath).Output()
+		return runErr
+	})
+	if err != nil {
+		return 0
+	}
+
+	var duration float64
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(output)), "%f", &duration); err != nil {
+		return 0
+	}
+	return duration
 }

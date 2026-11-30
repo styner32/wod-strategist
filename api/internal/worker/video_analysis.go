@@ -638,7 +638,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	mergedAvailable = w.ensureMergedPlaybackVideo(ctx, p, localFilePath)
 
 	// ── Hard duration guardrail (before FFmpeg re-encode & Gemini upload) ──
-	if probedDurationSecs := probeVideoDuration(ctx, localFilePath); probedDurationSecs > maxAnalysisVideoDuration.Seconds() {
+	if probedDurationSecs := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath); probedDurationSecs > maxAnalysisVideoDuration.Seconds() {
 		w.logger.Error("Video duration exceeds maximum analysis limit",
 			zap.String("session_id", p.SessionID),
 			zap.Float64("duration_secs", probedDurationSecs),
@@ -740,7 +740,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	hasIndexedChunks := len(segments) > 0 || len(skippedSegments) > 0
 	var videoDuration, maxEndSecs float64
 	if hasIndexedChunks {
-		videoDuration = probeVideoDuration(ctx, geminiInputPath)
+		videoDuration = w.MediaRunner.ProbeVideoDuration(ctx, geminiInputPath)
 		if videoDuration > 0 {
 			maxEndSecs = w.queryMaxChunkEndSecs(p.SessionID)
 		}
@@ -1690,7 +1690,7 @@ func (w *Worker) handleVideoAnalysisLegacy(ctx context.Context, p VideoAnalysisP
 		fileSizeBytes = fi.Size()
 	}
 
-	videoDuration := probeVideoDuration(ctx, localFilePath)
+	videoDuration := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
 	w.logger.Info("Probed video duration", zap.Float64("duration_secs", videoDuration))
 
 	if videoDuration > maxAnalysisVideoDuration.Seconds() {

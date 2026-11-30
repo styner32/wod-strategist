@@ -20,6 +20,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/recognitionreview"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -213,16 +214,19 @@ var _ = Describe("recognition review helpers", func() {
 		Expect(*input).To(Equal(int64(10)))
 		Expect(*total).To(Equal(int64(13)))
 	})
+
 	It("re-encodes a precise sub-second clip instead of retaining a full keyframe group", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg unavailable")
 		}
+
+		runner := media.NewRunner(true, zap.NewNop())
 		source := createTinyMP4(GinkgoT())
 		target := filepath.Join(GinkgoT().TempDir(), "bounded.mp4")
-		duration, err := encodeRecognitionClip(context.Background(), source, target, 0.25, 0.75)
+		duration, err := runner.EncodeAccurateClip(context.Background(), source, target, 0.25, 0.75)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(duration).To(BeNumerically("~", 0.5, 0.04))
-		Expect(probeVideoDuration(context.Background(), target)).To(BeNumerically("<", 0.6))
+		Expect(runner.ProbeVideoDuration(context.Background(), target)).To(BeNumerically("<", 0.6))
 		cmd := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "default=noprint_wrappers=1:nokey=1", target)
 		out, err := cmd.Output()
 		Expect(err).NotTo(HaveOccurred())
@@ -331,7 +335,7 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 			if strings.Contains(request.URL, "/upload-session") {
 				clip := filepath.Join(GinkgoT().TempDir(), "uploaded.mp4")
 				Expect(os.WriteFile(clip, request.Body, 0600)).To(Succeed())
-				Expect(probeVideoDuration(context.Background(), clip)).To(BeNumerically("<", 0.7))
+				Expect(w.MediaRunner.ProbeVideoDuration(context.Background(), clip)).To(BeNumerically("<", 0.7))
 			}
 		}
 		var unchanged db.AnalysisResult
@@ -431,4 +435,5 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 			Expect(u.Query().Get("generation")).To(Equal("7"))
 		}
 	})
+
 })
