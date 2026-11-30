@@ -11,6 +11,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -44,35 +45,6 @@ func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
 	row.MovementObservations, _ = json.Marshal(activity.Unknown(0, duration, "analysis_failed"))
 }
 
-const movementObservationPrompt = `
-## 수행량 관찰 계약 (운동이 없거나 보이지 않아도 반드시 출력)
-현재 영상에서 직접 관찰한 대상 인물의 동작만 기록하세요. WOD 목표 개수, 과거 개수, 심박수, 코칭으로 채우지 마세요.
-version: 1. target_state: identified|ambiguous|not_visible|unknown. activity_state: exercise|rest|unknown.
-events에는 한 사이클마다 시작/완료 시점과 구체적 시각 근거를 별도 기록하세요. 클립 내 종목 전환을 보존하세요.
-unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했을 때 true. 경계에서 일부만 보이면 false.
-종목별 완전한 동작 사이클을 1회로 세고 대회 유효 반복/no-rep를 판정하지 마세요.
-복합 동작은 전체 사이클 1회, 좌우 교대는 한쪽 수행 1회입니다. 서로 겹치는 구성 동작으로 이중 기록하지 마세요.
-정적 유지, 달리기, 로잉, 바이크, 스키에르그, 캐리, 핸드스탠드 워크는 seconds로 관찰 구간을 기록하세요.
-줄넘기(Double-under, Single-under)는 줄의 고속 회전수를 세려 하지 말고, 화면에 보이는 도약~착지 점프 1회를 1회 사이클(reps)로 세세요. 줄 궤적이 불명확해도 점프 사이클이 보이면 reps로 기록합니다.
-거리/칼로리처럼 화면에 보이지 않는 수치를 임의로 추정하지 마세요. 대상자 가림이나 화면 이탈로 동작 시작과 완료를 전혀 분간할 수 없을 때만 unassessed에 남기세요.
-판독 불가, 가림, 불명확한 대상, 중단된 사이클은 unassessed의 구간과 reason으로 남기세요. 클립 시작 직후(이전 청크에서 이어진 바벨 락아웃·하강·박스 착지 마무리)나 클립 종료 직전(바벨이 바닥에서 떨어지거나 박스로 올라서기 시작하다 클립이 종료됨)에 대상 인물의 운동 일부가 보이면 [NO_EXERCISE]나 rest로 버리지 말고 activity_state를 exercise로 두고 해당 구간을 unassessed(reason: incomplete_cycle)에 기록하세요.
-휴식이 명확하면 events와 unassessed는 빈 배열입니다. 운동이 불명확한 경우를 휴식으로 대체하지 마세요.
-바벨이나 덤벨을 손으로 쥐고 세트를 이어가는 구간은 기구의 바닥 접촉 여부와 관계없이 exercise입니다. 행(Hang) 위치(무릎 위/허벅지/골반)에서의 유지뿐 아니라 바닥에 둔 기구의 그립을 유지한 채 반복 사이에 잠시 멈추는 구간도 포함하세요. 잡고 멈춘 것만으로 새로운 반복 이벤트를 추가하지 마세요.
-장비 세팅·정리를 위한 단순 접촉이나 명확한 휴식은 세트 진행과 구분하세요. 바닥 접촉이나 순간적인 그립 해제만으로 rest로 판정하지 마세요. 손이 가려져 그립 여부를 확인할 수 없으면 기구를 놓았다고 추정하지 말고 현재 영상의 자세와 기구 움직임을 함께 확인하세요. 수행 여부가 불명확하면 rest가 아니라 unknown으로 기록하세요.
-로잉, 바이크 에르그, 에코 바이크, 스키에르그에서 핸들·페달과 접촉한 채 움직임이 이어지면 앉아 있어도 exercise입니다. 낮은 각도나 가림으로 수행 여부가 불명확하면 rest가 아니라 unknown으로 기록하세요.
-후방 촬영으로 몸통에 바벨 중앙이 가려지더라도 양쪽 원판의 바닥 이격과 고관절·어깨의 신전·굴곡 사이클이 보이면 Deadlift 등 exercise로 기록하세요. 벽 물구나무(Handstand Push-up)도 머리·발의 수직 이동으로 사이클을 기록하며, 가림으로 완료 여부가 불명확하면 rest가 아니라 unknown 또는 unassessed로 기록하세요.
-클린과 스내치는 'Clean', 'Hang Clean', 'Snatch', 'Hang Snatch' 같은 포괄적 명칭을 쓰지 마세요. 바닥/행 시작 위치와 캐치 깊이에 따라 다음 표준 영어 명칭 중 하나로 정확히 지정하세요:
-- 'Hang Power Clean' (무릎 위에서 시작, 평행 위 캐치) / 'Hang Squat Clean' (무릎 위에서 시작, 평행 이하 풀 스쿼트 캐치)
-- 'Power Clean' (바닥에서 시작, 평행 위 캐치) / 'Squat Clean' (바닥에서 시작, 평행 이하 풀 스쿼트 캐치)
-- 'Hang Power Snatch' (무릎 위에서 시작, 평행 위 캐치) / 'Hang Squat Snatch' (무릎 위에서 시작, 평행 이하 풀 스쿼트 캐치)
-- 'Power Snatch' (바닥에서 시작, 평행 위 캐치) / 'Squat Snatch' (바닥에서 시작, 평행 이하 풀 스쿼트 캐치)
-- 'Push Jerk' (딥-드라이브 후 2차 딥 무릎 굽힘으로 캐치) / 'Split Jerk' (앞뒤 발 벌림 캐치) / 'Push Press' (1회 딥-드라이브 반동으로 밀어 올림) / 'Strict Press' (하체 반동 없음)
-- 'Deadlift' (바닥에서 골반까지 끌어올려 무릎/골반 펴기. 터치앤고 반복 포함)
-- 'Box Jump' / 'Box Jump Over' (두 발 동시 점프 도약) vs 'Box Step-up' / 'Box Step-over' (점프 없이 한 발을 먼저 박스에 딛고 올라섬; WOD 계획과 무관하게 실제 발 동작으로 구분)
-movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형을 만들지 마세요.
-모든 시각은 별도 지시가 없으면 이 클립 시작 기준 초입니다. events와 unassessed 배열은 반드시 포함하세요.
-` + "```movement_observations\n" + `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}` + "\n```\n"
-
 var liveBlocks = regexp.MustCompile("(?is)```(capture_assessment|movement_observations)\\s*\n?(.*?)```")
 
 type coachingSource struct {
@@ -92,7 +64,7 @@ type contextualCoaching struct {
 }
 
 func coachingEligible(row db.ChunkAnalysisResult) bool {
-	if row.Status != "COMPLETED" || !activity.Timed(row) || isNonExerciseMovement(row.ExerciseType) || row.TargetConfidence <= 0.5 {
+	if row.Status != "COMPLETED" || !activity.Timed(row) || video_analysis.IsNonExerciseMovement(row.ExerciseType) || row.TargetConfidence <= 0.5 {
 		return false
 	}
 	if len(row.MovementObservations) > 0 {

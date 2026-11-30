@@ -11,10 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
@@ -22,7 +20,6 @@ import (
 )
 
 const (
-	maxMergeChunkPrepConcurrency  = 4
 	leadingBlackProbeWindowSecs   = 0.35
 	minLeadingBlackTrimSecs       = 0.015
 	maxLeadingBlackTrimSecs       = 0.20
@@ -65,129 +62,6 @@ type preparedConcatChunk struct {
 	normPath  string
 	duration  float64
 	signature videoFrameSignature
-}
-
-func mergeChunkPrepConcurrency(totalChunks int) int {
-	if totalChunks <= 1 {
-		return 1
-	}
-	workers := max(2, runtime.GOMAXPROCS(0))
-	workers = min(workers, maxMergeChunkPrepConcurrency)
-	return min(workers, totalChunks)
-}
-
-// mergeDownloadedChunks prepares every input once on its presented-video timeline.
-// Only verified canonical video is copied into the merge; audio is encoded once
-// more at the final boundary to reconcile per-file AAC priming safely.
-func mergeDownloadedChunks(ctx context.Context, log *zap.Logger, tmpDir string, objects, localChunkPaths []string, mergedPath string) ([]concatMediaInterval, error, error) {
-	if len(objects) == 0 || len(objects) != len(localChunkPaths) {
-		return nil, nil, errors.New("concat source list is incomplete")
-	}
-	profiles, err := probeAllChunkStreamProfiles(ctx, localChunkPaths)
-	if err != nil {
-		return nil, nil, fmt.Errorf("probe concat source profiles: %w", err)
-	}
-	targetW, targetH, includeAudio := concatPreparationSettings(profiles)
-	prepared, err := prepareAllChunksForConcat(ctx, log, tmpDir, localChunkPaths, profiles, targetW, targetH, includeAudio)
-	if err != nil {
-		return nil, nil, err
-	}
-	intervals := make([]concatMediaInterval, 0, len(objects))
-	signatures := make([]videoFrameSignature, 0, len(objects))
-	concatEntries := make([]string, 0, len(objects)*2)
-	cumulative := 0.0
-	for i, prep := range prepared {
-		signatures = append(signatures, prep.signature)
-		intervals = append(intervals, concatMediaInterval{FilePath: objects[i], Start: cumulative, End: cumulative + prep.duration})
-		cumulative += prep.duration
-		concatEntries = append(concatEntries,
-			fmt.Sprintf("file '%s'", strings.ReplaceAll(prep.normPath, "'", "'\\''")),
-			fmt.Sprintf("duration %.9f", prep.duration))
-	}
-	concatListPath := filepath.Join(tmpDir, "concat_list.txt")
-	defer os.Remove(concatListPath)
-	if err := os.WriteFile(concatListPath, []byte(strings.Join(concatEntries, "\n")), 0o644); err != nil {
-		return nil, nil, fmt.Errorf("write concat list: %w", err)
-	}
-	if err := runFFmpegStreamCopyConcat(ctx, log, concatListPath, mergedPath, cumulative, includeAudio); err != nil {
-		return nil, nil, err
-	}
-	if err := verifyVideoFrameSequence(ctx, mergedPath, signatures); err != nil {
-		return nil, nil, fmt.Errorf("verify merged frame sequence: %w", err)
-	}
-	if err := verifyMergedDurationMatchesIntervals(ctx, mergedPath, intervals); err != nil {
-		return nil, nil, err
-	}
-	return intervals, nil, nil
-}
-
-func prepareAllChunksForConcat(ctx context.Context, log *zap.Logger, tmpDir string, localChunkPaths []string, profiles []chunkStreamProfile, targetW, targetH int, includeAudio bool) ([]preparedConcatChunk, error) {
-	prepared := make([]preparedConcatChunk, len(localChunkPaths))
-	workers := mergeChunkPrepConcurrency(len(localChunkPaths))
-	if workers <= 1 {
-		for i, srcPath := range localChunkPaths {
-			prep, err := prepareChunkForConcat(ctx, log, tmpDir, i, srcPath, profiles[i], targetW, targetH, includeAudio)
-			if err != nil {
-				return nil, err
-			}
-			prepared[i] = prep
-			localChunkPaths[i] = prep.normPath
-		}
-		return prepared, nil
-	}
-
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan int, len(localChunkPaths))
-	for i := range localChunkPaths {
-		jobs <- i
-	}
-	close(jobs)
-
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				if workCtx.Err() != nil {
-					return
-				}
-				prep, err := prepareChunkForConcat(workCtx, log, tmpDir, i, localChunkPaths[i], profiles[i], targetW, targetH, includeAudio)
-				if err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
-					return
-				}
-				prepared[i] = prep
-				localChunkPaths[i] = prep.normPath
-			}
-		}()
-	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return prepared, nil
-}
-
-func prepareChunkForConcat(ctx context.Context, log *zap.Logger, tmpDir string, index int, srcPath string, profile chunkStreamProfile, targetW, targetH int, includeAudio bool) (preparedConcatChunk, error) {
-	timeline, err := probeVideoTimeline(ctx, srcPath)
-	if err != nil {
-		return preparedConcatChunk{}, fmt.Errorf("probe original chunk %d timeline: %w", index, err)
-	}
-	trimSecs, err := probeLeadingBlackTrimSecs(ctx, srcPath, profile, timeline)
-	if err != nil {
-		return preparedConcatChunk{}, fmt.Errorf("probe leading black on chunk %d: %w", index, err)
-	}
-	return prepareChunkForConcatWithEvidence(ctx, log, tmpDir, index, srcPath, profile, targetW, targetH, includeAudio, timeline, trimSecs)
 }
 
 func prepareChunkForConcatWithEvidence(ctx context.Context, log *zap.Logger, tmpDir string, index int, srcPath string, profile chunkStreamProfile, targetW, targetH int, includeAudio bool, timeline videoTimeline, trimSecs float64) (preparedConcatChunk, error) {
@@ -256,61 +130,6 @@ func verifyMergedDurationMatchesIntervals(ctx context.Context, mergedPath string
 		return fmt.Errorf("merged video diverges from cumulative chunk duration: %w", err)
 	}
 	return nil
-}
-
-func probeAllChunkStreamProfiles(ctx context.Context, localPaths []string) ([]chunkStreamProfile, error) {
-	profiles := make([]chunkStreamProfile, len(localPaths))
-	workers := mergeChunkPrepConcurrency(len(localPaths))
-	if workers <= 1 {
-		for i, lp := range localPaths {
-			profile, err := probeChunkStreamProfile(ctx, lp)
-			if err != nil {
-				return nil, fmt.Errorf("chunk %d: %w", i, err)
-			}
-			profiles[i] = profile
-		}
-		return profiles, nil
-	}
-
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan int, len(localPaths))
-	for i := range localPaths {
-		jobs <- i
-	}
-	close(jobs)
-
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				if workCtx.Err() != nil {
-					return
-				}
-				profile, err := probeChunkStreamProfile(workCtx, localPaths[i])
-				if err != nil {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("chunk %d: %w", i, err)
-						cancel()
-					})
-					return
-				}
-				profiles[i] = profile
-			}
-		}()
-	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return profiles, nil
 }
 
 func probeChunkStreamProfile(ctx context.Context, filePath string) (chunkStreamProfile, error) {

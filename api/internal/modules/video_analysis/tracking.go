@@ -34,7 +34,7 @@ import (
 // earlier work.
 
 const (
-	trackingMinConfidence        = 0.7
+	TrackingMinConfidence        = 0.7
 	trackingMaxBoxes             = 3
 	trackingFallbackWindowSecs   = 60.0
 	trackingCaptureToleranceSecs = 0.5
@@ -105,21 +105,21 @@ type TrackingContext struct {
 	AnchorObject string
 }
 
-type chunkActivityClass int
+type ChunkActivityClass int
 
 const (
-	chunkUnclassified chunkActivityClass = iota
-	chunkActive
-	chunkExplicitRest
+	ChunkUnclassified ChunkActivityClass = iota
+	ChunkActive
+	ChunkExplicitRest
 )
 
-type chunkMovementEvidence struct {
+type ChunkMovementEvidence struct {
 	activityState  string
 	targetState    string
 	hasDoc         bool
 	anyEvents      bool
 	hasUnassessed  bool
-	completeCycles map[string]int
+	CompleteCycles map[string]int
 	topMovement    string
 }
 
@@ -150,7 +150,7 @@ func validTrackingBoxes(in []TrackingBox) []TrackingBox {
 	return out
 }
 
-func sanitizeTrackingLabel(s string) string {
+func SanitizeTrackingLabel(s string) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "`", ""))
 	if r := []rune(s); len(r) > 40 {
 		s = string(r[:40])
@@ -158,7 +158,7 @@ func sanitizeTrackingLabel(s string) string {
 	return s
 }
 
-func parseStoredTargetPerson(raw string) (TargetPersonOutput, bool) {
+func ParseStoredTargetPerson(raw string) (TargetPersonOutput, bool) {
 	var tp TargetPersonOutput
 	if strings.TrimSpace(raw) == "" || json.Unmarshal([]byte(raw), &tp) != nil {
 		return tp, false
@@ -166,7 +166,7 @@ func parseStoredTargetPerson(raw string) (TargetPersonOutput, bool) {
 	return tp, true
 }
 
-func isConcreteMovement(m string) bool {
+func IsConcreteMovement(m string) bool {
 	trimmed := strings.TrimSpace(m)
 	return trimmed != "" && !strings.EqualFold(trimmed, "unknown")
 }
@@ -180,12 +180,12 @@ func isRecoveryWorkoutType(wt string) bool {
 	}
 }
 
-func isWalkingActivity(val string) bool {
+func IsWalkingActivity(val string) bool {
 	norm := strings.ToLower(strings.TrimSpace(val))
 	return norm == "walk" || norm == "walking"
 }
 
-func isExplicitNonExerciseActivity(value string) bool {
+func IsExplicitNonExerciseActivity(value string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	normalized = strings.NewReplacer("_", " ", "-", " ", "/", " ", "[", " ", "]", " ").Replace(normalized)
 	normalized = strings.Join(strings.Fields(normalized), " ")
@@ -197,8 +197,8 @@ func isExplicitNonExerciseActivity(value string) bool {
 	}
 }
 
-func readChunkMovementEvidence(chunk db.ChunkAnalysisResult) chunkMovementEvidence {
-	out := chunkMovementEvidence{completeCycles: map[string]int{}}
+func ReadChunkMovementEvidence(chunk db.ChunkAnalysisResult) ChunkMovementEvidence {
+	out := ChunkMovementEvidence{CompleteCycles: map[string]int{}}
 	if len(chunk.MovementObservations) == 0 {
 		return out
 	}
@@ -216,14 +216,14 @@ func readChunkMovementEvidence(chunk db.ChunkAnalysisResult) chunkMovementEviden
 		if name == "" {
 			name = strings.TrimSpace(e.Movement)
 		}
-		if name == "" || isNonExerciseMovement(name) {
+		if name == "" || IsNonExerciseMovement(name) {
 			continue
 		}
 		if e.Complete {
-			out.completeCycles[name]++
+			out.CompleteCycles[name]++
 		}
-		if out.completeCycles[name] > best {
-			best, out.topMovement = out.completeCycles[name], name
+		if out.CompleteCycles[name] > best {
+			best, out.topMovement = out.CompleteCycles[name], name
 		} else if out.topMovement == "" {
 			out.topMovement = name
 		}
@@ -236,7 +236,7 @@ func readChunkMovementEvidence(chunk db.ChunkAnalysisResult) chunkMovementEviden
 		if reason == "incomplete_cycle" {
 			out.anyEvents = true
 		}
-		if out.topMovement == "" && strings.TrimSpace(gap.Movement) != "" && !isNonExerciseMovement(gap.Movement) {
+		if out.topMovement == "" && strings.TrimSpace(gap.Movement) != "" && !IsNonExerciseMovement(gap.Movement) {
 			name := activity.CanonicalMovement(gap.Movement)
 			if name == "" {
 				name = strings.TrimSpace(gap.Movement)
@@ -247,75 +247,75 @@ func readChunkMovementEvidence(chunk db.ChunkAnalysisResult) chunkMovementEviden
 	return out
 }
 
-func classifyChunkActivity(chunk db.ChunkAnalysisResult, workoutType string) (chunkActivityClass, string) {
+func ClassifyChunkActivity(chunk db.ChunkAnalysisResult, workoutType string) (ChunkActivityClass, string) {
 	mv := strings.TrimSpace(chunk.ExerciseType)
 	var signals struct {
 		Movement      string `json:"movement"`
 		ActivityState string `json:"activity_state"`
 	}
 	_ = json.Unmarshal([]byte(chunk.ObservedSignals), &signals)
-	evidence := readChunkMovementEvidence(chunk)
+	evidence := ReadChunkMovementEvidence(chunk)
 
 	if isRecoveryWorkoutType(workoutType) {
-		if isWalkingActivity(mv) || isWalkingActivity(signals.ActivityState) {
-			return chunkExplicitRest, ""
+		if IsWalkingActivity(mv) || IsWalkingActivity(signals.ActivityState) {
+			return ChunkExplicitRest, ""
 		}
 		if mv == "" {
 			mv = "Mobility"
 		}
-		return chunkActive, mv
+		return ChunkActive, mv
 	}
 
 	label := func() string {
-		if mv != "" && !isNonExerciseMovement(mv) {
+		if mv != "" && !IsNonExerciseMovement(mv) {
 			return mv
 		}
 		if evidence.topMovement != "" {
 			return evidence.topMovement
 		}
-		if m := strings.TrimSpace(signals.Movement); m != "" && !isNonExerciseMovement(m) {
+		if m := strings.TrimSpace(signals.Movement); m != "" && !IsNonExerciseMovement(m) {
 			return m
 		}
 		return "Unknown"
 	}
 
 	if evidence.anyEvents {
-		return chunkActive, label()
+		return ChunkActive, label()
 	}
-	if isExplicitNonExerciseActivity(signals.ActivityState) ||
-		(mv != "" && isNonExerciseMovement(mv) && !strings.EqualFold(mv, "unknown")) ||
+	if IsExplicitNonExerciseActivity(signals.ActivityState) ||
+		(mv != "" && IsNonExerciseMovement(mv) && !strings.EqualFold(mv, "unknown")) ||
 		(evidence.hasDoc && evidence.targetState == "identified" && evidence.activityState == "rest" && !evidence.hasUnassessed) {
-		return chunkExplicitRest, ""
+		return ChunkExplicitRest, ""
 	}
 	if mv != "" {
-		return chunkActive, label()
+		return ChunkActive, label()
 	}
 	if strings.EqualFold(signals.ActivityState, "exercise") ||
 		(strings.EqualFold(signals.ActivityState, "unknown") && !(evidence.hasDoc && evidence.targetState == "not_visible")) ||
 		evidence.activityState == "exercise" ||
 		(evidence.hasDoc && evidence.targetState == "identified" && evidence.hasUnassessed) ||
 		(evidence.hasDoc && evidence.activityState == "unknown" && evidence.targetState != "not_visible" && evidence.targetState != "") {
-		return chunkActive, label()
+		return ChunkActive, label()
 	}
-	return chunkUnclassified, ""
+	return ChunkUnclassified, ""
 }
 
 func buildTrackingHandoff(prev db.ChunkAnalysisResult, workoutType string) TrackingHandoff {
 	h := TrackingHandoff{}
-	if tp, ok := parseStoredTargetPerson(prev.TargetCues); ok && !tp.Ambiguous && prev.TargetConfidence >= trackingMinConfidence {
+	if tp, ok := ParseStoredTargetPerson(prev.TargetCues); ok && !tp.Ambiguous && prev.TargetConfidence >= TrackingMinConfidence {
 		for _, cue := range tp.MatchedCues {
-			if c := sanitizeTrackingLabel(cue); c != "" {
+			if c := SanitizeTrackingLabel(cue); c != "" {
 				h.MatchedCues = append(h.MatchedCues, c)
 			}
 		}
-		h.FrameRegion = sanitizeTrackingLabel(tp.FrameRegion)
-		h.Station = sanitizeTrackingLabel(tp.Station)
+		h.FrameRegion = SanitizeTrackingLabel(tp.FrameRegion)
+		h.Station = SanitizeTrackingLabel(tp.Station)
 	}
-	class, detectedMovement := classifyChunkActivity(prev, workoutType)
-	if class == chunkActive {
+	class, detectedMovement := ClassifyChunkActivity(prev, workoutType)
+	if class == ChunkActive {
 		h.ActivityState = "exercise"
-		if isConcreteMovement(detectedMovement) {
-			h.MovementHint = sanitizeTrackingLabel(detectedMovement)
+		if IsConcreteMovement(detectedMovement) {
+			h.MovementHint = SanitizeTrackingLabel(detectedMovement)
 		}
 	}
 	if movement.IsTraveling(detectedMovement) || movement.IsTraveling(prev.ExerciseType) {
@@ -342,12 +342,12 @@ func selectTrackingContext(rows []db.ChunkAnalysisResult, workoutType string, ca
 	recentActiveObject, recentFallbackObject := "", ""
 	anchorActiveObject, anchorFallbackObject := "", ""
 	for i := range rows {
-		tp, ok := parseStoredTargetPerson(rows[i].TargetCues)
+		tp, ok := ParseStoredTargetPerson(rows[i].TargetCues)
 		if !ok || tp.ReferenceImage == "" {
 			continue
 		}
-		class, _ := classifyChunkActivity(rows[i], workoutType)
-		isActive := class == chunkActive
+		class, _ := ClassifyChunkActivity(rows[i], workoutType)
+		isActive := class == ChunkActive
 		if anchorFallbackObject == "" {
 			anchorFallbackObject = tp.ReferenceImage
 		}
@@ -497,8 +497,14 @@ func drawTrackingBox(src image.Image, box []float64) *image.RGBA {
 	return canvas
 }
 
-func downloadTrackingReference(ctx context.Context, storageClient ChunkStorageClient, object string) []byte {
-	if object == "" || storageClient == nil || storageClient.BucketName() == "" {
+func DownloadTrackingReference(ctx context.Context, storageClient ChunkStorageClient, bucketName, object string) []byte {
+	if object == "" || storageClient == nil {
+		return nil
+	}
+	if bucketName == "" {
+		bucketName = storageClient.BucketName()
+	}
+	if bucketName == "" {
 		return nil
 	}
 	local, err := createTempFile("tracking-ref", ".jpg")
@@ -506,7 +512,7 @@ func downloadTrackingReference(ctx context.Context, storageClient ChunkStorageCl
 		return nil
 	}
 	defer os.Remove(local)
-	if err := storageClient.DownloadFile(ctx, "gs://"+storageClient.BucketName()+"/"+object, local); err != nil {
+	if err := storageClient.DownloadFile(ctx, "gs://"+bucketName+"/"+object, local); err != nil {
 		logger.Log.Warn("tracking reference unavailable; continuing without it", zap.String("object", object), zap.Error(err))
 		return nil
 	}
@@ -567,10 +573,10 @@ func BuildTrackingInputs(ctx context.Context, storageClient ChunkStorageClient, 
 	tc := selectTrackingContext(priorChunks, in.WorkoutType, in.CaptureStart)
 	var images [][]byte
 	hasPrevious, hasAnchor := false, false
-	if img := downloadTrackingReference(ctx, storageClient, tc.RecentObject); img != nil {
+	if img := DownloadTrackingReference(ctx, storageClient, "", tc.RecentObject); img != nil {
 		images, hasPrevious = append(images, img), true
 	}
-	if img := downloadTrackingReference(ctx, storageClient, tc.AnchorObject); img != nil {
+	if img := DownloadTrackingReference(ctx, storageClient, "", tc.AnchorObject); img != nil {
 		images, hasAnchor = append(images, img), true
 	}
 	return TrackingOutputPrompt + buildTrackingInputPrompt(tc.Handoff, hasPrevious, hasAnchor), images
@@ -591,8 +597,8 @@ func SaveTrackingReference(
 		return
 	}
 
-	tp, ok := parseStoredTargetPerson(chunk.TargetCues)
-	if !ok || tp.Ambiguous || chunk.TargetConfidence < trackingMinConfidence || len(tp.Boxes) == 0 || tp.ReferenceImage != "" {
+	tp, ok := ParseStoredTargetPerson(chunk.TargetCues)
+	if !ok || tp.Ambiguous || chunk.TargetConfidence < TrackingMinConfidence || len(tp.Boxes) == 0 || tp.ReferenceImage != "" {
 		logger.Log.Debug("tracking reference not saved",
 			zap.Uint("chunk_id", chunk.ID),
 			zap.String("target_cues", chunk.TargetCues))
@@ -644,7 +650,7 @@ func SaveTrackingReference(
 	chunk.TargetCues = string(raw)
 }
 
-func isNonExerciseMovement(value string) bool {
+func IsNonExerciseMovement(value string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	normalized = strings.NewReplacer("_", " ", "-", " ", "/", " ", "[", " ", "]", " ").Replace(normalized)
 	normalized = strings.Join(strings.Fields(normalized), " ")

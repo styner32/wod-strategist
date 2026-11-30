@@ -131,7 +131,7 @@ func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p 
 			}
 			probeChan := make(chan probeResult, 1)
 			go func() {
-				score, pErr := probeMotionScore(ctx, path)
+				score, pErr := w.MediaRunner.ProbeMotionScore(ctx, path)
 				probeChan <- probeResult{score: score, err: pErr}
 			}()
 
@@ -264,22 +264,6 @@ func readSplitVideoPackets(ctx context.Context, path string) ([]splitVideoPacket
 	return document.Packets, nil
 }
 
-func splitChunkMediaInterval(cursor, probedDuration, totalDuration float64) (float64, float64) {
-	start := cursor
-	duration := probedDuration
-	if duration <= 0 {
-		duration = float64(splitChunkDurationSecs)
-	}
-	end := start + duration
-	if totalDuration > 0 && end > totalDuration {
-		end = totalDuration
-	}
-	if end < start {
-		end = start
-	}
-	return start, end
-}
-
 func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string {
 	if w == nil || w.DB == nil {
 		return nil
@@ -294,7 +278,7 @@ func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string
 	if profileID != 0 {
 		var profile db.Profile
 		if err := w.DB.First(&profile, profileID).Error; err == nil {
-			if text := extractAppearanceText(profile.Appearance); text != "" {
+			if text := promptpkg.ExtractAppearanceText(profile.Appearance); text != "" {
 				cues = append(cues, text)
 			}
 		}
@@ -302,7 +286,7 @@ func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string
 	if sessionID != "" {
 		var hint db.SessionAppearanceHint
 		if err := w.DB.Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
-			if text := extractAppearanceText(hint.Hints); text != "" {
+			if text := promptpkg.ExtractAppearanceText(hint.Hints); text != "" {
 				cues = append(cues, text)
 			}
 		}
@@ -314,7 +298,7 @@ func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string
 // This mirrors the core logic of HandleChunkAnalysisWithSessionTask but without
 // the queue/unmarshal overhead — the file is already local.
 func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI string, p VideoAnalysisPayload, startSecs, endSecs float64, motionScore *float64) error {
-	normalizedHints := normalizeMovementHintsForWOD(p.Movements, p.WODDescription)
+	normalizedHints := promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription)
 	var fitnessLevel string
 	if !IsRecoveryWorkoutType(p.WorkoutType) {
 		fitnessLevel = w.lookupFitnessLevel(p.ProfileID)

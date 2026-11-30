@@ -19,12 +19,74 @@ import (
 	"github.com/wod-strategist/api/internal/modules/media"
 )
 
-var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
-	var runner *media.Runner
-	BeforeEach(func() {
-		runner = media.NewRunner(true, zap.NewNop())
-	})
+func prepareAndConcatChunksForTest(ctx context.Context, tmpDir string, objects, localPaths []string, mergedPath string) ([]concatMediaInterval, []preparedConcatChunk, error) {
+	if len(objects) != len(localPaths) {
+		return nil, nil, fmt.Errorf("object count %d does not match path count %d", len(objects), len(localPaths))
+	}
 
+	profiles := make([]chunkStreamProfile, len(localPaths))
+	timelines := make([]videoTimeline, len(localPaths))
+	for i, src := range localPaths {
+		profile, err := probeChunkStreamProfile(ctx, src)
+		if err != nil {
+			return nil, nil, fmt.Errorf("probe chunk %d: %w", i, err)
+		}
+		timeline, err := probeVideoTimeline(ctx, src)
+		if err != nil {
+			return nil, nil, fmt.Errorf("probe chunk %d timeline: %w", i, err)
+		}
+		profiles[i] = profile
+		timelines[i] = timeline
+	}
+
+	targetW, targetH, includeAudio := concatPreparationSettings(profiles)
+
+	prepared := make([]preparedConcatChunk, 0, len(localPaths))
+	signatures := make([]videoFrameSignature, 0, len(localPaths))
+	intervals := make([]concatMediaInterval, 0, len(localPaths))
+	entries := make([]string, 0, len(localPaths)*2)
+	cumulative := 0.0
+
+	for i, src := range localPaths {
+		trimSecs, err := probeLeadingBlackTrimSecs(ctx, src, profiles[i], timelines[i])
+		if err != nil {
+			return nil, nil, fmt.Errorf("probe leading black chunk %d: %w", i, err)
+		}
+		prep, err := prepareChunkForConcatWithEvidence(ctx, zap.NewNop(), tmpDir, i, src, profiles[i], targetW, targetH, includeAudio, timelines[i], trimSecs)
+		if err != nil {
+			return nil, nil, err
+		}
+		prepared = append(prepared, prep)
+		signatures = append(signatures, prep.signature)
+		intervals = append(intervals, concatMediaInterval{
+			FilePath: objects[i],
+			Start:    cumulative,
+			End:      cumulative + prep.duration,
+		})
+		entries = append(entries,
+			fmt.Sprintf("file '%s'", strings.ReplaceAll(prep.normPath, "'", "'\\''")),
+			fmt.Sprintf("duration %.9f", prep.duration),
+		)
+		cumulative += prep.duration
+	}
+
+	listPath := filepath.Join(tmpDir, "concat.txt")
+	if err := os.WriteFile(listPath, []byte(strings.Join(entries, "\n")), 0o600); err != nil {
+		return nil, nil, fmt.Errorf("write concat manifest: %w", err)
+	}
+	if err := runFFmpegStreamCopyConcat(ctx, zap.NewNop(), listPath, mergedPath, cumulative, includeAudio); err != nil {
+		return nil, nil, err
+	}
+	if err := verifyVideoFrameSequence(ctx, mergedPath, signatures); err != nil {
+		return nil, nil, err
+	}
+	if err := verifyMergedDurationMatchesIntervals(ctx, mergedPath, intervals); err != nil {
+		return nil, nil, err
+	}
+	return intervals, prepared, nil
+}
+
+var _ = Describe("chunksNeedNormalization", func() {
 	DescribeTable("detects stream compatibility for FFmpeg concat",
 		func(profiles []chunkStreamProfile, wantNorm bool, wantW, wantH int, wantAudio bool) {
 			gotNorm, gotW, gotH, gotAudio := chunksNeedNormalization(profiles)
@@ -94,7 +156,9 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Entry("audio/video stream order and indexes", "stream order"),
 		Entry("audio channel layout", "channel layout"),
 	)
+})
 
+var _ = Describe("parseStreamTimescale", func() {
 	DescribeTable("parses MP4/MOV video stream timescale",
 		func(timeBase string, want int) {
 			Expect(parseStreamTimescale(timeBase)).To(Equal(want))
@@ -107,7 +171,9 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Entry("empty time_base", "", 0),
 		Entry("malformed time_base", "invalid", 0),
 	)
+})
 
+var _ = Describe("validStreamTimeBase", func() {
 	DescribeTable("validates positive stream time bases",
 		func(value string, valid bool) { Expect(validStreamTimeBase(value)).To(Equal(valid)) },
 		Entry("ordinary audio", "1/44100", true),
@@ -116,6 +182,68 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Entry("zero", "0/44100", false),
 		Entry("negative", "-1/44100", false),
 	)
+})
+
+var _ = Describe("parseLeadingBlackTrimSecs", func() {
+	DescribeTable("parses leading black trim seconds from blackdetect output",
+		func(ffmpegOut string, want float64) {
+			Expect(parseLeadingBlackTrimSecs(ffmpegOut)).To(BeNumerically("~", want, 0.0005))
+		},
+		Entry("1-frame 30fps black flash at chunk start",
+			"[blackdetect @ 0x1] black_start:0 black_end:0.0333333 black_duration:0.0333333",
+			0.032333,
+		),
+		Entry("2-frame 30fps black flash at chunk start",
+			"[blackdetect @ 0x1] black_start:0 black_end:0.0666667 black_duration:0.0666667",
+			0.065667,
+		),
+		Entry("genuinely dark scene spanning probe window is never trimmed",
+			"[blackdetect @ 0x1] black_start:0 black_end:0.35 black_duration:0.35",
+			0.0,
+		),
+		Entry("mid-chunk dark flash after bright start is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.10 black_end:0.133333 black_duration:0.033333",
+			0.0,
+		),
+		Entry("no blackdetect lines",
+			"frame=   11 fps=0.0 q=-0.0 Lsize=N/A time=00:00:00.35",
+			0.0,
+		),
+	)
+})
+
+var _ = Describe("probeChunkStreamProfile", func() {
+	It("rejects corrupt inputs that cannot be probed", func() {
+		if !hasFfmpeg() {
+			Skip("ffmpeg unavailable")
+		}
+		tmpDir := GinkgoT().TempDir()
+		source := filepath.Join(tmpDir, "corrupt.mp4")
+		Expect(os.WriteFile(source, []byte("not an MP4"), 0600)).To(Succeed())
+		_, err := probeChunkStreamProfile(context.Background(), source)
+		Expect(err).To(HaveOccurred())
+		_, statErr := os.Stat(source)
+		Expect(statErr).NotTo(HaveOccurred())
+	})
+
+	It("rejects ambiguous multiple audio streams", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		tmpDir := GinkgoT().TempDir()
+		source := createMergeAuditChunk(ctx, tmpDir, "single.mp4", "1.1", "1.1", 0, false)
+		multiple := filepath.Join(tmpDir, "multiple.mp4")
+		out, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-i", source, "-map", "0:v:0", "-map", "0:a:0", "-map", "0:a:0", "-c", "copy", "-y", multiple).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		_, err = probeChunkStreamProfile(ctx, multiple)
+		Expect(err).To(MatchError(ContainSubstring("multiple audio")))
+	})
+})
+
+var _ = Describe("prepareChunkForConcatWithEvidence", func() {
+	var runner *media.Runner
+	BeforeEach(func() {
+		runner = media.NewRunner(true, zap.NewNop())
+	})
 
 	It("merges mixed H.264/44.1kHz-stereo and rotated HEVC/48kHz-mono chunks without dropping frames or inflating duration", func() {
 		if !hasFfmpeg() {
@@ -177,9 +305,8 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		localPaths := []string{chunk0, chunk1}
 		mergedPath := filepath.Join(tmpDir, "merged.mp4")
 
-		intervals, intervalErr, mergeErr := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, objects, localPaths, mergedPath)
+		intervals, _, mergeErr := prepareAndConcatChunksForTest(ctx, tmpDir, objects, localPaths, mergedPath)
 		Expect(mergeErr).NotTo(HaveOccurred())
-		Expect(intervalErr).NotTo(HaveOccurred())
 		Expect(intervals).To(HaveLen(2))
 		Expect(intervals[0].Start).To(Equal(0.0))
 		Expect(intervals[0].End).To(BeNumerically("~", 2.0, 0.15))
@@ -201,32 +328,6 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(frameCount).To(BeNumerically(">=", 115))
 	})
-
-	DescribeTable("parses leading black trim seconds from blackdetect output",
-		func(ffmpegOut string, want float64) {
-			Expect(parseLeadingBlackTrimSecs(ffmpegOut)).To(BeNumerically("~", want, 0.0005))
-		},
-		Entry("1-frame 30fps black flash at chunk start",
-			"[blackdetect @ 0x1] black_start:0 black_end:0.0333333 black_duration:0.0333333",
-			0.032333,
-		),
-		Entry("2-frame 30fps black flash at chunk start",
-			"[blackdetect @ 0x1] black_start:0 black_end:0.0666667 black_duration:0.0666667",
-			0.065667,
-		),
-		Entry("genuinely dark scene spanning probe window is never trimmed",
-			"[blackdetect @ 0x1] black_start:0 black_end:0.35 black_duration:0.35",
-			0.0,
-		),
-		Entry("mid-chunk dark flash after bright start is never trimmed",
-			"[blackdetect @ 0x1] black_start:0.10 black_end:0.133333 black_duration:0.033333",
-			0.0,
-		),
-		Entry("no blackdetect lines",
-			"frame=   11 fps=0.0 q=-0.0 Lsize=N/A time=00:00:00.35",
-			0.0,
-		),
-	)
 
 	It("strips a synthetic 1-frame leading black flash at a chunk seam while leaving genuinely dark chunks intact", func() {
 		if !hasFfmpeg() {
@@ -289,16 +390,14 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Expect(darkTrim).To(Equal(0.0))
 
 		mergedPath := filepath.Join(tmpDir, "merged.mp4")
-		intervals, intervalErr, mergeErr := mergeDownloadedChunks(
+		intervals, _, mergeErr := prepareAndConcatChunksForTest(
 			ctx,
-			zap.NewNop(),
 			tmpDir,
 			[]string{"gs://b/videos/1/s/chunk_000.mp4", "gs://b/videos/1/s/chunk_001.mp4"},
 			[]string{chunk0, chunk1},
 			mergedPath,
 		)
 		Expect(mergeErr).NotTo(HaveOccurred())
-		Expect(intervalErr).NotTo(HaveOccurred())
 		Expect(intervals).To(HaveLen(2))
 		Expect(intervals[1].End - intervals[1].Start).To(BeNumerically("~", 2.0, 0.05))
 
@@ -360,21 +459,19 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 
 			mergedPath := filepath.Join(tmpDir, "merged.mp4")
 			localPaths := []string{chunk0, chunk1}
-			intervals, intervalErr, mergeErr := mergeDownloadedChunks(
+			intervals, prepared, mergeErr := prepareAndConcatChunksForTest(
 				ctx,
-				zap.NewNop(),
 				tmpDir,
 				[]string{"gs://b/videos/1/s/chunk_000.mp4", "gs://b/videos/1/s/chunk_001.mp4"},
 				localPaths,
 				mergedPath,
 			)
 			Expect(mergeErr).NotTo(HaveOccurred())
-			Expect(intervalErr).NotTo(HaveOccurred())
 			Expect(intervals).To(HaveLen(2))
 			Expect(intervals[1].End).To(BeNumerically("~", 4.0, 0.15))
 
 			// Both prepared chunks use the canonical timescale, including sparse trims.
-			profTrimmed, err := probeChunkStreamProfile(ctx, localPaths[1])
+			profTrimmed, err := probeChunkStreamProfile(ctx, prepared[1].normPath)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(profTrimmed.VideoTimescale).To(Equal(canonicalConcatVideoTimescale))
 
@@ -403,84 +500,14 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Entry("Android MediaCodec 90000 timescale (prevents 0.17x fast-forward collapse)", 90000),
 	)
 
-	It("normalizes once and stream-copies when the majority of iOS 600-timescale chunks have leading black frames", func() {
-		if !hasFfmpeg() {
-			Skip("ffmpeg not installed, skipping")
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		tmpDir, err := os.MkdirTemp("", "merge-bulk-trim-test")
-		Expect(err).NotTo(HaveOccurred())
-		defer os.RemoveAll(tmpDir)
-
-		objects := make([]string, 4)
-		localPaths := make([]string, 4)
-		for i := 0; i < 4; i++ {
-			chunkPath := filepath.Join(tmpDir, "chunk_"+strconv.Itoa(i)+".mp4")
-			objects[i] = "gs://b/videos/1/s/chunk_" + strconv.Itoa(i) + ".mp4"
-			localPaths[i] = chunkPath
-			if i == 0 {
-				out, cmdErr := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
-					"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=1.5",
-					"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:d=1.5",
-					"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-					"-video_track_timescale", "600",
-					"-c:a", "aac", "-ar", "44100", "-ac", "2",
-					"-y", chunkPath,
-				).CombinedOutput()
-				Expect(cmdErr).NotTo(HaveOccurred(), string(out))
-			} else {
-				out, cmdErr := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
-					"-f", "lavfi", "-i", "color=c=black:size=406x720:rate=30:d=0.10",
-					"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=1.5",
-					"-f", "lavfi", "-i", "sine=frequency=660:sample_rate=44100:d=1.60",
-					"-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
-					"-map", "[v]", "-map", "2:a",
-					"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-					"-video_track_timescale", "600",
-					"-c:a", "aac", "-ar", "44100", "-ac", "2",
-					"-y", chunkPath,
-				).CombinedOutput()
-				Expect(cmdErr).NotTo(HaveOccurred(), string(out))
-			}
-		}
-
-		mergedPath := filepath.Join(tmpDir, "merged.mp4")
-		intervals, intervalErr, mergeErr := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, objects, localPaths, mergedPath)
-		Expect(mergeErr).NotTo(HaveOccurred())
-		Expect(intervalErr).NotTo(HaveOccurred())
-		Expect(intervals).To(HaveLen(4))
-		Expect(intervals[3].End).To(BeNumerically("~", 6.0, 0.2))
-
-		// Verify bulk trim routed through normalization (norm_chunk_*) and canonical 30000 timescale.
-		Expect(filepath.Base(localPaths[0])).To(HavePrefix("norm_chunk_"))
-		mergedDur := runner.ProbeVideoDuration(ctx, mergedPath)
-		Expect(mergedDur).To(BeNumerically("~", intervals[3].End, 0.2))
-
-		mergedProf, err := probeChunkStreamProfile(ctx, mergedPath)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(mergedProf.VideoTimescale).To(Equal(canonicalConcatVideoTimescale))
-
-		bdOut, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "info",
-			"-i", mergedPath,
-			"-vf", "blackdetect=d=0.015:pix_th=0.05:pic_th=0.98",
-			"-an", "-f", "null", "-",
-		).CombinedOutput()
-		Expect(err).NotTo(HaveOccurred(), string(bdOut))
-		Expect(string(bdOut)).NotTo(ContainSubstring("black_start:"))
-	})
-
 	It("bounds a single chunk by video duration despite a long audio tail", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		tmpDir := GinkgoT().TempDir()
 		source := createMergeAuditChunk(ctx, tmpDir, "tail.mp4", "2", "10", 0, false)
 		output := filepath.Join(tmpDir, "merged.mp4")
-		intervals, intervalErr, err := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"tail"}, []string{source}, output)
+		intervals, _, err := prepareAndConcatChunksForTest(ctx, tmpDir, []string{"tail"}, []string{source}, output)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(intervalErr).NotTo(HaveOccurred())
 		Expect(intervals).To(HaveLen(1))
 		Expect(intervals[0].End).To(BeNumerically("~", 2.0, 1.0/30))
 		Expect(verifyMediaEndpoints(ctx, output, 2, 2.0/30)).To(Succeed())
@@ -492,7 +519,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		tmpDir := GinkgoT().TempDir()
 		source := createMergeAuditChunk(ctx, tmpDir, "delayed.mp4", "2", "0.5", 0.25, false)
 		output := filepath.Join(tmpDir, "merged.mp4")
-		_, _, err := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"delayed"}, []string{source}, output)
+		_, _, err := prepareAndConcatChunksForTest(ctx, tmpDir, []string{"delayed"}, []string{source}, output)
 		Expect(err).NotTo(HaveOccurred())
 		pcm, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-xerror", "-i", output, "-map", "0:a:0", "-ac", "1", "-ar", "44100", "-f", "f32le", "-").Output()
 		Expect(err).NotTo(HaveOccurred())
@@ -514,7 +541,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		tmpDir := GinkgoT().TempDir()
 		source := createMergeAuditChunk(ctx, tmpDir, "outside.mp4", "2", "0.5", 3, false)
 		output := filepath.Join(tmpDir, "merged.mp4")
-		_, _, err := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"outside"}, []string{source}, output)
+		_, _, err := prepareAndConcatChunksForTest(ctx, tmpDir, []string{"outside"}, []string{source}, output)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(verifyMediaEndpoints(ctx, output, 2, 2.0/30)).To(Succeed())
 		pcm, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-xerror", "-i", output, "-map", "0:a:0", "-ac", "1", "-ar", "44100", "-f", "f32le", "-").Output()
@@ -539,9 +566,8 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Expect(profile.VideoIndex).To(Equal(1))
 		Expect(profile.AudioTimeBase).To(Equal("1/44100"))
 		output := filepath.Join(tmpDir, "merged.mp4")
-		intervals, intervalErr, err := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"first", "second"}, []string{first, second}, output)
+		intervals, _, err := prepareAndConcatChunksForTest(ctx, tmpDir, []string{"first", "second"}, []string{first, second}, output)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(intervalErr).NotTo(HaveOccurred())
 		Expect(intervals[1].End).To(BeNumerically("~", 4.0, 1.0/30))
 	})
 
@@ -557,7 +583,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Expect(profile.SampleRate).To(Equal(44100))
 		Expect(profile.AudioTimeBase).To(Equal("1/88200"))
 		output := filepath.Join(tmpDir, "merged.mp4")
-		intervals, _, err := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"first", "second"}, []string{first, second}, output)
+		intervals, _, err := prepareAndConcatChunksForTest(ctx, tmpDir, []string{"first", "second"}, []string{first, second}, output)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(intervals[1].End).To(BeNumerically("~", 4.0, 1.0/30))
 		Expect(verifyMediaEndpoints(ctx, output, 4, 2.0/30)).To(Succeed())
@@ -570,7 +596,7 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		first := createMergeAuditChunk(ctx, tmpDir, "silent.mp4", "1.1", "", 0, false)
 		second := createMergeAuditChunk(ctx, tmpDir, "audible.mp4", "1.1", "1.1", 0, false)
 		output := filepath.Join(tmpDir, "merged.mp4")
-		intervals, _, err := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"silent", "audible"}, []string{first, second}, output)
+		intervals, _, err := prepareAndConcatChunksForTest(ctx, tmpDir, []string{"silent", "audible"}, []string{first, second}, output)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(intervals[1].End).To(BeNumerically("~", 2.2, 1.0/30))
 		profile, err := probeChunkStreamProfile(ctx, output)
@@ -597,42 +623,16 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 			original, err := probeVideoTimeline(ctx, source)
 			Expect(err).NotTo(HaveOccurred())
 			output := filepath.Join(tmpDir, "merged.mp4")
-			_, _, err = mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, []string{"source"}, []string{source}, output)
+			_, _, err = prepareAndConcatChunksForTest(ctx, tmpDir, []string{"source"}, []string{source}, output)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(verifyVideoDuration(ctx, output, original.Duration(), 1.0/30+original.Tick)).To(Succeed())
 		},
 		Entry("29.97fps with B-frames", "30000/1001", ""),
 		Entry("variable frame durations with B-frames", "30", "select=not(eq(mod(n\\,5)\\,1))"),
 	)
+})
 
-	It("stops before writing merged output when an input cannot be probed", func() {
-		if !hasFfmpeg() {
-			Skip("ffmpeg unavailable")
-		}
-		tmpDir := GinkgoT().TempDir()
-		source := filepath.Join(tmpDir, "corrupt.mp4")
-		Expect(os.WriteFile(source, []byte("not an MP4"), 0600)).To(Succeed())
-		output := filepath.Join(tmpDir, "merged.mp4")
-		_, _, err := mergeDownloadedChunks(context.Background(), zap.NewNop(), tmpDir, []string{"corrupt"}, []string{source}, output)
-		Expect(err).To(HaveOccurred())
-		_, statErr := os.Stat(output)
-		Expect(os.IsNotExist(statErr)).To(BeTrue())
-		_, statErr = os.Stat(source)
-		Expect(statErr).NotTo(HaveOccurred())
-	})
-
-	It("rejects ambiguous multiple audio streams", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		tmpDir := GinkgoT().TempDir()
-		source := createMergeAuditChunk(ctx, tmpDir, "single.mp4", "1.1", "1.1", 0, false)
-		multiple := filepath.Join(tmpDir, "multiple.mp4")
-		out, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-i", source, "-map", "0:v:0", "-map", "0:a:0", "-map", "0:a:0", "-c", "copy", "-y", multiple).CombinedOutput()
-		Expect(err).NotTo(HaveOccurred(), string(out))
-		_, err = probeChunkStreamProfile(ctx, multiple)
-		Expect(err).To(MatchError(ContainSubstring("multiple audio")))
-	})
-
+var _ = Describe("runFFmpegStreamCopyConcat", func() {
 	It("reconciles AAC priming over 200 seams without changing any video frame", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -654,7 +654,9 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 		Expect(verifyVideoFrameSequence(ctx, output, expected)).To(Succeed())
 		Expect(verifyMediaEndpoints(ctx, output, duration*200, 2.0/30+1.0/30000)).To(Succeed())
 	})
+})
 
+var _ = Describe("verifyMergedDurationMatchesIntervals", func() {
 	It("rejects merged output whose probed duration diverges from cumulative chunk intervals", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg not installed, skipping")
@@ -671,108 +673,6 @@ var _ = Describe("chunksNeedNormalization and mergeDownloadedChunks", func() {
 			{FilePath: "gs://b/videos/1/s/chunk_000.mp4", Start: 0, End: 10.0},
 		})
 		Expect(err).To(MatchError(ContainSubstring("diverges from cumulative chunk duration")))
-	})
-
-	It("prepares multiple distinct chunks concurrently while preserving exact chunk order, cumulative intervals, and source cleanup", func() {
-		if !hasFfmpeg() {
-			Skip("ffmpeg not installed, skipping")
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-
-		tmpDir := GinkgoT().TempDir()
-		specs := []struct {
-			color    string
-			duration float64
-			freq     int
-		}{
-			{"red", 0.8, 330},
-			{"green", 1.2, 440},
-			{"blue", 0.9, 550},
-			{"yellow", 1.4, 660},
-			{"cyan", 1.0, 770},
-			{"magenta", 1.1, 880},
-		}
-
-		objects := make([]string, len(specs))
-		rawPaths := make([]string, len(specs))
-		localPaths := make([]string, len(specs))
-		for i, sp := range specs {
-			chunkPath := filepath.Join(tmpDir, fmt.Sprintf("chunk_%03d.mp4", i))
-			out, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-nostdin",
-				"-f", "lavfi", "-i", fmt.Sprintf("color=c=%s:size=160x120:rate=30:d=%.1f", sp.color, sp.duration),
-				"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:sample_rate=44100:d=%.1f", sp.freq, sp.duration),
-				"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-				"-c:a", "aac", "-ar", "44100", "-ac", "2",
-				"-y", chunkPath,
-			).CombinedOutput()
-			Expect(err).NotTo(HaveOccurred(), string(out))
-			objects[i] = fmt.Sprintf("gs://b/videos/1/s/chunk_%03d.mp4", i)
-			rawPaths[i] = chunkPath
-			localPaths[i] = chunkPath
-		}
-
-		mergedPath := filepath.Join(tmpDir, "merged.mp4")
-		intervals, intervalErr, mergeErr := mergeDownloadedChunks(ctx, zap.NewNop(), tmpDir, objects, localPaths, mergedPath)
-		Expect(mergeErr).NotTo(HaveOccurred())
-		Expect(intervalErr).NotTo(HaveOccurred())
-		Expect(intervals).To(HaveLen(len(specs)))
-
-		expectedSignatures := make([]videoFrameSignature, len(specs))
-		cursor := 0.0
-		for i, sp := range specs {
-			Expect(intervals[i].FilePath).To(Equal(objects[i]))
-			Expect(intervals[i].Start).To(Equal(cursor))
-			Expect(intervals[i].End - intervals[i].Start).To(BeNumerically("~", sp.duration, 2.0/30))
-			cursor = intervals[i].End
-
-			_, rawStatErr := os.Stat(rawPaths[i])
-			Expect(os.IsNotExist(rawStatErr)).To(BeTrue(), "raw source chunk %d should be removed after normalization", i)
-			Expect(filepath.Base(localPaths[i])).To(Equal(fmt.Sprintf("norm_chunk_%03d.mp4", i)))
-
-			sig, sigErr := readVideoFrameSignature(ctx, localPaths[i])
-			Expect(sigErr).NotTo(HaveOccurred())
-			expectedSignatures[i] = sig
-		}
-
-		Expect(verifyVideoFrameSequence(ctx, mergedPath, expectedSignatures)).To(Succeed())
-
-		swapped := append([]videoFrameSignature(nil), expectedSignatures...)
-		swapped[0], swapped[len(swapped)-1] = swapped[len(swapped)-1], swapped[0]
-		Expect(verifyVideoFrameSequence(ctx, mergedPath, swapped)).To(HaveOccurred())
-	})
-
-	It("stops before writing merged output when one chunk in a multi-chunk batch cannot be probed", func() {
-		if !hasFfmpeg() {
-			Skip("ffmpeg unavailable")
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		tmpDir := GinkgoT().TempDir()
-		good0 := createMergeAuditChunk(ctx, tmpDir, "chunk_000.mp4", "1.0", "1.0", 0, false)
-		corrupt := filepath.Join(tmpDir, "chunk_001.mp4")
-		Expect(os.WriteFile(corrupt, []byte("not an MP4"), 0600)).To(Succeed())
-		good2 := createMergeAuditChunk(ctx, tmpDir, "chunk_002.mp4", "1.0", "1.0", 0, false)
-
-		output := filepath.Join(tmpDir, "merged.mp4")
-		_, _, err := mergeDownloadedChunks(
-			ctx,
-			zap.NewNop(),
-			tmpDir,
-			[]string{"chunk_000", "chunk_001", "chunk_002"},
-			[]string{good0, corrupt, good2},
-			output,
-		)
-		Expect(err).To(MatchError(ContainSubstring("chunk 1:")))
-		_, statErr := os.Stat(output)
-		Expect(os.IsNotExist(statErr)).To(BeTrue())
-		for _, src := range []string{good0, corrupt, good2} {
-			_, srcErr := os.Stat(src)
-			Expect(srcErr).NotTo(HaveOccurred())
-		}
 	})
 })
 

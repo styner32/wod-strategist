@@ -51,57 +51,6 @@ var _ = Describe("parseSessionScore", func() {
 	})
 })
 
-// ── buildWODContext ───────────────────────────────────────────────────────────
-
-var _ = Describe("buildWODContext", func() {
-	It("returns empty string for empty WOD", func() {
-		Expect(buildWODContext("")).To(BeEmpty())
-	})
-
-	It("returns empty string for whitespace-only WOD", func() {
-		Expect(buildWODContext("   ")).To(BeEmpty())
-	})
-
-	It("includes WOD description and hint for named WOD 'Fran'", func() {
-		got := buildWODContext("Fran")
-		Expect(got).To(ContainSubstring("Fran"))
-		Expect(got).To(ContainSubstring("WOD 구성을 참고"))
-		Expect(got).To(ContainSubstring("계획 컨텍스트, 시각 증거 아님"))
-		Expect(got).To(ContainSubstring("보조 운동 또는 실제 영상에 보이지 않는 항목"))
-	})
-
-	It("includes WOD description and hint for named WOD 'Grace'", func() {
-		got := buildWODContext("Grace")
-		Expect(got).To(ContainSubstring("Grace"))
-		Expect(got).To(ContainSubstring("WOD 구성을 참고"))
-	})
-
-	It("includes 'For Time' context for custom For Time WOD", func() {
-		got := buildWODContext("For Time: 5 rounds of 10 Deadlifts + 15 Box Jumps")
-		Expect(got).To(ContainSubstring("For Time"))
-	})
-
-	It("includes 'AMRAP' context for custom AMRAP WOD", func() {
-		got := buildWODContext("AMRAP 20: 5 Pull-ups, 10 Push-ups, 15 Air Squats")
-		Expect(got).To(ContainSubstring("AMRAP"))
-	})
-
-	It("includes EMOM context with form emphasis", func() {
-		got := buildWODContext("EMOM 12: 8 KB Swings")
-		Expect(got).To(ContainSubstring("EMOM"))
-		Expect(got).To(ContainSubstring("form"))
-	})
-
-	It("treats individual movements as hints rather than confirmed movements", func() {
-		got := buildWODContext("Individual movements: Pull-up,Rope Climb")
-
-		Expect(got).To(ContainSubstring("운동 후보 힌트"))
-		Expect(got).To(ContainSubstring("비배타적"))
-		Expect(got).To(ContainSubstring("Pull-up,Rope Climb"))
-		Expect(got).NotTo(ContainSubstring("확실히 수행되는 운동"))
-	})
-})
-
 // ── buildHistoryContext (nil-safe checks) ─────────────────────────────────────
 
 var _ = Describe("buildHistoryContext", func() {

@@ -18,6 +18,8 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/sensor"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -401,7 +403,7 @@ func isExplicitRestExerciseType(value string) bool {
 	if trimmed == "" || strings.EqualFold(trimmed, "none") {
 		return true
 	}
-	return isExplicitNonExerciseActivity(trimmed)
+	return video_analysis.IsExplicitNonExerciseActivity(trimmed)
 }
 
 func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
@@ -458,10 +460,10 @@ func isPass1ExplicitNotVisible(rows []db.ChunkAnalysisResult, idx int) bool {
 	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) {
 		return false
 	}
-	if row.TargetConfidence >= trackingMinConfidence {
+	if row.TargetConfidence >= video_analysis.TrackingMinConfidence {
 		return false
 	}
-	if tp, ok := parseStoredTargetPerson(row.TargetCues); ok && ((!tp.Ambiguous && len(tp.Boxes) > 0) || tp.ReferenceImage != "") {
+	if tp, ok := video_analysis.ParseStoredTargetPerson(row.TargetCues); ok && ((!tp.Ambiguous && len(tp.Boxes) > 0) || tp.ReferenceImage != "") {
 		return false
 	}
 	if rawSig := strings.TrimSpace(row.ObservedSignals); rawSig != "" && rawSig != "{}" {
@@ -518,7 +520,7 @@ func (w *Worker) cachedPass2TrackingInputs(ctx context.Context, refs []trackingR
 		if img, seen := cache[object]; seen {
 			return img
 		}
-		img := w.downloadTrackingReference(ctx, object)
+		img := video_analysis.DownloadTrackingReference(ctx, w.StorageClient, w.BucketName, object)
 		cache[object] = img
 		return img
 	}
@@ -889,9 +891,9 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 			if batch.Valid && batch.WinEnd <= duration+0.001 {
 				batchPolicy := ""
 				if hasActivityBatchTravelingPolicyContext(session, rows, batch.Indices) {
-					batchPolicy = TravelingMovementPolicyPrompt
+					batchPolicy = promptpkg.TravelingMovementPolicyPrompt
 				}
-				prompt := movementObservationPrompt + batchPolicy + target + batchTrackingPrompt + fmt.Sprintf(
+				prompt := promptpkg.MovementObservationPrompt + batchPolicy + target + batchTrackingPrompt + fmt.Sprintf(
 					"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
 					batch.WinStart, batch.WinEnd, batch.CoreStart, batch.CoreEnd,
 				)

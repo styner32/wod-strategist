@@ -17,6 +17,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
@@ -88,7 +89,7 @@ func parseWorkoutObservations(text string, seg Segment, index int) ([]workoutpro
 					in.RepEvents[k].Start, in.RepEvents[k].End = normalizeSegmentBounds(in.RepEvents[k].Start, in.RepEvents[k].End, start, end)
 				}
 				in.Movement = resolveIntervalMovementFromEvents(in.Movement, in.RepEvents)
-				if strings.TrimSpace(in.Movement) == "" || isNonExerciseMovement(in.Movement) {
+				if strings.TrimSpace(in.Movement) == "" || video_analysis.IsNonExerciseMovement(in.Movement) {
 					in.Activity, in.Movement = "unknown", ""
 					in.RepEvents = []activity.Observation{}
 					gaps = append(gaps, workoutprogress.Gap{Start: in.Start, End: in.End, Clock: "media", Reason: "unknown_movement"})
@@ -105,7 +106,7 @@ func parseWorkoutObservations(text string, seg Segment, index int) ([]workoutpro
 				}
 				eventCanonical := activity.CanonicalMovement(event.Movement)
 				if in.Movement != "" && eventCanonical != activity.CanonicalMovement(in.Movement) {
-					if eventCanonical != "" && !isNonExerciseMovement(eventCanonical) && activity.UnitForMovement(eventCanonical) == activity.UnitForMovement(in.Movement) {
+					if eventCanonical != "" && !video_analysis.IsNonExerciseMovement(eventCanonical) && activity.UnitForMovement(eventCanonical) == activity.UnitForMovement(in.Movement) {
 						if isCompositeMovementUpgrade(in.Movement, eventCanonical) {
 							in.Movement = eventCanonical
 						}
@@ -195,7 +196,7 @@ func resolveIntervalMovementFromEvents(intervalMovement string, events []activit
 	agreed := ""
 	for _, ev := range events {
 		evCanon := activity.CanonicalMovement(ev.Movement)
-		if evCanon == "" || isNonExerciseMovement(evCanon) {
+		if evCanon == "" || video_analysis.IsNonExerciseMovement(evCanon) {
 			continue
 		}
 		if isCompositeMovementUpgrade(current, evCanon) {
@@ -208,7 +209,7 @@ func resolveIntervalMovementFromEvents(intervalMovement string, events []activit
 		}
 	}
 	if agreed != "" && agreed != "*" && agreed != current {
-		if current == "" || isNonExerciseMovement(current) || !isCompositeMovementUpgrade(agreed, current) {
+		if current == "" || video_analysis.IsNonExerciseMovement(current) || !isCompositeMovementUpgrade(agreed, current) {
 			return agreed
 		}
 	}
@@ -371,12 +372,12 @@ func chunkPassingRestSplitTargetGuard(chunk db.ChunkAnalysisResult) bool {
 	if chunk.Status != "COMPLETED" || chunk.MediaStartSecs == nil || chunk.MediaEndSecs == nil || !activity.ValidInterval(*chunk.MediaStartSecs, *chunk.MediaEndSecs) {
 		return false
 	}
-	if chunk.TargetConfidence > 0 && chunk.TargetConfidence < trackingMinConfidence {
+	if chunk.TargetConfidence > 0 && chunk.TargetConfidence < video_analysis.TrackingMinConfidence {
 		return false
 	}
 	if strings.TrimSpace(chunk.TargetCues) != "" {
-		tp, ok := parseStoredTargetPerson(chunk.TargetCues)
-		if !ok || tp.Ambiguous || (tp.Confidence > 0 && tp.Confidence < trackingMinConfidence) {
+		tp, ok := video_analysis.ParseStoredTargetPerson(chunk.TargetCues)
+		if !ok || tp.Ambiguous || (tp.Confidence > 0 && tp.Confidence < video_analysis.TrackingMinConfidence) {
 			return false
 		}
 	}
@@ -430,7 +431,7 @@ func primaryConcreteFallbackMovement(events []activity.Observation) (string, []a
 	labelByKey := map[string]string{}
 	for _, ev := range events {
 		mov := strings.TrimSpace(ev.Movement)
-		if mov == "" || isNonExerciseMovement(mov) || strings.EqualFold(mov, "Unknown") {
+		if mov == "" || video_analysis.IsNonExerciseMovement(mov) || strings.EqualFold(mov, "Unknown") {
 			continue
 		}
 		key := strings.ToLower(activity.CanonicalMovement(mov))
@@ -506,11 +507,11 @@ func canSplitRestIntervalForChunkFallback(
 	pass2Intervals []workoutprogress.Interval,
 	restIn workoutprogress.Interval,
 ) bool {
-	if chunkIdx < 0 || chunkIdx >= len(candidates) || !candidates[chunkIdx].eligible || !isConcreteMovement(movement) || isNonExerciseMovement(movement) {
+	if chunkIdx < 0 || chunkIdx >= len(candidates) || !candidates[chunkIdx].eligible || !video_analysis.IsConcreteMovement(movement) || video_analysis.IsNonExerciseMovement(movement) {
 		return false
 	}
 	for _, adj := range pass2Intervals {
-		if adj.Activity != "exercise" || !isConcreteMovement(adj.Movement) || isNonExerciseMovement(adj.Movement) {
+		if adj.Activity != "exercise" || !video_analysis.IsConcreteMovement(adj.Movement) || video_analysis.IsNonExerciseMovement(adj.Movement) {
 			continue
 		}
 		touchesLeft := math.Abs(adj.End-restIn.Start) <= 1.05
@@ -1052,7 +1053,7 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 func hasComparableProgressObservations(progress workoutprogress.Progress) bool {
 	windowsByMovement := map[string]map[string]workoutprogress.Observation{}
 	for _, in := range progress.Intervals {
-		if in.Activity != "exercise" || isNonExerciseMovement(in.Movement) {
+		if in.Activity != "exercise" || video_analysis.IsNonExerciseMovement(in.Movement) {
 			continue
 		}
 		name := activity.CanonicalMovement(in.Movement)
@@ -1120,7 +1121,7 @@ func validateWorkoutProgressScore(raw string, p VideoAnalysisPayload, progress w
 	formByMovement, paceByMovement := map[string]int{}, map[string]int{}
 	formCount, paceCount := 0, 0
 	for _, in := range progress.Intervals {
-		if in.Activity != "exercise" || isNonExerciseMovement(in.Movement) {
+		if in.Activity != "exercise" || video_analysis.IsNonExerciseMovement(in.Movement) {
 			continue
 		}
 		observed[in.Movement]++

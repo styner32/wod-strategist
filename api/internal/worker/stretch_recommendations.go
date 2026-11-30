@@ -507,11 +507,6 @@ func (w *Worker) sanitizeAndPersistStretchRecommendations(ctx context.Context, i
 	return sanitized
 }
 
-func sanitizeStretchRecommendations(items []StretchRecommendation, current []MobilityObservation, history []db.MobilityRestriction, resolver map[string]string) []StretchRecommendation {
-	w := &Worker{}
-	return w.sanitizeAndPersistStretchRecommendations(context.Background(), items, current, history, resolver)
-}
-
 func (w *Worker) recommendStretches(ctx context.Context, profileID uint, sessionID string, current []MobilityObservation, injuries []string) string {
 	if w.DB == nil {
 		return "[]"

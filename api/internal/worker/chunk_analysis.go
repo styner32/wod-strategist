@@ -41,7 +41,6 @@ type chunkAnalysisRequest struct {
 	EndSecs           float64
 	HeartRateBPM      int
 	WorkoutConfidence float64
-	RefreshPayload    *VideoAnalysisPayload
 }
 
 func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
@@ -55,28 +54,19 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return fmt.Errorf("invalid session ID: %w", asynq.SkipRetry)
 	}
 
-	return w.processChunkAnalysis(ctx, chunkAnalysisRequest{
-		SessionID:         p.SessionID,
-		FilePath:          p.FilePath,
-		ProfileID:         p.ProfileID,
-		SourceGeneration:  p.SourceGeneration,
-		StartSecs:         p.StartSecs,
-		EndSecs:           p.EndSecs,
-		HeartRateBPM:      p.HeartRateBPM,
-		WorkoutConfidence: p.WorkoutConfidence,
-	})
+	return w.processChunkAnalysis(ctx, p)
 }
 
-func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequest) error {
+func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSessionPayload) error {
 	if handled, err := w.resumeLiveChunk(ctx, VideoAnalysisPayload{
-		ProfileID: req.ProfileID,
-		SessionID: req.SessionID,
-		FilePath:  req.FilePath,
+		ProfileID: p.ProfileID,
+		SessionID: p.SessionID,
+		FilePath:  p.FilePath,
 	}); handled {
 		return err
 	}
 
-	profile, sess, err := video_analysis.ValidateChunkData(ctx, w.DB, req.ProfileID, req.SessionID, req.FilePath)
+	profile, sess, err := video_analysis.ValidateChunkData(ctx, w.DB, p.ProfileID, p.SessionID, p.FilePath)
 	if err != nil {
 		if isChunkValidationError(err) {
 			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
@@ -86,17 +76,17 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 
 	retryCount := getRetryCount(ctx)
 	w.logger.Info("Processing chunk analysis with session",
-		zap.String("session_id", req.SessionID),
-		zap.String("file_path", req.FilePath),
+		zap.String("session_id", p.SessionID),
+		zap.String("file_path", p.FilePath),
 		zap.Int("retry_count", int(retryCount)))
 
 	if retryCount >= 3 {
 		w.logger.Error("Max retries reached for chunk analysis with session. Marking chunk as FAILED.",
-			zap.String("session_id", req.SessionID),
-			zap.String("file_path", req.FilePath))
-		return w.markChunkAsFailed(ctx, req.SessionID, req.FilePath,
-			req.ProfileID, req.StartSecs, req.EndSecs,
-			req.HeartRateBPM, req.WorkoutConfidence)
+			zap.String("session_id", p.SessionID),
+			zap.String("file_path", p.FilePath))
+		return w.markChunkAsFailed(ctx, p.SessionID, p.FilePath,
+			p.ProfileID, p.StartSecs, p.EndSecs,
+			p.HeartRateBPM, p.WorkoutConfidence)
 	}
 
 	localFilePath, err := createTempFile("chunk", ".mp4")
@@ -114,9 +104,9 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 		w.StorageClient,
 		w.GeminiClient,
 		profile, sess,
-		localFilePath, req.FilePath,
-		req.SourceGeneration, req.StartSecs,
-		req.HeartRateBPM, video_analysis.ChunkAnalysisOptions{
+		localFilePath, p.FilePath,
+		p.SourceGeneration, p.StartSecs,
+		p.HeartRateBPM, video_analysis.ChunkAnalysisOptions{
 			TrackingContinuityEnabled: w.TrackingContinuityEnabled,
 			CaptureFeedbackEnabled:    w.CaptureFeedbackEnabled,
 			ActivityCountingEnabled:   w.ActivityCountingEnabled,
@@ -124,7 +114,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 
 	// Save token usage regardless of analysis outcome.
 	if usage != nil {
-		w.saveTokenUsage(req.SessionID, req.ProfileID, "chunk:analysis", usage)
+		w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
 	}
 
 	if err != nil {
@@ -133,15 +123,15 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 		}
 		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
 			w.logger.Warn("Chunk analysis returned empty output",
-				zap.String("session_id", req.SessionID),
-				zap.String("file_path", req.FilePath),
+				zap.String("session_id", p.SessionID),
+				zap.String("file_path", p.FilePath),
 				zap.Int("retry_count", int(retryCount)))
 			return fmt.Errorf("chunk analysis is empty")
 		}
 		w.logger.Error("Chunk analysis failed",
 			zap.Error(err),
-			zap.String("session_id", req.SessionID),
-			zap.String("file_path", req.FilePath),
+			zap.String("session_id", p.SessionID),
+			zap.String("file_path", p.FilePath),
 			zap.Int("retry_count", int(retryCount)))
 		return fmt.Errorf("failed to analyze chunk video: %w", err)
 	}
@@ -158,14 +148,14 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 	})
 
 	chunkResult := &db.ChunkAnalysisResult{
-		SessionID:            req.SessionID,
-		FilePath:             req.FilePath,
+		SessionID:            p.SessionID,
+		FilePath:             p.FilePath,
 		ExerciseType:         parsed.ExerciseType,
 		Status:               "COMPLETED",
 		Output:               parsed.Output,
 		ObservedSignals:      parsed.ObservedSignals,
-		HeartRateBPM:         req.HeartRateBPM,
-		WorkoutConfidence:    req.WorkoutConfidence,
+		HeartRateBPM:         p.HeartRateBPM,
+		WorkoutConfidence:    p.WorkoutConfidence,
 		TargetConfidence:     parsed.TargetConfidence,
 		TargetCues:           parsed.TargetCues,
 		CaptureAssessment:    parsed.CaptureAssessment,
@@ -174,10 +164,10 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 		SkipReason:           "",
 	}
 
-	chunkResult.ProfileID = req.ProfileID
-	if req.StartSecs > 0 || req.EndSecs > 0 {
-		chunkResult.StartSecs = &req.StartSecs
-		chunkResult.EndSecs = &req.EndSecs
+	chunkResult.ProfileID = p.ProfileID
+	if p.StartSecs > 0 || p.EndSecs > 0 {
+		chunkResult.StartSecs = &p.StartSecs
+		chunkResult.EndSecs = &p.EndSecs
 	}
 
 	if err := w.persistChunkAnalysisResult(ctx, chunkResult); err != nil {
@@ -195,7 +185,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, req chunkAnalysisRequ
 	w.addContextualCoaching(ctx, chunkResult)
 
 	w.logger.Info("Chunk analysis completed",
-		zap.String("session_id", req.SessionID),
+		zap.String("session_id", p.SessionID),
 		zap.String("detected_exercise", parsed.ExerciseType),
 		zap.String("observed_signals", parsed.ObservedSignals))
 	return nil

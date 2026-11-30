@@ -4,6 +4,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 )
 
 var _ = Describe("Pass 1 chunk continuity", func() {
@@ -36,18 +37,18 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 	}
 
 	It("classifies explicit rest from movement observations instead of leaving it unanalyzed", func() {
-		class, _ := classifyChunkActivity(falseRest(0), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkExplicitRest))
-		class, _ = classifyChunkActivity(chunkAt(0, "", `{}`, ""), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkUnclassified), "an empty response is neither exercise nor rest")
+		class, _ := video_analysis.ClassifyChunkActivity(falseRest(0), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkExplicitRest))
+		class, _ = video_analysis.ClassifyChunkActivity(chunkAt(0, "", `{}`, ""), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkUnclassified), "an empty response is neither exercise nor rest")
 	})
 
 	It("observes an unlabelled chunk with visible activity as Unknown", func() {
-		class, movement := classifyChunkActivity(chunkAt(0, "", `{"activity_state":"exercise"}`, ""), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive))
+		class, movement := video_analysis.ClassifyChunkActivity(chunkAt(0, "", `{"activity_state":"exercise"}`, ""), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive))
 		Expect(movement).To(Equal("Unknown"))
-		class, movement = classifyChunkActivity(chunkAt(0, "", `{}`, `{"version":1,"target_state":"identified","activity_state":"rest","events":[{"movement":"Air Squat","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"stands"}],"unassessed":[]}`), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive), "visible cycles outrank a contradictory rest label")
+		class, movement = video_analysis.ClassifyChunkActivity(chunkAt(0, "", `{}`, `{"version":1,"target_state":"identified","activity_state":"rest","events":[{"movement":"Air Squat","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"stands"}],"unassessed":[]}`), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive), "visible cycles outrank a contradictory rest label")
 		Expect(movement).To(Equal("Air Squat"))
 	})
 
@@ -124,8 +125,8 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 			return chunkAt(i, "", `{"movement":"","activity_state":"unknown","rep_count":0}`,
 				`{"version":1,"duration_secs":10,"target_state":"not_visible","activity_state":"unknown","events":[],"unassessed":[{"start_secs":0,"end_secs":10,"reason":"target_not_visible"}]}`)
 		}
-		class, _ := classifyChunkActivity(notVisible(0), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkUnclassified))
+		class, _ := video_analysis.ClassifyChunkActivity(notVisible(0), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkUnclassified))
 
 		bridged, skipped := build(rowing(0), notVisible(1), rowing(2))
 		Expect(bridged).To(HaveLen(1), "an isolated 1-chunk occlusion between continuous active chunks is bridged")
@@ -143,14 +144,14 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 		// [NO_EXERCISE] + activity_state: rest, but unassessed records a barbell lockout drop.
 		lockoutDrop := chunkAt(2, "", `{}`,
 			`{"version":1,"duration_secs":10.033,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"start_secs":0,"end_secs":1,"reason":"clip begins at barbell lockout and barbell is immediately dropped to the floor"}]}`)
-		class, movement := classifyChunkActivity(lockoutDrop, WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive))
+		class, movement := video_analysis.ClassifyChunkActivity(lockoutDrop, WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive))
 		Expect(movement).To(Equal("Unknown"))
 
 		withNamedGap := chunkAt(2, "", `{}`,
 			`{"version":1,"duration_secs":10,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"start_secs":0,"end_secs":3,"reason":"partial_visibility","movement":"Deadlift"}]}`)
-		class, movement = classifyChunkActivity(withNamedGap, WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive))
+		class, movement = video_analysis.ClassifyChunkActivity(withNamedGap, WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive))
 		Expect(movement).To(Equal("Deadlift"))
 
 		// When preceded by one genuine rest chunk and one false-rest chunk, rescuing chunk 2

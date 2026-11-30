@@ -788,13 +788,13 @@ func (w *Worker) geminiFileStillExists(ctx context.Context, name string) bool {
 func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) string {
 	prompt := promptpkg.BaseChunkAnalysis()
 	prompt += promptpkg.LevelPolicy(w.lookupFitnessLevel(target.ProfileID))
-	if wod := buildWODContext(target.WODDescription); wod != "" {
+	if wod := promptpkg.BuildWODContext(target.WODDescription); wod != "" {
 		prompt += wod
 	}
-	hints := normalizeMovementHintsForWOD(movementHintsFromDocument(target.MovementHints), target.WODDescription)
-	prompt += buildMovementHintsContext(hints)
+	hints := promptpkg.NormalizeMovementHintsForWOD(movementHintsFromDocument(target.MovementHints), target.WODDescription)
+	prompt += promptpkg.BuildMovementHintsContext(hints)
 	if w.hasChunkTravelingPolicyContext(target.ProfileID, target.SessionID, hints, target.WODDescription) {
-		prompt += TravelingMovementPolicyPrompt
+		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
 	if target.ProfileInjuries != nil && strings.TrimSpace(*target.ProfileInjuries) != "" {
 		prompt += fmt.Sprintf("\n\n## 알려진 부상 사항\n%s\n(영상에서 해당 부위의 위험한 자세가 직접 보일 때만 경고하세요.)", *target.ProfileInjuries)
@@ -819,7 +819,7 @@ func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) strin
 - 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 [EXERCISE: Unknown]을 사용하세요.
 - 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 [NO_EXERCISE]를 사용하세요.`
 	prompt += promptpkg.ObservedSignalsPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 	return prompt
 }
 

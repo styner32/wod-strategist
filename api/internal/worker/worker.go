@@ -20,6 +20,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -407,31 +408,15 @@ func (w *Worker) getDetailFromProfile(profile *db.Profile) string {
 	if profile == nil {
 		return ""
 	}
-	genderKo := "기타"
-	if profile.Gender != nil {
-		switch *profile.Gender {
-		case "male":
-			genderKo = "남"
-		case "female":
-			genderKo = "여"
-		}
-	}
-
-	levelKo := "중급"
-	switch profile.FitnessLevel {
-	case "beginner":
-		levelKo = "초급"
-	case "advanced":
-		levelKo = "고급"
-	}
-	if profile.BirthYear != nil && profile.BirthMonth != nil && profile.BirthDay != nil &&
-		profile.HeightCm != nil && profile.WeightKg != nil {
-		return fmt.Sprintf("생년월일: %d년 %d월 %d일, 성별: %s, 키: %dcm, 몸무게: %.1fkg, 피트니스 레벨: %s",
-			*profile.BirthYear, *profile.BirthMonth, *profile.BirthDay,
-			genderKo, *profile.HeightCm, *profile.WeightKg, levelKo)
-	}
-
-	return fmt.Sprintf("성별: %s, 피트니스 레벨: %s", genderKo, levelKo)
+	return promptpkg.FormatProfileSummary(promptpkg.ProfileSummary{
+		Gender:       profile.Gender,
+		FitnessLevel: profile.FitnessLevel,
+		BirthYear:    profile.BirthYear,
+		BirthMonth:   profile.BirthMonth,
+		BirthDay:     profile.BirthDay,
+		HeightCm:     profile.HeightCm,
+		WeightKg:     profile.WeightKg,
+	})
 }
 
 // lookupFitnessLevel returns the fitness level for the given profile ID.

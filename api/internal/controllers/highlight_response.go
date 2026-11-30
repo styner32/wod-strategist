@@ -41,10 +41,6 @@ func normalizeHighlightResultsForResponseWithSchema(results []db.AnalysisResult,
 	return results
 }
 
-func populateSessionFatigue(res *db.AnalysisResult) {
-	populateSessionFatigueWithSchema(res, 0)
-}
-
 type sensorSummaryFreshness struct {
 	Valid              bool
 	SummaryJSON        string

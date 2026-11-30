@@ -17,6 +17,8 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/timeline"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -856,7 +858,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	omittedSegments := omittedIndexedSegments(indexedSegments, segments)
 
 	// ── Pass 2: Observe each segment independently ──
-	wodContext := buildWODContext(p.WODDescription)
+	wodContext := promptpkg.BuildWODContext(p.WODDescription)
 
 	var wodEvidence []wodSegmentEvidence
 	var progressIntervals []workoutprogress.Interval
@@ -900,9 +902,9 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		segPrompt += trackingPrompt
 		if newWOD {
 			segPrompt += wodSegmentEvidencePrompt
-			segPrompt += ObservationOnlyOutputCheckPrompt
+			segPrompt += promptpkg.ObservationOnlyOutputCheckPrompt
 		} else if trackingPrompt != "" {
-			segPrompt += ObservationOnlyOutputCheckPrompt
+			segPrompt += promptpkg.ObservationOnlyOutputCheckPrompt
 		}
 		useFlash := isUnknownSegment(seg)
 
@@ -1162,7 +1164,7 @@ func preserveWarmupTrajectories(all, selected []Segment, budget int) []Segment {
 	seenTypes := map[string]bool{}
 	for _, seg := range append(append([]Segment(nil), selected...), all...) {
 		key := strings.ToLower(strings.TrimSpace(seg.Type))
-		if !seenTypes[key] && !isNonExerciseMovement(seg.Type) {
+		if !seenTypes[key] && !video_analysis.IsNonExerciseMovement(seg.Type) {
 			types = append(types, key)
 			seenTypes[key] = true
 		}
@@ -1251,14 +1253,14 @@ func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment,
 
 	prompt += independentSegmentPolicy
 	if IsRecoveryWorkoutType(p.WorkoutType) {
-		prompt += RecoveryChunkPolicyPrompt
+		prompt += promptpkg.RecoveryChunkPolicyPrompt
 	}
 	if hasSegmentTravelingPolicyContext(p, seg) {
-		prompt += TravelingMovementPolicyPrompt
+		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
-	prompt += MovementEvidenceRulesPrompt
-	prompt += ObservationOnlyRulesPrompt
-	prompt += SpinalObservationRulesPrompt
+	prompt += promptpkg.MovementEvidenceRulesPrompt
+	prompt += promptpkg.ObservationOnlyRulesPrompt
+	prompt += promptpkg.SpinalObservationRulesPrompt
 
 	if len(p.Injuries) > 0 {
 		prompt += fmt.Sprintf("%s\n   - 부상 부위: %s", InjuryTimestampPrompt, strings.Join(p.Injuries, ", "))
@@ -1267,7 +1269,7 @@ func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment,
 	prompt += highlightSelectionPromptFor(p.WorkoutType)
 	prompt += MobilityOutputPrompt
 
-	prompt += buildMovementHintsContext(normalizeMovementHintsForWOD(p.Movements, p.WODDescription))
+	prompt += promptpkg.BuildMovementHintsContext(promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription))
 
 	if len(p.Injuries) > 0 {
 		prompt += fmt.Sprintf("%s\n## 알려진 부상 사항: %s", KnownInjuriesPrompt, strings.Join(p.Injuries, ", "))
@@ -1281,33 +1283,8 @@ func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment,
 - 클립 내의 초 단위로 부상 위험이 있는 정확한 시점을 설명하세요.`, seg.Start, seg.End)
 
 	prompt += workoutObservationPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 	return prompt
-}
-
-func (w *Worker) buildMobilityHistoryContext(ctx context.Context, profileID uint, excludeSessionID string) string {
-	if w.DB == nil || profileID == 0 {
-		return ""
-	}
-	history, err := db.BuildMobilityHistory(ctx, w.DB, profileID, excludeSessionID)
-	if err != nil || len(history) == 0 {
-		return ""
-	}
-
-	var sb strings.Builder
-	sb.WriteString("\n\n## 최근 관절 가동성 제한 이력 (누적 관찰기록)\n")
-	sb.WriteString("| 관절 부위 | 방향 | 관찰 항목 | 관찰 세션 수 | 주요 운동 예시 |\n")
-	sb.WriteString("|-----------|------|-----------|:------------:|----------------|\n")
-	for _, item := range history {
-		movements := strings.Join(item.Movements, ", ")
-		if movements == "" {
-			movements = "-"
-		}
-		sb.WriteString(fmt.Sprintf("| %s | %s | %s | %d개 세션 | %s |\n",
-			item.Joint, item.Side, item.Observation, item.SessionCount, movements))
-	}
-	sb.WriteString("위 알려진 관절 제한 항목을 참고하여 오늘 웜업/쿨다운 자세와 가동범위를 주의 깊게 관찰하세요.\n")
-	return sb.String()
 }
 
 // parseSegments extracts the JSON array of Segment from the model's indexing output.
@@ -1405,21 +1382,16 @@ func (w *Worker) buildChunkSegments(sessionID string, workoutType string) ([]Seg
 // chunkClassifiedNonExercise reports a chunk whose analysis explicitly
 // classified it as walking/rest/setup. An unlabelled chunk is unclassified, not rest.
 func chunkClassifiedNonExercise(chunk db.ChunkAnalysisResult, workoutType string) bool {
-	class, _ := classifyChunkActivity(chunk, workoutType)
-	return class == chunkExplicitRest
+	class, _ := video_analysis.ClassifyChunkActivity(chunk, workoutType)
+	return class == video_analysis.ChunkExplicitRest
 }
 
 // includeChunkInDeepAnalysis reports a chunk that, on its own, is observed by
 // Pass 2. Sequence smoothing (buildContinuousSegments) can additionally bridge
 // a single non-active chunk between active neighbours.
 func includeChunkInDeepAnalysis(chunk db.ChunkAnalysisResult, workoutType string) bool {
-	class, _ := classifyChunkActivity(chunk, workoutType)
-	return class == chunkActive
-}
-
-func isWalkingActivity(val string) bool {
-	norm := strings.ToLower(strings.TrimSpace(val))
-	return norm == "walk" || norm == "walking"
+	class, _ := video_analysis.ClassifyChunkActivity(chunk, workoutType)
+	return class == video_analysis.ChunkActive
 }
 
 func formatSegmentTimestamp(seconds float64) string {
@@ -1866,9 +1838,9 @@ func (w *Worker) handleVideoAnalysisLegacy(ctx context.Context, p VideoAnalysisP
 }
 
 func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs float64) string {
-	prompt := analysisPromptFor(p.WorkoutType) + MovementEvidenceRulesPrompt + ObservationOnlyRulesPrompt + SpinalObservationRulesPrompt
+	prompt := analysisPromptFor(p.WorkoutType) + promptpkg.MovementEvidenceRulesPrompt + promptpkg.ObservationOnlyRulesPrompt + promptpkg.SpinalObservationRulesPrompt
 
-	if wod := buildWODContext(p.WODDescription); wod != "" {
+	if wod := promptpkg.BuildWODContext(p.WODDescription); wod != "" {
 		prompt += wod
 	}
 
@@ -1881,7 +1853,7 @@ func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs f
 	prompt += highlightSelectionPromptFor(p.WorkoutType)
 	prompt += MobilityOutputPrompt
 
-	prompt += buildMovementHintsContext(normalizeMovementHintsForWOD(p.Movements, p.WODDescription))
+	prompt += promptpkg.BuildMovementHintsContext(promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription))
 
 	if len(p.Injuries) > 0 {
 		prompt += fmt.Sprintf("%s\n## 알려진 부상 사항: %s", KnownInjuriesPrompt, strings.Join(p.Injuries, ", "))
@@ -1911,13 +1883,13 @@ func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs f
 
 	prompt += independentSegmentPolicy
 	if IsRecoveryWorkoutType(p.WorkoutType) {
-		prompt += RecoveryChunkPolicyPrompt
+		prompt += promptpkg.RecoveryChunkPolicyPrompt
 	}
 	if hasLegacyTravelingPolicyContext(p) {
-		prompt += TravelingMovementPolicyPrompt
+		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
 	prompt += workoutObservationPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 
 	return prompt
 }

@@ -172,3 +172,14 @@ var _ = Describe("FormatProfileSummary", func() {
 		Expect(minimal).To(Equal("성별: 기타, 피트니스 레벨: 중급"))
 	})
 })
+
+var _ = Describe("FormatTargetPersonContext", func() {
+	It("formats appearance string into prompt context block and forbids substituting center bystanders when absent", func() {
+		res := prompt.FormatTargetPersonContext("검은 반팔, 회색 반바지, 빨간 나이키 신발")
+		Expect(res).To(ContainSubstring("검은 반팔, 회색 반바지, 빨간 나이키 신발"))
+		Expect(res).To(ContainSubstring("## 대상 인물 확정"))
+		Expect(res).To(ContainSubstring("지속적 외형 특징이 일치하는 인물이 화면에 한 명도 보이지 않으면"))
+		Expect(res).To(ContainSubstring("절대 대체하지 마세요"))
+		Expect(res).To(ContainSubstring("not_visible"))
+	})
+})

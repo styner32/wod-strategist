@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
+	sessionpkg "github.com/wod-strategist/api/internal/modules/session"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -83,7 +84,7 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 	wodDescription := strings.TrimSpace(analysis.WODDescription)
 	if sessionFound {
 		var err error
-		movementHints, err = decodeMovementHints(session.MovementHints)
+		movementHints, err = sessionpkg.DecodeMovementHints(session.MovementHints)
 		if err != nil {
 			logger.Log.Error("decode session movement hints failed", zap.String("session_id", sessionID), zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})

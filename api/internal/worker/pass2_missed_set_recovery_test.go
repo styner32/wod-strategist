@@ -7,6 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
@@ -255,15 +256,15 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 				if end > 1759.07 {
 					end = 1759.07
 				}
-				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: chunkActive, Movement: "Box Step-up", Candidates: []string{"Box Step-up"}})
+				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: video_analysis.ChunkActive, Movement: "Box Step-up", Candidates: []string{"Box Step-up"}})
 			}
-			timeline = append(timeline, timelineChunk{Start: 1759.07, End: 1769.07, Class: chunkActive, BridgedRest: true})
+			timeline = append(timeline, timelineChunk{Start: 1759.07, End: 1769.07, Class: video_analysis.ChunkActive, BridgedRest: true})
 			for s := 1769.07; s < 1896.77-0.01; s += 10.0 {
 				end := s + 10.0
 				if end > 1896.77 {
 					end = 1896.77
 				}
-				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: chunkActive, Movement: "Wallball Shot", Candidates: []string{"Wallball Shot"}})
+				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: video_analysis.ChunkActive, Movement: "Wallball Shot", Candidates: []string{"Wallball Shot"}})
 			}
 
 			segments := []Segment{{

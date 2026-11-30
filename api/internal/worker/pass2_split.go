@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
@@ -126,18 +127,18 @@ func collectNaturalSplitCandidates(smoothed []timelineChunk, segStart, segEnd fl
 	}
 	for i := range smoothed {
 		cur := smoothed[i]
-		if cur.End <= segStart+0.05 || cur.Start >= segEnd-0.05 || cur.Class != chunkActive {
+		if cur.End <= segStart+0.05 || cur.Start >= segEnd-0.05 || cur.Class != video_analysis.ChunkActive {
 			continue
 		}
 		if cur.BridgedRest {
 			prevMov, nextMov := "", ""
-			if i > 0 && smoothed[i-1].Class == chunkActive && !smoothed[i-1].BridgedRest {
+			if i > 0 && smoothed[i-1].Class == video_analysis.ChunkActive && !smoothed[i-1].BridgedRest {
 				prevMov = smoothed[i-1].Movement
 			}
-			if i+1 < len(smoothed) && smoothed[i+1].Class == chunkActive && !smoothed[i+1].BridgedRest {
+			if i+1 < len(smoothed) && smoothed[i+1].Class == video_analysis.ChunkActive && !smoothed[i+1].BridgedRest {
 				nextMov = smoothed[i+1].Movement
 			}
-			if isConcreteMovement(prevMov) && isConcreteMovement(nextMov) && !sameMovementLabel(prevMov, nextMov) {
+			if video_analysis.IsConcreteMovement(prevMov) && video_analysis.IsConcreteMovement(nextMov) && !sameMovementLabel(prevMov, nextMov) {
 				add(cur.End, 1)
 				add(cur.Start, 1)
 			} else {
@@ -148,8 +149,8 @@ func collectNaturalSplitCandidates(smoothed []timelineChunk, segStart, segEnd fl
 		}
 		if i+1 < len(smoothed) {
 			next := smoothed[i+1]
-			if next.Class == chunkActive && !next.BridgedRest &&
-				isConcreteMovement(cur.Movement) && isConcreteMovement(next.Movement) &&
+			if next.Class == video_analysis.ChunkActive && !next.BridgedRest &&
+				video_analysis.IsConcreteMovement(cur.Movement) && video_analysis.IsConcreteMovement(next.Movement) &&
 				!sameMovementLabel(cur.Movement, next.Movement) &&
 				timelineContinuous(cur, next) {
 				add(cur.End, 1)
@@ -207,11 +208,11 @@ func subwindowSegmentFromChunks(baseSeg Segment, coreStart, coreEnd float64, smo
 	var descriptions []string
 	matched := 0
 	for _, c := range smoothed {
-		if c.Class != chunkActive || c.End <= coreStart+0.05 || c.Start >= coreEnd-0.05 {
+		if c.Class != video_analysis.ChunkActive || c.End <= coreStart+0.05 || c.Start >= coreEnd-0.05 {
 			continue
 		}
 		matched++
-		if !c.BridgedRest && isConcreteMovement(c.Movement) {
+		if !c.BridgedRest && video_analysis.IsConcreteMovement(c.Movement) {
 			key := strings.ToLower(activity.CanonicalMovement(c.Movement))
 			if key == "" {
 				key = strings.ToLower(strings.TrimSpace(c.Movement))
@@ -244,7 +245,7 @@ func subwindowSegmentFromChunks(baseSeg Segment, coreStart, coreEnd float64, smo
 			movement, best = m, counts[key]
 		}
 	}
-	if best == 0 && isConcreteMovement(baseSeg.Type) {
+	if best == 0 && video_analysis.IsConcreteMovement(baseSeg.Type) {
 		movement = baseSeg.Type
 	}
 	desc := strings.Join(descriptions, " | ")
@@ -506,7 +507,7 @@ func decodeWODEvidenceList(text string, seg Segment) ([]wodSegmentEvidence, bool
 			items = []wodSegmentEvidence{one}
 		}
 		for _, e := range items {
-			if e.TargetConfirmed && !isNonExerciseMovement(e.Movement) && e.StartSecs >= lo && e.EndSecs <= hi && e.EndSecs > e.StartSecs &&
+			if e.TargetConfirmed && !video_analysis.IsNonExerciseMovement(e.Movement) && e.StartSecs >= lo && e.EndSecs <= hi && e.EndSecs > e.StartSecs &&
 				!math.IsNaN(e.EndSecs) && !math.IsInf(e.EndSecs, 0) {
 				valid = append(valid, e)
 			}

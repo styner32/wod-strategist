@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strconv"
 	"time"
 
@@ -334,20 +333,6 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 	}
 
 	return nil
-}
-
-func medianFloat64(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	sorted := make([]float64, len(vals))
-	copy(sorted, vals)
-	sort.Float64s(sorted)
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	return (sorted[mid-1] + sorted[mid]) / 2.0
 }
 
 // maybePromoteProfileENMOCalibration promotes a profile from bootstrap chest ENMO constants

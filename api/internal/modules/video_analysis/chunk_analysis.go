@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -38,8 +37,6 @@ type ChunkGeminiClient interface {
 	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
 	DeleteFile(ctx context.Context, name string) error
 }
-
-var sceneScoreRegex = regexp.MustCompile(`lavfi\.scene_score=([\d.]+)`)
 
 func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string, filePath string) (*db.Profile, *db.Session, error) {
 	if !strings.HasPrefix(filePath, "gs://") {

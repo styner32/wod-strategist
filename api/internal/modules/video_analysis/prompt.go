@@ -86,7 +86,7 @@ func hasPriorTravelingMovement(priorChunks []db.ChunkAnalysisResult) bool {
 			latest = chunk
 		}
 	}
-	_, detected := classifyChunkActivity(latest, "wod")
+	_, detected := ClassifyChunkActivity(latest, "wod")
 	return movement.IsTravelingPolicyMovement(detected) || movement.IsTravelingPolicyMovement(latest.ExerciseType)
 }
 

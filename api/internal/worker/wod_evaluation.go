@@ -12,6 +12,8 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/movement"
 	"github.com/wod-strategist/api/internal/sensor"
 	"github.com/wod-strategist/api/internal/timeline"
@@ -107,7 +109,7 @@ func decodeWODEvidence(text string, seg Segment) (wodSegmentEvidence, bool) {
 		return e, false
 	}
 	lo, hi := convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()
-	valid := e.TargetConfirmed && !isNonExerciseMovement(e.Movement) && e.StartSecs >= lo && e.EndSecs <= hi && e.EndSecs > e.StartSecs && !math.IsNaN(e.EndSecs) && !math.IsInf(e.EndSecs, 0)
+	valid := e.TargetConfirmed && !video_analysis.IsNonExerciseMovement(e.Movement) && e.StartSecs >= lo && e.EndSecs <= hi && e.EndSecs > e.StartSecs && !math.IsNaN(e.EndSecs) && !math.IsInf(e.EndSecs, 0)
 	return e, valid
 }
 
@@ -154,7 +156,7 @@ func (w *Worker) detectWODStart(ctx context.Context, p VideoAnalysisPayload, upl
 	}
 	prompt := fmt.Sprintf(`Locate the earliest actual WOD exercise onset of the target athlete in this original video (%f seconds). Before the WOD there is waiting/equipment setup, not warmup or practice. Review the preceding footage as well as exercise. Do not use background athletes, preparation, or a heart-rate rise alone as proof. Return JSON only: {"seconds":number_or_null,"target_confirmed":boolean,"preceding_activity":"rest_setup|exercise|unknown","evidence":"specific visible evidence"}. At video time zero a preceding interval is not required. If onset is ambiguous return null.`, upload.VideoDuration.Seconds())
 	prompt += w.buildTargetPersonContext(p.ProfileID, p.SessionID)
-	prompt += buildWODContext(p.WODDescription)
+	prompt += promptpkg.BuildWODContext(p.WODDescription)
 	prompt += w.wodHRStartContext(ctx, p, segments)
 	text, usage, err := w.GeminiClient.QueryVideoFlash(ctx, upload.FileURI, upload.MIMEType, prompt)
 	if len(observe) > 0 {

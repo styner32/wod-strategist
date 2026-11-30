@@ -8,7 +8,7 @@ import (
 
 var _ = Describe("reanalysis model selection", func() {
 	DescribeTable("resolves explicit models and defaults to Carbon", func(raw, expected string) {
-		Expect(resolveReanalysisModel(raw)).To(Equal(expected))
+		Expect(resolveReanalysisModelWithDefault(raw, gemini.ModelCarbon4)).To(Equal(expected))
 	},
 		Entry("Carbon ID", "gemini-4-carbon", gemini.ModelCarbon4),
 		Entry("Carbon alias", "carbon", gemini.ModelCarbon4),
