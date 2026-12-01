@@ -16,6 +16,13 @@ import {
   type SessionReanalysisRun,
   type SessionReanalysisStatus,
 } from '../../api/history';
+import {
+  DEFAULT_SESSION_REANALYSIS_MODEL,
+  SESSION_REANALYSIS_MODEL_OPTIONS,
+  buildSessionReanalysisCallArgs,
+  resolveSelectedReanalysisModel,
+  type SessionReanalysisModelId,
+} from '../sessionReanalysisModel';
 
 interface Props {
   sessionId: string;
@@ -63,6 +70,7 @@ export function SessionReanalysisPanel({
   const queryClient = useQueryClient();
   const [explicitRunId, setExplicitRunId] = useState<number>();
   const [appearanceHints, setAppearanceHints] = useState('');
+  const [selectedModel, setSelectedModel] = useState<SessionReanalysisModelId>(DEFAULT_SESSION_REANALYSIS_MODEL);
   const [wodDescription, setWodDescription] = useState(originalAnalysis?.wod_description ?? '');
   const [isEditingWod, setIsEditingWod] = useState(false);
   const [startTimestampInput, setStartTimestampInput] = useState('');
@@ -130,12 +138,14 @@ export function SessionReanalysisPanel({
             ? parsedStartSecs
             : undefined;
       return historyApi.createSessionReanalysis(
-        sessionId,
-        crypto.randomUUID(),
-        appearanceHints.trim() || undefined,
-        undefined,
-        wodDescription.trim() || undefined,
-        wodStartArg,
+        ...buildSessionReanalysisCallArgs({
+          sessionId,
+          clientRequestId: crypto.randomUUID(),
+          appearanceHints,
+          model: selectedModel,
+          wodDescription,
+          wodStartSecs: wodStartArg,
+        }),
       );
     },
     onSuccess: async (response) => {
@@ -227,6 +237,24 @@ export function SessionReanalysisPanel({
                 onChange={(e) => setAppearanceHints(e.target.value)}
                 className="w-full rounded-lg border border-border bg-bg-surface px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent"
               />
+            </label>
+            <label htmlFor="reanalysis-model-select" className="flex flex-col gap-1 text-text-secondary">
+              <span className="font-semibold text-text-primary">분석 모델 (Analysis model)</span>
+              <select
+                id="reanalysis-model-select"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(resolveSelectedReanalysisModel(e.target.value))}
+                className="w-full rounded-lg border border-border bg-bg-surface px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:ring-1 focus:ring-accent"
+              >
+                {SESSION_REANALYSIS_MODEL_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-text-muted">
+                {SESSION_REANALYSIS_MODEL_OPTIONS.find((option) => option.value === selectedModel)?.description}
+              </span>
             </label>
             {canSpecifyStart && (
               <div className="flex flex-col gap-1 text-text-secondary">

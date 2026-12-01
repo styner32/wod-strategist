@@ -82,7 +82,8 @@ type Worker struct {
 	GeminiModel          string  // GEMINI_MODEL — default "gemini-4-carbon" (deep video analysis)
 	GeminiThinkingLevel  string  // GEMINI_THINKING_LEVEL — default "HIGH"
 	GeminiThinkingChunk  string  // GEMINI_THINKING_CHUNK — default "LOW"
-	GeminiChunkFPS       float64 // GEMINI_CHUNK_FPS — default 2.0; 0 omits explicit FPS metadata
+	GeminiChunkFPS       float64 // GEMINI_CHUNK_FPS — default 2.0; valid range [1, 24]
+	GeminiWarmupPass2FPS float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
 	GeminiThinkingBudget *int32  // GEMINI_THINKING_BUDGET — optional token count
 	UseCache             bool    // GEMINI_USE_CACHE — enable context caching for long videos
 	PipelineMode         string  // PIPELINE_MODE — legacy, optimized, compare
@@ -210,7 +211,8 @@ func InitWorker() (Worker, error) {
 		}
 	}
 
-	chunkFPS, chunkFPSErr := parseChunkFPS("GEMINI_CHUNK_FPS")
+	chunkFPS, chunkFPSErr := parseFPS("GEMINI_CHUNK_FPS")
+	warmupPass2FPS, warmupPass2FPSErr := parseFPS("GEMINI_WARMUP_PASS2_FPS")
 	concurrency, concurrencyErr := parsePositiveIntWithDefault("WORKER_CONCURRENCY", defaultWorkerConcurrency)
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
@@ -246,6 +248,7 @@ func InitWorker() (Worker, error) {
 		GeminiThinkingChunk:  thinkingChunk,
 		GeminiChunkFPS:       chunkFPS,
 		GeminiThinkingBudget: thinkingBudget,
+		GeminiWarmupPass2FPS: warmupPass2FPS,
 		UseCache:             strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
 		PipelineMode:         pMode,
 	}
@@ -270,6 +273,7 @@ func InitWorker() (Worker, error) {
 		concurrencyErr,
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
+		warmupPass2FPSErr,
 	); err != nil {
 		return Worker{}, err
 	}
@@ -377,16 +381,15 @@ func parsePositiveIntWithDefault(name string, fallback int) (int, error) {
 	return value, nil
 }
 
-// parseChunkFPS defaults to 2.0 FPS when unset and accepts 0 (omit explicit FPS)
-// or a number in [1, 24].
-func parseChunkFPS(name string) (float64, error) {
+// parseFPS defaults to 2.0 FPS when unset and accepts a number in [1, 24].
+func parseFPS(name string) (float64, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
 		return 2.0, nil
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || (value != 0 && (value < 1 || value > 24)) {
-		return 0, fmt.Errorf("%s must be 0 or between 1 and 24, got %q", name, raw)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || (value < 1 || value > 24) {
+		return 0, fmt.Errorf("%s must be between 1 and 24, got %q", name, raw)
 	}
 	return value, nil
 }

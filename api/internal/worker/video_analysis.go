@@ -43,6 +43,8 @@ const (
 	// the already-uploaded full video file URI.
 	maxConcurrentSegmentAnalyses = 5
 
+	defaultWarmupPass2FPS = 2.0
+
 	PersonalProfilePrompt = `
 ## 개인 프로필
 분석의 정확도를 높이기 위해 개인 정보를 참고해주세요.`
@@ -712,6 +714,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			}
 		}
 	}()
+
 	if upload.VideoDuration > maxAnalysisVideoDuration {
 		w.logger.Error("Uploaded video duration exceeds maximum analysis limit",
 			zap.String("session_id", p.SessionID),
@@ -906,13 +909,24 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		} else if trackingPrompt != "" {
 			segPrompt += promptpkg.ObservationOnlyOutputCheckPrompt
 		}
-		useFlash := isUnknownSegment(seg)
+		segModel, segFPS := w.resolvePass2SegmentOptions(p.WorkoutType, seg)
 
 		segWG.Add(1)
-		go func(idx int, s Segment, segStart, segEnd time.Duration, prompt string, flash bool, images [][]byte) {
+		go func(idx int, s Segment, segStart, segEnd time.Duration, prompt, model string, fps float64, images [][]byte) {
 			defer segWG.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+
+			effectiveFPS := 5.0
+			if fps > 0 {
+				effectiveFPS = fps
+			}
+			loggedModel := model
+			if loggedModel == "" {
+				if provider, ok := w.GeminiClient.(interface{ Model() string }); ok {
+					loggedModel = provider.Model()
+				}
+			}
 
 			w.logger.Info("Pass 2: Analyzing segment",
 				zap.Int("segment", idx+1),
@@ -920,9 +934,16 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 				zap.String("type", s.Type),
 				zap.Duration("start", segStart),
 				zap.Duration("end", segEnd),
+				zap.String("model", loggedModel),
+				zap.Float64("fps", effectiveFPS),
 				zap.Bool("score_prompt", false),
-				zap.Bool("flash_model", flash),
+				zap.Bool("flash_model", model == gemini.ModelHydrogen4),
 				zap.Int("tracking_references", len(images)))
+
+			segCtx := ctx
+			if fps > 0 {
+				segCtx = gemini.WithSegmentFPS(segCtx, fps)
+			}
 
 			var (
 				segAnalysis string
@@ -931,20 +952,16 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			)
 			switch {
 			case len(images) > 0:
-				model := ""
-				if flash {
-					model = gemini.ModelHydrogen4
-				}
 				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, model, images,
+					segCtx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, model, images,
 				)
-			case flash:
+			case model != "":
 				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModel(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
+					segCtx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, model,
 				)
 			default:
 				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegment(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt,
+					segCtx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt,
 				)
 			}
 			segResults[idx] = segmentAnalysisResult{
@@ -952,7 +969,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 				usage:    segUsage,
 				err:      err,
 			}
-		}(i, seg, start, end, segPrompt, useFlash, trackingImages)
+		}(i, seg, start, end, segPrompt, segModel, segFPS, trackingImages)
 	}
 	segWG.Wait()
 
@@ -1948,4 +1965,21 @@ func firstNonEmpty(ss []string) string {
 
 func isUnknownSegment(seg Segment) bool {
 	return strings.EqualFold(strings.TrimSpace(seg.Type), "unknown")
+}
+
+func (w *Worker) warmupPass2FPS() float64 {
+	if w != nil && w.WarmupPass2FPS > 0 && !math.IsNaN(w.WarmupPass2FPS) && !math.IsInf(w.WarmupPass2FPS, 0) {
+		return w.WarmupPass2FPS
+	}
+	return defaultWarmupPass2FPS
+}
+
+func (w *Worker) resolvePass2SegmentOptions(workoutType string, seg Segment) (model string, fps float64) {
+	if NormalizeWorkoutType(workoutType) == WorkoutTypeWarmup {
+		return gemini.ModelHydrogen4, w.warmupPass2FPS()
+	}
+	if isUnknownSegment(seg) {
+		return gemini.ModelHydrogen4, 0
+	}
+	return "", 0
 }

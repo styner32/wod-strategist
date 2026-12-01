@@ -158,6 +158,7 @@ func main() {
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
 	w.UseCache = cfg.UseCache
 	w.PipelineMode = worker.PipelineMode(cfg.PipelineMode)
+	w.WarmupPass2FPS = cfg.GeminiWarmupPass2FPS
 
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)

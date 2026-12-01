@@ -18,6 +18,7 @@ import (
 	"github.com/wod-strategist/api/internal/timeline"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
+	"google.golang.org/genai"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -96,6 +97,68 @@ type wodSegmentEvidence struct {
 	Pace            []string `json:"pace_observations"`
 }
 
+const (
+	wodStartWindowHalfWidth  = 30 * time.Second
+	wodStartMinPostCandidate = 15 * time.Second
+	wodStartQueryFPS         = 1.0
+	wodStartMaxAttempts      = 2
+)
+
+func wodStartCandidateWindow(seg Segment, videoDuration time.Duration) (time.Duration, time.Duration) {
+	candidate := convertToSeconds(seg.Start)
+	segEnd := convertToSeconds(seg.End)
+	winStart := candidate - wodStartWindowHalfWidth
+	if winStart < 0 {
+		winStart = 0
+	}
+	upper := candidate + wodStartWindowHalfWidth
+	if segEnd > 0 && segEnd < upper {
+		upper = segEnd
+	}
+	minUpper := candidate + wodStartMinPostCandidate
+	if upper < minUpper {
+		upper = minUpper
+	}
+	winEnd := upper
+	if winEnd > videoDuration {
+		winEnd = videoDuration
+	}
+	if winEnd <= winStart {
+		winStart = videoDuration - wodStartMinPostCandidate
+		if winStart < 0 {
+			winStart = 0
+		}
+		winEnd = videoDuration
+	}
+	return winStart, winEnd
+}
+
+func (w *Worker) wodStartPass1Context(ctx context.Context, p VideoAnalysisPayload, seg Segment, winStart, winEnd time.Duration) string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf(
+		"\nPass 1 candidate segment: movement=%q start=%s end=%s. You are inspecting only original video seconds %.1f to %.1f; report \"seconds\" in absolute original-video seconds.",
+		seg.Type, seg.Start, seg.End, winStart.Seconds(), winEnd.Seconds(),
+	))
+	if w.DB == nil || strings.TrimSpace(p.SessionID) == "" {
+		return sb.String()
+	}
+	candidateSecs := convertToSeconds(seg.Start).Seconds()
+	var prior db.ChunkAnalysisResult
+	err := w.DB.WithContext(ctx).
+		Where("session_id = ? AND profile_id = ? AND status = ? AND media_end_secs IS NOT NULL AND media_end_secs <= ?",
+			p.SessionID, p.ProfileID, "COMPLETED", candidateSecs+0.5).
+		Order("media_end_secs DESC, id DESC").
+		First(&prior).Error
+	if err == nil {
+		label := strings.TrimSpace(prior.ExerciseType)
+		if label == "" {
+			label = "unspecified"
+		}
+		sb.WriteString(fmt.Sprintf("\nImmediately preceding Pass 1 chunk label (context only, not proof): %q.", label))
+	}
+	return sb.String()
+}
+
 func (w *Worker) detectWODStart(ctx context.Context, p VideoAnalysisPayload, upload *gemini.UploadResult, segments []Segment, request []byte, observe ...func(string, *gemini.TokenUsage)) wodeval.Start {
 	out := wodeval.Start{Source: "video", Status: "unresolved", Evidence: "본 WOD 시작을 확인할 근거가 부족합니다."}
 	if len(segments) == 0 || upload.VideoDuration <= 0 {
@@ -137,37 +200,59 @@ func (w *Worker) detectWODStart(ctx context.Context, p VideoAnalysisPayload, upl
 			}
 		}
 	}
-	prompt := fmt.Sprintf(`Locate the earliest actual WOD exercise onset of the target athlete in this original video (%f seconds). Before the WOD there is waiting/equipment setup, not warmup or practice. Review the preceding footage as well as exercise. Do not use background athletes, preparation, or a heart-rate rise alone as proof. Return JSON only: {"seconds":number_or_null,"target_confirmed":boolean,"preceding_activity":"rest_setup|exercise|unknown","evidence":"specific visible evidence"}. At video time zero a preceding interval is not required. If onset is ambiguous return null.`, upload.VideoDuration.Seconds())
-	prompt += w.buildTargetPersonContext(p.ProfileID, p.SessionID)
-	prompt += promptpkg.BuildWODContext(p.WODDescription)
-	prompt += w.wodHRStartContext(ctx, p, segments)
-	text, usage, err := w.GeminiClient.QueryVideoFlash(ctx, upload.FileURI, upload.MIMEType, prompt)
-	if len(observe) > 0 {
-		observe[0]("video:wod-start", usage)
-	} else {
-		w.saveTokenUsage(p.SessionID, p.ProfileID, "video:wod-start", usage)
-	}
-	if err != nil {
-		return out
-	}
-	var result struct {
-		Seconds   *float64 `json:"seconds"`
-		Target    bool     `json:"target_confirmed"`
-		Preceding string   `json:"preceding_activity"`
-		Evidence  string   `json:"evidence"`
-	}
-	if json.Unmarshal([]byte(stripJSONFence(text)), &result) != nil || result.Seconds == nil || !result.Target || strings.TrimSpace(result.Evidence) == "" {
-		return out
-	}
-	seconds := *result.Seconds
-	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds >= end || seconds >= upload.VideoDuration.Seconds() || (seconds > 0 && result.Preceding != "rest_setup") {
-		return out
-	}
-	// The onset must also be covered by an indexed exercise segment. Unknown gaps cannot become waiting.
-	if startCoveredBySegment(seconds, segments) {
-		out.Seconds = result.Seconds
-		out.Status = "confirmed"
-		out.Evidence = result.Evidence
+
+	targetCtx := w.buildTargetPersonContext(p.ProfileID, p.SessionID)
+	wodCtx := promptpkg.BuildWODContext(p.WODDescription)
+	for attempt := 0; attempt < len(segments) && attempt < wodStartMaxAttempts; attempt++ {
+		seg := segments[attempt]
+		winStart, winEnd := wodStartCandidateWindow(seg, upload.VideoDuration)
+		candidateSecs := convertToSeconds(seg.Start).Seconds()
+
+		prompt := fmt.Sprintf(`Locate the earliest actual WOD exercise onset of the target athlete in this original video (%f seconds). Before the WOD there is waiting/equipment setup, not warmup or practice. Review the preceding footage as well as exercise. Do not use background athletes, preparation, or a heart-rate rise alone as proof. Return JSON only: {"seconds":number_or_null,"target_confirmed":boolean,"preceding_activity":"rest_setup|exercise|unknown","evidence":"specific visible evidence"}. At video time zero a preceding interval is not required. If onset is ambiguous return null.`, upload.VideoDuration.Seconds())
+		prompt += w.wodStartPass1Context(ctx, p, seg, winStart, winEnd)
+		prompt += targetCtx
+		prompt += wodCtx
+		prompt += w.wodHRStartContextForCandidate(ctx, p, candidateSecs)
+
+		queryCtx := gemini.WithThinkingLevel(
+			gemini.WithSegmentFPS(
+				gemini.WithMediaResolution(
+					gemini.WithVideoInterval(ctx, winStart, winEnd),
+					genai.MediaResolutionLow,
+				),
+				wodStartQueryFPS,
+			),
+			"LOW",
+		)
+		text, usage, err := w.GeminiClient.QueryVideoFlash(queryCtx, upload.FileURI, upload.MIMEType, prompt)
+		if len(observe) > 0 {
+			observe[0]("video:wod-start", usage)
+		} else {
+			w.saveTokenUsage(p.SessionID, p.ProfileID, "video:wod-start", usage)
+		}
+		if err != nil {
+			continue
+		}
+		var result struct {
+			Seconds   *float64 `json:"seconds"`
+			Target    bool     `json:"target_confirmed"`
+			Preceding string   `json:"preceding_activity"`
+			Evidence  string   `json:"evidence"`
+		}
+		if json.Unmarshal([]byte(stripJSONFence(text)), &result) != nil || result.Seconds == nil || !result.Target || strings.TrimSpace(result.Evidence) == "" {
+			continue
+		}
+		seconds := *result.Seconds
+		if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds >= end || seconds >= upload.VideoDuration.Seconds() || (seconds > 0 && result.Preceding != "rest_setup") {
+			continue
+		}
+		// The onset must also be covered by an indexed exercise segment. Unknown gaps cannot become waiting.
+		if startCoveredBySegment(seconds, segments) {
+			out.Seconds = result.Seconds
+			out.Status = "confirmed"
+			out.Evidence = result.Evidence
+			return out
+		}
 	}
 	return out
 }
@@ -395,7 +480,14 @@ func (w *Worker) synthesizeWODWithProgress(ctx context.Context, p VideoAnalysisP
 // HR is optional, source-matched and mapped through verified capture/media pairs.
 // A missing/stale sensor never blocks or changes the video-only onset path.
 func (w *Worker) wodHRStartContext(ctx context.Context, p VideoAnalysisPayload, segments []Segment) string {
-	if w.DB == nil || len(segments) == 0 {
+	if len(segments) == 0 {
+		return ""
+	}
+	return w.wodHRStartContextForCandidate(ctx, p, convertToSeconds(segments[0].Start).Seconds())
+}
+
+func (w *Worker) wodHRStartContextForCandidate(ctx context.Context, p VideoAnalysisPayload, candidate float64) string {
+	if w.DB == nil {
 		return ""
 	}
 	var a db.AnalysisResult
@@ -411,7 +503,6 @@ func (w *Worker) wodHRStartContext(ctx context.Context, p VideoAnalysisPayload, 
 	if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC").Find(&chunks).Error != nil {
 		return ""
 	}
-	candidate := convertToSeconds(segments[0].Start).Seconds()
 	type reading struct {
 		Seconds float64 `json:"seconds"`
 		BPM     float64 `json:"bpm"`

@@ -236,8 +236,9 @@ type Worker struct {
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
-	UseCache               bool // enable context caching for long video analysis
+	UseCache               bool    // enable context caching for long video analysis
 	PipelineMode           PipelineMode
+	WarmupPass2FPS         float64 // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
 	logger                 *zap.Logger
 	stretchHistoryRevision *int64
 	activityReviewSleep    func(context.Context, time.Duration) error

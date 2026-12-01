@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -87,6 +88,9 @@ type exactSegmentOffsets struct {
 
 type exactSegmentOffsetsContextKey struct{}
 type thinkingLevelContextKey struct{}
+type segmentFPSContextKey struct{}
+type videoIntervalContextKey struct{}
+type mediaResolutionContextKey struct{}
 type retryAfterContextKey struct{}
 
 type retryAfterCapture struct {
@@ -180,6 +184,57 @@ func (t retryAfterCaptureTransport) RoundTrip(req *http.Request) (*http.Response
 // ThinkingLevel for a single GenerateContent call (such as AnalyzeFrameGridsWithModel).
 func WithThinkingLevel(ctx context.Context, level string) context.Context {
 	return context.WithValue(ctx, thinkingLevelContextKey{}, strings.TrimSpace(level))
+}
+
+// WithSegmentFPS overrides the sampled video FPS for a single segment or query call.
+func WithSegmentFPS(ctx context.Context, fps float64) context.Context {
+	if fps <= 0 || math.IsNaN(fps) || math.IsInf(fps, 0) {
+		return ctx
+	}
+	return context.WithValue(ctx, segmentFPSContextKey{}, fps)
+}
+
+func segmentFPSFromContext(ctx context.Context, fallback float64) float64 {
+	if ctx != nil {
+		if fps, ok := ctx.Value(segmentFPSContextKey{}).(float64); ok && fps > 0 && !math.IsNaN(fps) && !math.IsInf(fps, 0) {
+			return fps
+		}
+	}
+	return fallback
+}
+
+// WithVideoInterval constrains a single video query call to [start, end).
+func WithVideoInterval(ctx context.Context, start, end time.Duration) context.Context {
+	if start < 0 || end <= start {
+		return ctx
+	}
+	return context.WithValue(ctx, videoIntervalContextKey{}, exactSegmentOffsets{start: start, end: end})
+}
+
+func videoIntervalFromContext(ctx context.Context) (exactSegmentOffsets, bool) {
+	if ctx != nil {
+		if interval, ok := ctx.Value(videoIntervalContextKey{}).(exactSegmentOffsets); ok && interval.start >= 0 && interval.end > interval.start {
+			return interval, true
+		}
+	}
+	return exactSegmentOffsets{}, false
+}
+
+// WithMediaResolution overrides MediaResolution for a single video query call.
+func WithMediaResolution(ctx context.Context, resolution genai.MediaResolution) context.Context {
+	if strings.TrimSpace(string(resolution)) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, mediaResolutionContextKey{}, resolution)
+}
+
+func mediaResolutionFromContext(ctx context.Context, fallback genai.MediaResolution) genai.MediaResolution {
+	if ctx != nil {
+		if res, ok := ctx.Value(mediaResolutionContextKey{}).(genai.MediaResolution); ok && strings.TrimSpace(string(res)) != "" {
+			return res
+		}
+	}
+	return fallback
 }
 
 func thinkingLevelFromContext(ctx context.Context, fallback string) string {
@@ -915,7 +970,7 @@ func (c *Client) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, 
 	if start < 0 || end <= start {
 		return "", nil, fmt.Errorf("invalid segment interval: start=%s end=%s", start, end)
 	}
-	fps := float64(5)
+	fps := segmentFPSFromContext(ctx, 5.0)
 
 	c.logger.Info("Analyzing segment",
 		zap.String("file_uri", fileURI),
@@ -1057,19 +1112,49 @@ func (c *Client) AnalyzeFrameGridsWithModel(ctx context.Context, images [][]byte
 // whether a movement is visible at a given timestamp) where Pro-level depth
 // is unnecessary.
 func (c *Client) QueryVideoFlash(ctx context.Context, fileURI, mimeType, prompt string) (string, *TokenUsage, error) {
+	videoPart := &genai.Part{
+		FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType},
+	}
+	callCtx := ctx
+	interval, hasInterval := videoIntervalFromContext(ctx)
+	fps := segmentFPSFromContext(ctx, 0)
+	if hasInterval || fps > 0 {
+		vm := &genai.VideoMetadata{}
+		if hasInterval {
+			vm.StartOffset = interval.start
+			vm.EndOffset = interval.end
+			callCtx = context.WithValue(callCtx, exactSegmentOffsetsContextKey{}, interval)
+		}
+		if fps > 0 {
+			vm.FPS = &fps
+		}
+		videoPart.VideoMetadata = vm
+	}
+
+	mediaResolution := mediaResolutionFromContext(ctx, genai.MediaResolutionHigh)
+	genConfig := &genai.GenerateContentConfig{
+		MediaResolution: mediaResolution,
+	}
+	if level := thinkingLevelFromContext(ctx, ""); level != "" {
+		if tc := c.thinkingConfigForModelAndLevel(flashModel, level); tc != nil {
+			genConfig.ThinkingConfig = tc
+		}
+	}
+
 	c.logger.Info("Querying video with Flash",
 		zap.String("file_uri", fileURI),
-		zap.String("model", flashModel))
+		zap.String("model", flashModel),
+		zap.String("media_resolution", string(mediaResolution)),
+		zap.Bool("has_interval", hasInterval),
+		zap.Float64("fps", fps))
 
-	resp, usage, err := c.generateContent(ctx, flashModel, []*genai.Content{{
+	resp, usage, err := c.generateContent(callCtx, flashModel, []*genai.Content{{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
-			{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}},
+			videoPart,
 			genai.NewPartFromText(prompt),
 		},
-	}}, &genai.GenerateContentConfig{
-		MediaResolution: genai.MediaResolutionHigh,
-	})
+	}}, genConfig)
 	if err != nil {
 		return "", usage, fmt.Errorf("flash query failed: %w", err)
 	}

@@ -938,7 +938,10 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 	// Real upload/poll, bounded exercise observers, recorded between-set rest,
 	// then a separate text-only final assessment. Successful files are retained.
-	setupTwoPassTransport := func(segmentAnalysis string, hasInjuries bool, newWOD ...bool) *testhelpers.MockTransport {
+	setupTwoPassTransportWithSegmentModel := func(segmentAnalysis string, hasInjuries bool, segmentModel string, newWOD ...bool) *testhelpers.MockTransport {
+		if segmentModel == "" {
+			segmentModel = gemini.ModelCarbon4
+		}
 		transport := testhelpers.NewMockTransport()
 		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
 			APIKey:       geminiAPIKey,
@@ -1002,7 +1005,7 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 		// Segment 1 (Snatch) analysis — 45..50s walking gap is bisected at 47.5s for rest-boundary spillover context.
 		transport.New(geminiBaseURL).
-			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			Post("/v1beta/models/"+segmentModel+":generateContent").
 			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
 			MatchBodyContains(`"startOffset":"0s"`).MatchBodyContains(`"endOffset":"47.500s"`).
 			Reply(http.StatusOK).
@@ -1016,7 +1019,7 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 		// Segment 2 (Pull-up) analysis — leading rest-boundary spillover starts at 47.5s.
 		transport.New(geminiBaseURL).
-			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			Post("/v1beta/models/"+segmentModel+":generateContent").
 			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
 			MatchBodyContains(`"startOffset":"47.500s"`).MatchBodyContains(`"endOffset":"90s"`).
 			Reply(http.StatusOK).
@@ -1030,6 +1033,10 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 		transport.New(geminiBaseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("workout_progress").MatchBodyContains("controlled early position").MatchBodyContains("controlled late position").Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overall":100,"form":80,"intensity":80,"consistency":80,"movements":{"Power Snatch":{"form":80,"intensity":80},"Pull-up":{"form":80,"intensity":80}},"summary":"모든 관찰 구간의 진행 평가입니다."}`}}}}}})
 
 		return transport
+	}
+
+	setupTwoPassTransport := func(segmentAnalysis string, hasInjuries bool, newWOD ...bool) *testhelpers.MockTransport {
+		return setupTwoPassTransportWithSegmentModel(segmentAnalysis, hasInjuries, gemini.ModelCarbon4, newWOD...)
 	}
 
 	seedChunks := func(sessionID string, profileID uint) {
@@ -1289,7 +1296,7 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 		testhelpers.MockGCSDownload(storageTransport, source)
 		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
 		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
-		transport := setupTwoPassTransport(analysisWithHighlights, false)
+		transport := setupTwoPassTransportWithSegmentModel(analysisWithHighlights, false, gemini.ModelHydrogen4)
 		Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoAnalysisTask(VideoAnalysisPayload{SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeWarmup}))).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		var result db.AnalysisResult
@@ -1299,7 +1306,7 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(progress.Intervals).To(HaveLen(2))
 		for _, request := range transport.Requests() {
-			if strings.Contains(request.URL, gemini.ModelCarbon4+":generateContent") {
+			if strings.Contains(request.URL, gemini.ModelHydrogen4+":generateContent") && strings.Contains(string(request.Body), `"videoMetadata"`) {
 				Expect(string(request.Body)).NotTo(ContainSubstring("```score"))
 				Expect(string(request.Body)).NotTo(ContainSubstring("모든 수신 청크 집계"))
 			}
@@ -1478,6 +1485,197 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 		Expect(result.Status).To(Equal("FAILED"))
 		Expect(result.Output).To(Equal(videoTooLongUserMessage))
 		Expect([]string(result.AvailableVideos)).To(Equal([]string{"merged"}))
+	})
+
+	It("routes WARMUP Pass 2 segments to gemini-4-hydrogen at default 2 FPS", func() {
+		const sessionID = "WARMUP-20261201-01JWARMUPDEFAULTFPS00000"
+		w.UseCache = false
+		w.WarmupPass2FPS = 0
+		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWarmup})
+		seedChunks(sessionID, profileID)
+		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
+		testhelpers.MockGCSDownload(storageTransport, source)
+		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
+
+		transport := testhelpers.NewMockTransport()
+		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:       geminiAPIKey,
+			BaseURL:      geminiBaseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		w.GeminiClient = realClient
+
+		transport.New(geminiBaseURL).Post("/upload/v1beta/files").MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").JSON(map[string]any{})
+		transport.New(geminiBaseURL).Post("/upload-session").MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).Header("X-Goog-Upload-Status", "final").
+			JSON(map[string]any{"file": map[string]any{"name": "files/mock-warmup-default", "uri": geminiBaseURL + "/files/mock-warmup-default"}})
+		transport.New(geminiBaseURL).Get("/v1beta/files/mock-warmup-default").MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).JSON(map[string]any{"name": "files/mock-warmup-default", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "90s"}})
+
+		obsBlock := func(name string, start, end float64) string {
+			raw, mErr := json.Marshal(map[string]any{"intervals": []workoutObservationInterval{{Interval: workoutprogress.Interval{Start: start, End: end, Activity: "exercise", Movement: name, FormObservations: []workoutprogress.Observation{{Start: start + 1, End: start + 2, Evidence: "controlled"}}}, TargetConfirmed: true}}, "unassessed": []workoutprogress.Gap{}})
+			Expect(mErr).NotTo(HaveOccurred())
+			return "\n```workout_observations\n" + string(raw) + "\n```"
+		}
+		transport.New(geminiBaseURL).Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"startOffset":"0s"`).MatchBodyContains(`"endOffset":"47.500s"`).
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "워밍업 1차" + obsBlock("Power Snatch", 0, 45)}}}}}})
+		transport.New(geminiBaseURL).Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"startOffset":"47.500s"`).MatchBodyContains(`"endOffset":"90s"`).
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "워밍업 2차" + obsBlock("Pull-up", 50, 90)}}}}}})
+		transport.New(geminiBaseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("workout_progress").
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overall":80,"form":80,"intensity":0,"consistency":80,"movements":{},"summary":"좋습니다."}`}}}}}})
+
+		Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoAnalysisTask(VideoAnalysisPayload{
+			SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeWarmup,
+		}))).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+
+		segCalls := 0
+		for _, req := range transport.Requests() {
+			if strings.Contains(req.URL, ":generateContent") && strings.Contains(string(req.Body), `"videoMetadata"`) {
+				segCalls++
+				Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelHydrogen4 + ":generateContent"))
+				Expect(req.URL).NotTo(ContainSubstring("/models/" + gemini.ModelCarbon4 + ":generateContent"))
+				var body struct {
+					Contents []struct {
+						Parts []struct {
+							VideoMetadata *struct {
+								FPS *float64 `json:"fps"`
+							} `json:"videoMetadata"`
+						} `json:"parts"`
+					} `json:"contents"`
+				}
+				Expect(json.Unmarshal(req.Body, &body)).To(Succeed())
+				Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+				Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+				Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(2.0))
+			}
+		}
+		Expect(segCalls).To(Equal(2))
+	})
+
+	It("honors configured WarmupPass2FPS for WARMUP Pass 2 segments", func() {
+		const sessionID = "WARMUP-20261201-01JWARMUPCUSTOMFPS000000"
+		w.UseCache = false
+		w.WarmupPass2FPS = 1.0
+		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWarmup})
+		seedChunks(sessionID, profileID)
+		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
+		testhelpers.MockGCSDownload(storageTransport, source)
+		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
+
+		transport := testhelpers.NewMockTransport()
+		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:       geminiAPIKey,
+			BaseURL:      geminiBaseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		w.GeminiClient = realClient
+
+		transport.New(geminiBaseURL).Post("/upload/v1beta/files").MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").JSON(map[string]any{})
+		transport.New(geminiBaseURL).Post("/upload-session").MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).Header("X-Goog-Upload-Status", "final").
+			JSON(map[string]any{"file": map[string]any{"name": "files/mock-warmup-custom", "uri": geminiBaseURL + "/files/mock-warmup-custom"}})
+		transport.New(geminiBaseURL).Get("/v1beta/files/mock-warmup-custom").MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).JSON(map[string]any{"name": "files/mock-warmup-custom", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "90s"}})
+
+		obsBlock := func(name string, start, end float64) string {
+			raw, mErr := json.Marshal(map[string]any{"intervals": []workoutObservationInterval{{Interval: workoutprogress.Interval{Start: start, End: end, Activity: "exercise", Movement: name, FormObservations: []workoutprogress.Observation{{Start: start + 1, End: start + 2, Evidence: "controlled"}}}, TargetConfirmed: true}}, "unassessed": []workoutprogress.Gap{}})
+			Expect(mErr).NotTo(HaveOccurred())
+			return "\n```workout_observations\n" + string(raw) + "\n```"
+		}
+		transport.New(geminiBaseURL).Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"startOffset":"0s"`).MatchBodyContains(`"endOffset":"47.500s"`).
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "워밍업 1차" + obsBlock("Power Snatch", 0, 45)}}}}}})
+		transport.New(geminiBaseURL).Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"startOffset":"47.500s"`).MatchBodyContains(`"endOffset":"90s"`).
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "워밍업 2차" + obsBlock("Pull-up", 50, 90)}}}}}})
+		transport.New(geminiBaseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("workout_progress").
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overall":80,"form":80,"intensity":0,"consistency":80,"movements":{},"summary":"좋습니다."}`}}}}}})
+
+		Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoAnalysisTask(VideoAnalysisPayload{
+			SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeWarmup,
+		}))).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+
+		segCalls := 0
+		for _, req := range transport.Requests() {
+			if strings.Contains(req.URL, ":generateContent") && strings.Contains(string(req.Body), `"videoMetadata"`) {
+				segCalls++
+				Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelHydrogen4 + ":generateContent"))
+				var body struct {
+					Contents []struct {
+						Parts []struct {
+							VideoMetadata *struct {
+								FPS *float64 `json:"fps"`
+							} `json:"videoMetadata"`
+						} `json:"parts"`
+					} `json:"contents"`
+				}
+				Expect(json.Unmarshal(req.Body, &body)).To(Succeed())
+				Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+				Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+				Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(1.0))
+			}
+		}
+		Expect(segCalls).To(Equal(2))
+	})
+
+	It("keeps WOD Pass 2 segments on gemini-4-carbon at 5 FPS even when WarmupPass2FPS is configured", func() {
+		const sessionID = "WOD-20261201-01JWODKEEP5FPS0000000000"
+		w.UseCache = false
+		w.WarmupPass2FPS = 2.0
+		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWOD})
+		seedChunks(sessionID, profileID)
+		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
+		testhelpers.MockGCSDownload(storageTransport, source)
+		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
+
+		transport := setupTwoPassTransport(analysisWithHighlights, false)
+		Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoAnalysisTask(VideoAnalysisPayload{
+			SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeWOD,
+		}))).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+
+		segCalls := 0
+		for _, req := range transport.Requests() {
+			if strings.Contains(req.URL, ":generateContent") && strings.Contains(string(req.Body), `"videoMetadata"`) {
+				segCalls++
+				Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelCarbon4 + ":generateContent"))
+				var body struct {
+					Contents []struct {
+						Parts []struct {
+							VideoMetadata *struct {
+								FPS *float64 `json:"fps"`
+							} `json:"videoMetadata"`
+						} `json:"parts"`
+					} `json:"contents"`
+				}
+				Expect(json.Unmarshal(req.Body, &body)).To(Succeed())
+				Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+				Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+				Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(5.0))
+			}
+		}
+		Expect(segCalls).To(Equal(2))
 	})
 })
 
