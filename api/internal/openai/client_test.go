@@ -259,10 +259,14 @@ var _ = Describe("ParseImage", func() {
 	})
 })
 
-var _ = Describe("NewFallbackTextParser", func() {
+var _ = Describe("NewRoutedTextParser", func() {
 	const baseURL = "https://openai.example.test/v1"
 
-	It("falls back to Gemini on OpenAI failure unless the context is cancelled", func() {
+	It("returns nil when both clients are nil", func() {
+		Expect(NewRoutedTextParser(nil, true, nil, true, zap.NewNop())).To(BeNil())
+	})
+
+	It("prefers OpenAI when preferOpenAI is true and falls back to Gemini unless cancelled", func() {
 		transport := testhelpers.NewMockTransport()
 		transport.New(baseURL).
 			Post("/v1/responses").
@@ -280,7 +284,7 @@ var _ = Describe("NewFallbackTextParser", func() {
 			text:  "gemini fallback output",
 			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 42},
 		}
-		parser := NewFallbackTextParser(client, true, fallback, zap.NewNop())
+		parser := NewRoutedTextParser(client, true, fallback, true, zap.NewNop())
 
 		out, usage, err := parser.ParseText(context.Background(), "strategy")
 		Expect(err).NotTo(HaveOccurred())
@@ -296,12 +300,57 @@ var _ = Describe("NewFallbackTextParser", func() {
 		Expect(fallback.calls).To(Equal(1))
 		Expect(transport.Verify()).To(Succeed())
 	})
+
+	It("prefers Gemini when preferOpenAI is false and falls back to OpenAI on error", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT62Astra,
+				"output_text": "openai fallback output",
+				"usage": map[string]any{
+					"input_tokens":  10,
+					"output_tokens": 5,
+					"total_tokens":  15,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiPrimary := &stubTextParser{
+			text:  "gemini primary output",
+			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4},
+		}
+		parser := NewRoutedTextParser(client, true, geminiPrimary, false, zap.NewNop())
+
+		out, _, err := parser.ParseText(context.Background(), "strategy")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("gemini primary output"))
+		Expect(geminiPrimary.calls).To(Equal(1))
+
+		geminiPrimary.err = errors.New("gemini unavailable")
+		out, usage, err := parser.ParseText(context.Background(), "strategy")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("openai fallback output"))
+		Expect(usage.Model).To(Equal(ModelGPT62Astra))
+		Expect(transport.Verify()).To(Succeed())
+	})
 })
 
-var _ = Describe("NewFallbackImageParser", func() {
+var _ = Describe("NewRoutedImageParser", func() {
 	const baseURL = "https://openai.example.test/v1"
 
-	It("falls back to Gemini when OpenAI image parsing fails", func() {
+	It("returns nil when both clients are nil", func() {
+		Expect(NewRoutedImageParser(nil, nil, true, zap.NewNop())).To(BeNil())
+	})
+
+	It("prefers OpenAI when preferOpenAI is true and falls back to Gemini on error", func() {
 		transport := testhelpers.NewMockTransport()
 		transport.New(baseURL).
 			Post("/v1/responses").
@@ -319,13 +368,46 @@ var _ = Describe("NewFallbackImageParser", func() {
 			text:  "gemini image output",
 			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 88},
 		}
-		parser := NewFallbackImageParser(client, fallback, zap.NewNop())
+		parser := NewRoutedImageParser(client, fallback, true, zap.NewNop())
 
 		out, usage, err := parser.ParseImage(context.Background(), []byte("jpeg-bytes"), "image/jpeg", "parse")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("gemini image output"))
 		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
 		Expect(fallback.calls).To(Equal(1))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("prefers Gemini when preferOpenAI is false and falls back to OpenAI on error", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT6Luna,
+				"output_text": "openai image output",
+				"usage": map[string]any{
+					"input_tokens":  20,
+					"output_tokens": 10,
+					"total_tokens":  30,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiPrimary := &stubImageParser{err: errors.New("gemini unavailable")}
+		parser := NewRoutedImageParser(client, geminiPrimary, false, zap.NewNop())
+
+		out, usage, err := parser.ParseImage(context.Background(), []byte("jpeg-bytes"), "image/jpeg", "parse")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("openai image output"))
+		Expect(usage.Model).To(Equal(ModelGPT6Luna))
+		Expect(geminiPrimary.calls).To(Equal(1))
 		Expect(transport.Verify()).To(Succeed())
 	})
 })

@@ -378,11 +378,6 @@ func (w *Worker) normalizeWorkout(ctx context.Context, sessionID string, profile
 		}
 	}
 
-	if !w.hasTextClient() {
-		w.logger.Warn("Text client not configured for workout normalization", zap.String("session_id", sessionID))
-		return ""
-	}
-
 	gender := w.lookupGender(profileID)
 	prompt := BuildNormalizedWorkoutPrompt(trimmedDesc, hints, gender)
 	raw, usage, err := w.parseText(ctx, prompt)

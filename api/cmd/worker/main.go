@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -120,6 +121,7 @@ func main() {
 	}
 
 	w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, geminiClient, queueClient, logger.Log)
+	w.PreferredClient = cfg.PreferredClient
 	if cfg.OpenAIAPIKey != "" {
 		openaiClient, openaiErr := openai.NewClient(logger.Log, openai.Options{
 			APIKey:          cfg.OpenAIAPIKey,
@@ -128,13 +130,20 @@ func main() {
 			ReasoningEffort: cfg.OpenAIReasoningEffort,
 		})
 		if openaiErr != nil {
-			logger.Log.Warn("Failed to create OpenAI text client; continuing with Gemini only", zap.Error(openaiErr))
+			logger.Log.Warn("Failed to create OpenAI client; continuing with Gemini only", zap.Error(openaiErr))
 		} else {
-			w.TextClient = openaiClient
-			logger.Log.Info("OpenAI text client initialized",
+			w.OpenAIClient = openaiClient
+			logger.Log.Info("OpenAI client initialized",
+				zap.String("preferred_client", w.PreferredClient),
 				zap.String("default_model", openaiClient.DefaultModel()),
 				zap.String("reasoning_model", openaiClient.ReasoningModel()))
 		}
+	}
+	if strings.EqualFold(w.PreferredClient, config.PreferredClientOpenAI) && w.OpenAIClient == nil {
+		logger.Log.Warn("PREFERRED_CLIENT=openai requested without active OpenAI client; falling back to Gemini")
+	}
+	if err := w.Validate(); err != nil {
+		logger.Log.Fatal("Worker validation failed", zap.Error(err))
 	}
 	w.QueueInspector = asynq.NewInspector(redisOpt)
 	defer w.QueueInspector.Close()

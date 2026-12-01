@@ -172,14 +172,6 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	if isChunkReanalysisTerminal(run.Status) {
 		return nil
 	}
-	if w.StorageClient == nil || w.GeminiClient == nil {
-		if err := w.completeChunkDebugRun(ctx, run.ID, db.ChunkReanalysisStatusFailed, started, map[string]any{
-			"safe_error": "The re-analysis worker is not configured.",
-		}); err != nil {
-			return err
-		}
-		return fmt.Errorf("chunk debug re-analysis dependencies are not configured: %w", asynq.SkipRetry)
-	}
 
 	now := time.Now().UTC()
 	claim := w.DB.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).

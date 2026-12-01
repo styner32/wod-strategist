@@ -110,12 +110,6 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	if isSessionReanalysisTerminal(run.Status) {
 		return nil
 	}
-	if w.StorageClient == nil || w.GeminiClient == nil {
-		_ = w.completeSessionDebugRun(ctx, run.ID, db.SessionReanalysisStatusFailed, started, map[string]any{
-			"safe_error": "The session re-analysis worker is not configured.",
-		})
-		return fmt.Errorf("session debug dependencies are not configured: %w", asynq.SkipRetry)
-	}
 
 	now := time.Now().UTC()
 	claim := w.DB.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).
@@ -881,8 +875,8 @@ func sessionDebugTimelineIncomplete(chunks []db.ChunkAnalysisResult) bool {
 // timeline. It writes nothing unless every retained chunk was probed and the
 // rebuilt offsets agree with already verified ones.
 func (w *Worker) reconstructSessionDebugMediaIntervals(ctx context.Context, sessionID string, profileID uint, chunks []db.ChunkAnalysisResult) error {
-	if w.DB == nil || w.StorageClient == nil {
-		return errors.New("storage or db client unavailable")
+	if w.DB == nil {
+		return errors.New("db client unavailable")
 	}
 	intervals, err := w.retainedChunkTimeline(ctx, sessionID, profileID, "")
 	if err != nil {

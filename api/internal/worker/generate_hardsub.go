@@ -262,10 +262,6 @@ var ttsCleanupRegex = regexp.MustCompile(`\[(강점|개선|\d+\s*bpm)\]\s*`)
 //
 // Returns true if narration was successfully generated, false otherwise.
 func (w *Worker) generateChunkNarration(ctx context.Context, sessionID string, profileID uint, chunks []db.ChunkAnalysisResult, fitnessLevel, tmpDir, outputPath string) bool {
-	if w.GeminiClient == nil {
-		return false
-	}
-
 	tonePrefix := ttsToneDirectives[fitnessLevel] // empty string if unknown level
 
 	w.logger.Info("Generating TTS narration",

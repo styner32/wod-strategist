@@ -517,7 +517,7 @@ func formatDuration(d time.Duration) string {
 }
 
 func (w *Worker) ensureMergedPlaybackVideo(ctx context.Context, p VideoAnalysisPayload, localFilePath string) bool {
-	if p.ProfileID == 0 || w.StorageClient == nil {
+	if p.ProfileID == 0 {
 		return false
 	}
 	mergedObjectName := fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID)

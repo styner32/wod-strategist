@@ -115,8 +115,8 @@ func (w *Worker) scopedSessionWorker(ctx context.Context) *Worker {
 	if w.GeminiClient != nil {
 		scoped.GeminiClient = &sessionWorkGemini{w.GeminiClient}
 	}
-	if w.TextClient != nil {
-		scoped.TextClient = &sessionWorkText{w.TextClient}
+	if w.OpenAIClient != nil {
+		scoped.OpenAIClient = &sessionWorkOpenAI{w.OpenAIClient}
 	}
 	return &scoped
 }
@@ -342,20 +342,20 @@ func (g *sessionWorkGemini) AnalyzeHighlightAgentic(ctx context.Context, fileURI
 	return g.GeminiClient.AnalyzeHighlightAgentic(ctx, fileURI, mimeType, prompt)
 }
 
-type sessionWorkText struct{ TextClient }
+type sessionWorkOpenAI struct{ OpenAIClient }
 
-func (t *sessionWorkText) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+func (t *sessionWorkOpenAI) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
 	if err := checkSessionWork(ctx); err != nil {
 		return "", nil, err
 	}
-	return t.TextClient.ParseText(ctx, prompt)
+	return t.OpenAIClient.ParseText(ctx, prompt)
 }
 
-func (t *sessionWorkText) ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+func (t *sessionWorkOpenAI) ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
 	if err := checkSessionWork(ctx); err != nil {
 		return "", nil, err
 	}
-	return t.TextClient.ParseTextReasoning(ctx, prompt)
+	return t.OpenAIClient.ParseTextReasoning(ctx, prompt)
 }
 
 func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) error {

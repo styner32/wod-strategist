@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 	// The alpine runtime image has no zoneinfo; wod-training-load accepts any IANA zone.
@@ -113,8 +114,9 @@ func main() {
 		}
 	}
 
-	imageParser := openai.NewFallbackImageParser(openaiClient, geminiImageFallback, logger.Log)
-	textParser := openai.NewFallbackTextParser(openaiClient, true, geminiTextFallback, logger.Log)
+	preferOpenAI := strings.EqualFold(cfg.PreferredClient, config.PreferredClientOpenAI)
+	imageParser := openai.NewRoutedImageParser(openaiClient, geminiImageFallback, preferOpenAI, logger.Log)
+	textParser := openai.NewRoutedTextParser(openaiClient, true, geminiTextFallback, preferOpenAI, logger.Log)
 
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")

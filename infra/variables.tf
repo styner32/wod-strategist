@@ -63,6 +63,12 @@ variable "openai_api_key" {
   sensitive   = true
 }
 
+variable "preferred_client" {
+  description = "Preferred AI provider for supported capabilities such as text and image parsing (openai or gemini)"
+  type        = string
+  default     = "openai"
+}
+
 variable "jwt_secret" {
   description = "Secret key for signing JWT tokens"
   type        = string

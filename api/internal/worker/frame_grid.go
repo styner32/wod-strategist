@@ -463,8 +463,8 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 	prompt, model string,
 	opts FrameGridOptions,
 ) (string, *gemini.TokenUsage, error) {
-	if w == nil || w.GeminiClient == nil {
-		return "", nil, errors.New("gemini client is not configured")
+	if w == nil {
+		return "", nil, errors.New("worker is nil")
 	}
 	opts = normalizeFrameGridOptions(opts)
 	images := FrameGridImageBytes(sheets)
@@ -489,8 +489,8 @@ func (w *Worker) AnalyzeVideoIntervalWithFrameGrids(
 	prompt, model string,
 	opts FrameGridOptions,
 ) (string, []FrameGridSheet, *gemini.TokenUsage, error) {
-	if w == nil || w.GeminiClient == nil {
-		return "", nil, nil, errors.New("gemini client is not configured")
+	if w == nil {
+		return "", nil, nil, errors.New("worker is nil")
 	}
 	resolvedOpts := resolveFrameGridOptionsForDuration(end-start, opts)
 	sheets, _, _, err := ExtractFrameGridsForInterval(withWorkerMediaRuntime(ctx, w), videoPath, start, end, resolvedOpts)

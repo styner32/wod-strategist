@@ -535,10 +535,6 @@ func (w *Worker) recommendStretches(ctx context.Context, profileID uint, session
 		return "[]"
 	}
 
-	if !w.hasTextClient() {
-		return "[]"
-	}
-
 	catalogNames, resolver := w.loadStretchCatalog(ctx)
 
 	prompt := BuildStretchRecommendationPrompt(assessableCurrent, history, injuries, catalogNames)

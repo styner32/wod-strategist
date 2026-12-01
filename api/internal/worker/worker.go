@@ -197,9 +197,9 @@ type QueueClient interface {
 	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
 }
 
-// TextClient handles synchronous text-only generation for lightweight (Luna)
+// OpenAIClient handles synchronous text-only generation for lightweight (Luna)
 // and heavy-reasoning (Astra) tasks, preserving token usage accounting.
-type TextClient interface {
+type OpenAIClient interface {
 	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
 	ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
 }
@@ -231,7 +231,8 @@ type Worker struct {
 	StorageClient          StorageClient
 	BucketName             string
 	GeminiClient           GeminiClient
-	TextClient             TextClient
+	OpenAIClient           OpenAIClient
+	PreferredClient        string
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
@@ -297,8 +298,15 @@ func (w *Worker) saveTokenUsageForRequest(sessionID string, profileID uint, task
 	}
 }
 
-func (w *Worker) hasTextClient() bool {
-	return w != nil && (w.TextClient != nil || w.GeminiClient != nil)
+// Validate ensures required worker dependencies are configured before starting task servers.
+func (w *Worker) Validate() error {
+	if w == nil || w.GeminiClient == nil {
+		return errors.New("worker requires a non-nil GeminiClient")
+	}
+	if w.StorageClient == nil {
+		return errors.New("worker requires a non-nil StorageClient")
+	}
+	return nil
 }
 
 func (w *Worker) parseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
@@ -309,24 +317,24 @@ func (w *Worker) parseTextReasoning(ctx context.Context, prompt string) (string,
 	return w.callTextClient(ctx, true, prompt)
 }
 
+func (w *Worker) callOpenAIText(ctx context.Context, reasoning bool, prompt string) (string, *gemini.TokenUsage, error) {
+	if reasoning {
+		return w.OpenAIClient.ParseTextReasoning(ctx, prompt)
+	}
+	return w.OpenAIClient.ParseText(ctx, prompt)
+}
+
 func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt string) (string, *gemini.TokenUsage, error) {
-	if w.TextClient != nil {
-		var (
-			text  string
-			usage *gemini.TokenUsage
-			err   error
-		)
-
-		if reasoning {
-			text, usage, err = w.TextClient.ParseTextReasoning(ctx, prompt)
-		} else {
-			text, usage, err = w.TextClient.ParseText(ctx, prompt)
-		}
-
+	if w == nil {
+		return "", nil, errors.New("worker is nil")
+	}
+	preferOpenAI := strings.EqualFold(strings.TrimSpace(w.PreferredClient), "openai") && w.OpenAIClient != nil
+	if preferOpenAI {
+		text, usage, err := w.callOpenAIText(ctx, reasoning, prompt)
 		if err == nil {
 			return text, usage, nil
 		}
-		if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) || w.GeminiClient == nil {
+		if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) {
 			return text, usage, err
 		}
 		if w.logger != nil {
@@ -334,13 +342,22 @@ func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt stri
 				zap.Bool("reasoning", reasoning),
 				zap.Error(err))
 		}
+		return w.GeminiClient.ParseText(ctx, prompt)
 	}
 
-	if w.GeminiClient == nil {
-		return "", nil, errors.New("text client is not configured")
+	text, usage, err := w.GeminiClient.ParseText(ctx, prompt)
+	if err == nil {
+		return text, usage, nil
 	}
-
-	return w.GeminiClient.ParseText(ctx, prompt)
+	if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) || w.OpenAIClient == nil {
+		return text, usage, err
+	}
+	if w.logger != nil {
+		w.logger.Warn("Gemini text parsing failed, falling back to OpenAI",
+			zap.Bool("reasoning", reasoning),
+			zap.Error(err))
+	}
+	return w.callOpenAIText(ctx, reasoning, prompt)
 }
 
 func NormalizeWorkoutType(wt string) string {

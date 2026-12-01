@@ -17,81 +17,98 @@ type ImageParser interface {
 	ParseImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, *gemini.TokenUsage, error)
 }
 
-type fallbackTextParser struct {
-	primary      *Client
+type routedTextParser struct {
+	openai       *Client
 	useReasoning bool
-	fallback     TextParser
+	gemini       TextParser
+	preferOpenAI bool
 	logger       *zap.Logger
 }
 
-// NewFallbackTextParser routes ParseText calls to OpenAI first (Astra when useReasoning is true,
-// Luna otherwise) and transparently falls back to fallback on non-cancelled errors.
-func NewFallbackTextParser(primary *Client, useReasoning bool, fallback TextParser, logger *zap.Logger) TextParser {
+// NewRoutedTextParser routes ParseText calls to OpenAI first when preferOpenAI is
+// true and openaiClient is non-nil (Astra when useReasoning is true, Luna otherwise),
+// or to Gemini first otherwise, automatically falling back to the alternate provider
+// on non-cancelled errors. Returns nil if both clients are nil.
+func NewRoutedTextParser(openaiClient *Client, useReasoning bool, geminiClient TextParser, preferOpenAI bool, logger *zap.Logger) TextParser {
+	if openaiClient == nil && geminiClient == nil {
+		return nil
+	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	if primary == nil {
-		return fallback
-	}
-	return &fallbackTextParser{
-		primary:      primary,
+	return &routedTextParser{
+		openai:       openaiClient,
 		useReasoning: useReasoning,
-		fallback:     fallback,
+		gemini:       geminiClient,
+		preferOpenAI: preferOpenAI,
 		logger:       logger,
 	}
 }
 
-func (p *fallbackTextParser) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
-	var (
-		text  string
-		usage *gemini.TokenUsage
-		err   error
-	)
+func (p *routedTextParser) callOpenAI(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
 	if p.useReasoning {
-		text, usage, err = p.primary.ParseTextReasoning(ctx, prompt)
-	} else {
-		text, usage, err = p.primary.ParseText(ctx, prompt)
+		return p.openai.ParseTextReasoning(ctx, prompt)
 	}
-	if err == nil {
-		return text, usage, nil
+	return p.openai.ParseText(ctx, prompt)
+}
+
+func (p *routedTextParser) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	if p.preferOpenAI && p.openai != nil || p.gemini == nil {
+		text, usage, err := p.callOpenAI(ctx, prompt)
+		if err == nil || ctx.Err() != nil || p.gemini == nil {
+			return text, usage, err
+		}
+		p.logger.Warn("OpenAI text parsing failed, falling back to Gemini", zap.Error(err))
+		return p.gemini.ParseText(ctx, prompt)
 	}
-	if ctx.Err() != nil || p.fallback == nil {
+
+	text, usage, err := p.gemini.ParseText(ctx, prompt)
+	if err == nil || ctx.Err() != nil || p.openai == nil {
 		return text, usage, err
 	}
-	p.logger.Warn("OpenAI text parsing failed, falling back to Gemini", zap.Error(err))
-	return p.fallback.ParseText(ctx, prompt)
+	p.logger.Warn("Gemini text parsing failed, falling back to OpenAI", zap.Error(err))
+	return p.callOpenAI(ctx, prompt)
 }
 
-type fallbackImageParser struct {
-	primary  *Client
-	fallback ImageParser
-	logger   *zap.Logger
+type routedImageParser struct {
+	openai       *Client
+	gemini       ImageParser
+	preferOpenAI bool
+	logger       *zap.Logger
 }
 
-// NewFallbackImageParser routes ParseImage calls to OpenAI first (gpt-6-luna)
-// and transparently falls back to fallback on non-cancelled errors.
-func NewFallbackImageParser(primary *Client, fallback ImageParser, logger *zap.Logger) ImageParser {
+// NewRoutedImageParser routes ParseImage calls to OpenAI (gpt-6-luna) first when
+// preferOpenAI is true and openaiClient is non-nil, or to Gemini first otherwise,
+// automatically falling back on non-cancelled errors. Returns nil if both clients are nil.
+func NewRoutedImageParser(openaiClient *Client, geminiClient ImageParser, preferOpenAI bool, logger *zap.Logger) ImageParser {
+	if openaiClient == nil && geminiClient == nil {
+		return nil
+	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	if primary == nil {
-		return fallback
-	}
-	return &fallbackImageParser{
-		primary:  primary,
-		fallback: fallback,
-		logger:   logger,
+	return &routedImageParser{
+		openai:       openaiClient,
+		gemini:       geminiClient,
+		preferOpenAI: preferOpenAI,
+		logger:       logger,
 	}
 }
 
-func (p *fallbackImageParser) ParseImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, *gemini.TokenUsage, error) {
-	text, usage, err := p.primary.ParseImage(ctx, imageBytes, mimeType, prompt)
-	if err == nil {
-		return text, usage, nil
+func (p *routedImageParser) ParseImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, *gemini.TokenUsage, error) {
+	if p.preferOpenAI && p.openai != nil || p.gemini == nil {
+		text, usage, err := p.openai.ParseImage(ctx, imageBytes, mimeType, prompt)
+		if err == nil || ctx.Err() != nil || p.gemini == nil {
+			return text, usage, err
+		}
+		p.logger.Warn("OpenAI image parsing failed, falling back to Gemini", zap.Error(err))
+		return p.gemini.ParseImage(ctx, imageBytes, mimeType, prompt)
 	}
-	if ctx.Err() != nil || p.fallback == nil {
+
+	text, usage, err := p.gemini.ParseImage(ctx, imageBytes, mimeType, prompt)
+	if err == nil || ctx.Err() != nil || p.openai == nil {
 		return text, usage, err
 	}
-	p.logger.Warn("OpenAI image parsing failed, falling back to Gemini", zap.Error(err))
-	return p.fallback.ParseImage(ctx, imageBytes, mimeType, prompt)
+	p.logger.Warn("Gemini image parsing failed, falling back to OpenAI", zap.Error(err))
+	return p.openai.ParseImage(ctx, imageBytes, mimeType, prompt)
 }

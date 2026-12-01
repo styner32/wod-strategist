@@ -74,6 +74,14 @@ resource "google_cloud_run_v2_service" "api" {
         value = var.gemini_api_key
       }
       env {
+        name  = "OPENAI_API_KEY"
+        value = var.openai_api_key
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = var.preferred_client
+      }
+      env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
       }
@@ -180,6 +188,14 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
+      }
+      env {
+        name  = "OPENAI_API_KEY"
+        value = var.openai_api_key
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = var.preferred_client
       }
       env {
         name  = "GCS_BUCKET_NAME"

@@ -18,6 +18,9 @@ import (
 const (
 	defaultPort              = "8080"
 	defaultWorkerConcurrency = 5
+
+	PreferredClientGemini = "gemini"
+	PreferredClientOpenAI = "openai"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -32,6 +35,7 @@ type Common struct {
 	OpenAIDefaultModel       string // OPENAI_DEFAULT_MODEL — default "gpt-6-luna"
 	OpenAIReasoningModel     string // OPENAI_REASONING_MODEL — default "gpt-6.2-astra"
 	OpenAIReasoningEffort    string // OPENAI_REASONING_EFFORT — default "medium" (low, medium, high, xhigh, max)
+	PreferredClient          string // PREFERRED_CLIENT — "openai" or "gemini" (defaults to "openai" if OPENAI_API_KEY is set, else "gemini")
 	DatabaseURL              string
 	DBMaxOpenConns           int // DB_MAX_OPEN_CONNS — optional positive integer; defaults to 6 (server) / 6 (worker) within 18 budget (2*server + worker)
 	DBMaxIdleConns           int // DB_MAX_IDLE_CONNS — optional positive integer; defaults to 2
@@ -93,7 +97,7 @@ func InitServer() (Server, error) {
 	if appEnv == "" {
 		appEnv = "production"
 	}
-	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort := loadOpenAIConfig()
+	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
 
 	cfg := Server{
 		Common: Common{
@@ -103,6 +107,7 @@ func InitServer() (Server, error) {
 			OpenAIDefaultModel:       openAIDefaultModel,
 			OpenAIReasoningModel:     openAIReasoningModel,
 			OpenAIReasoningEffort:    openAIEffort,
+			PreferredClient:          preferredClient,
 			DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
@@ -152,6 +157,7 @@ func InitServer() (Server, error) {
 		validateDatabaseURL(cfg.DatabaseURL),
 		validateRedisURL(cfg.RedisURL),
 		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
+		validatePreferredClient(cfg.PreferredClient),
 		quotaErr,
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
@@ -208,7 +214,7 @@ func InitWorker() (Worker, error) {
 	concurrency, concurrencyErr := parsePositiveIntWithDefault("WORKER_CONCURRENCY", defaultWorkerConcurrency)
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
-	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort := loadOpenAIConfig()
+	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
 
 	cfg := Worker{
 		CaptureFeedbackEnabled:           strings.EqualFold(os.Getenv("ENABLE_CAPTURE_FEEDBACK"), "true"),
@@ -225,6 +231,7 @@ func InitWorker() (Worker, error) {
 			OpenAIDefaultModel:       openAIDefaultModel,
 			OpenAIReasoningModel:     openAIReasoningModel,
 			OpenAIReasoningEffort:    openAIEffort,
+			PreferredClient:          preferredClient,
 			DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
 			DBMaxOpenConns:           dbMaxOpenConns,
 			DBMaxIdleConns:           dbMaxIdleConns,
@@ -258,6 +265,7 @@ func InitWorker() (Worker, error) {
 		validateThinkingLevel("GEMINI_THINKING_LEVEL", cfg.GeminiThinkingLevel),
 		validateThinkingLevel("GEMINI_THINKING_CHUNK", cfg.GeminiThinkingChunk),
 		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
+		validatePreferredClient(cfg.PreferredClient),
 		chunkFPSErr,
 		concurrencyErr,
 		dbMaxOpenConnsErr,
@@ -436,7 +444,7 @@ func defaultTrueFlag(raw string) bool {
 	return !strings.EqualFold(strings.TrimSpace(raw), "false")
 }
 
-func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort string) {
+func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort, preferred string) {
 	apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	defaultModel = strings.TrimSpace(os.Getenv("OPENAI_DEFAULT_MODEL"))
 	if defaultModel == "" {
@@ -450,5 +458,22 @@ func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort string) {
 	if effort == "" {
 		effort = openai.DefaultReasoningEffort
 	}
-	return apiKey, defaultModel, reasoningModel, effort
+	preferred = strings.ToLower(strings.TrimSpace(os.Getenv("PREFERRED_CLIENT")))
+	if preferred == "" {
+		if apiKey != "" {
+			preferred = PreferredClientOpenAI
+		} else {
+			preferred = PreferredClientGemini
+		}
+	}
+	return apiKey, defaultModel, reasoningModel, effort, preferred
+}
+
+func validatePreferredClient(preferred string) error {
+	switch strings.ToLower(strings.TrimSpace(preferred)) {
+	case PreferredClientGemini, PreferredClientOpenAI:
+		return nil
+	default:
+		return fmt.Errorf("invalid PREFERRED_CLIENT %q: must be one of %s, %s", preferred, PreferredClientGemini, PreferredClientOpenAI)
+	}
 }
