@@ -238,6 +238,7 @@ type responsesReply struct {
 	OutputText string `json:"output_text"`
 	Output     []struct {
 		Type    string `json:"type"`
+		Phase   string `json:"phase,omitempty"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -353,18 +354,40 @@ func extractOutputText(reply *responsesReply) string {
 	if reply == nil {
 		return ""
 	}
-	var b strings.Builder
+	if len(reply.Output) == 0 {
+		return reply.OutputText
+	}
+	var (
+		finalAnswer     strings.Builder
+		defaultMessages strings.Builder
+		hasFinalAnswer  bool
+	)
 	for _, item := range reply.Output {
+		itemType := strings.ToLower(strings.TrimSpace(item.Type))
+		if itemType != "" && itemType != "message" {
+			continue
+		}
+		phase := strings.ToLower(strings.TrimSpace(item.Phase))
+		if phase != "" && phase != "final_answer" {
+			continue
+		}
 		for _, part := range item.Content {
-			if part.Type == "" || part.Type == "output_text" || part.Type == "text" {
-				b.WriteString(part.Text)
+			partType := strings.ToLower(strings.TrimSpace(part.Type))
+			if partType != "" && partType != "output_text" && partType != "text" {
+				continue
+			}
+			if phase == "final_answer" {
+				hasFinalAnswer = true
+				finalAnswer.WriteString(part.Text)
+			} else {
+				defaultMessages.WriteString(part.Text)
 			}
 		}
 	}
-	if b.Len() > 0 {
-		return b.String()
+	if hasFinalAnswer {
+		return finalAnswer.String()
 	}
-	return reply.OutputText
+	return defaultMessages.String()
 }
 
 // tokenUsageFromReply converts OpenAI Responses usage into gemini.TokenUsage without

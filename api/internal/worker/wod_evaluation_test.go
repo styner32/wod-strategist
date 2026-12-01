@@ -427,7 +427,7 @@ var _ = Describe("WOD full-session evaluation", func() {
 		Expect(body.Contents[0].Parts[0].VideoMetadata.EndOffset).To(Equal("500s"))
 	})
 
-	It("retries at most once on segments[1] with a bounded window when segments[0] is unresolved and never scans the full video", func() {
+	It("returns unresolved after a single bounded query on segments[0] when seconds is null or target is unconfirmed without advancing to segments[1]", func() {
 		segments := []Segment{
 			{Start: "01:00", End: "01:20", Type: "Clean"},
 			{Start: "04:00", End: "06:00", Type: "Clean"},
@@ -461,65 +461,144 @@ var _ = Describe("WOD full-session evaluation", func() {
 			Expect(body.GenerationConfig.ThinkingConfig.ThinkingLevel).To(Equal("LOW"))
 		}
 
-		// Subcase A: 1st unresolved, 2nd (segments[1]) confirmed
-		transportRetry := testhelpers.NewMockTransport()
-		clientRetry, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+		// Case 1: seconds is null -> returns unresolved after 1 query on segments[0]
+		transportNull := testhelpers.NewMockTransport()
+		clientNull, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
 			APIKey:     "test",
-			HTTPClient: &http.Client{Transport: transportRetry},
+			HTTPClient: &http.Client{Transport: transportNull},
 		})
 		Expect(err).To(Succeed())
-		transportRetry.New("https://generativelanguage.googleapis.com").
+		transportNull.New("https://generativelanguage.googleapis.com").
 			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 			Reply(http.StatusOK).
 			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"seconds":null,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"brief practice rep"}`}}}}}})
-		transportRetry.New("https://generativelanguage.googleapis.com").
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-			Reply(http.StatusOK).
-			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"seconds":245,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"actual WOD onset"}`}}}}}})
 
-		wRetry := &Worker{GeminiClient: clientRetry, logger: zap.NewNop()}
-		gotRetry := wRetry.detectWODStart(
+		wNull := &Worker{GeminiClient: clientNull, logger: zap.NewNop()}
+		gotNull := wNull.detectWODStart(
 			context.Background(),
 			VideoAnalysisPayload{WorkoutType: "wod"},
 			&gemini.UploadResult{FileURI: "https://example.com/video", MIMEType: "video/mp4", VideoDuration: 25 * time.Minute},
 			segments,
 			nil,
 		)
-		Expect(gotRetry.Status).To(Equal("confirmed"))
-		Expect(gotRetry.Seconds).NotTo(BeNil())
-		Expect(*gotRetry.Seconds).To(Equal(245.0))
-		Expect(transportRetry.Verify()).To(Succeed())
-		Expect(transportRetry.Requests()).To(HaveLen(2))
-		assertBoundedLowResRequest(transportRetry.Requests()[0].Body, "30s", "80s")
-		assertBoundedLowResRequest(transportRetry.Requests()[1].Body, "210s", "270s")
+		Expect(gotNull.Status).To(Equal("unresolved"))
+		Expect(gotNull.Seconds).To(BeNil())
+		Expect(transportNull.Verify()).To(Succeed())
+		Expect(transportNull.Requests()).To(HaveLen(1))
+		assertBoundedLowResRequest(transportNull.Requests()[0].Body, "30s", "80s")
 
-		// Subcase B: both unresolved -> stops at 2 requests, never scans segments[2] or full video
-		transportStop := testhelpers.NewMockTransport()
-		clientStop, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+		// Case 2: target_confirmed is false -> returns unresolved after 1 query on segments[0]
+		transportUnconfirmed := testhelpers.NewMockTransport()
+		clientUnconfirmed, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
 			APIKey:     "test",
-			HTTPClient: &http.Client{Transport: transportStop},
+			HTTPClient: &http.Client{Transport: transportUnconfirmed},
 		})
 		Expect(err).To(Succeed())
-		for range 2 {
-			transportStop.New("https://generativelanguage.googleapis.com").
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-				Reply(http.StatusOK).
-				JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"seconds":null,"target_confirmed":false,"preceding_activity":"unknown","evidence":"unclear onset"}`}}}}}})
-		}
+		transportUnconfirmed.New("https://generativelanguage.googleapis.com").
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"seconds":65,"target_confirmed":false,"preceding_activity":"rest_setup","evidence":"occluded athlete"}`}}}}}})
 
-		wStop := &Worker{GeminiClient: clientStop, logger: zap.NewNop()}
-		gotStop := wStop.detectWODStart(
+		wUnconfirmed := &Worker{GeminiClient: clientUnconfirmed, logger: zap.NewNop()}
+		gotUnconfirmed := wUnconfirmed.detectWODStart(
 			context.Background(),
 			VideoAnalysisPayload{WorkoutType: "wod"},
 			&gemini.UploadResult{FileURI: "https://example.com/video", MIMEType: "video/mp4", VideoDuration: 25 * time.Minute},
 			segments,
 			nil,
 		)
-		Expect(gotStop.Status).To(Equal("unresolved"))
-		Expect(transportStop.Verify()).To(Succeed())
-		Expect(transportStop.Requests()).To(HaveLen(2))
-		assertBoundedLowResRequest(transportStop.Requests()[0].Body, "30s", "80s")
-		assertBoundedLowResRequest(transportStop.Requests()[1].Body, "210s", "270s")
+		Expect(gotUnconfirmed.Status).To(Equal("unresolved"))
+		Expect(gotUnconfirmed.Seconds).To(BeNil())
+		Expect(transportUnconfirmed.Verify()).To(Succeed())
+		Expect(transportUnconfirmed.Requests()).To(HaveLen(1))
+		assertBoundedLowResRequest(transportUnconfirmed.Requests()[0].Body, "30s", "80s")
+	})
+
+	It("rejects an onset timestamp outside the inspected video window even if covered by another segment", func() {
+		transport := testhelpers.NewMockTransport()
+		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:     "test",
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).To(Succeed())
+		// Attempt 0 inspects [30s, 80s]; model hallucinates 245s (which belongs to segments[1]).
+		transport.New("https://generativelanguage.googleapis.com").
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"seconds":245,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"hallucinated future set"}`}}}}}})
+
+		w := &Worker{GeminiClient: client, logger: zap.NewNop()}
+		got := w.detectWODStart(
+			context.Background(),
+			VideoAnalysisPayload{WorkoutType: "wod"},
+			&gemini.UploadResult{FileURI: "https://example.com/video", MIMEType: "video/mp4", VideoDuration: 25 * time.Minute},
+			[]Segment{
+				{Start: "01:00", End: "01:20", Type: "Clean"},
+				{Start: "04:00", End: "06:00", Type: "Clean"},
+			},
+			nil,
+		)
+		Expect(got.Status).To(Equal("unresolved"))
+		Expect(got.Seconds).To(BeNil())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(1))
+	})
+
+	It("stops as unresolved without advancing to segments[1] when the first window query fails transiently or returns invalid JSON", func() {
+		segments := []Segment{
+			{Start: "00:05", End: "01:00", Type: "Burpee"},
+			{Start: "04:00", End: "06:00", Type: "Burpee"},
+		}
+
+		// Case A: transient HTTP 503 error on attempt 0
+		transportErr := testhelpers.NewMockTransport()
+		clientErr, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:     "test",
+			HTTPClient: &http.Client{Transport: transportErr},
+		})
+		Expect(err).To(Succeed())
+		transportErr.New("https://generativelanguage.googleapis.com").
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Reply(http.StatusServiceUnavailable).
+			JSON(map[string]any{"error": map[string]any{"message": "temporarily unavailable"}})
+
+		wErr := &Worker{GeminiClient: clientErr, logger: zap.NewNop()}
+		gotErr := wErr.detectWODStart(
+			context.Background(),
+			VideoAnalysisPayload{WorkoutType: "wod"},
+			&gemini.UploadResult{FileURI: "https://example.com/video", MIMEType: "video/mp4", VideoDuration: 25 * time.Minute},
+			segments,
+			nil,
+		)
+		Expect(gotErr.Status).To(Equal("unresolved"))
+		Expect(gotErr.Seconds).To(BeNil())
+		Expect(transportErr.Verify()).To(Succeed())
+		Expect(transportErr.Requests()).To(HaveLen(1))
+
+		// Case B: malformed JSON on attempt 0
+		transportBadJSON := testhelpers.NewMockTransport()
+		clientBadJSON, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:     "test",
+			HTTPClient: &http.Client{Transport: transportBadJSON},
+		})
+		Expect(err).To(Succeed())
+		transportBadJSON.New("https://generativelanguage.googleapis.com").
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "not valid json"}}}}}})
+
+		wBadJSON := &Worker{GeminiClient: clientBadJSON, logger: zap.NewNop()}
+		gotBadJSON := wBadJSON.detectWODStart(
+			context.Background(),
+			VideoAnalysisPayload{WorkoutType: "wod"},
+			&gemini.UploadResult{FileURI: "https://example.com/video", MIMEType: "video/mp4", VideoDuration: 25 * time.Minute},
+			segments,
+			nil,
+		)
+		Expect(gotBadJSON.Status).To(Equal("unresolved"))
+		Expect(gotBadJSON.Seconds).To(BeNil())
+		Expect(transportBadJSON.Verify()).To(Succeed())
+		Expect(transportBadJSON.Requests()).To(HaveLen(1))
 	})
 })
 

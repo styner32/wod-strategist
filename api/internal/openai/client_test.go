@@ -316,6 +316,101 @@ var _ = Describe("Responses API completion status", func() {
 		Expect(usage2.TotalTokens).To(Equal(int32(60)))
 		Expect(transport.Verify()).To(Succeed())
 	})
+
+	It("extracts only final_answer message text and ignores reasoning and commentary items", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT62Astra,
+				"status":      "completed",
+				"output_text": "Checking observations...{\"form\":88}",
+				"output": []map[string]any{
+					{
+						"type": "reasoning",
+						"content": []map[string]any{{
+							"type": "text",
+							"text": "internal reasoning notes",
+						}},
+					},
+					{
+						"type":  "message",
+						"phase": "commentary",
+						"content": []map[string]any{{
+							"type": "output_text",
+							"text": "Checking observations...",
+						}},
+					},
+					{
+						"type":  "message",
+						"phase": "final_answer",
+						"content": []map[string]any{{
+							"type": "output_text",
+							"text": `{"form":88}`,
+						}},
+					},
+				},
+				"usage": map[string]any{
+					"input_tokens":  200,
+					"output_tokens": 50,
+					"total_tokens":  250,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		text, usage, err := client.ParseTextReasoning(context.Background(), "evaluate workout")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal(`{"form":88}`))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.TotalTokens).To(Equal(int32(250)))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("returns an error with preserved usage when output contains only commentary without a final_answer", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT62Astra,
+				"status":      "completed",
+				"output_text": "Still working...",
+				"output": []map[string]any{{
+					"type":  "message",
+					"phase": "commentary",
+					"content": []map[string]any{{
+						"type": "output_text",
+						"text": "Still working...",
+					}},
+				}},
+				"usage": map[string]any{
+					"input_tokens":  300,
+					"output_tokens": 40,
+					"total_tokens":  340,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		text, usage, err := client.ParseTextReasoning(context.Background(), "evaluate workout")
+		Expect(err).To(MatchError(ContainSubstring("no content from openai response")))
+		Expect(text).To(BeEmpty())
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.PromptTokens).To(Equal(int32(300)))
+		Expect(transport.Verify()).To(Succeed())
+	})
 })
 
 var _ = Describe("NewRoutedTextParser", func() {
