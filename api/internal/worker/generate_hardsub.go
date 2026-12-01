@@ -15,6 +15,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/subtitle"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -78,7 +79,7 @@ func (w *Worker) handleGenerateHardSubTask(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
 	}
 
-	ctx, slotWait := withMediaSlotWaitTracker(withWorkerMediaRuntime(ctx, w))
+	ctx, slotWait := media.WithWaitTracker(withWorkerMediaRuntime(ctx, w))
 
 	w.logger.Info("Processing hardsub generation",
 		zap.String("session_id", p.SessionID),

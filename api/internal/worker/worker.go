@@ -231,7 +231,6 @@ type Worker struct {
 	PipelineMode           PipelineMode
 	logger                 *zap.Logger
 	stretchHistoryRevision *int64
-	mediaLimiter           *mediaCPULimiter
 	activityReviewSleep    func(context.Context, time.Duration) error
 }
 
@@ -275,7 +274,6 @@ func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, gemi
 		QueueClient:                      queueClient,
 		MediaRunner:                      media.NewRunner(true, log),
 		logger:                           log,
-		mediaLimiter:                     newMediaCPULimiter(),
 	}
 }
 

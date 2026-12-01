@@ -9,7 +9,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 )
 
-var _ = FDescribe("ParseChunkResponse", func() {
+var _ = Describe("ParseChunkResponse", func() {
 	Describe("exercise tag extraction and stripping", func() {
 		It("extracts [EXERCISE: ...] tags case-insensitively and strips them from Output", func() {
 			cases := []struct {

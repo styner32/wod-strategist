@@ -2,60 +2,37 @@ package worker
 
 import (
 	"context"
-	"sync"
 	"time"
 
+	"github.com/wod-strategist/api/internal/modules/media"
 	"go.uber.org/zap"
 )
 
-type mediaExecutionLane string
-
-const (
-	mediaLaneLiveChunk mediaExecutionLane = "live_chunk"
-	mediaLaneShared    mediaExecutionLane = "shared"
-)
-
 type (
-	mediaLaneContextKey     struct{}
-	heldMediaLaneContextKey struct{}
-	mediaRuntimeContextKey  struct{}
-	mediaWaitTrackerKey     struct{}
+	mediaLaneContextKey    struct{}
+	mediaRuntimeContextKey struct{}
 )
 
-type mediaCPULimiter struct {
-	liveChunkSlot   chan struct{}
-	sharedMediaSlot chan struct{}
-}
+var defaultMediaRunner = media.NewRunner(true, zap.NewNop())
 
-func newMediaCPULimiter() *mediaCPULimiter {
-	return &mediaCPULimiter{
-		liveChunkSlot:   make(chan struct{}, 1),
-		sharedMediaSlot: make(chan struct{}, 1),
+func (w *Worker) effectiveMediaRunner() *media.Runner {
+	if w != nil && w.MediaRunner != nil {
+		return w.MediaRunner
 	}
-}
-
-var defaultMediaCPULimiter = newMediaCPULimiter()
-
-func (w *Worker) effectiveMediaLimiter() *mediaCPULimiter {
-	if w != nil && w.mediaLimiter != nil {
-		return w.mediaLimiter
-	}
-	return defaultMediaCPULimiter
+	return defaultMediaRunner
 }
 
 type mediaRuntimeConfig struct {
-	limiter *mediaCPULimiter
+	runner  *media.Runner
 	enabled bool
-	logger  *zap.Logger
 }
 
 func withWorkerMediaRuntime(ctx context.Context, w *Worker) context.Context {
+	runner := w.effectiveMediaRunner()
+	enabled := w.mediaCPUSlotsEnabled() && runner.Enabled()
 	cfg := mediaRuntimeConfig{
-		limiter: w.effectiveMediaLimiter(),
-		enabled: w.mediaCPUSlotsEnabled(),
-	}
-	if w != nil {
-		cfg.logger = w.logger
+		runner:  runner,
+		enabled: enabled,
 	}
 	out := context.WithValue(ctx, mediaRuntimeContextKey{}, cfg)
 	if cfg.enabled {
@@ -64,71 +41,32 @@ func withWorkerMediaRuntime(ctx context.Context, w *Worker) context.Context {
 	return out
 }
 
-func withMediaExecutionLane(ctx context.Context, lane mediaExecutionLane) context.Context {
+func withMediaExecutionLane(ctx context.Context, lane media.Lane) context.Context {
 	return context.WithValue(ctx, mediaLaneContextKey{}, lane)
 }
 
-func mediaExecutionLaneFromContext(ctx context.Context) mediaExecutionLane {
-	if lane, ok := ctx.Value(mediaLaneContextKey{}).(mediaExecutionLane); ok && lane != "" {
+func mediaExecutionLaneFromContext(ctx context.Context) media.Lane {
+	if lane, ok := ctx.Value(mediaLaneContextKey{}).(media.Lane); ok && lane != "" {
 		return lane
 	}
-	return mediaLaneShared
+	return media.LaneShared
 }
 
-type mediaSlotWaitTracker struct {
-	mu    sync.Mutex
-	total time.Duration
-	count int
-}
-
-func withMediaSlotWaitTracker(ctx context.Context) (context.Context, *mediaSlotWaitTracker) {
-	tracker := &mediaSlotWaitTracker{}
-	return context.WithValue(ctx, mediaWaitTrackerKey{}, tracker), tracker
-}
-
-func (t *mediaSlotWaitTracker) add(d time.Duration) {
-	if t == nil || d <= 0 {
-		return
-	}
-	t.mu.Lock()
-	t.total += d
-	t.count++
-	t.mu.Unlock()
-}
-
-func (t *mediaSlotWaitTracker) WaitDuration() time.Duration {
-	if t == nil {
-		return 0
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.total
-}
-
-func (t *mediaSlotWaitTracker) WaitCount() int {
-	if t == nil {
-		return 0
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.count
-}
-
-// runMediaExec acquires the lane's CPU execution slot strictly for the duration
-// of the underlying media command (ffmpeg/ffprobe) and releases it immediately
-// afterward so AI/GCS network waits never hold a CPU slot.
+// runMediaExec acquires the lane's CPU execution slot via the shared media.Runner
+// strictly for the duration of the underlying media command (ffmpeg/ffprobe) and
+// releases it immediately afterward so AI/GCS network waits never hold a CPU slot.
 func runMediaExec(ctx context.Context, stage string, fn func(execCtx context.Context) error) (time.Duration, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	runtimeCfg := mediaRuntimeConfig{
-		limiter: defaultMediaCPULimiter,
+		runner:  defaultMediaRunner,
 		enabled: true,
 	}
 	if stored, ok := ctx.Value(mediaRuntimeContextKey{}).(mediaRuntimeConfig); ok {
 		runtimeCfg = stored
-		if runtimeCfg.limiter == nil {
-			runtimeCfg.limiter = defaultMediaCPULimiter
+		if runtimeCfg.runner == nil {
+			runtimeCfg.runner = defaultMediaRunner
 		}
 	}
 	if !runtimeCfg.enabled {
@@ -136,35 +74,7 @@ func runMediaExec(ctx context.Context, stage string, fn func(execCtx context.Con
 	}
 
 	lane := mediaExecutionLaneFromContext(ctx)
-	if held, ok := ctx.Value(heldMediaLaneContextKey{}).(mediaExecutionLane); ok && held == lane {
-		return 0, fn(withLimitedMediaThreads(ctx))
-	}
-
-	slot := runtimeCfg.limiter.sharedMediaSlot
-	if lane == mediaLaneLiveChunk {
-		slot = runtimeCfg.limiter.liveChunkSlot
-	}
-
-	waitStart := time.Now()
-	select {
-	case slot <- struct{}{}:
-	case <-ctx.Done():
-		return time.Since(waitStart), ctx.Err()
-	}
-	waitDur := time.Since(waitStart)
-	defer func() { <-slot }()
-
-	if tracker, ok := ctx.Value(mediaWaitTrackerKey{}).(*mediaSlotWaitTracker); ok {
-		tracker.add(waitDur)
-	}
-	if runtimeCfg.logger != nil && waitDur >= 25*time.Millisecond {
-		runtimeCfg.logger.Info("Media CPU slot acquired after wait",
-			zap.String("stage", stage),
-			zap.String("lane", string(lane)),
-			zap.Int64("media_cpu_slot_wait_ms", waitDur.Milliseconds()),
-		)
-	}
-
-	execCtx := withLimitedMediaThreads(context.WithValue(ctx, heldMediaLaneContextKey{}, lane))
-	return waitDur, fn(execCtx)
+	return runtimeCfg.runner.WithLane(lane).Run(ctx, stage, func(execCtx context.Context) error {
+		return fn(withLimitedMediaThreads(execCtx))
+	})
 }

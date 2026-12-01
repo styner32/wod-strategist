@@ -162,3 +162,53 @@ var _ = Describe("Run", func() {
 		wg.Wait()
 	})
 })
+
+var _ = Describe("Enabled", func() {
+	It("reports enabled state and safely returns false for nil receivers", func() {
+		var nilRunner *Runner
+		Expect(nilRunner.Enabled()).To(BeFalse())
+		Expect(nilRunner.WithLane(LaneLiveChunk)).To(BeNil())
+		Expect(NewRunner(true, nil).Enabled()).To(BeTrue())
+		Expect(NewRunner(false, nil).Enabled()).To(BeFalse())
+	})
+})
+
+var _ = Describe("SlotInUse", func() {
+	It("tracks held slots per lane and handles nil receivers safely", func() {
+		var nilRunner *Runner
+		Expect(nilRunner.SlotInUse(LaneShared)).To(Equal(0))
+		Expect(nilRunner.SlotInUse(LaneLiveChunk)).To(Equal(0))
+
+		r := NewRunner(true, zap.NewNop())
+		Expect(r.SlotInUse(LaneShared)).To(Equal(0))
+		Expect(r.SlotInUse(LaneLiveChunk)).To(Equal(0))
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.Run(context.Background(), "slot_probe", func(context.Context) error {
+				close(entered)
+				<-release
+				return nil
+			})
+			done <- err
+		}()
+
+		<-entered
+		Expect(r.SlotInUse(LaneShared)).To(Equal(1))
+		Expect(r.SlotInUse(LaneLiveChunk)).To(Equal(0))
+		close(release)
+		Expect(<-done).NotTo(HaveOccurred())
+		Expect(r.SlotInUse(LaneShared)).To(Equal(0))
+	})
+})
+
+var _ = Describe("WithWaitTracker", func() {
+	It("handles nil trackers safely", func() {
+		var nilTracker *WaitTracker
+		nilTracker.add(10 * time.Millisecond)
+		Expect(nilTracker.WaitDuration()).To(Equal(time.Duration(0)))
+		Expect(nilTracker.WaitCount()).To(Equal(0))
+	})
+})

@@ -52,9 +52,28 @@ func NewRunner(enabled bool, logger *zap.Logger) *Runner {
 
 // WithLane returns a shallow view bound to the given lane sharing the same CPU slots.
 func (r *Runner) WithLane(lane Lane) *Runner {
+	if r == nil {
+		return nil
+	}
 	cp := *r
 	cp.lane = lane
 	return &cp
+}
+
+// Enabled reports whether CPU slot isolation is enabled on this runner.
+func (r *Runner) Enabled() bool {
+	return r != nil && r.enabled
+}
+
+// SlotInUse reports how many slots are currently held in the given lane.
+func (r *Runner) SlotInUse(lane Lane) int {
+	if r == nil || r.pool == nil {
+		return 0
+	}
+	if lane == LaneLiveChunk {
+		return len(r.pool.live)
+	}
+	return len(r.pool.shared)
 }
 
 // DecoderThreads returns the ffmpeg/ffprobe -threads value for this runner.
@@ -137,11 +156,22 @@ func WithWaitTracker(ctx context.Context) (context.Context, *WaitTracker) {
 }
 
 func (t *WaitTracker) add(d time.Duration) {
-	if d > 0 {
+	if t != nil && d > 0 {
 		t.totalNs.Add(int64(d))
 		t.count.Add(1)
 	}
 }
 
-func (t *WaitTracker) WaitDuration() time.Duration { return time.Duration(t.totalNs.Load()) }
-func (t *WaitTracker) WaitCount() int              { return int(t.count.Load()) }
+func (t *WaitTracker) WaitDuration() time.Duration {
+	if t == nil {
+		return 0
+	}
+	return time.Duration(t.totalNs.Load())
+}
+
+func (t *WaitTracker) WaitCount() int {
+	if t == nil {
+		return 0
+	}
+	return int(t.count.Load())
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -351,12 +352,12 @@ func (w *Worker) HandlePrepareRecordingChunkTask(ctx context.Context, task *asyn
 		}
 		return err
 	}
-	workCtx, done, err := w.recordingMediaContext(withMediaExecutionLane(ctx, mediaLaneLiveChunk), run, "chunk_media_preparations", prep.ID, token)
+	workCtx, done, err := w.recordingMediaContext(withMediaExecutionLane(ctx, media.LaneLiveChunk), run, "chunk_media_preparations", prep.ID, token)
 	if err != nil {
 		return w.failRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, token, "chunk_preparation", err)
 	}
 	defer done()
-	workCtx, slotWait := withMediaSlotWaitTracker(workCtx)
+	workCtx, slotWait := media.WithWaitTracker(workCtx)
 	started := time.Now()
 	scoped := w.scopedSessionWorker(workCtx)
 	if err = scoped.prepareRecordingChunk(workCtx, run, prep, token); err != nil {

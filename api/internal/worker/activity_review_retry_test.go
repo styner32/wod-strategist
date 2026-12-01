@@ -23,6 +23,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -109,7 +110,6 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		workerInstance := NewWorker(conn, storageClient, "test-bucket", client, queue, zap.New(core))
 		workerInstance.ActivityCountingEnabled = true
 		workerInstance.TrackingContinuityEnabled = true
-		workerInstance.mediaLimiter = newMediaCPULimiter()
 		workerInstance.activityReviewSleep = func(_ context.Context, d time.Duration) error {
 			backoffMu.Lock()
 			observedBackoffs = append(observedBackoffs, d)
@@ -255,7 +255,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 				inRetryPhase := len(observedBackoffs) > 0
 				backoffMu.Unlock()
 				if strings.Contains(req.URL.Path, ":generateContent") && inRetryPhase {
-					if len(w.mediaLimiter.sharedMediaSlot) > 0 {
+					if w.MediaRunner.SlotInUse(media.LaneShared) > 0 {
 						retrySlotHeldDuringAI.Add(1)
 					}
 				}
@@ -264,7 +264,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		w.activityReviewSleep = func(_ context.Context, d time.Duration) error {
 			// Wait briefly for the sibling window's initial FFmpeg extraction to finish so we can
 			// assert that no window holds sharedMediaSlot across its Gemini HTTP calls or retries.
-			Eventually(func() int { return len(w.mediaLimiter.sharedMediaSlot) }, 2*time.Second, 5*time.Millisecond).Should(Equal(0))
+			Eventually(func() int { return w.MediaRunner.SlotInUse(media.LaneShared) }, 2*time.Second, 5*time.Millisecond).Should(Equal(0))
 			backoffMu.Lock()
 			observedBackoffs = append(observedBackoffs, d)
 			backoffMu.Unlock()
@@ -354,7 +354,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(retrySlotHeldDuringAI.Load()).To(BeZero(), "media CPU slot must be released before Gemini generateContent HTTP round-trip")
-		Expect(len(w.mediaLimiter.sharedMediaSlot)).To(Equal(0))
+		Expect(w.MediaRunner.SlotInUse(media.LaneShared)).To(Equal(0))
 
 		// Verify all 3 Window 2 requests sent the exact same extracted frame-grid + tracking image payload.
 		var win2Bodies []string
@@ -658,10 +658,9 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 	})
 
 	It("isolates the dedicated live-chunk CPU slot from contended shared media CPU tasks", func() {
-		limiter := newMediaCPULimiter()
 		testWorker := &Worker{
-			mediaLimiter: limiter,
-			logger:       zap.NewNop(),
+			MediaRunner: media.NewRunner(true, zap.NewNop()),
+			logger:      zap.NewNop(),
 		}
 		baseCtx := withWorkerMediaRuntime(context.Background(), testWorker)
 
@@ -672,7 +671,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 
 		go func() {
 			defer GinkgoRecover()
-			_, err := runMediaExec(withMediaExecutionLane(baseCtx, mediaLaneShared), "hardsub", func(context.Context) error {
+			_, err := runMediaExec(withMediaExecutionLane(baseCtx, media.LaneShared), "hardsub", func(context.Context) error {
 				cur := currentShared.Add(1)
 				for {
 					prev := maxShared.Load()
@@ -693,7 +692,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		// Second shared-lane task must queue behind shared1 and record wait duration without failing.
 		go func() {
 			defer GinkgoRecover()
-			trackedCtx, tracker := withMediaSlotWaitTracker(withMediaExecutionLane(baseCtx, mediaLaneShared))
+			trackedCtx, tracker := media.WithWaitTracker(withMediaExecutionLane(baseCtx, media.LaneShared))
 			_, err := runMediaExec(trackedCtx, "extract_frame_grid", func(context.Context) error {
 				cur := currentShared.Add(1)
 				for {
@@ -713,7 +712,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		// Dedicated live-chunk lane must run immediately while shared lane is saturated!
 		liveStart := time.Now()
 		liveRan := false
-		_, liveErr := runMediaExec(withMediaExecutionLane(baseCtx, mediaLaneLiveChunk), "prepare_chunk", func(execCtx context.Context) error {
+		_, liveErr := runMediaExec(withMediaExecutionLane(baseCtx, media.LaneLiveChunk), "prepare_chunk", func(execCtx context.Context) error {
 			liveRan = true
 			Expect(mediaThreadsLimited(execCtx)).To(BeTrue())
 			return nil
