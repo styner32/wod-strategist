@@ -32,17 +32,6 @@ func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint,
 	return asynq.NewTask(TypeChunkAnalysisWithSession, data), nil
 }
 
-type chunkAnalysisRequest struct {
-	SessionID         string
-	FilePath          string
-	ProfileID         uint
-	SourceGeneration  int64
-	StartSecs         float64
-	EndSecs           float64
-	HeartRateBPM      int
-	WorkoutConfidence float64
-}
-
 func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
 	var p VideoAnalysisWithSessionPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
@@ -118,9 +107,6 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 	}
 
 	if err != nil {
-		if isChunkValidationError(err) {
-			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
-		}
 		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
 			w.logger.Warn("Chunk analysis returned empty output",
 				zap.String("session_id", p.SessionID),

@@ -2,11 +2,11 @@ package video_analysis
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/session"
 	"github.com/wod-strategist/api/internal/movement"
 	"gorm.io/gorm"
 )
@@ -22,16 +22,16 @@ func buildChunkPromptInput(
 	ctx context.Context,
 	dbConn *gorm.DB,
 	profile *db.Profile,
-	session *db.Session,
+	sess *db.Session,
 	priorChunks []db.ChunkAnalysisResult,
 	heartRateBPM int,
 	opts ChunkAnalysisOptions,
 	trackingPrompt string,
 ) prompt.ChunkAnalysisInput {
-	hints := parseMovementHints(session.MovementHints)
+	hints, _ := session.DecodeMovementHints(sess.MovementHints)
 	hasPriorTraveling := false
-	normalizedHints := prompt.NormalizeMovementHintsForWOD(hints, session.WODDescription)
-	if !movement.HasTravelingPolicyContext(normalizedHints, session.WODDescription) {
+	normalizedHints := prompt.NormalizeMovementHintsForWOD(hints, sess.WODDescription)
+	if !movement.HasTravelingPolicyContext(normalizedHints, sess.WODDescription) {
 		hasPriorTraveling = hasPriorTravelingMovement(priorChunks)
 	}
 	var injuries []string
@@ -39,9 +39,9 @@ func buildChunkPromptInput(
 		injuries = []string{*profile.Injuries}
 	}
 	return prompt.ChunkAnalysisInput{
-		WorkoutType:    session.WorkoutType,
+		WorkoutType:    sess.WorkoutType,
 		FitnessLevel:   profile.FitnessLevel,
-		WODDescription: session.WODDescription,
+		WODDescription: sess.WODDescription,
 		MovementHints:  hints,
 		Injuries:       injuries,
 		PersonalProfile: prompt.FormatProfileSummary(prompt.ProfileSummary{
@@ -53,7 +53,7 @@ func buildChunkPromptInput(
 			HeightCm:     profile.HeightCm,
 			WeightKg:     profile.WeightKg,
 		}),
-		AppearanceCues:            loadAppearanceCues(ctx, dbConn, profile, session.SessionID),
+		AppearanceCues:            loadAppearanceCues(ctx, dbConn, profile, sess.SessionID),
 		HeartRateBPM:              heartRateBPM,
 		HasPriorTravelingMovement: hasPriorTraveling,
 		TrackingContinuityEnabled: opts.TrackingContinuityEnabled,
@@ -62,15 +62,41 @@ func buildChunkPromptInput(
 		TrackingPrompt:            trackingPrompt,
 	}
 }
+
+// LoadAppearanceCues resolves persistent profile and session appearance cues from DB.
+func LoadAppearanceCues(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string) []string {
+	if dbConn == nil {
+		return nil
+	}
+	if profileID == 0 && sessionID != "" {
+		var sess db.Session
+		if err := dbConn.WithContext(ctx).Where("session_id = ?", sessionID).First(&sess).Error; err == nil {
+			profileID = sess.ProfileID
+		}
+	}
+	var profile *db.Profile
+	if profileID != 0 {
+		var loaded db.Profile
+		if err := dbConn.WithContext(ctx).First(&loaded, profileID).Error; err == nil {
+			profile = &loaded
+		}
+	}
+	return loadAppearanceCues(ctx, dbConn, profile, sessionID)
+}
+
 func loadAppearanceCues(ctx context.Context, dbConn *gorm.DB, profile *db.Profile, sessionID string) []string {
 	var cues []string
-	if text := prompt.ExtractAppearanceText(profile.Appearance); text != "" {
-		cues = append(cues, text)
-	}
-	var hint db.SessionAppearanceHint
-	if err := dbConn.WithContext(ctx).Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
-		if text := prompt.ExtractAppearanceText(hint.Hints); text != "" {
+	if profile != nil {
+		if text := prompt.ExtractAppearanceText(profile.Appearance); text != "" {
 			cues = append(cues, text)
+		}
+	}
+	if dbConn != nil && sessionID != "" {
+		var hint db.SessionAppearanceHint
+		if err := dbConn.WithContext(ctx).Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
+			if text := prompt.ExtractAppearanceText(hint.Hints); text != "" {
+				cues = append(cues, text)
+			}
 		}
 	}
 	return cues
@@ -88,29 +114,4 @@ func hasPriorTravelingMovement(priorChunks []db.ChunkAnalysisResult) bool {
 	}
 	_, detected := ClassifyChunkActivity(latest, "wod")
 	return movement.IsTravelingPolicyMovement(detected) || movement.IsTravelingPolicyMovement(latest.ExerciseType)
-}
-
-func parseMovementHints(doc db.JSONDocument) []string {
-	if len(doc) == 0 {
-		return nil
-	}
-	var hints []string
-	if err := json.Unmarshal(doc, &hints); err != nil {
-		return nil
-	}
-	result := make([]string, 0, len(hints))
-	seen := make(map[string]struct{}, len(hints))
-	for _, hint := range hints {
-		hint = strings.TrimSpace(hint)
-		key := strings.ToLower(hint)
-		if hint == "" {
-			continue
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		result = append(result, hint)
-	}
-	return result
 }

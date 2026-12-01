@@ -13,7 +13,6 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
-	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/movement"
 	"github.com/wod-strategist/api/internal/sensor"
 	"github.com/wod-strategist/api/internal/timeline"
@@ -95,22 +94,6 @@ type wodSegmentEvidence struct {
 	EndSecs         float64  `json:"end_secs"`
 	Form            []string `json:"form_observations"`
 	Pace            []string `json:"pace_observations"`
-}
-
-func decodeWODEvidence(text string, seg Segment) (wodSegmentEvidence, bool) {
-	var e wodSegmentEvidence
-	start := strings.Index(text, "```wod_evidence")
-	if start < 0 {
-		return e, false
-	}
-	text = text[start+len("```wod_evidence"):]
-	end := strings.Index(text, "```")
-	if end < 0 || json.Unmarshal([]byte(strings.TrimSpace(text[:end])), &e) != nil {
-		return e, false
-	}
-	lo, hi := convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()
-	valid := e.TargetConfirmed && !video_analysis.IsNonExerciseMovement(e.Movement) && e.StartSecs >= lo && e.EndSecs <= hi && e.EndSecs > e.StartSecs && !math.IsNaN(e.EndSecs) && !math.IsInf(e.EndSecs, 0)
-	return e, valid
 }
 
 func (w *Worker) detectWODStart(ctx context.Context, p VideoAnalysisPayload, upload *gemini.UploadResult, segments []Segment, request []byte, observe ...func(string, *gemini.TokenUsage)) wodeval.Start {
@@ -233,10 +216,6 @@ func (w *Worker) wodCoverageComplete(ctx context.Context, p VideoAnalysisPayload
 		return false
 	}
 	return true
-}
-
-func (w *Worker) synthesizeWOD(ctx context.Context, p VideoAnalysisPayload, start wodeval.Start, evidence []wodSegmentEvidence, complete bool, observe ...func(string, *gemini.TokenUsage)) string {
-	return w.synthesizeWODWithProgress(ctx, p, start, evidence, complete, workoutprogress.Progress{}, "", observe...)
 }
 
 func (w *Worker) synthesizeWODWithProgress(ctx context.Context, p VideoAnalysisPayload, start wodeval.Start, evidence []wodSegmentEvidence, complete bool, progress workoutprogress.Progress, assessmentContext string, observe ...func(string, *gemini.TokenUsage)) string {

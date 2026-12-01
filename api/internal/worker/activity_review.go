@@ -262,21 +262,6 @@ func rowClockValid(rows []db.ChunkAnalysisResult, i int) bool {
 	return true
 }
 
-func reviewBounds(rows []db.ChunkAnalysisResult, i int) (float64, float64, bool) {
-	if !rowClockValid(rows, i) {
-		return 0, 0, false
-	}
-	row := rows[i]
-	start, end := *row.MediaStartSecs, *row.MediaEndSecs
-	if i > 0 && activity.Adjacent(rows[i-1], row) {
-		start = *rows[i-1].MediaStartSecs
-	}
-	if i+1 < len(rows) && activity.Adjacent(row, rows[i+1]) {
-		end = *rows[i+1].MediaEndSecs
-	}
-	return start, end, true
-}
-
 // loadSessionSensorTimeline returns the optional completed Polar H10 sensor timeline
 // when available and valid. Missing, failed, or stale sensor data returns nil and
 // never blocks or penalizes activity review.

@@ -93,9 +93,9 @@ var _ = Describe("WOD full-session evaluation", func() {
 	})
 	It("rejects background activity and evidence beyond the exact segment", func() {
 		seg := Segment{Start: "00:10", End: "00:20"}
-		_, ok := decodeWODEvidence("```wod_evidence\n"+`{"target_confirmed":false,"movement":"Burpee","start_secs":10,"end_secs":20}`+"\n```", seg)
+		_, ok := decodeWODEvidenceList("```wod_evidence\n"+`{"target_confirmed":false,"movement":"Burpee","start_secs":10,"end_secs":20}`+"\n```", seg)
 		Expect(ok).To(BeFalse())
-		_, ok = decodeWODEvidence("```wod_evidence\n"+`{"target_confirmed":true,"movement":"Burpee","start_secs":10,"end_secs":21}`+"\n```", seg)
+		_, ok = decodeWODEvidenceList("```wod_evidence\n"+`{"target_confirmed":true,"movement":"Burpee","start_secs":10,"end_secs":21}`+"\n```", seg)
 		Expect(ok).To(BeFalse())
 	})
 	It("synthesizes all observations without video, history, or pre-WOD waiting", func() {
@@ -107,7 +107,7 @@ var _ = Describe("WOD full-session evaluation", func() {
 		start := 120.0
 		end := 180.0
 		evidence := []wodSegmentEvidence{{TargetConfirmed: true, Movement: "Burpee", StartSecs: 120, EndSecs: 130, Pace: []string{"early pace"}}, {TargetConfirmed: true, Movement: "Burpee", StartSecs: 170, EndSecs: 180, Pace: []string{"late pace"}}}
-		raw := w.synthesizeWOD(context.Background(), VideoAnalysisPayload{WorkoutType: "wod"}, wodeval.Start{Seconds: &start, EndSeconds: &end, Status: "confirmed"}, evidence, true)
+		raw := w.synthesizeWODWithProgress(context.Background(), VideoAnalysisPayload{WorkoutType: "wod"}, wodeval.Start{Seconds: &start, EndSeconds: &end, Status: "confirmed"}, evidence, true, workoutprogress.Progress{}, "")
 		score, ok := wodeval.Decode(raw)
 		Expect(ok).To(BeTrue())
 		Expect(*score.Overall).To(Equal(76))
@@ -149,7 +149,7 @@ var _ = Describe("WOD full-session evaluation", func() {
 		w := &Worker{logger: zap.NewNop()}
 		start := 10.0
 		end := 100.0
-		raw := w.synthesizeWOD(context.Background(), VideoAnalysisPayload{}, wodeval.Start{Seconds: &start, EndSeconds: &end, Status: "confirmed"}, nil, false)
+		raw := w.synthesizeWODWithProgress(context.Background(), VideoAnalysisPayload{}, wodeval.Start{Seconds: &start, EndSeconds: &end, Status: "confirmed"}, nil, false, workoutprogress.Progress{}, "")
 		parsed := ParseSessionScore("```score\n" + raw + "\n```")
 		score, ok := wodeval.Decode(parsed)
 		Expect(ok).To(BeTrue())

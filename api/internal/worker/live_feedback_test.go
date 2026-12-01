@@ -85,18 +85,6 @@ var _ = Describe("Live coaching evidence window", func() {
 		prior.StartSecs = nil
 		Expect(recentCoachingSources(current, []db.ChunkAnalysisResult{prior})).To(BeEmpty())
 	})
-	It("requires both media and capture adjacency for review context", func() {
-		a, b, c := liveTestRow(1, 0, 10), liveTestRow(2, 10, 20), liveTestRow(3, 20, 30)
-		start, end, ok := reviewBounds([]db.ChunkAnalysisResult{a, b, c}, 1)
-		Expect(ok).To(BeTrue())
-		Expect(start).To(Equal(0.0))
-		Expect(end).To(Equal(30.0))
-		paused := 21.0
-		c.StartSecs = &paused
-		_, end, ok = reviewBounds([]db.ChunkAnalysisResult{a, b, c}, 1)
-		Expect(ok).To(BeTrue())
-		Expect(end).To(Equal(20.0))
-	})
 	It("configures activity review frame grids with decimal seconds badges and MEDIUM thinking", func() {
 		opts := activityReviewFrameGridOptions()
 		Expect(opts.FormatSecondsBadge).To(BeTrue())

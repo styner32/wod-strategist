@@ -474,27 +474,6 @@ func (w *Worker) runFFmpegMixAudio(ctx context.Context, videoPath, audioPath, ou
 	return nil
 }
 
-// videoHasAudioStream probes a video file to check if it contains an audio stream.
-func videoHasAudioStream(ctx context.Context, videoPath string) bool {
-	var output []byte
-	_, err := runMediaExec(ctx, "probe_has_audio", func(execCtx context.Context) error {
-		var runErr error
-		output, runErr = exec.CommandContext(execCtx, "ffprobe",
-			"-threads", mediaDecoderThreads(execCtx),
-			"-v", "error",
-			"-select_streams", "a",
-			"-show_entries", "stream=codec_type",
-			"-of", "csv=p=0",
-			videoPath,
-		).Output()
-		return runErr
-	})
-	if err != nil {
-		return false
-	}
-	return len(strings.TrimSpace(string(output))) > 0
-}
-
 // runFFmpegCmd is a generic FFmpeg runner with logging.
 func (w *Worker) runFFmpegCmd(ctx context.Context, label string, args []string) error {
 	_, err := runMediaExec(ctx, "ffmpeg_"+label, func(execCtx context.Context) error {

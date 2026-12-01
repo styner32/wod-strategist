@@ -539,13 +539,9 @@ func canSplitRestIntervalForChunkFallback(
 	return totalReps >= 2
 }
 
-// mergeChunkFallbackObservations restores verified chunk-level repetition events
+// mergeChunkFallbackObservationsWithOptions restores verified chunk-level repetition events
 // (target_state == "identified", activity_state == "exercise", complete == true)
 // when Pass 2 segment observation omitted or rejected the chunk window.
-func mergeChunkFallbackObservations(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult, workoutType string) ([]workoutprogress.Interval, []workoutprogress.Gap) {
-	return mergeChunkFallbackObservationsWithOptions(intervals, gaps, chunks, workoutType, true)
-}
-
 func mergeChunkFallbackObservationsWithOptions(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult, workoutType string, allowRestSplit bool) ([]workoutprogress.Interval, []workoutprogress.Gap) {
 	if len(chunks) == 0 {
 		return intervals, gaps

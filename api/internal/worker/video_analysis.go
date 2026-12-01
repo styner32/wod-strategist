@@ -1329,19 +1329,6 @@ func (w *Worker) queryMaxChunkEndSecs(sessionID string) float64 {
 	return db.MaxCompletedChunkMediaEndSecs(chunks)
 }
 
-// buildSegmentsFromChunks queries completed chunk analysis records from the DB
-// and converts them to Segment structs. Only verified offsets in the merged media
-// timeline are safe here; capture-clock timestamps must never be applied to the
-// session video. Chunks with no detected exercise are filtered out, while Unknown
-// buildSegmentsFromChunks constructs candidate video segments from existing
-// chunk_analysis_results rows in DB.
-// Walking, rest, and setup rows are omitted for WOD sessions, while Unknown
-// is retained so the deeper analyzer can revalidate it from the video.
-func (w *Worker) buildSegmentsFromChunks(sessionID string, workoutType string) []Segment {
-	segments, _ := w.buildChunkSegments(sessionID, workoutType)
-	return segments
-}
-
 func (w *Worker) loadSessionTimelineChunks(sessionID string, workoutType string) []timelineChunk {
 	if w.DB == nil {
 		return nil
@@ -1377,21 +1364,6 @@ func (w *Worker) buildChunkSegments(sessionID string, workoutType string) ([]Seg
 	// Continuous active chunks form one bout regardless of chunk edges or
 	// label jitter; a single non-active chunk between active ones is bridged.
 	return buildContinuousSegments(timeline)
-}
-
-// chunkClassifiedNonExercise reports a chunk whose analysis explicitly
-// classified it as walking/rest/setup. An unlabelled chunk is unclassified, not rest.
-func chunkClassifiedNonExercise(chunk db.ChunkAnalysisResult, workoutType string) bool {
-	class, _ := video_analysis.ClassifyChunkActivity(chunk, workoutType)
-	return class == video_analysis.ChunkExplicitRest
-}
-
-// includeChunkInDeepAnalysis reports a chunk that, on its own, is observed by
-// Pass 2. Sequence smoothing (buildContinuousSegments) can additionally bridge
-// a single non-active chunk between active neighbours.
-func includeChunkInDeepAnalysis(chunk db.ChunkAnalysisResult, workoutType string) bool {
-	class, _ := video_analysis.ClassifyChunkActivity(chunk, workoutType)
-	return class == video_analysis.ChunkActive
 }
 
 func formatSegmentTimestamp(seconds float64) string {

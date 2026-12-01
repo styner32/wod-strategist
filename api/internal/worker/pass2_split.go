@@ -50,10 +50,6 @@ func (w pass2Window) core() Segment {
 	return Segment{Start: formatSegmentTimestamp(w.CoreStart), End: formatSegmentTimestamp(w.CoreEnd), Type: w.Seg.Type, Description: w.Seg.Description}
 }
 
-func splitPass2Windows(segments []Segment) []pass2Window {
-	return splitPass2WindowsWithRestContext(segments, nil, nil, 0)
-}
-
 func hasHardBoundaryNear(point float64, hardBoundaries []float64, tol float64) bool {
 	for _, b := range hardBoundaries {
 		if math.Abs(b-point) <= tol {
@@ -255,10 +251,6 @@ func subwindowSegmentFromChunks(baseSeg Segment, coreStart, coreEnd float64, smo
 	out.Type = movement
 	out.Description = desc
 	return out
-}
-
-func splitPass2WindowsWithRestContext(segments []Segment, gaps []workoutprogress.Gap, hardBoundaries []float64, minClipStart float64) []pass2Window {
-	return splitPass2WindowsWithNaturalBoundaries(segments, gaps, hardBoundaries, minClipStart, nil)
 }
 
 func splitPass2WindowsWithNaturalBoundaries(

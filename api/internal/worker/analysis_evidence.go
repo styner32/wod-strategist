@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"strings"
 
 	"github.com/wod-strategist/api/internal/db"
@@ -87,40 +88,8 @@ func (w *Worker) buildTargetPersonContext(profileID uint, sessionID string) stri
 	if w == nil || w.DB == nil {
 		return ""
 	}
-
-	if profileID == 0 && sessionID != "" {
-		var sess db.Session
-		if err := w.DB.Where("session_id = ?", sessionID).First(&sess).Error; err == nil {
-			profileID = sess.ProfileID
-		}
-	}
-
-	var parts []string
-
-	if profileID != 0 {
-		var profile db.Profile
-		if err := w.DB.First(&profile, profileID).Error; err == nil {
-			if len(profile.Appearance) > 0 {
-				if text := promptpkg.ExtractAppearanceText(profile.Appearance); text != "" {
-					parts = append(parts, text)
-				}
-			}
-		}
-	}
-
-	if sessionID != "" {
-		var hint db.SessionAppearanceHint
-		if err := w.DB.Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
-			if len(hint.Hints) > 0 {
-				if text := promptpkg.ExtractAppearanceText(hint.Hints); text != "" {
-					parts = append(parts, text)
-				}
-			}
-		}
-	}
-
-	merged := strings.Join(parts, ", ")
-	return promptpkg.FormatTargetPersonContext(merged)
+	cues := video_analysis.LoadAppearanceCues(context.Background(), w.DB, profileID, sessionID)
+	return promptpkg.FormatTargetPersonContext(strings.Join(cues, ", "))
 }
 
 func resolveReanalysisModelWithDefault(raw string, defaultModel string) string {

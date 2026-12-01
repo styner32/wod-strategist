@@ -708,15 +708,11 @@ func (w *Worker) loadActiveSessionDebugCorrections(ctx context.Context, sessionI
 	return result, nil
 }
 
-// buildSessionDebugSegments returns the chunk segments to observe, the verified
-// media of chunks classified as non-exercise (by chunk analysis or a saved
-// correction), whether any chunk carries a verified merged-media interval, and
-// the fingerprint of the chunk rows when their legacy timeline rebuild failed.
-func (w *Worker) buildSessionDebugSegments(ctx context.Context, sessionID string, profileID uint, corrections []sessionDebugCorrection, workoutType string) ([]Segment, []Segment, bool, string, error) {
-	segments, skipped, _, timelineAvailable, rebuildFailed, err := w.buildSessionDebugSegmentsWithTimeline(ctx, sessionID, profileID, corrections, workoutType)
-	return segments, skipped, timelineAvailable, rebuildFailed, err
-}
-
+// buildSessionDebugSegmentsWithTimeline returns the chunk segments to observe,
+// the chunk timeline, the verified media of chunks classified as non-exercise
+// (by chunk analysis or a saved correction), whether any chunk carries a
+// verified merged-media interval, and the fingerprint of the chunk rows when
+// their legacy timeline rebuild failed.
 func (w *Worker) buildSessionDebugSegmentsWithTimeline(ctx context.Context, sessionID string, profileID uint, corrections []sessionDebugCorrection, workoutType string) ([]Segment, []Segment, []timelineChunk, bool, string, error) {
 	var chunks []db.ChunkAnalysisResult
 	if err := w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", sessionID, profileID).

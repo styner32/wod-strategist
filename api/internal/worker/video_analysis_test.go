@@ -21,6 +21,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -1172,7 +1173,7 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 			MediaEndSecs:    &walkingEnd,
 		}).Error).NotTo(HaveOccurred())
 
-		segments := w.buildSegmentsFromChunks("sess-media-timeline-001", WorkoutTypeWOD)
+		segments, _ := w.buildChunkSegments("sess-media-timeline-001", WorkoutTypeWOD)
 		Expect(segments).To(Equal([]Segment{{
 			Start:       "0:12.25",
 			End:         "0:22.75",
@@ -1680,13 +1681,17 @@ var _ = Describe("Workout progress observation windows", func() {
 		chunk := func(movement, signals string) db.ChunkAnalysisResult {
 			return db.ChunkAnalysisResult{ExerciseType: movement, ObservedSignals: signals}
 		}
-		Expect(chunkClassifiedNonExercise(chunk("", `{"activity_state":"rest_setup"}`), WorkoutTypeWOD)).To(BeTrue())
-		Expect(chunkClassifiedNonExercise(chunk("Walking", `{}`), WorkoutTypeWOD)).To(BeTrue())
-		Expect(chunkClassifiedNonExercise(chunk("", `{}`), WorkoutTypeWOD)).To(BeFalse(), "an unlabelled chunk is unclassified, not rest")
-		Expect(chunkClassifiedNonExercise(chunk("", `{"activity_state":"unknown"}`), WorkoutTypeWOD)).To(BeFalse())
-		Expect(chunkClassifiedNonExercise(chunk("Thruster", `{"activity_state":"exercise"}`), WorkoutTypeWOD)).To(BeFalse())
-		Expect(chunkClassifiedNonExercise(chunk("Rest", `{"activity_state":"rest_setup"}`), WorkoutTypeCooldown)).To(BeFalse(), "recovery observes rest-labelled holds")
-		Expect(chunkClassifiedNonExercise(chunk("Walking", `{}`), WorkoutTypeCooldown)).To(BeTrue())
+		isExplicitRest := func(c db.ChunkAnalysisResult, wt string) bool {
+			class, _ := video_analysis.ClassifyChunkActivity(c, wt)
+			return class == video_analysis.ChunkExplicitRest
+		}
+		Expect(isExplicitRest(chunk("", `{"activity_state":"rest_setup"}`), WorkoutTypeWOD)).To(BeTrue())
+		Expect(isExplicitRest(chunk("Walking", `{}`), WorkoutTypeWOD)).To(BeTrue())
+		Expect(isExplicitRest(chunk("", `{}`), WorkoutTypeWOD)).To(BeFalse(), "an unlabelled chunk is unclassified, not rest")
+		Expect(isExplicitRest(chunk("", `{"activity_state":"unknown"}`), WorkoutTypeWOD)).To(BeFalse())
+		Expect(isExplicitRest(chunk("Thruster", `{"activity_state":"exercise"}`), WorkoutTypeWOD)).To(BeFalse())
+		Expect(isExplicitRest(chunk("Rest", `{"activity_state":"rest_setup"}`), WorkoutTypeCooldown)).To(BeFalse(), "recovery observes rest-labelled holds")
+		Expect(isExplicitRest(chunk("Walking", `{}`), WorkoutTypeCooldown)).To(BeTrue())
 	})
 
 	It("subtracts observed segments from skipped non-exercise media", func() {

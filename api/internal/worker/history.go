@@ -2,12 +2,9 @@ package worker
 
 import (
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
-	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/wodeval"
 )
@@ -83,99 +80,4 @@ func ParseSessionScore(output string) string {
 		return "{}"
 	}
 	return string(out)
-}
-
-func parseSessionScore(output string) string {
-	return ParseSessionScore(output)
-}
-
-// recentScoreRow holds the data needed to build one history table row.
-type recentScoreRow struct {
-	date        string
-	wodDesc     string
-	overall     int
-	form        int
-	intensity   string
-	consistency int
-}
-
-// buildHistoryContext queries the last [limit] completed, non-archived sessions for profileID
-// that have a non-empty session_score. Returns a compact Korean markdown table for prompt
-// injection, or "" if no history is available.
-func (w *Worker) buildHistoryContext(profileID uint, limit int) string {
-	if w.DB == nil || profileID == 0 {
-		return ""
-	}
-
-	type historyQueryRow struct {
-		db.AnalysisResult
-		WorkoutType string `gorm:"column:workout_type"`
-	}
-
-	var results []historyQueryRow
-	err := w.DB.Table("analysis_results").
-		Select("analysis_results.*, sessions.workout_type").
-		Joins("LEFT JOIN sessions ON analysis_results.session_id = sessions.session_id").
-		Where("analysis_results.profile_id = ? AND analysis_results.status = ? AND analysis_results.archived_at IS NULL AND analysis_results.session_score != '{}'",
-			profileID, "COMPLETED").
-		Order("analysis_results.created_at DESC").
-		Limit(limit).
-		Scan(&results).Error
-	if err != nil || len(results) == 0 {
-		return ""
-	}
-
-	var rows []recentScoreRow
-	for _, r := range results {
-		if score, ok := wodeval.Decode(r.SessionScore); ok && score.Overall == nil {
-			continue
-		}
-		var score SessionScore
-		if jsonErr := json.Unmarshal([]byte(r.SessionScore), &score); jsonErr != nil {
-			continue
-		}
-		if score.Overall == 0 && score.Form == 0 {
-			continue // skip zero scores (likely parse failures)
-		}
-		date := r.CreatedAt.In(time.FixedZone("KST", 9*60*60)).Format("01/02")
-		wod := r.WODDescription
-		if wod == "" {
-			wod = "WOD"
-		}
-
-		normType := NormalizeWorkoutType(r.WorkoutType)
-		if normType == WorkoutTypeWarmup {
-			wod = "[웜업] " + wod
-		} else if normType == WorkoutTypeCooldown {
-			wod = "[쿨다운] " + wod
-		}
-
-		intensityStr := fmt.Sprintf("%d", score.Intensity)
-		if IsRecoveryWorkoutType(r.WorkoutType) {
-			intensityStr = "-"
-		}
-		rows = append(rows, recentScoreRow{
-			date:        date,
-			wodDesc:     wod,
-			overall:     score.Overall,
-			form:        score.Form,
-			intensity:   intensityStr,
-			consistency: score.Consistency,
-		})
-	}
-
-	if len(rows) == 0 {
-		return ""
-	}
-
-	var sb strings.Builder
-	sb.WriteString("\n\n## 최근 세션 성과 기록 (참고용)\n")
-	sb.WriteString("| 날짜 | WOD | 종합 | 자세 | 강도 | 일관성 |\n")
-	sb.WriteString("|------|-----|:----:|:----:|:----:|:------:|\n")
-	for _, row := range rows {
-		sb.WriteString(fmt.Sprintf("| %s | %s | %d | %d | %s | %d |\n",
-			row.date, row.wodDesc, row.overall, row.form, row.intensity, row.consistency))
-	}
-	sb.WriteString("\n이 점수들을 참고하여 오늘 세션과 비교 분석하세요. 단, 오늘 점수는 절대 기준으로 새로 산정하세요.\n")
-	return sb.String()
 }

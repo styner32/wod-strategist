@@ -366,7 +366,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			MediaStartSecs: &start, MediaEndSecs: &end,
 		})
 
-		segments, _, _, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
+		segments, _, _, _, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
 			ChunkID: chunk.ID, MovementName: "Unknown",
 		}}, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
@@ -592,7 +592,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			Output: "## 세그먼트 1: Thruster (3:10 ~ 4:00)\n이전 쓰러스터 분석입니다.",
 		})
 
-		segments, skipped, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		segments, skipped, _, timelineAvailable, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(segments).To(BeEmpty())
 		Expect(skipped).To(BeEmpty())
@@ -608,7 +608,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			ExerciseType: "Thruster", ObservedSignals: `{"movement":"Thruster","activity_state":"exercise"}`,
 		})
 
-		_, _, _, failed, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		_, _, _, _, failed, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(failed).NotTo(BeEmpty())
 		Expect(storageTransport.Requests()).NotTo(BeEmpty())
@@ -620,7 +620,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 		storageTransport.Reset()
 
-		_, _, timelineAvailable, again, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		_, _, _, timelineAvailable, again, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(timelineAvailable).To(BeFalse())
 		Expect(again).To(BeEmpty(), "a skipped rebuild does not extend the retry window")
@@ -653,7 +653,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 		testhelpers.MockGCSDownloadWithBody(storageTransport, available.FilePath, videoBytes)
 
-		segments, _, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		segments, _, _, timelineAvailable, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(segments).To(BeEmpty())
 		Expect(timelineAvailable).To(BeFalse())
@@ -685,7 +685,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		duration := w.MediaRunner.ProbeVideoDuration(context.Background(), local)
 		Expect(duration).To(BeNumerically(">", 0))
 
-		segments, skipped, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
+		segments, skipped, _, timelineAvailable, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
 			ChunkID: duplicate.ID, MovementName: "Front Squat",
 		}}, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())

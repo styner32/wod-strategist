@@ -183,3 +183,34 @@ var _ = Describe("FormatTargetPersonContext", func() {
 		Expect(res).To(ContainSubstring("not_visible"))
 	})
 })
+
+var _ = Describe("NormalizeMovementHintsForWOD", func() {
+	It("promotes distance lunges without mutating input and leaves stationary WODs unchanged", func() {
+		input := []string{"DB Overhead Lunge", "Pull-up"}
+		promoted := prompt.NormalizeMovementHintsForWOD(input, "For Time: 100ft DB Overhead Lunge")
+		Expect(promoted).To(Equal([]string{"DB Overhead Walking Lunge", "Pull-up"}))
+		Expect(input).To(Equal([]string{"DB Overhead Lunge", "Pull-up"}))
+
+		stationary := prompt.NormalizeMovementHintsForWOD(input, "AMRAP 10: 12 DB Overhead Lunge")
+		Expect(stationary).To(Equal([]string{"DB Overhead Lunge", "Pull-up"}))
+	})
+})
+
+var _ = Describe("BuildMovementHintsContext", func() {
+	It("returns empty for nil/empty slices and formats non-exclusive candidates", func() {
+		Expect(prompt.BuildMovementHintsContext(nil)).To(BeEmpty())
+		ctx := prompt.BuildMovementHintsContext([]string{"Thruster", "Pull-up"})
+		Expect(ctx).To(ContainSubstring("## 운동 후보 힌트"))
+		Expect(ctx).To(ContainSubstring("Thruster, Pull-up"))
+	})
+})
+
+var _ = Describe("BuildHeartRateContext", func() {
+	It("omits zero/negative BPM and formats positive heart rate reference", func() {
+		Expect(prompt.BuildHeartRateContext(0)).To(BeEmpty())
+		Expect(prompt.BuildHeartRateContext(-10)).To(BeEmpty())
+		hr := prompt.BuildHeartRateContext(168)
+		Expect(hr).To(ContainSubstring("## 청크 심박수 참고값"))
+		Expect(hr).To(ContainSubstring("168 bpm"))
+	})
+})

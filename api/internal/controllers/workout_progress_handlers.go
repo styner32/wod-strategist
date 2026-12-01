@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/history"
 	"github.com/wod-strategist/api/internal/timeline"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"gorm.io/gorm"
@@ -26,17 +27,6 @@ type PerformanceBenchmarksResponse struct {
 	Records     []workoutprogress.Record     `json:"records"`
 	Comparisons []workoutprogress.Comparison `json:"comparisons"`
 	Best        []workoutprogress.Record     `json:"best"`
-}
-
-func performanceRecordResponse(row db.PerformanceRecord) workoutprogress.Record {
-	record := workoutprogress.Record{ID: row.ID, SessionID: row.SessionID, IntervalID: row.IntervalID, SourceVersion: row.SourceVersion, Status: row.Status, Outcome: workoutprogress.NormalizedOutcome(row.Outcome), Movement: row.Movement, Start: row.StartSecs, End: row.EndSecs, Reps: row.Reps, LoadKG: row.LoadKG, Measurement: row.Measurement, Technique: row.Technique, WorkoutPrescription: row.WorkoutPrescription, RepsPerMinute: row.RepsPerMinute, RateBasis: row.RateBasis, MedianCycleSeconds: row.MedianCycleSeconds, PerformedAt: row.PerformedAt, ConfirmedAt: row.ConfirmedAt}
-	record.ElapsedSeconds = row.ElapsedSeconds
-	record.PerformedAtSource = row.PerformedAtSource
-	record.RestComparisons = workoutprogress.RestComparisonsFromCandidate(row.OriginalCandidate, record)
-	if row.LoadValue != nil && row.LoadUnit != nil && row.LoadBasis != nil {
-		record.Load = &workoutprogress.Load{Value: *row.LoadValue, Unit: *row.LoadUnit, Basis: *row.LoadBasis, Status: "confirmed"}
-	}
-	return record
 }
 
 func (ctl *Controller) progressSession(c *gin.Context) (string, uint, bool) {
@@ -86,7 +76,7 @@ func (ctl *Controller) GetWorkoutProgress(c *gin.Context) {
 		return
 	}
 	for _, row := range rows {
-		record := performanceRecordResponse(row)
+		record := history.PerformanceRecordResponse(row)
 		if out.Progress == nil || row.SourceVersion != out.Progress.SourceVersion {
 			record.Status = "needs_confirmation"
 		}
@@ -399,7 +389,7 @@ func (ctl *Controller) GetPerformanceBenchmarks(c *gin.Context) {
 	}
 	allRecords := []workoutprogress.Record{}
 	for _, row := range rows {
-		allRecords = append(allRecords, performanceRecordResponse(row))
+		allRecords = append(allRecords, history.PerformanceRecordResponse(row))
 	}
 	active := workoutprogress.ActiveRecords(allRecords)
 	name := strings.TrimSpace(c.Query("movement"))
