@@ -7,6 +7,7 @@ import (
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
+	"github.com/wod-strategist/api/internal/openai"
 	"go.uber.org/zap"
 )
 
@@ -19,4 +20,10 @@ func (ctl *Controller) recordTokenUsage(c *gin.Context, profileID uint, task str
 	if err := cost.RecordUsage(ctl.db.WithContext(context.WithoutCancel(c.Request.Context())), "", profileID, UserIDFromContext(c), task, "", usage); err != nil {
 		logger.Log.Error("Failed to save token usage", zap.String("task_type", task), zap.Error(err))
 	}
+}
+
+func (ctl *Controller) withFallbackTokenUsage(ctx context.Context, c *gin.Context, profileID uint, task string) context.Context {
+	return openai.WithFallbackUsageObserver(ctx, func(usage *gemini.TokenUsage) {
+		ctl.recordTokenUsage(c, profileID, task, usage)
+	})
 }

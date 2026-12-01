@@ -259,6 +259,65 @@ var _ = Describe("ParseImage", func() {
 	})
 })
 
+var _ = Describe("Responses API completion status", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("rejects incomplete and failed statuses while preserving measured usage", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":  ModelGPT62Astra,
+				"status": "incomplete",
+				"incomplete_details": map[string]any{
+					"reason": "max_output_tokens",
+				},
+				"output_text": `{"partial":`,
+				"usage": map[string]any{
+					"input_tokens":  400,
+					"output_tokens": 120,
+					"total_tokens":  520,
+				},
+			})
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":  ModelGPT6Luna,
+				"status": "failed",
+				"error": map[string]any{
+					"message": "upstream processing error",
+				},
+				"output_text": "partial",
+				"usage": map[string]any{
+					"input_tokens":  50,
+					"output_tokens": 10,
+					"total_tokens":  60,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		text, usage, err := client.ParseTextReasoning(context.Background(), "truncated")
+		Expect(err).To(MatchError(ContainSubstring("status=incomplete, reason=max_output_tokens")))
+		Expect(text).To(BeEmpty())
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.TotalTokens).To(Equal(int32(520)))
+
+		_, usage2, err := client.ParseText(context.Background(), "failed status")
+		Expect(err).To(MatchError(ContainSubstring("status=failed, reason=upstream processing error")))
+		Expect(usage2).NotTo(BeNil())
+		Expect(usage2.TotalTokens).To(Equal(int32(60)))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
 var _ = Describe("NewRoutedTextParser", func() {
 	const baseURL = "https://openai.example.test/v1"
 
@@ -341,6 +400,51 @@ var _ = Describe("NewRoutedTextParser", func() {
 		Expect(usage.Model).To(Equal(ModelGPT62Astra))
 		Expect(transport.Verify()).To(Succeed())
 	})
+
+	It("reports the primary OpenAI usage when falling back after an incomplete response", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":              ModelGPT62Astra,
+				"status":             "incomplete",
+				"incomplete_details": map[string]any{"reason": "max_output_tokens"},
+				"output_text":        "truncated",
+				"usage": map[string]any{
+					"input_tokens":  1000,
+					"output_tokens": 500,
+					"total_tokens":  1500,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiFallback := &stubTextParser{
+			text:  "gemini recovered",
+			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 80},
+		}
+		parser := NewRoutedTextParser(client, true, geminiFallback, true, zap.NewNop())
+
+		var observed []*gemini.TokenUsage
+		ctx := WithFallbackUsageObserver(context.Background(), func(u *gemini.TokenUsage) {
+			observed = append(observed, u)
+		})
+
+		out, usage, err := parser.ParseText(ctx, "strategy")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("gemini recovered"))
+		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(observed).To(HaveLen(1))
+		Expect(observed[0].Model).To(Equal(ModelGPT62Astra))
+		Expect(observed[0].TotalTokens).To(Equal(int32(1500)))
+		Expect(transport.Verify()).To(Succeed())
+	})
 })
 
 var _ = Describe("NewRoutedImageParser", func() {
@@ -408,6 +512,50 @@ var _ = Describe("NewRoutedImageParser", func() {
 		Expect(out).To(Equal("openai image output"))
 		Expect(usage.Model).To(Equal(ModelGPT6Luna))
 		Expect(geminiPrimary.calls).To(Equal(1))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("reports the primary OpenAI usage when falling back after an incomplete image response", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT6Luna,
+				"status":      "incomplete",
+				"output_text": "partial",
+				"usage": map[string]any{
+					"input_tokens":  300,
+					"output_tokens": 20,
+					"total_tokens":  320,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		fallback := &stubImageParser{
+			text:  "gemini image recovered",
+			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 55},
+		}
+		parser := NewRoutedImageParser(client, fallback, true, zap.NewNop())
+
+		var observed []*gemini.TokenUsage
+		ctx := WithFallbackUsageObserver(context.Background(), func(u *gemini.TokenUsage) {
+			observed = append(observed, u)
+		})
+
+		out, usage, err := parser.ParseImage(ctx, []byte("jpeg-bytes"), "image/jpeg", "parse")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("gemini image recovered"))
+		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(observed).To(HaveLen(1))
+		Expect(observed[0].Model).To(Equal(ModelGPT6Luna))
+		Expect(observed[0].TotalTokens).To(Equal(int32(320)))
 		Expect(transport.Verify()).To(Succeed())
 	})
 })

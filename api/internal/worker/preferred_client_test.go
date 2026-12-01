@@ -183,4 +183,50 @@ var _ = Describe("callTextClient", func() {
 		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
 		Expect(gc.calls).To(Equal(1))
 	})
+
+	It("notifies fallback usage observer with primary usage in both routing directions", func() {
+		oa := &stubWorkerOpenAIClient{
+			reasoningOut: "astra-fallback",
+			reasoningUse: &gemini.TokenUsage{Model: "gpt-6.2-astra", TotalTokens: 900},
+			reasoningErr: errors.New("openai incomplete"),
+		}
+		gc := &stubWorkerGeminiTextClient{
+			out:   "gemini-fallback",
+			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 120},
+		}
+		w := &Worker{
+			GeminiClient:    gc,
+			OpenAIClient:    oa,
+			PreferredClient: "openai",
+			logger:          zap.NewNop(),
+		}
+
+		var recorded []*gemini.TokenUsage
+		out, usage, err := w.parseTextReasoning(context.Background(), "prompt", func(u *gemini.TokenUsage) {
+			recorded = append(recorded, u)
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("gemini-fallback"))
+		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(recorded).To(HaveLen(1))
+		Expect(recorded[0].Model).To(Equal("gpt-6.2-astra"))
+		Expect(recorded[0].TotalTokens).To(Equal(int32(900)))
+
+		// Reverse direction: Gemini primary fails with usage, falls back to OpenAI.
+		w.PreferredClient = "gemini"
+		gc.err = errors.New("gemini incomplete")
+		gc.usage = &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 333}
+		oa.reasoningErr = nil
+		recorded = nil
+
+		out, usage, err = w.parseTextReasoning(context.Background(), "prompt", func(u *gemini.TokenUsage) {
+			recorded = append(recorded, u)
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("astra-fallback"))
+		Expect(usage.Model).To(Equal("gpt-6.2-astra"))
+		Expect(recorded).To(HaveLen(1))
+		Expect(recorded[0].Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(recorded[0].TotalTokens).To(Equal(int32(333)))
+	})
 })

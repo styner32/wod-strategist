@@ -11,6 +11,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -166,7 +167,9 @@ gap_after_secs가 0보다 크면 촬영 또는 분석 공백입니다. 그 사�
 과거 문제를 현재 사실로 옮기지 마세요. 현재에 직접 개선 근거가 없는 한 개선됐다고 말하지 마세요.
 JSON만 반환: {"text":{"ko":"...","en":"..."},"current_chunk_id":현재ID,"source_chunk_ids":[제공한 모든 출처 ID]}
 ` + string(input)
-	raw, usage, err := w.parseText(ctx, prompt)
+	raw, usage, err := w.parseText(ctx, prompt, func(u *gemini.TokenUsage) {
+		w.saveTokenUsage(current.SessionID, current.ProfileID, "chunk:contextual-coaching", u)
+	})
 	w.saveTokenUsage(current.SessionID, current.ProfileID, "chunk:contextual-coaching", usage)
 	w.logger.Info("contextual coaching request", zap.Duration("duration", time.Since(started)), zap.Bool("failed", err != nil))
 	if err != nil {

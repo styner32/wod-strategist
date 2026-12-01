@@ -327,6 +327,16 @@ describe("API Client Methods", () => {
       err500.status = 500;
       expect(is4xxError(err500)).toBe(false);
       expect(getErrorStatusCode(err500)).toBe(500);
+
+      const err408: any = new Error("Request Timeout");
+      err408.status = 408;
+      expect(is4xxError(err408)).toBe(false);
+      expect(getErrorStatusCode(err408)).toBe(408);
+
+      const err429: any = new Error("Too Many Requests");
+      err429.status = 429;
+      expect(is4xxError(err429)).toBe(false);
+      expect(getErrorStatusCode(err429)).toBe(429);
     });
 
     it("identifies 4xx errors by error message pattern", () => {
@@ -335,6 +345,11 @@ describe("API Client Methods", () => {
 
       expect(is4xxError(new Error("Failed to upload to GCS: HTTP 403 Forbidden"))).toBe(true);
       expect(getErrorStatusCode(new Error("Failed to upload to GCS: HTTP 403 Forbidden"))).toBe(403);
+
+      expect(is4xxError(new Error("API Error [408]: Request Timeout"))).toBe(false);
+      expect(getErrorStatusCode(new Error("API Error [408]: Request Timeout"))).toBe(408);
+      expect(is4xxError(new Error("API Error [429]: Too Many Requests"))).toBe(false);
+      expect(getErrorStatusCode(new Error("API Error [429]: Too Many Requests"))).toBe(429);
 
       expect(is4xxError(new Error("API Error [502]: Bad Gateway"))).toBe(false);
       expect(is4xxError(new Error("Network request failed"))).toBe(false);

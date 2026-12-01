@@ -230,7 +230,11 @@ type inputContent struct {
 }
 
 type responsesReply struct {
-	Model      string `json:"model"`
+	Model             string `json:"model"`
+	Status            string `json:"status"`
+	IncompleteDetails *struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
 	OutputText string `json:"output_text"`
 	Output     []struct {
 		Type    string `json:"type"`
@@ -324,6 +328,19 @@ func (c *Client) createResponse(ctx context.Context, model string, useReasoning 
 		usedModel = model
 	}
 	usage := tokenUsageFromReply(reply.Usage, usedModel)
+
+	if status := strings.ToLower(strings.TrimSpace(reply.Status)); status != "" && status != "completed" {
+		reason := ""
+		if reply.IncompleteDetails != nil && strings.TrimSpace(reply.IncompleteDetails.Reason) != "" {
+			reason = reply.IncompleteDetails.Reason
+		} else if reply.Error != nil && strings.TrimSpace(reply.Error.Message) != "" {
+			reason = reply.Error.Message
+		}
+		if reason != "" {
+			return "", usage, fmt.Errorf("openai response not completed (status=%s, reason=%s)", status, reason)
+		}
+		return "", usage, fmt.Errorf("openai response not completed (status=%s)", status)
+	}
 
 	text := extractOutputText(&reply)
 	if text == "" {

@@ -7,6 +7,27 @@ import (
 	"go.uber.org/zap"
 )
 
+type fallbackUsageObserverKey struct{}
+
+// WithFallbackUsageObserver registers a callback invoked with the primary
+// provider's measured TokenUsage whenever a routed parser falls back to the
+// alternate provider after a failed primary attempt that consumed tokens.
+func WithFallbackUsageObserver(ctx context.Context, fn func(*gemini.TokenUsage)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, fallbackUsageObserverKey{}, fn)
+}
+
+func reportFallbackUsage(ctx context.Context, usage *gemini.TokenUsage) {
+	if ctx == nil || usage == nil {
+		return
+	}
+	if fn, ok := ctx.Value(fallbackUsageObserverKey{}).(func(*gemini.TokenUsage)); ok && fn != nil {
+		fn(usage)
+	}
+}
+
 // TextParser matches controllers.TextParser for synchronous text generation.
 type TextParser interface {
 	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
@@ -58,6 +79,7 @@ func (p *routedTextParser) ParseText(ctx context.Context, prompt string) (string
 		if err == nil || ctx.Err() != nil || p.gemini == nil {
 			return text, usage, err
 		}
+		reportFallbackUsage(ctx, usage)
 		p.logger.Warn("OpenAI text parsing failed, falling back to Gemini", zap.Error(err))
 		return p.gemini.ParseText(ctx, prompt)
 	}
@@ -66,6 +88,7 @@ func (p *routedTextParser) ParseText(ctx context.Context, prompt string) (string
 	if err == nil || ctx.Err() != nil || p.openai == nil {
 		return text, usage, err
 	}
+	reportFallbackUsage(ctx, usage)
 	p.logger.Warn("Gemini text parsing failed, falling back to OpenAI", zap.Error(err))
 	return p.callOpenAI(ctx, prompt)
 }
@@ -101,6 +124,7 @@ func (p *routedImageParser) ParseImage(ctx context.Context, imageBytes []byte, m
 		if err == nil || ctx.Err() != nil || p.gemini == nil {
 			return text, usage, err
 		}
+		reportFallbackUsage(ctx, usage)
 		p.logger.Warn("OpenAI image parsing failed, falling back to Gemini", zap.Error(err))
 		return p.gemini.ParseImage(ctx, imageBytes, mimeType, prompt)
 	}
@@ -109,6 +133,7 @@ func (p *routedImageParser) ParseImage(ctx context.Context, imageBytes []byte, m
 	if err == nil || ctx.Err() != nil || p.openai == nil {
 		return text, usage, err
 	}
+	reportFallbackUsage(ctx, usage)
 	p.logger.Warn("Gemini image parsing failed, falling back to OpenAI", zap.Error(err))
 	return p.openai.ParseImage(ctx, imageBytes, mimeType, prompt)
 }

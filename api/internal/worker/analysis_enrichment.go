@@ -940,7 +940,9 @@ func (w *Worker) generateAnalysisSummary(ctx context.Context, a db.AnalysisResul
 	var usage *gemini.TokenUsage
 	err := sourceErr
 	if err == nil {
-		text, usage, err = w.parseTextReasoning(ctx, prompt)
+		text, usage, err = w.parseTextReasoning(ctx, prompt, func(u *gemini.TokenUsage) {
+			w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "analysis:summary", "summary:"+s.RunID+":fallback-primary", u)
+		})
 	}
 	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "analysis:summary", "summary:"+s.RunID, usage)
 	var result SummaryContent

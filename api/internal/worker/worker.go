@@ -309,12 +309,12 @@ func (w *Worker) Validate() error {
 	return nil
 }
 
-func (w *Worker) parseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
-	return w.callTextClient(ctx, false, prompt)
+func (w *Worker) parseText(ctx context.Context, prompt string, onFallbackUsage ...func(*gemini.TokenUsage)) (string, *gemini.TokenUsage, error) {
+	return w.callTextClient(ctx, false, prompt, onFallbackUsage...)
 }
 
-func (w *Worker) parseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
-	return w.callTextClient(ctx, true, prompt)
+func (w *Worker) parseTextReasoning(ctx context.Context, prompt string, onFallbackUsage ...func(*gemini.TokenUsage)) (string, *gemini.TokenUsage, error) {
+	return w.callTextClient(ctx, true, prompt, onFallbackUsage...)
 }
 
 func (w *Worker) callOpenAIText(ctx context.Context, reasoning bool, prompt string) (string, *gemini.TokenUsage, error) {
@@ -324,7 +324,14 @@ func (w *Worker) callOpenAIText(ctx context.Context, reasoning bool, prompt stri
 	return w.OpenAIClient.ParseText(ctx, prompt)
 }
 
-func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt string) (string, *gemini.TokenUsage, error) {
+func notifyFallbackUsage(usage *gemini.TokenUsage, observers []func(*gemini.TokenUsage)) {
+	if usage == nil || len(observers) == 0 || observers[0] == nil {
+		return
+	}
+	observers[0](usage)
+}
+
+func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt string, onFallbackUsage ...func(*gemini.TokenUsage)) (string, *gemini.TokenUsage, error) {
 	if w == nil {
 		return "", nil, errors.New("worker is nil")
 	}
@@ -337,6 +344,7 @@ func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt stri
 		if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) {
 			return text, usage, err
 		}
+		notifyFallbackUsage(usage, onFallbackUsage)
 		if w.logger != nil {
 			w.logger.Warn("OpenAI text parsing failed, falling back to Gemini",
 				zap.Bool("reasoning", reasoning),
@@ -352,6 +360,7 @@ func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt stri
 	if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) || w.OpenAIClient == nil {
 		return text, usage, err
 	}
+	notifyFallbackUsage(usage, onFallbackUsage)
 	if w.logger != nil {
 		w.logger.Warn("Gemini text parsing failed, falling back to OpenAI",
 			zap.Bool("reasoning", reasoning),

@@ -197,12 +197,18 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	}
 	_ = json.Unmarshal(run.WODStartRequest, &storedStart)
 	wodStartRequest := storedStart.Seconds
+	taskAttempts := map[string]int{}
 	observeWODUsage := func(task string, usage *gemini.TokenUsage) {
 		if usage == nil {
 			return
 		}
 		apiCalls++
-		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, task, sessionReanalysisTaskRequestKey(run.ID, task), usage)
+		taskAttempts[task]++
+		requestKey := sessionReanalysisTaskRequestKey(run.ID, task)
+		if taskAttempts[task] > 1 {
+			requestKey = fmt.Sprintf("%s:attempt:%d", requestKey, taskAttempts[task])
+		}
+		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, task, requestKey, usage)
 		addSessionDebugUsage(&aggregate, usage)
 	}
 	newWOD := NormalizeWorkoutType(p.WorkoutType) == WorkoutTypeWOD

@@ -380,12 +380,15 @@ func (w *Worker) normalizeWorkout(ctx context.Context, sessionID string, profile
 
 	gender := w.lookupGender(profileID)
 	prompt := BuildNormalizedWorkoutPrompt(trimmedDesc, hints, gender)
-	raw, usage, err := w.parseText(ctx, prompt)
-	if len(observe) > 0 && observe[0] != nil {
-		observe[0]("session:normalize-workout", usage)
-	} else {
-		w.saveTokenUsage(sessionID, profileID, "session:normalize-workout", usage)
+	recordUsage := func(u *gemini.TokenUsage) {
+		if len(observe) > 0 && observe[0] != nil {
+			observe[0]("session:normalize-workout", u)
+		} else {
+			w.saveTokenUsage(sessionID, profileID, "session:normalize-workout", u)
+		}
 	}
+	raw, usage, err := w.parseText(ctx, prompt, recordUsage)
+	recordUsage(usage)
 	if err != nil {
 		w.logger.Warn("Failed to parse text for workout normalization",
 			zap.String("session_id", sessionID),
