@@ -959,10 +959,10 @@ func (w *Worker) assessWorkoutProgress(ctx context.Context, p VideoAnalysisPaylo
 	if observedFacts == 0 {
 		return validateWorkoutProgressScore(`{"overall":null,"form":null,"intensity":null,"consistency":null,"movements":{},"summary":"유효한 운동 수행 관찰이 없어 전체 세션을 평가할 수 없습니다."}`, p, progress)
 	}
-	if w.GeminiClient == nil {
+	if !w.hasTextClient() {
 		return "{}"
 	}
-	text, usage, err := w.GeminiClient.ParseText(ctx, workoutProgressAssessmentPrompt(p, progress, w.lookupProfileString(p.ProfileID), assessmentContext))
+	text, usage, err := w.parseTextReasoning(ctx, workoutProgressAssessmentPrompt(p, progress, w.lookupProfileString(p.ProfileID), assessmentContext))
 	if len(observe) > 0 && observe[0] != nil {
 		observe[0]("session:progress-assessment", usage)
 	} else {

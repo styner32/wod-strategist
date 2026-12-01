@@ -1,0 +1,331 @@
+package openai
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/testhelpers"
+	"go.uber.org/zap"
+)
+
+type stubTextParser struct {
+	text  string
+	usage *gemini.TokenUsage
+	err   error
+	calls int
+}
+
+func (s *stubTextParser) ParseText(context.Context, string) (string, *gemini.TokenUsage, error) {
+	s.calls++
+	return s.text, s.usage, s.err
+}
+
+type stubImageParser struct {
+	text  string
+	usage *gemini.TokenUsage
+	err   error
+	calls int
+}
+
+func (s *stubImageParser) ParseImage(context.Context, []byte, string, string) (string, *gemini.TokenUsage, error) {
+	s.calls++
+	return s.text, s.usage, s.err
+}
+
+var _ = Describe("NewClient", func() {
+	It("applies gpt-6-luna default, gpt-6.2-astra reasoning, and rejects missing key or reasoning effort none", func() {
+		_, err := NewClient(nil, Options{})
+		Expect(err).To(HaveOccurred())
+
+		_, err = NewClient(nil, Options{APIKey: "sk-test", ReasoningEffort: "none"})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("OPENAI_REASONING_EFFORT"))
+
+		c, err := NewClient(nil, Options{APIKey: "sk-test"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.DefaultModel()).To(Equal(ModelGPT6Luna))
+		Expect(c.ReasoningModel()).To(Equal(ModelGPT62Astra))
+		Expect(c.reasoningEffort).To(Equal(DefaultReasoningEffort))
+	})
+})
+
+var _ = Describe("ParseText", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("calls Responses API with gpt-6-luna without reasoning param and records cached usage", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			MatchHeader("Authorization", "Bearer sk-test").
+			MatchHeader("Content-Type", "application/json").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model": ModelGPT6Luna,
+				"output": []map[string]any{{
+					"type": "message",
+					"content": []map[string]any{{
+						"type": "output_text",
+						"text": `{"ok":true}`,
+					}},
+				}},
+				"usage": map[string]any{
+					"input_tokens":  120,
+					"output_tokens": 35,
+					"total_tokens":  155,
+					"input_tokens_details": map[string]any{
+						"cached_tokens": 40,
+					},
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		text, usage, err := client.ParseText(context.Background(), "normalize wod")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal(`{"ok":true}`))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.Model).To(Equal(ModelGPT6Luna))
+		Expect(usage.PromptTokens).To(Equal(int32(120)))
+		Expect(usage.CandidateTokens).To(Equal(int32(35)))
+		Expect(usage.TotalTokens).To(Equal(int32(155)))
+		Expect(usage.Details.Cached).To(HaveValue(Equal(int64(40))))
+		Expect(usage.Details.Thinking).To(BeNil())
+
+		var sent map[string]any
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &sent)).To(Succeed())
+		Expect(sent["model"]).To(Equal(ModelGPT6Luna))
+		Expect(sent).NotTo(HaveKey("reasoning"))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("returns measured usage on empty output and RetryAfterError on HTTP 429", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model": ModelGPT6Luna,
+				"usage": map[string]any{
+					"input_tokens":  15,
+					"output_tokens": 0,
+					"total_tokens":  15,
+				},
+			})
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusTooManyRequests).
+			Header("Retry-After", "12").
+			JSON(map[string]any{
+				"error": map[string]any{
+					"message": "rate limit exceeded",
+					"type":    "rate_limit_error",
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, usage, err := client.ParseText(context.Background(), "empty")
+		Expect(err).To(HaveOccurred())
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.TotalTokens).To(Equal(int32(15)))
+
+		_, errUsage, err429 := client.ParseText(context.Background(), "limited")
+		Expect(err429).To(HaveOccurred())
+		Expect(errUsage).To(BeNil())
+		status, hasStatus := gemini.HTTPStatusCode(err429)
+		Expect(hasStatus).To(BeTrue())
+		Expect(status).To(Equal(http.StatusTooManyRequests))
+		delay, hasDelay := gemini.RetryAfterDuration(err429)
+		Expect(hasDelay).To(BeTrue())
+		Expect(delay).To(Equal(12 * time.Second))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
+var _ = Describe("ParseTextReasoning", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("sends gpt-6.2-astra with reasoning effort and subtracts reasoning_tokens from CandidateTokens", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT62Astra,
+				"output_text": `{"form":88}`,
+				"usage": map[string]any{
+					"input_tokens":  1000,
+					"output_tokens": 500,
+					"total_tokens":  1500,
+					"output_tokens_details": map[string]any{
+						"reasoning_tokens": 300,
+					},
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:          "sk-test",
+			BaseURL:         baseURL,
+			ReasoningEffort: "high",
+			HTTPClient:      &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		text, usage, err := client.ParseTextReasoning(context.Background(), "evaluate workout")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal(`{"form":88}`))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.Model).To(Equal(ModelGPT62Astra))
+		Expect(usage.PromptTokens).To(Equal(int32(1000)))
+		Expect(usage.CandidateTokens).To(Equal(int32(200)))
+		Expect(usage.TotalTokens).To(Equal(int32(1500)))
+		Expect(usage.Details.Thinking).To(HaveValue(Equal(int64(300))))
+
+		var sent map[string]any
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &sent)).To(Succeed())
+		Expect(sent["model"]).To(Equal(ModelGPT62Astra))
+		Expect(sent["reasoning"]).To(Equal(map[string]any{"effort": "high"}))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
+var _ = Describe("ParseImage", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("encodes image bytes as base64 data URL using gpt-6-luna", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT6Luna,
+				"output_text": "```workout\n{\"raw_text\":\"Fran\"}\n```",
+				"usage": map[string]any{
+					"input_tokens":  640,
+					"output_tokens": 25,
+					"total_tokens":  665,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		img := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}
+		out, usage, err := client.ParseImage(context.Background(), img, "", "parse whiteboard")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(ContainSubstring("Fran"))
+		Expect(usage.TotalTokens).To(Equal(int32(665)))
+
+		var sent struct {
+			Model string `json:"model"`
+			Input []struct {
+				Content []struct {
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					ImageURL string `json:"image_url"`
+				} `json:"content"`
+			} `json:"input"`
+		}
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &sent)).To(Succeed())
+		Expect(sent.Model).To(Equal(ModelGPT6Luna))
+		Expect(sent.Input).To(HaveLen(1))
+		Expect(sent.Input[0].Content).To(HaveLen(2))
+		Expect(sent.Input[0].Content[0].Type).To(Equal("input_image"))
+		Expect(sent.Input[0].Content[0].ImageURL).To(Equal("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img)))
+		Expect(sent.Input[0].Content[1].Type).To(Equal("input_text"))
+		Expect(sent.Input[0].Content[1].Text).To(Equal("parse whiteboard"))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
+var _ = Describe("NewFallbackTextParser", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("falls back to Gemini on OpenAI failure unless the context is cancelled", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusTooManyRequests).
+			JSON(map[string]any{"error": map[string]any{"message": "insufficient_quota"}})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		fallback := &stubTextParser{
+			text:  "gemini fallback output",
+			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 42},
+		}
+		parser := NewFallbackTextParser(client, true, fallback, zap.NewNop())
+
+		out, usage, err := parser.ParseText(context.Background(), "strategy")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("gemini fallback output"))
+		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(fallback.calls).To(Equal(1))
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err = parser.ParseText(cancelledCtx, "strategy")
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(fallback.calls).To(Equal(1))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
+var _ = Describe("NewFallbackImageParser", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("falls back to Gemini when OpenAI image parsing fails", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusInternalServerError).
+			JSON(map[string]any{"error": map[string]any{"message": "server error"}})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		fallback := &stubImageParser{
+			text:  "gemini image output",
+			usage: &gemini.TokenUsage{Model: gemini.ModelHydrogen4, TotalTokens: 88},
+		}
+		parser := NewFallbackImageParser(client, fallback, zap.NewNop())
+
+		out, usage, err := parser.ParseImage(context.Background(), []byte("jpeg-bytes"), "image/jpeg", "parse")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal("gemini image output"))
+		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(fallback.calls).To(Equal(1))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})

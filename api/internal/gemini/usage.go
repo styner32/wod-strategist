@@ -116,14 +116,9 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 	return resp, usage, err
 }
 
-// UsageFromComparison preserves missing counters rather than inventing zeros.
-// Legacy int32 counters remain for existing reanalysis response contracts.
-func UsageFromComparison(details *ComparisonUsage, model string) *TokenUsage {
-	return UsageFromComparisonWithThoughts(details, model, "")
-}
-
 // UsageFromComparisonWithThoughts attaches an optional thought summary (`json:"-"`)
 // alongside token usage metadata without exposing thought text in JSON payloads.
+// Preserves missing counters rather than inventing zeros.
 func UsageFromComparisonWithThoughts(details *ComparisonUsage, model, thoughtSummary string) *TokenUsage {
 	usage := &TokenUsage{Model: model, Details: details, ThoughtSummary: thoughtSummary}
 	if details != nil {

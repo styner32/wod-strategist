@@ -115,6 +115,9 @@ func (w *Worker) scopedSessionWorker(ctx context.Context) *Worker {
 	if w.GeminiClient != nil {
 		scoped.GeminiClient = &sessionWorkGemini{w.GeminiClient}
 	}
+	if w.TextClient != nil {
+		scoped.TextClient = &sessionWorkText{w.TextClient}
+	}
 	return &scoped
 }
 
@@ -242,12 +245,6 @@ func (g *sessionWorkGemini) AnalyzeVideo(ctx context.Context, filePath, prompt s
 	}
 	return g.GeminiClient.AnalyzeVideo(ctx, filePath, prompt)
 }
-func (g *sessionWorkGemini) AnalyzeVideoWithModel(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", "", nil, err
-	}
-	return g.GeminiClient.AnalyzeVideoWithModel(ctx, filePath, prompt, model)
-}
 func (g *sessionWorkGemini) AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error) {
 	if err := checkSessionWork(ctx); err != nil {
 		return "", "", nil, err
@@ -343,6 +340,22 @@ func (g *sessionWorkGemini) AnalyzeHighlightAgentic(ctx context.Context, fileURI
 		return gemini.StreamComparisonResult{VideoModeResult: gemini.VideoModeResult{Error: err.Error()}}
 	}
 	return g.GeminiClient.AnalyzeHighlightAgentic(ctx, fileURI, mimeType, prompt)
+}
+
+type sessionWorkText struct{ TextClient }
+
+func (t *sessionWorkText) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	if err := checkSessionWork(ctx); err != nil {
+		return "", nil, err
+	}
+	return t.TextClient.ParseText(ctx, prompt)
+}
+
+func (t *sessionWorkText) ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	if err := checkSessionWork(ctx); err != nil {
+		return "", nil, err
+	}
+	return t.TextClient.ParseTextReasoning(ctx, prompt)
 }
 
 func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) error {

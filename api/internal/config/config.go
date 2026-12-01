@@ -12,6 +12,7 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/openai"
 )
 
 const (
@@ -26,7 +27,11 @@ var defaultDevAllowedOrigins = []string{
 
 type Common struct {
 	AgenticHighlightsEnabled bool
-	GeminiIncludeThoughts    bool // GEMINI_INCLUDE_THOUGHTS — optional; stores Gemini thought summaries in gemini_thought_logs
+	GeminiIncludeThoughts    bool   // GEMINI_INCLUDE_THOUGHTS — optional; stores Gemini thought summaries in gemini_thought_logs
+	OpenAIAPIKey             string // OPENAI_API_KEY — optional; enables OpenAI text & image parsing
+	OpenAIDefaultModel       string // OPENAI_DEFAULT_MODEL — default "gpt-6-luna"
+	OpenAIReasoningModel     string // OPENAI_REASONING_MODEL — default "gpt-6.2-astra"
+	OpenAIReasoningEffort    string // OPENAI_REASONING_EFFORT — default "medium" (low, medium, high, xhigh, max)
 	DatabaseURL              string
 	DBMaxOpenConns           int // DB_MAX_OPEN_CONNS — optional positive integer; defaults to 6 (server) / 6 (worker) within 18 budget (2*server + worker)
 	DBMaxIdleConns           int // DB_MAX_IDLE_CONNS — optional positive integer; defaults to 2
@@ -88,11 +93,16 @@ func InitServer() (Server, error) {
 	if appEnv == "" {
 		appEnv = "production"
 	}
+	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort := loadOpenAIConfig()
 
 	cfg := Server{
 		Common: Common{
 			AgenticHighlightsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_AGENTIC_HIGHLIGHTS")), "true"),
 			GeminiIncludeThoughts:    strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_INCLUDE_THOUGHTS")), "true"),
+			OpenAIAPIKey:             openAIKey,
+			OpenAIDefaultModel:       openAIDefaultModel,
+			OpenAIReasoningModel:     openAIReasoningModel,
+			OpenAIReasoningEffort:    openAIEffort,
 			DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
@@ -141,6 +151,7 @@ func InitServer() (Server, error) {
 		validatePort(cfg.Port),
 		validateDatabaseURL(cfg.DatabaseURL),
 		validateRedisURL(cfg.RedisURL),
+		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
 		quotaErr,
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
@@ -197,6 +208,7 @@ func InitWorker() (Worker, error) {
 	concurrency, concurrencyErr := parsePositiveIntWithDefault("WORKER_CONCURRENCY", defaultWorkerConcurrency)
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
+	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort := loadOpenAIConfig()
 
 	cfg := Worker{
 		CaptureFeedbackEnabled:           strings.EqualFold(os.Getenv("ENABLE_CAPTURE_FEEDBACK"), "true"),
@@ -209,6 +221,10 @@ func InitWorker() (Worker, error) {
 		Common: Common{
 			AgenticHighlightsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_AGENTIC_HIGHLIGHTS")), "true"),
 			GeminiIncludeThoughts:    strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_INCLUDE_THOUGHTS")), "true"),
+			OpenAIAPIKey:             openAIKey,
+			OpenAIDefaultModel:       openAIDefaultModel,
+			OpenAIReasoningModel:     openAIReasoningModel,
+			OpenAIReasoningEffort:    openAIEffort,
 			DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
 			DBMaxOpenConns:           dbMaxOpenConns,
 			DBMaxIdleConns:           dbMaxIdleConns,
@@ -241,6 +257,7 @@ func InitWorker() (Worker, error) {
 		validateRedisURL(cfg.RedisURL),
 		validateThinkingLevel("GEMINI_THINKING_LEVEL", cfg.GeminiThinkingLevel),
 		validateThinkingLevel("GEMINI_THINKING_CHUNK", cfg.GeminiThinkingChunk),
+		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
 		chunkFPSErr,
 		concurrencyErr,
 		dbMaxOpenConnsErr,
@@ -417,4 +434,21 @@ func trackingContinuityEnabled(raw string) bool {
 // defaultTrueFlag defaults to true and honours an explicit "false" rollback switch.
 func defaultTrueFlag(raw string) bool {
 	return !strings.EqualFold(strings.TrimSpace(raw), "false")
+}
+
+func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort string) {
+	apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	defaultModel = strings.TrimSpace(os.Getenv("OPENAI_DEFAULT_MODEL"))
+	if defaultModel == "" {
+		defaultModel = openai.ModelGPT6Luna
+	}
+	reasoningModel = strings.TrimSpace(os.Getenv("OPENAI_REASONING_MODEL"))
+	if reasoningModel == "" {
+		reasoningModel = openai.ModelGPT62Astra
+	}
+	effort = strings.ToLower(strings.TrimSpace(os.Getenv("OPENAI_REASONING_EFFORT")))
+	if effort == "" {
+		effort = openai.DefaultReasoningEffort
+	}
+	return apiKey, defaultModel, reasoningModel, effort
 }

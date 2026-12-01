@@ -142,7 +142,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(usages).To(HaveLen(1))
 		Expect(usages[0].TotalTokens).To(Equal(int64(100)))
 		// Retrying the persistence step must not double-count a generated request.
-		w.saveTokenUsageForRequest(sid, a.ProfileID, "highlight:agentic", *usages[0].RequestKey, gemini.UsageFromComparison(nil, gemini.ModelHydrogen4))
+		w.saveTokenUsageForRequest(sid, a.ProfileID, "highlight:agentic", *usages[0].RequestKey, gemini.UsageFromComparisonWithThoughts(nil, gemini.ModelHydrogen4, ""))
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(1))
 	})

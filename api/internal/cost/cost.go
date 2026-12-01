@@ -8,6 +8,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/openai"
 )
 
 const KRWPerUSD = 1380.0
@@ -45,6 +46,22 @@ var ModelPricing = map[string]ModelRate{
 		PromptPerMillion:    1.25,
 		CandidatePerMillion: 5.00,
 	},
+	openai.ModelGPT6Luna: {
+		PromptPerMillion:    0.10,
+		CandidatePerMillion: 0.50,
+	},
+	"gpt-6.2-luna": {
+		PromptPerMillion:    0.10,
+		CandidatePerMillion: 0.50,
+	},
+	openai.ModelGPT62Sol: {
+		PromptPerMillion:    2.00,
+		CandidatePerMillion: 10.00,
+	},
+	openai.ModelGPT62Astra: {
+		PromptPerMillion:    8.00,
+		CandidatePerMillion: 40.00,
+	},
 }
 
 var DefaultRate = ModelRate{
@@ -71,6 +88,12 @@ func GetModelRate(model string) ModelRate {
 		return ModelPricing["gemini-3.8-flash"]
 	case strings.Contains(normalized, "pro"):
 		return ModelPricing["gemini-3.1-pro-preview"]
+	case strings.Contains(normalized, "astra"):
+		return ModelPricing[openai.ModelGPT62Astra]
+	case strings.Contains(normalized, "luna"):
+		return ModelPricing[openai.ModelGPT6Luna]
+	case strings.Contains(normalized, "sol"):
+		return ModelPricing[openai.ModelGPT62Sol]
 	default:
 		return DefaultRate
 	}

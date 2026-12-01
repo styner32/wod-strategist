@@ -48,13 +48,19 @@ variable "gemini_thinking_chunk" {
 variable "gemini_thinking_level" {
   description = "Thinking level for full video / segment analysis (HIGH, MEDIUM, LOW)"
   type        = string
-  default     = "HIGH"
+  default     = "MEDIUM"
 }
 
 variable "gemini_include_thoughts" {
   description = "Request Gemini thought summaries and persist them to gemini_thought_logs (requires migration 000059)"
   type        = bool
   default     = true
+}
+
+variable "openai_api_key" {
+  description = "API Key for OpenAI API"
+  type        = string
+  sensitive   = true
 }
 
 variable "jwt_secret" {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -162,7 +163,6 @@ type StorageClient interface {
 type GeminiClient interface {
 	// File-upload based analysis (used by chunk analysis, legacy path)
 	AnalyzeVideo(ctx context.Context, filePath, prompt string) (string, string, *gemini.TokenUsage, error)
-	AnalyzeVideoWithModel(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
 	AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
 	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
 	DeleteFile(ctx context.Context, name string) error
@@ -197,6 +197,13 @@ type QueueClient interface {
 	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
 }
 
+// TextClient handles synchronous text-only generation for lightweight (Luna)
+// and heavy-reasoning (Astra) tasks, preserving token usage accounting.
+type TextClient interface {
+	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
+	ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
+}
+
 type PipelineMode string
 
 const (
@@ -224,6 +231,7 @@ type Worker struct {
 	StorageClient          StorageClient
 	BucketName             string
 	GeminiClient           GeminiClient
+	TextClient             TextClient
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
@@ -287,6 +295,52 @@ func (w *Worker) saveTokenUsageForRequest(sessionID string, profileID uint, task
 	if err := cost.RecordUsage(w.accountingDB(), sessionID, profileID, 0, taskType, requestKey, usage); err != nil {
 		w.logger.Error("Failed to save token usage", zap.String("session_id", sessionID), zap.String("task_type", taskType), zap.Error(err))
 	}
+}
+
+func (w *Worker) hasTextClient() bool {
+	return w != nil && (w.TextClient != nil || w.GeminiClient != nil)
+}
+
+func (w *Worker) parseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	return w.callTextClient(ctx, false, prompt)
+}
+
+func (w *Worker) parseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	return w.callTextClient(ctx, true, prompt)
+}
+
+func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt string) (string, *gemini.TokenUsage, error) {
+	if w.TextClient != nil {
+		var (
+			text  string
+			usage *gemini.TokenUsage
+			err   error
+		)
+
+		if reasoning {
+			text, usage, err = w.TextClient.ParseTextReasoning(ctx, prompt)
+		} else {
+			text, usage, err = w.TextClient.ParseText(ctx, prompt)
+		}
+
+		if err == nil {
+			return text, usage, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) || w.GeminiClient == nil {
+			return text, usage, err
+		}
+		if w.logger != nil {
+			w.logger.Warn("OpenAI text parsing failed, falling back to Gemini",
+				zap.Bool("reasoning", reasoning),
+				zap.Error(err))
+		}
+	}
+
+	if w.GeminiClient == nil {
+		return "", nil, errors.New("text client is not configured")
+	}
+
+	return w.GeminiClient.ParseText(ctx, prompt)
 }
 
 func NormalizeWorkoutType(wt string) string {

@@ -202,7 +202,7 @@ var _ = Describe("Gemini client", func() {
 			Expect(transport.Requests()).To(HaveLen(5))
 		})
 
-		It("uploads, polls until active, and generates content with explicit model using AnalyzeVideoWithModel", func() {
+		It("uploads, polls until active, and generates content using configured model with AnalyzeVideo", func() {
 			transport.New(baseURL).
 				Post("/upload/v1beta/files").
 				MatchHeader("X-Goog-Upload-Protocol", "resumable").
@@ -263,7 +263,17 @@ var _ = Describe("Gemini client", func() {
 					},
 				})
 
-			result, geminiFile, _, err := client.AnalyzeVideoWithModel(context.Background(), videoPath, "analyze this", ModelHydrogen4)
+			hydrogenClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:       apiKey,
+				BaseURL:      baseURL,
+				Model:        ModelHydrogen4,
+				HTTPClient:   &http.Client{Transport: transport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			result, geminiFile, _, err := hydrogenClient.AnalyzeVideo(context.Background(), videoPath, "analyze this")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("flash 3.5 response"))
 			Expect(geminiFile).To(Equal("files/mock-file"))
@@ -383,10 +393,11 @@ var _ = Describe("Gemini client", func() {
 			Expect(promptIdx).To(BeNumerically(">", imgIdx), "prompt text must follow reference image")
 		})
 
-		It("attaches configured ChunkFPS only to chunk video calls and omits it from AnalyzeVideoWithModel", func() {
+		It("attaches configured ChunkFPS only to chunk video calls and omits it from AnalyzeVideo", func() {
 			chunkClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 				APIKey:       apiKey,
 				BaseURL:      baseURL,
+				Model:        ModelHydrogen4,
 				HTTPClient:   &http.Client{Transport: transport},
 				PollInterval: time.Millisecond,
 				Sleep:        func(time.Duration) {},
@@ -442,7 +453,7 @@ var _ = Describe("Gemini client", func() {
 			Expect(string(transport.Requests()[7].Body)).To(ContainSubstring(`"videoMetadata":{"fps":2}`))
 
 			mockUploadAndGenerate("full-video", "full video response")
-			_, _, _, err = chunkClient.AnalyzeVideoWithModel(context.Background(), videoPath, "full prompt", ModelHydrogen4)
+			_, _, _, err = chunkClient.AnalyzeVideo(context.Background(), videoPath, "full prompt")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(transport.Requests()[11].Body)).NotTo(ContainSubstring("videoMetadata"))
 		})
@@ -915,102 +926,7 @@ var _ = Describe("Gemini client", func() {
 		})
 	})
 
-	Describe("AnalyzeSegmentsBatch", func() {
-		const (
-			baseURL = "https://example.test"
-			apiKey  = "test-api-key"
-		)
-
-		It("submits an inline batch job with exact fractional videoMetadata offsets and returns completed responses", func() {
-			transport := testhelpers.NewMockTransport()
-
-			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
-				MatchHeader("X-Goog-Api-Key", apiKey).
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"name": "batches/mock-batch-1",
-					"metadata": map[string]any{
-						"state": "JOB_STATE_SUCCEEDED",
-						"output": map[string]any{
-							"inlinedResponses": map[string]any{
-								"inlinedResponses": []map[string]any{
-									{
-										"response": map[string]any{
-											"candidates": []map[string]any{{
-												"content": map[string]any{
-													"parts": []map[string]any{{"text": "segment 1 analysis"}},
-												},
-											}},
-											"usageMetadata": map[string]any{
-												"promptTokenCount":     100,
-												"candidatesTokenCount": 40,
-												"totalTokenCount":      140,
-											},
-										},
-									},
-									{
-										"response": map[string]any{
-											"candidates": []map[string]any{{
-												"content": map[string]any{
-													"parts": []map[string]any{{"text": "segment 2 analysis"}},
-												},
-											}},
-											"usageMetadata": map[string]any{
-												"promptTokenCount":     120,
-												"candidatesTokenCount": 50,
-												"totalTokenCount":      170,
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				})
-
-			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
-				APIKey:     apiKey,
-				BaseURL:    baseURL,
-				HTTPClient: &http.Client{Transport: transport},
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			results, err := client.AnalyzeSegmentsBatch(context.Background(), ModelCarbon4, []BatchSegmentRequest{
-				{
-					FileURI:  "https://example.test/files/mock-file",
-					MIMEType: "video/mp4",
-					Start:    10*time.Second + 250*time.Millisecond,
-					End:      20*time.Second + 500*time.Millisecond,
-					Prompt:   "Analyze segment 1",
-				},
-				{
-					FileURI:  "https://example.test/files/mock-file",
-					MIMEType: "video/mp4",
-					Start:    30 * time.Second,
-					End:      45*time.Second + 750*time.Millisecond,
-					Prompt:   "Analyze segment 2",
-				},
-			})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(results).To(HaveLen(2))
-			Expect(results[0].Analysis).To(Equal("segment 1 analysis"))
-			Expect(results[0].Usage).NotTo(BeNil())
-			Expect(results[0].Usage.TotalTokens).To(Equal(int32(140)))
-			Expect(results[1].Analysis).To(Equal("segment 2 analysis"))
-			Expect(results[1].Usage).NotTo(BeNil())
-			Expect(results[1].Usage.TotalTokens).To(Equal(int32(170)))
-			Expect(transport.Verify()).To(Succeed())
-
-			body := string(transport.Requests()[0].Body)
-			Expect(body).To(ContainSubstring(`"startOffset":"10.250s"`))
-			Expect(body).To(ContainSubstring(`"endOffset":"20.500s"`))
-			Expect(body).To(ContainSubstring(`"startOffset":"30s"`))
-			Expect(body).To(ContainSubstring(`"endOffset":"45.750s"`))
-		})
-	})
-
-	Describe("AnalyzeFrameGrids", func() {
+	Describe("AnalyzeFrameGridsWithModel", func() {
 		const (
 			baseURL = "https://example.test"
 			apiKey  = "test-api-key"
@@ -1050,11 +966,12 @@ var _ = Describe("Gemini client", func() {
 			sheet1 := encodeJPEG(makeTestImage(64, 32))
 			sheet2 := encodeJPEG(makeTestImage(64, 16))
 
-			result, usage, err := client.AnalyzeFrameGrids(
+			result, usage, err := client.AnalyzeFrameGridsWithModel(
 				context.Background(),
 				[][]byte{sheet1, sheet2},
 				"image/jpeg",
 				"Analyze these frame grids",
+				"",
 			)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("Burpee Over Bar 4 reps observed"))
@@ -1077,7 +994,7 @@ var _ = Describe("Gemini client", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			_, _, err = client.AnalyzeFrameGrids(context.Background(), nil, "image/jpeg", "prompt")
+			_, _, err = client.AnalyzeFrameGridsWithModel(context.Background(), nil, "image/jpeg", "prompt", ModelCarbon4)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("at least one frame grid image is required"))
 

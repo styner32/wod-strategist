@@ -940,7 +940,7 @@ func (w *Worker) generateAnalysisSummary(ctx context.Context, a db.AnalysisResul
 	var usage *gemini.TokenUsage
 	err := sourceErr
 	if err == nil {
-		text, usage, err = w.GeminiClient.ParseText(ctx, prompt)
+		text, usage, err = w.parseTextReasoning(ctx, prompt)
 	}
 	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "analysis:summary", "summary:"+s.RunID, usage)
 	var result SummaryContent

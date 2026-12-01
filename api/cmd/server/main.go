@@ -26,6 +26,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/server"
 	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
@@ -75,10 +76,10 @@ func main() {
 		logger.Log.Fatal("Failed to create storage client", zap.Error(err))
 	}
 
-	// Initialize optional Gemini client for image & text parsing (parse-workout-image, pre-wod-advice).
-	// If GEMINI_API_KEY is not set, endpoints fall back to deterministic handling or 503.
-	var imageParser controllers.ImageParser
-	var textParser controllers.TextParser
+	// Initialize optional OpenAI (primary) and Gemini (fallback) clients for image & text parsing.
+	// If neither key is set, endpoints fall back to deterministic handling or 503.
+	var geminiImageFallback openai.ImageParser
+	var geminiTextFallback openai.TextParser
 	if cfg.GeminiAPIKey != "" {
 		geminiClient, geminiErr := gemini.NewClientWithOptions(context.Background(), logger.Log, gemini.Options{
 			APIKey:          cfg.GeminiAPIKey,
@@ -88,11 +89,32 @@ func main() {
 		if geminiErr != nil {
 			logger.Log.Warn("Failed to create Gemini client for image/text parsing", zap.Error(geminiErr))
 		} else {
-			imageParser = geminiClient
-			textParser = geminiClient
+			geminiImageFallback = geminiClient
+			geminiTextFallback = geminiClient
 			logger.Log.Info("Gemini image/text parser initialized (" + gemini.ModelHydrogen4 + ")")
 		}
 	}
+
+	var openaiClient *openai.Client
+	if cfg.OpenAIAPIKey != "" {
+		oc, openaiErr := openai.NewClient(logger.Log, openai.Options{
+			APIKey:          cfg.OpenAIAPIKey,
+			DefaultModel:    cfg.OpenAIDefaultModel,
+			ReasoningModel:  cfg.OpenAIReasoningModel,
+			ReasoningEffort: cfg.OpenAIReasoningEffort,
+		})
+		if openaiErr != nil {
+			logger.Log.Warn("Failed to create OpenAI client for image/text parsing", zap.Error(openaiErr))
+		} else {
+			openaiClient = oc
+			logger.Log.Info("OpenAI image/text parser initialized",
+				zap.String("default_model", openaiClient.DefaultModel()),
+				zap.String("reasoning_model", openaiClient.ReasoningModel()))
+		}
+	}
+
+	imageParser := openai.NewFallbackImageParser(openaiClient, geminiImageFallback, logger.Log)
+	textParser := openai.NewFallbackTextParser(openaiClient, true, geminiTextFallback, logger.Log)
 
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")

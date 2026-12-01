@@ -86,7 +86,6 @@ type exactSegmentOffsets struct {
 }
 
 type exactSegmentOffsetsContextKey struct{}
-type exactBatchSegmentOffsetsContextKey struct{}
 type thinkingLevelContextKey struct{}
 type retryAfterContextKey struct{}
 
@@ -139,9 +138,9 @@ func HTTPStatusCode(err error) (int, bool) {
 	return 0, false
 }
 
-// ParseRetryAfterHeader parses an HTTP Retry-After header value (either delay-seconds
+// parseRetryAfterHeader parses an HTTP Retry-After header value (either delay-seconds
 // or an HTTP-date) relative to now.
-func ParseRetryAfterHeader(raw string, now time.Time) (time.Duration, bool) {
+func parseRetryAfterHeader(raw string, now time.Time) (time.Duration, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0, false
@@ -169,7 +168,7 @@ func (t retryAfterCaptureTransport) RoundTrip(req *http.Request) (*http.Response
 	if err == nil && resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError) {
 		if holder, ok := req.Context().Value(retryAfterContextKey{}).(*retryAfterCapture); ok && holder != nil {
 			holder.statusCode = resp.StatusCode
-			if d, parsedOK := ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()); parsedOK {
+			if d, parsedOK := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()); parsedOK {
 				holder.retryAfter = d
 			}
 		}
@@ -202,8 +201,7 @@ type exactSegmentOffsetsTransport struct {
 
 func (t exactSegmentOffsetsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	offsets, ok := req.Context().Value(exactSegmentOffsetsContextKey{}).(exactSegmentOffsets)
-	batchOffsets, batchOK := req.Context().Value(exactBatchSegmentOffsetsContextKey{}).([]exactSegmentOffsets)
-	if (!ok && !batchOK) || req.Body == nil {
+	if !ok || req.Body == nil {
 		return t.base.RoundTrip(req)
 	}
 
@@ -219,11 +217,7 @@ func (t exactSegmentOffsetsTransport) RoundTrip(req *http.Request) (*http.Respon
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode segment analysis request: %w", err)
 	}
-	if batchOK {
-		if !replaceBatchVideoMetadataOffsets(payload, batchOffsets) {
-			return nil, fmt.Errorf("batch segment analysis request is missing video metadata")
-		}
-	} else if !replaceVideoMetadataOffsets(payload, offsets) {
+	if !replaceVideoMetadataOffsets(payload, offsets) {
 		return nil, fmt.Errorf("segment analysis request is missing video metadata")
 	}
 	body, err = json.Marshal(payload)
@@ -238,34 +232,6 @@ func (t exactSegmentOffsetsTransport) RoundTrip(req *http.Request) (*http.Respon
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 	return t.base.RoundTrip(forward)
-}
-
-func replaceBatchVideoMetadataOffsets(payload map[string]any, batchOffsets []exactSegmentOffsets) bool {
-	if len(batchOffsets) == 0 {
-		return false
-	}
-	idx := 0
-	var walk func(node any)
-	walk = func(node any) {
-		switch v := node.(type) {
-		case map[string]any:
-			if _, hasContents := v["contents"]; hasContents && idx < len(batchOffsets) {
-				if replaceVideoMetadataOffsets(v, batchOffsets[idx]) {
-					idx++
-					return
-				}
-			}
-			for _, child := range v {
-				walk(child)
-			}
-		case []any:
-			for _, item := range v {
-				walk(item)
-			}
-		}
-	}
-	walk(payload)
-	return idx == len(batchOffsets)
 }
 
 func replaceVideoMetadataOffsets(payload map[string]any, offsets exactSegmentOffsets) bool {
@@ -504,17 +470,13 @@ func formatFileSize(bytes int64) string {
 
 // AnalyzeVideo returns the analysis result, the name of the uploaded file on Gemini, and token usage.
 func (c *Client) AnalyzeVideo(ctx context.Context, filePath string, prompt string) (string, string, *TokenUsage, error) {
-	return c.AnalyzeVideoWithModel(ctx, filePath, prompt, c.model)
-}
-
-// AnalyzeVideoWithModel returns the analysis result, the name of the uploaded file on Gemini, and token usage using the specified model.
-// It uses the default thinking level (c.thinkingLevel).
-func (c *Client) AnalyzeVideoWithModel(ctx context.Context, filePath string, prompt string, model string) (string, string, *TokenUsage, error) {
+	model := ""
 	level := ""
 	if c != nil {
+		model = c.model
 		level = c.thinkingLevel
 	}
-	return c.AnalyzeVideoWithThinking(ctx, filePath, prompt, model, level)
+	return c.analyzeVideoWithParts(ctx, filePath, prompt, model, level, nil, 0)
 }
 
 // AnalyzeChunkVideo analyzes a short video chunk using the configured chunk thinking level (c.thinkingLevelChunk).
@@ -539,11 +501,6 @@ func (c *Client) AnalyzeChunkVideoWithImages(ctx context.Context, filePath strin
 		fps = c.chunkFPS
 	}
 	return c.analyzeVideoWithParts(ctx, filePath, prompt, model, level, images, fps)
-}
-
-// AnalyzeVideoWithThinking returns the analysis result, the name of the uploaded file on Gemini, and token usage using the specified model and thinking level.
-func (c *Client) AnalyzeVideoWithThinking(ctx context.Context, filePath string, prompt string, model string, thinkingLevel string) (string, string, *TokenUsage, error) {
-	return c.analyzeVideoWithParts(ctx, filePath, prompt, model, thinkingLevel, nil, 0)
 }
 
 func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, prompt string, model string, thinkingLevel string, images [][]byte, fps float64) (string, string, *TokenUsage, error) {
@@ -1025,12 +982,6 @@ func (c *Client) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, 
 	return result, usage, nil
 }
 
-// AnalyzeFrameGrids performs deep analysis on one or more stitched frame-grid
-// images (contact sheets) using the default model.
-func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeType, prompt string) (string, *TokenUsage, error) {
-	return c.AnalyzeFrameGridsWithModel(ctx, images, mimeType, prompt, c.model)
-}
-
 // AnalyzeFrameGridsWithModel performs deep analysis on one or more stitched
 // frame-grid images using a specified model (e.g. ModelCarbon4 or ModelHydrogen4)
 // with MediaResolutionHigh so burned-in timestamps and pose details remain legible.
@@ -1300,194 +1251,4 @@ func (c *Client) ParseText(ctx context.Context, prompt string) (string, *TokenUs
 
 	c.logger.Info("Text parsed", zap.Int("response_length", len(result)))
 	return result, usage, nil
-}
-
-// BatchSegmentRequest describes a single video segment analysis item in a Gemini Batch API job.
-type BatchSegmentRequest struct {
-	FileURI  string
-	MIMEType string
-	Start    time.Duration
-	End      time.Duration
-	Prompt   string
-	Metadata map[string]string
-}
-
-// BatchSegmentResult holds the output and token usage for one item in an AnalyzeSegmentsBatch job.
-type BatchSegmentResult struct {
-	Analysis string
-	Usage    *TokenUsage
-	Err      error
-}
-
-// AnalyzeSegmentsBatch submits multiple video segment requests in a single Gemini Batch API job
-// (InlinedRequests) for a 50% token cost discount and polls until completion.
-func (c *Client) AnalyzeSegmentsBatch(ctx context.Context, model string, requests []BatchSegmentRequest) ([]BatchSegmentResult, error) {
-	if len(requests) == 0 {
-		return nil, nil
-	}
-	if model == "" {
-		model = c.model
-	}
-	fps := float64(5)
-	thinkingLevel := thinkingLevelFromContext(ctx, c.thinkingLevel)
-	if strings.TrimSpace(thinkingLevel) == "" {
-		thinkingLevel = "HIGH"
-	}
-	genConfig := &genai.GenerateContentConfig{
-		MediaResolution: genai.MediaResolution(genai.MediaResolutionMedium),
-	}
-	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
-		genConfig.ThinkingConfig = tc
-	}
-	if isGemini4FrontierModel(model) {
-		genConfig.MaxOutputTokens = argonMaxOutputTokens
-		if genConfig.ThinkingConfig != nil {
-			thinking := *genConfig.ThinkingConfig
-			thinking.ThinkingBudget = nil
-			genConfig.ThinkingConfig = &thinking
-		}
-	} else if isGemini4Model(model) && genConfig.ThinkingConfig != nil && genConfig.ThinkingConfig.ThinkingBudget != nil {
-		thinking := *genConfig.ThinkingConfig
-		thinking.ThinkingBudget = nil
-		genConfig.ThinkingConfig = &thinking
-	}
-
-	inlined := make([]*genai.InlinedRequest, 0, len(requests))
-	offsets := make([]exactSegmentOffsets, 0, len(requests))
-	for i, req := range requests {
-		if req.Start < 0 || req.End <= req.Start {
-			return nil, fmt.Errorf("invalid batch segment interval at index %d: start=%s end=%s", i, req.Start, req.End)
-		}
-		videoPart := &genai.Part{
-			FileData: &genai.FileData{
-				FileURI:  req.FileURI,
-				MIMEType: req.MIMEType,
-			},
-			VideoMetadata: &genai.VideoMetadata{
-				StartOffset: req.Start,
-				EndOffset:   req.End,
-				FPS:         &fps,
-			},
-		}
-		cfgCopy := *genConfig
-		inlined = append(inlined, &genai.InlinedRequest{
-			Model: model,
-			Contents: []*genai.Content{{
-				Role: genai.RoleUser,
-				Parts: []*genai.Part{
-					videoPart,
-					genai.NewPartFromText(req.Prompt),
-				},
-			}},
-			Config:   &cfgCopy,
-			Metadata: req.Metadata,
-		})
-		offsets = append(offsets, exactSegmentOffsets{start: req.Start, end: req.End})
-	}
-
-	batchCtx := context.WithValue(ctx, exactBatchSegmentOffsetsContextKey{}, offsets)
-	job, err := c.client.Batches.Create(batchCtx, model, &genai.BatchJobSource{
-		InlinedRequests: inlined,
-	}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create batch segment job: %w", err)
-	}
-	if job == nil || strings.TrimSpace(job.Name) == "" {
-		return nil, errors.New("batch segment job returned empty job name")
-	}
-
-	consecutiveErrors := 0
-	for {
-		if job.State == genai.JobStateSucceeded {
-			break
-		}
-		if job.State == genai.JobStateFailed || job.State == genai.JobStateCancelled || job.State == genai.JobStateExpired {
-			if job.Error != nil && job.Error.Message != "" {
-				return nil, fmt.Errorf("batch segment job %s ended with %s: %s", job.Name, job.State, job.Error.Message)
-			}
-			return nil, fmt.Errorf("batch segment job %s ended with state %s", job.Name, job.State)
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		c.sleep(c.pollInterval)
-		polled, getErr := c.client.Batches.Get(ctx, job.Name, nil)
-		if getErr != nil {
-			if isRetryableFileGetError(getErr) && consecutiveErrors < maxConsecutiveFileGetErrors {
-				consecutiveErrors++
-				c.sleep(c.pollInterval * time.Duration(consecutiveErrors))
-				continue
-			}
-			return nil, fmt.Errorf("poll batch segment job %s: %w", job.Name, getErr)
-		}
-		consecutiveErrors = 0
-		job = polled
-	}
-
-	if job.Dest == nil || len(job.Dest.InlinedResponses) != len(requests) {
-		got := 0
-		if job.Dest != nil {
-			got = len(job.Dest.InlinedResponses)
-		}
-		return nil, fmt.Errorf("batch segment job %s returned %d responses for %d requests", job.Name, got, len(requests))
-	}
-
-	results := make([]BatchSegmentResult, len(requests))
-	for i, item := range job.Dest.InlinedResponses {
-		if item == nil {
-			results[i] = BatchSegmentResult{Err: errors.New("nil batch inlined response")}
-			continue
-		}
-		if item.Error != nil && ((item.Error.Code != nil && *item.Error.Code != 0) || item.Error.Message != "") {
-			code := int32(0)
-			if item.Error.Code != nil {
-				code = *item.Error.Code
-			}
-			results[i] = BatchSegmentResult{
-				Err: fmt.Errorf("batch item %d failed (%d): %s", i, code, item.Error.Message),
-			}
-			continue
-		}
-		resp := item.Response
-		thoughts := extractCandidateThoughts(resp)
-		var usage *TokenUsage
-		if resp != nil && resp.UsageMetadata != nil {
-			input := int64(resp.UsageMetadata.PromptTokenCount)
-			output := int64(resp.UsageMetadata.CandidatesTokenCount)
-			total := int64(resp.UsageMetadata.TotalTokenCount)
-			details := &ComparisonUsage{
-				Input:  &input,
-				Output: &output,
-				Total:  &total,
-			}
-			if resp.UsageMetadata.ThoughtsTokenCount > 0 {
-				tCount := int64(resp.UsageMetadata.ThoughtsTokenCount)
-				details.Thinking = &tCount
-			}
-			if resp.UsageMetadata.CachedContentTokenCount > 0 {
-				cached := int64(resp.UsageMetadata.CachedContentTokenCount)
-				details.Cached = &cached
-			}
-			if resp.UsageMetadata.ToolUsePromptTokenCount > 0 {
-				toolUse := int64(resp.UsageMetadata.ToolUsePromptTokenCount)
-				details.ToolUse = &toolUse
-			}
-			usage = UsageFromComparisonWithThoughts(details, model, thoughts)
-		} else if thoughts != "" {
-			usage = UsageFromComparisonWithThoughts(nil, model, thoughts)
-		}
-		if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
-			results[i] = BatchSegmentResult{Usage: usage, Err: errors.New("no content from batch segment analysis")}
-			continue
-		}
-		if isGemini4FrontierModel(model) && resp.Candidates[0].FinishReason == genai.FinishReasonMaxTokens {
-			results[i] = BatchSegmentResult{Usage: usage, Err: fmt.Errorf("%s output is incomplete: MAX_TOKENS", model)}
-			continue
-		}
-		results[i] = BatchSegmentResult{
-			Analysis: extractCandidateText(resp),
-			Usage:    usage,
-		}
-	}
-	return results, nil
 }

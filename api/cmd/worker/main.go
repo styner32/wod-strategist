@@ -14,6 +14,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
@@ -119,6 +120,22 @@ func main() {
 	}
 
 	w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, geminiClient, queueClient, logger.Log)
+	if cfg.OpenAIAPIKey != "" {
+		openaiClient, openaiErr := openai.NewClient(logger.Log, openai.Options{
+			APIKey:          cfg.OpenAIAPIKey,
+			DefaultModel:    cfg.OpenAIDefaultModel,
+			ReasoningModel:  cfg.OpenAIReasoningModel,
+			ReasoningEffort: cfg.OpenAIReasoningEffort,
+		})
+		if openaiErr != nil {
+			logger.Log.Warn("Failed to create OpenAI text client; continuing with Gemini only", zap.Error(openaiErr))
+		} else {
+			w.TextClient = openaiClient
+			logger.Log.Info("OpenAI text client initialized",
+				zap.String("default_model", openaiClient.DefaultModel()),
+				zap.String("reasoning_model", openaiClient.ReasoningModel()))
+		}
+	}
 	w.QueueInspector = asynq.NewInspector(redisOpt)
 	defer w.QueueInspector.Close()
 	w.CaptureFeedbackEnabled = cfg.CaptureFeedbackEnabled
