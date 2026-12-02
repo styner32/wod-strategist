@@ -222,6 +222,10 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = var.gemini_thinking_level
       }
       env {
+        name  = "GEMINI_THINKING_ACTIVITY_REVIEW"
+        value = var.gemini_thinking_activity_review
+      }
+      env {
         name  = "GEMINI_WARMUP_PASS2_FPS"
         value = var.gemini_warmup_pass2_fps
       }

@@ -208,11 +208,11 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 		rawMovement := event.Movement
 		event.Movement = CanonicalMovement(event.Movement)
 		if event.Movement == "" || event.Unit != UnitForMovement(event.Movement) {
-			m := rawMovement
-			if m == "" {
-				m = event.Movement
+			reason := "unsupported_movement_or_unit"
+			if event.Movement != "" {
+				reason = "unit_mismatch"
 			}
-			doc.Unassessed = append(doc.Unassessed, Interval{Start: event.Start, End: event.End, Reason: "unsupported_movement_or_unit", Movement: m})
+			doc.Unassessed = append(doc.Unassessed, Interval{Start: event.Start, End: event.End, Reason: reason, Movement: rawMovement})
 			continue
 		}
 

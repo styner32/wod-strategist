@@ -250,10 +250,11 @@ type Worker struct {
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
-	UseCache               bool          // enable context caching for long video analysis
-	PipelineMode           PipelineMode
-	WarmupPass2FPS          float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
-	GeminiBatchEnabled      bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
+	UseCache                    bool            // enable context caching for long video analysis
+	PipelineMode                PipelineMode
+	WarmupPass2FPS              float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
+	ActivityReviewThinkingLevel string          // thinking level for activity:review; empty defaults to "LOW"
+	GeminiBatchEnabled          bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
 	GeminiBatchEnabledTasks map[string]bool // optional per-task allow-list; nil defaults to all eligible tasks when GeminiBatchEnabled is true
 	GeminiBatchTimeout      time.Duration   // optional per-batch timeout; 0 defaults to 20 minutes
 	logger                     *zap.Logger
@@ -288,10 +289,20 @@ func (w *Worker) mediaCPUSlotsEnabled() bool {
 }
 
 const (
-	defaultGeminiBatchTimeout     = 20 * time.Minute
-	GeminiBatchTaskVideoSegment   = "video:segment"
-	GeminiBatchTaskActivityReview = "activity:review"
+	defaultGeminiBatchTimeout            = 20 * time.Minute
+	defaultActivityReviewThinkingLevel   = "LOW"
+	GeminiBatchTaskVideoSegment          = "video:segment"
+	GeminiBatchTaskActivityReview        = "activity:review"
 )
+
+func (w *Worker) activityReviewThinkingLevel() string {
+	if w != nil {
+		if level := strings.ToUpper(strings.TrimSpace(w.ActivityReviewThinkingLevel)); level != "" {
+			return level
+		}
+	}
+	return defaultActivityReviewThinkingLevel
+}
 
 func (w *Worker) geminiBatchTimeout() time.Duration {
 	if w == nil || w.GeminiBatchTimeout <= 0 {

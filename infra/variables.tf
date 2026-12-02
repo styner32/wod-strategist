@@ -42,13 +42,19 @@ variable "gemini_model" {
 variable "gemini_thinking_chunk" {
   description = "Thinking level for short chunk video analysis (LOW, MEDIUM, HIGH)"
   type        = string
-  default     = "MEDIUM"
+  default     = "LOW"
 }
 
 variable "gemini_thinking_level" {
   description = "Thinking level for full video / segment analysis (HIGH, MEDIUM, LOW)"
   type        = string
   default     = "MEDIUM"
+}
+
+variable "gemini_thinking_activity_review" {
+  description = "Thinking level for post-recording activity:review rep counting (LOW, MEDIUM, HIGH)"
+  type        = string
+  default     = "LOW"
 }
 
 variable "gemini_chunk_fps" {

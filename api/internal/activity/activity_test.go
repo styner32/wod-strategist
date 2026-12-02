@@ -335,6 +335,18 @@ var _ = Describe("Movement evidence and accumulation", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
+	DescribeTable("keeps observations with the wrong unit unassessed", func(movement, unit string, complete bool) {
+		event := Observation{Movement: movement, Unit: unit, Start: 1, End: 4, Complete: complete, Evidence: "visible movement"}
+		doc, err := Decode(observationJSON(event), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Events).To(BeEmpty())
+		Expect(doc.Unassessed).To(ConsistOf(Interval{Start: 1, End: 4, Movement: movement, Reason: "unit_mismatch"}))
+	},
+		Entry("incomplete Bar-Facing Burpee in seconds", "Bar-Facing Burpee", "seconds", false),
+		Entry("completed Burpee Over Bar in seconds", "Burpee Over Bar", "seconds", true),
+		Entry("run in repetitions", "Run", "reps", true),
+	)
+
 	It("counts Bar-Facing Burpee and Burpee Over Bar repetitions cleanly", func() {
 		doc, err := Decode(
 			observationJSON(

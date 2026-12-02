@@ -85,10 +85,11 @@ type Worker struct {
 	Common
 	Concurrency          int // WORKER_CONCURRENCY — max concurrent video tasks; defaults to 5
 	GeminiAPIKey         string
-	GeminiModel          string  // GEMINI_MODEL — default "gemini-4-carbon" (deep video analysis)
-	GeminiThinkingLevel  string  // GEMINI_THINKING_LEVEL — default "HIGH"
-	GeminiThinkingChunk  string  // GEMINI_THINKING_CHUNK — default "LOW"
-	GeminiChunkFPS       float64 // GEMINI_CHUNK_FPS — default 2.0; valid range [1, 24]
+	GeminiModel                  string  // GEMINI_MODEL — default "gemini-4-carbon" (deep video analysis)
+	GeminiThinkingLevel          string  // GEMINI_THINKING_LEVEL — default "HIGH"
+	GeminiThinkingChunk          string  // GEMINI_THINKING_CHUNK — default "LOW"
+	GeminiThinkingActivityReview string  // GEMINI_THINKING_ACTIVITY_REVIEW — default "LOW"
+	GeminiChunkFPS               float64 // GEMINI_CHUNK_FPS — default 2.0; valid range [1, 24]
 	GeminiWarmupPass2FPS float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
 	GeminiThinkingBudget    *int32        // GEMINI_THINKING_BUDGET — optional token count
 	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
@@ -212,6 +213,11 @@ func InitWorker() (Worker, error) {
 		thinkingChunk = "LOW"
 	}
 
+	thinkingActivityReview := strings.ToUpper(strings.TrimSpace(os.Getenv("GEMINI_THINKING_ACTIVITY_REVIEW")))
+	if thinkingActivityReview == "" {
+		thinkingActivityReview = "LOW"
+	}
+
 	var thinkingBudget *int32
 	if rawBudget := strings.TrimSpace(os.Getenv("GEMINI_THINKING_BUDGET")); rawBudget != "" {
 		if b, err := strconv.ParseInt(rawBudget, 10, 32); err == nil && (b >= 0 || b == -1) {
@@ -254,10 +260,11 @@ func InitWorker() (Worker, error) {
 		},
 		Concurrency:          concurrency,
 		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:          model,
-		GeminiThinkingLevel:  thinkingLevel,
-		GeminiThinkingChunk:  thinkingChunk,
-		GeminiChunkFPS:       chunkFPS,
+		GeminiModel:                  model,
+		GeminiThinkingLevel:          thinkingLevel,
+		GeminiThinkingChunk:          thinkingChunk,
+		GeminiThinkingActivityReview: thinkingActivityReview,
+		GeminiChunkFPS:               chunkFPS,
 		GeminiThinkingBudget:    thinkingBudget,
 		GeminiWarmupPass2FPS:    warmupPass2FPS,
 		GeminiBatchEnabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
@@ -281,6 +288,7 @@ func InitWorker() (Worker, error) {
 		validateRedisURL(cfg.RedisURL),
 		validateThinkingLevel("GEMINI_THINKING_LEVEL", cfg.GeminiThinkingLevel),
 		validateThinkingLevel("GEMINI_THINKING_CHUNK", cfg.GeminiThinkingChunk),
+		validateThinkingLevel("GEMINI_THINKING_ACTIVITY_REVIEW", cfg.GeminiThinkingActivityReview),
 		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
 		validatePreferredClient(cfg.PreferredClient),
 		chunkFPSErr,

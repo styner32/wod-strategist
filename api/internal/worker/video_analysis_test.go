@@ -1677,6 +1677,163 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 		}
 		Expect(segCalls).To(Equal(2))
 	})
+
+	It("applies adaptive FPS per WOD Pass 2 segment (2 FPS for Row, 5 FPS for Snatch) on gemini-4-carbon", func() {
+		const sessionID = "WOD-20261202-01JWODADAPTIVEFPS0000000"
+		w.UseCache = false
+		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWOD})
+
+		s0, e0 := 0.0, 45.0
+		rStart, rMid, rEnd := 45.0, 47.5, 50.0
+		s1, e1 := 50.0, 90.0
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID: sessionID, ProfileID: profileID, FilePath: "gs://test-bucket/videos/" + sessionID + "/chunk_0.mp4",
+			Status: "COMPLETED", ExerciseType: "Row", Output: "안정적인 로잉 페이스입니다",
+			ObservedSignals: `{"movement":"Row","activity_state":"exercise"}`,
+			StartSecs:       &s0, EndSecs: &e0, MediaStartSecs: &s0, MediaEndSecs: &e0,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID: sessionID, ProfileID: profileID, FilePath: "gs://test-bucket/videos/" + sessionID + "/chunk_walk_0.mp4",
+			Status: "COMPLETED", ExerciseType: "Walking", Output: "이동 중",
+			ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
+			StartSecs:       &rStart, EndSecs: &rMid, MediaStartSecs: &rStart, MediaEndSecs: &rMid,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID: sessionID, ProfileID: profileID, FilePath: "gs://test-bucket/videos/" + sessionID + "/chunk_walk_1.mp4",
+			Status: "COMPLETED", ExerciseType: "Walking", Output: "이동 중",
+			ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
+			StartSecs:       &rMid, EndSecs: &rEnd, MediaStartSecs: &rMid, MediaEndSecs: &rEnd,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID: sessionID, ProfileID: profileID, FilePath: "gs://test-bucket/videos/" + sessionID + "/chunk_1.mp4",
+			Status: "COMPLETED", ExerciseType: "Snatch", Output: "좋은 스내치입니다",
+			ObservedSignals: `{"movement":"Snatch","activity_state":"exercise"}`,
+			StartSecs:       &s1, EndSecs: &e1, MediaStartSecs: &s1, MediaEndSecs: &e1,
+		})
+
+		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
+		testhelpers.MockGCSDownload(storageTransport, source)
+		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
+
+		transport := testhelpers.NewMockTransport()
+		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey: geminiAPIKey, BaseURL: geminiBaseURL, HTTPClient: &http.Client{Transport: transport},
+			PollInterval: time.Millisecond, Sleep: func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		w.GeminiClient = realClient
+
+		transport.New(geminiBaseURL).Post("/upload/v1beta/files").Reply(http.StatusOK).Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").JSON(map[string]any{})
+		transport.New(geminiBaseURL).Post("/upload-session").Reply(http.StatusOK).Header("X-Goog-Upload-Status", "final").
+			JSON(map[string]any{"file": map[string]any{"name": "files/mock-adaptive", "uri": geminiBaseURL + "/files/mock-adaptive"}})
+		transport.New(geminiBaseURL).Get("/v1beta/files/mock-adaptive").
+			Reply(http.StatusOK).JSON(map[string]any{"name": "files/mock-adaptive", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "90s"}})
+
+		obsRow, err := json.Marshal(map[string]any{
+			"intervals":  []workoutObservationInterval{{Interval: workoutprogress.Interval{Start: 0, End: 45, Activity: "exercise", Movement: "Row", RepEvents: []activity.Observation{{Movement: "Row", Unit: "seconds", Start: 0, End: 45, Complete: true, Evidence: "continuous rowing"}}}, TargetConfirmed: true}},
+			"unassessed": []workoutprogress.Gap{},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		obsSnatch, err := json.Marshal(map[string]any{
+			"intervals":  []workoutObservationInterval{{Interval: workoutprogress.Interval{Start: 50, End: 90, Activity: "exercise", Movement: "Power Snatch", RepEvents: []activity.Observation{{Movement: "Power Snatch", Unit: "reps", Start: 55, End: 57, Complete: true, Evidence: "snatch rep"}}}, TargetConfirmed: true}},
+			"unassessed": []workoutprogress.Gap{},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(geminiBaseURL).Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			MatchBodyContains(`"startOffset":"0s"`).MatchBodyContains(`"endOffset":"47.500s"`).
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "로잉 구간\n```workout_observations\n" + string(obsRow) + "\n```"}}}}}})
+		transport.New(geminiBaseURL).Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			MatchBodyContains(`"startOffset":"47.500s"`).MatchBodyContains(`"endOffset":"90s"`).
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": "스내치 구간\n```workout_observations\n" + string(obsSnatch) + "\n```"}}}}}})
+		transport.New(geminiBaseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("workout_progress").
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overall":85,"form":85,"intensity":85,"consistency":85,"movements":{"Row":{"form":85,"intensity":85},"Power Snatch":{"form":85,"intensity":85}},"summary":"좋습니다."}`}}}}}})
+
+		Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoAnalysisTask(VideoAnalysisPayload{
+			SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeWOD,
+		}))).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+
+		fpsByStart := map[string]float64{}
+		for _, req := range transport.Requests() {
+			if strings.Contains(req.URL, "/models/"+gemini.ModelCarbon4+":generateContent") && strings.Contains(string(req.Body), `"videoMetadata"`) {
+				var body struct {
+					Contents []struct {
+						Parts []struct {
+							VideoMetadata *struct {
+								StartOffset string   `json:"startOffset"`
+								FPS         *float64 `json:"fps"`
+							} `json:"videoMetadata"`
+						} `json:"parts"`
+					} `json:"contents"`
+				}
+				Expect(json.Unmarshal(req.Body, &body)).To(Succeed())
+				Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+				Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+				fpsByStart[body.Contents[0].Parts[0].VideoMetadata.StartOffset] = *body.Contents[0].Parts[0].VideoMetadata.FPS
+			}
+		}
+		Expect(fpsByStart).To(Equal(map[string]float64{
+			"0s":      2.0,
+			"47.500s": 5.0,
+		}))
+	})
+})
+
+var _ = Describe("resolvePass2SegmentOptions", func() {
+	DescribeTable("assigns movement-aware adaptive FPS for WOD and keeps safe defaults",
+		func(workoutType string, seg Segment, wantModel string, wantFPS float64) {
+			w := &Worker{WarmupPass2FPS: 2.0}
+			gotModel, gotFPS := w.resolvePass2SegmentOptions(workoutType, seg)
+			Expect(gotModel).To(Equal(wantModel))
+			Expect(gotFPS).To(Equal(wantFPS))
+		},
+		Entry("cyclic Row -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Row"}, "", 2.0),
+		Entry("cyclic alias rowing -> 2 FPS", WorkoutTypeWOD, Segment{Type: "rowing"}, "", 2.0),
+		Entry("cyclic alias Assault Bike -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Assault Bike"}, "", 2.0),
+		Entry("cyclic Bike Erg -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Bike Erg"}, "", 2.0),
+		Entry("cyclic Skierg -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Skierg"}, "", 2.0),
+		Entry("cyclic Run -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Run"}, "", 2.0),
+		Entry("cyclic Shuttle Run -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Shuttle Run"}, "", 2.0),
+		Entry("cyclic Farmer's Carry -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Farmer's Carry"}, "", 2.0),
+		Entry("Yoga Plank Pose -> 2 FPS", WorkoutTypeWOD, Segment{Type: "Plank Pose"}, "", 2.0),
+		Entry("slow Wall Walk -> 3 FPS", WorkoutTypeWOD, Segment{Type: "Wall Walk"}, "", 3.0),
+		Entry("slow Handstand Walk -> 3 FPS", WorkoutTypeWOD, Segment{Type: "Handstand Walk"}, "", 3.0),
+		Entry("slow Box Step-up -> 3 FPS", WorkoutTypeWOD, Segment{Type: "Box Step-up"}, "", 3.0),
+		Entry("slow DB Box Step-over -> 3 FPS", WorkoutTypeWOD, Segment{Type: "DB Box Step-over"}, "", 3.0),
+		Entry("mixed slow candidates Row + Wall Walk -> max 3 FPS", WorkoutTypeWOD, Segment{
+			Type:        "Row",
+			Description: "청크 후보 종목: Row, Wall Walk | 전환",
+		}, "", 3.0),
+		Entry("mixed cyclic + fast candidate Row + Thruster -> 5 FPS default (0)", WorkoutTypeWOD, Segment{
+			Type:        "Row",
+			Description: "청크 후보 종목: Row, Thruster | 혼합",
+		}, "", 0.0),
+		Entry("mixed slash compound Row / Burpee -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Row / Burpee"}, "", 0.0),
+		Entry("mixed cyclic + ambiguous candidate Row + Squat -> 5 FPS default (0)", WorkoutTypeWOD, Segment{
+			Type:        "Row",
+			Description: "청크 후보 종목: Row, Squat | 혼합",
+		}, "", 0.0),
+		Entry("fast Snatch -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Snatch"}, "", 0.0),
+		Entry("fast Power Clean -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Power Clean"}, "", 0.0),
+		Entry("fast Clean & Jerk -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Clean & Jerk"}, "", 0.0),
+		Entry("fast Double-under -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Double-under"}, "", 0.0),
+		Entry("fast Single-under -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Single-under"}, "", 0.0),
+		Entry("fast Box Jump -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Box Jump"}, "", 0.0),
+		Entry("fast Bar-Facing Burpee -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Bar-Facing Burpee"}, "", 0.0),
+		Entry("fast Handstand Push-up -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Handstand Push-up"}, "", 0.0),
+		Entry("fast Pull-up -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Pull-up"}, "", 0.0),
+		Entry("fast Thruster -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Thruster"}, "", 0.0),
+		Entry("fast Deadlift -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Deadlift"}, "", 0.0),
+		Entry("Unknown routes to Hydrogen at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Unknown"}, gemini.ModelHydrogen4, 0.0),
+		Entry("Full Video stays at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Full Video"}, "", 0.0),
+		Entry("empty type stays at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: ""}, "", 0.0),
+		Entry("unrecognized stays at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Custom Mystery Lift"}, "", 0.0),
+		Entry("WARMUP routes Snatch to Hydrogen at WarmupPass2FPS", WorkoutTypeWarmup, Segment{Type: "Snatch"}, gemini.ModelHydrogen4, 2.0),
+		Entry("WARMUP routes Row to Hydrogen at WarmupPass2FPS", WorkoutTypeWarmup, Segment{Type: "Row"}, gemini.ModelHydrogen4, 2.0),
+	)
 })
 
 var _ = Describe("parseSegments", func() {

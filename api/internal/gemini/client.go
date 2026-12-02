@@ -55,6 +55,9 @@ type Client struct {
 	thinkingBudget     *int32
 	includeThoughts    bool
 	pollInterval       time.Duration
+	batchPollInterval  time.Duration
+	customPollInterval bool
+	customSleep        bool
 	sleep              func(time.Duration)
 }
 
@@ -78,6 +81,7 @@ type Options struct {
 	ThinkingBudget     *int32  // Optional token budget for thinking
 	IncludeThoughts    bool    // Optional: request Gemini thought summaries in responses
 	PollInterval       time.Duration
+	BatchPollInterval  time.Duration
 	Sleep              func(time.Duration)
 }
 
@@ -442,6 +446,9 @@ func NewClientWithOptions(ctx context.Context, logger *zap.Logger, options Optio
 		thinkingBudget:     options.ThinkingBudget,
 		includeThoughts:    options.IncludeThoughts,
 		pollInterval:       pollInterval,
+		batchPollInterval:  options.BatchPollInterval,
+		customPollInterval: options.PollInterval > 0,
+		customSleep:        options.Sleep != nil,
 		sleep:              sleep,
 	}, nil
 }

@@ -1,7 +1,7 @@
 # Gemini API 비용 최적화 구현 계획
 
 작성일: 2026-12-01  
-상태: **계획 (착수 전 다른 작업과 병합 조율 예정)**
+상태: **Phase 1, 2, 3 및 Section 5 코드·인프라 구현 완료 — Dev 배포 및 실측 스모크 검증 대기 (`2026-12-02` 갱신)**
 
 ---
 
@@ -36,6 +36,8 @@
 ---
 
 ## 2. Phase 1: `WARMUP` Pass 2 경량화 (`gemini-4-hydrogen` + `2 FPS`) 및 상위 모델 재평가 옵션
+
+> **구현 상태 (완료)**: `WithSegmentFPS`, `GEMINI_WARMUP_PASS2_FPS` (기본 `2.0 FPS`), `resolvePass2SegmentOptions`, `SessionReanalysisPanel` 모델 선택 UI(`gemini-4-carbon` / `gemini-4-hydrogen`) 및 단위/통합 테스트 반영 완료.
 
 - **목표 및 예상 절감**: `WARMUP` Pass 2 비용 **~80% 절감** (주간 **$14.02 → ~$2.5~3.0**, 약 **-$11/주**)
 - **근거**: 웜업은 모빌리티/저속 동작 비중이 높아 5 FPS + `gemini-4-carbon`이 과도함.
@@ -74,6 +76,8 @@
 ---
 
 ## 3. Phase 2: `video:wod-start` 구간 축소 + Pass 1/심박수 연동 + `MediaResolutionLow`
+
+> **구현 상태 (완료)**: `WithVideoInterval`/`WithMediaResolution`, 단일 `segments[0]` 후보 `±30s`(최대 60초) 윈도우 검증 + `MediaResolutionLow` + `1 FPS` + `ThinkingLevel: LOW` 적용 및 윈도우 밖 타임스탬프 거부/미해결(`unresolved`) 가드레일 반영 완료 (`segments[1]` 자동 재시도 없이 앞 세트 보호).
 
 - **목표 및 예상 절감**: `video:wod-start` 비용 **~95% 절감** (WOD 1회당 **$0.55~$0.71 → ~$0.01~0.02**, 주간 **-$2.7/주**)
 
@@ -121,6 +125,12 @@
 
 ## 4. Phase 3: Gemini Batch API (50% 단가 할인) 도입
 
+> **구현 상태 (코드·인프라 완료, Dev 실측 스모크 대기)**:
+> - 별도 DB 마이그레이션 없이 `sessions.activity_review_attempts` JSONB 원장에 배치 작업·폴링 리스·취소 대기열(`pending_cancel_jobs`)·`sync_only` 상태를 영속화하여 `activity:review` 비동기 **Submit → `asynq.ProcessIn` 지연 Poll/Finalize** 파이프라인 구현 (`activity_review_retry.go`).
+> - `video:segment` (`video_analysis.go`)도 모델별/크기별(`8 MiB`/`10개`) 인라인 배치 + 동기 폴백으로 연동 (`runInlineBatchJob`은 context-aware `10s → 15s → 30s` 백오프 및 `JobStatePartiallySucceeded` 디코딩 지원).
+> - `cost.IsBatchTaskType` (`*:batch` 접미사)으로 50% 단가 할인을 자동 반영하며, Terraform(`enable_gemini_batch`, `gemini_batch_enabled_tasks`, `gemini_batch_timeout`) 연결 완료.
+> - **남은 확인**: Dev 배포 후 `make test-live`로 실제 `Batches.Create`/`Get` 지원, `usageMetadata` 반환, 실제 완료 지연 시간(p50/p95) 확인.
+
 - **목표 및 예상 절감**: 비동기 후처리 워크로드 단가 **50% 절감**
   - `activity:review` ($13.58/주 → **~$6.8/주**)
   - `WARMUP` Pass 2 (Phase 1 적용 후 추가 50% 절감)
@@ -155,13 +165,13 @@ Batch Job은 수 분 이상 소요될 수 있으므로 Cloud Run WorkerPool 고�
 
 ---
 
-## 5. 병행 검토 가능한 추가 경량 최적화 (선택)
+## 5. 병행 검토 가능한 추가 경량 최적화 (구현 완료)
 
-| 항목 | 현재 상태 | 변경안 | 예상 추가 절감 |
+| 항목 | 이전 상태 | 구현된 변경 | 예상 추가 절감 |
 |---|---|---|---|
-| `GEMINI_THINKING_CHUNK` | `infra/variables.tf` 기본값 `MEDIUM` (`chunk:analysis` 추론 토큰 비중 40%) | `LOW`로 하향 ([video-analysis.md](agent-memory/video-analysis.md) 권장값) | **-$5 ~ $7 / 주** |
-| `activity:review` ThinkingLevel | `activity_review.go`에 `"MEDIUM"` 하드코딩 (추론 토큰 비중 58%) | `"LOW"`로 하향 후 카운트 정확도 검증 | **-$3.5 ~ $5 / 주** |
-| `WOD` Pass 2 적응형 FPS | 모든 종목 `5 FPS` 고정 | 고속 동작(`Snatch`, `Clean`, `Double-under` 등) `5 FPS`, 저속/순환 동작(`Row`, `Bike`, `Run`, `Wall Walk` 등) `2~3 FPS` | WOD Carbon 입력 **30~50% 절감** |
+| `GEMINI_THINKING_CHUNK` | `infra/variables.tf` 기본값 `MEDIUM` | `infra/variables.tf` 기본값을 `LOW`로 하향 ([video-analysis.md](agent-memory/video-analysis.md) 권장값) | **-$5 ~ $7 / 주** |
+| `activity:review` ThinkingLevel | `activity_review.go`에 `"MEDIUM"` 하드코딩 | `GEMINI_THINKING_ACTIVITY_REVIEW` (기본 `LOW`) 설정화 및 `LOW` 하향 (`Worker.ActivityReviewThinkingLevel`) | **-$3.5 ~ $5 / 주** (Batch 전 기준) |
+| `WOD` Pass 2 적응형 FPS | 모든 종목 `5 FPS` 고정 | `adaptivePass2FPS`: 순환/캐리/Yoga `2 FPS`, 스텝/벽걷기 `3 FPS`, 고속/혼합/미인식 `5 FPS` 유지 | WOD Carbon 입력 **30~50% 절감** |
 
 ---
 

@@ -490,6 +490,34 @@ var _ = Describe("InitWorker", func() {
 			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
 		})
 
+		It("defaults GEMINI_THINKING_ACTIVITY_REVIEW to LOW and accepts MEDIUM or HIGH while rejecting invalid levels", func() {
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "")
+			cfgDefault, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgDefault.GeminiThinkingActivityReview).To(Equal("LOW"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", " medium ")
+			cfgMedium, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgMedium.GeminiThinkingActivityReview).To(Equal("MEDIUM"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "HIGH")
+			cfgHigh, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgHigh.GeminiThinkingActivityReview).To(Equal("HIGH"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "MINIMAL")
+			_, err = config.InitWorker()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("not supported by Gemini 4 Hydrogen"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "ULTRA")
+			_, err = config.InitWorker()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("GEMINI_THINKING_ACTIVITY_REVIEW"))
+			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
+		})
+
 		It("accepts thinking budget of 0 (disable thinking) and -1 (dynamic thinking)", func() {
 			setEnv("GEMINI_THINKING_BUDGET", "0")
 			cfg0, err0 := config.InitWorker()

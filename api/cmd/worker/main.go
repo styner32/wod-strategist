@@ -159,6 +159,7 @@ func main() {
 	w.UseCache = cfg.UseCache
 	w.PipelineMode = worker.PipelineMode(cfg.PipelineMode)
 	w.WarmupPass2FPS = cfg.GeminiWarmupPass2FPS
+	w.ActivityReviewThinkingLevel = cfg.GeminiThinkingActivityReview
 	w.GeminiBatchEnabled = cfg.GeminiBatchEnabled
 	w.GeminiBatchEnabledTasks = make(map[string]bool, len(cfg.GeminiBatchEnabledTasks))
 	for _, task := range cfg.GeminiBatchEnabledTasks {
@@ -201,6 +202,7 @@ func main() {
 	logger.Log.Info("Starting worker server",
 		zap.Int("concurrency", cfg.Concurrency),
 		zap.Int("db_max_open_conns", cfg.DBMaxOpenConns),
+		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
 		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
 		zap.Strings("gemini_batch_enabled_tasks", cfg.GeminiBatchEnabledTasks),
 		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),

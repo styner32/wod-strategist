@@ -182,8 +182,11 @@ func isCompositeMovementUpgrade(base, candidate string) bool {
 	if (c == "thruster" || c == "cluster") && (strings.Contains(b, "front squat") || strings.Contains(b, "push press") || strings.Contains(b, "clean")) {
 		return true
 	}
-	if c == "burpee broad jump" && (b == "burpee" || b == "broad jump") {
-		return true
+	switch c {
+	case "burpee broad jump":
+		return b == "burpee" || b == "broad jump"
+	case "bar-facing burpee", "burpee over bar":
+		return b == "burpee"
 	}
 	return false
 }

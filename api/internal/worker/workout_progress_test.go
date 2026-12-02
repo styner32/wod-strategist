@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +29,20 @@ var _ = Describe("Independent workout progress helpers", func() {
 	interval := func() workoutprogress.Interval {
 		return workoutprogress.Interval{ID: "set-a", Start: 10, End: 30, Activity: "exercise", Movement: "Power Clean", ObservationRefs: []string{"segment-0"}, RepEvents: []activity.Observation{{Start: 11, End: 13, Movement: "Power Clean", Unit: "reps", Complete: true, Evidence: "visible lift and catch"}}, FormObservations: []workoutprogress.Observation{observation(11, 13, "stable catch"), observation(25, 27, "stable catch")}, ROMObservations: []workoutprogress.Observation{}, PaceObservations: []workoutprogress.Observation{observation(11, 13, "two-second cycle")}}
 	}
+	DescribeTable("preserves the specific burpee label on both the interval and repetition", func(intervalMovement, eventMovement, want string) {
+		raw := fmt.Sprintf(`{"intervals":[{"start_secs":10,"end_secs":30,"activity":"exercise","movement":%q,"target_confirmed":true,"rep_events":[{"start_secs":11,"end_secs":14,"movement":%q,"unit":"reps","complete":true,"evidence":"burpee and jump across the bar"}]}],"unassessed":[]}`, intervalMovement, eventMovement)
+		items, gaps := parseWorkoutObservations(wrap(raw), seg, 0)
+		Expect(gaps).To(BeEmpty())
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Movement).To(Equal(want))
+		Expect(items[0].RepEvents).To(ConsistOf(HaveField("Movement", want)))
+	},
+		Entry("bar-facing interval", "Bar-Facing Burpee", "Burpee", "Bar-Facing Burpee"),
+		Entry("over-bar interval", "Burpee Over Bar", "Burpee", "Burpee Over Bar"),
+		Entry("bar-facing repetition", "Burpee", "Bar-Facing Burpee", "Bar-Facing Burpee"),
+		Entry("over-bar repetition", "Burpee", "Burpee Over Bar", "Burpee Over Bar"),
+	)
+
 	It("retains early and late direct evidence and complete event references", func() {
 		raw := `{"intervals":[{"start_secs":10,"end_secs":30,"activity":"exercise","movement":"Power Clean","target_confirmed":true,"rep_events":[{"movement":"Power Clean","unit":"reps","start_secs":11,"end_secs":13,"complete":true,"evidence":"full visible lift/catch"}],"form_observations":[{"start_secs":11,"end_secs":13,"evidence":"stable catch"},{"start_secs":25,"end_secs":27,"evidence":"late catch drops"}],"rom_observations":[],"pace_observations":[]}],"unassessed":[]}`
 		items, gaps := parseWorkoutObservations(wrap(raw), seg, 2)

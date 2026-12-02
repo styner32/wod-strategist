@@ -19,6 +19,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/movement"
 	"github.com/wod-strategist/api/internal/timeline"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -2224,6 +2225,125 @@ func pass2BatchTimeout(ctx context.Context, configured time.Duration, remainingG
 	return configured, true
 }
 
+const (
+	wodCyclicPass2FPS           = 2.0
+	wodSlowPass2FPS             = 3.0
+	chunkCandidatePrefixPattern = "청크 후보 종목:"
+)
+
+var pass2AdaptiveMovementFPS = buildPass2AdaptiveMovementFPS()
+
+func buildPass2AdaptiveMovementFPS() map[string]float64 {
+	fpsByMovement := make(map[string]float64)
+	cyclicMovements := []string{
+		"Row",
+		"Echo Bike",
+		"Bike Erg",
+		"Skierg",
+		"Run",
+		"Shuttle Run",
+		"Farmer's Carry",
+	}
+	for _, name := range cyclicMovements {
+		fpsByMovement[name] = wodCyclicPass2FPS
+	}
+	for _, group := range movement.MovementGroups {
+		if group.Category == "Yoga" {
+			for _, name := range group.Movements {
+				fpsByMovement[name] = wodCyclicPass2FPS
+			}
+		}
+	}
+	slowStepMovements := []string{
+		"Wall Walk",
+		"Handstand Walk",
+		"Box Step-up",
+		"Box Step-over",
+		"DB Box Step-up",
+		"DB Box Step-over",
+		"Weighted Box Step-up",
+		"Weighted Box Step-over",
+		"Sandbag Box Step-up",
+		"Sandbag Box Step-over",
+	}
+	for _, name := range slowStepMovements {
+		fpsByMovement[name] = wodSlowPass2FPS
+	}
+	return fpsByMovement
+}
+
+func splitSegmentMovementLabels(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if canonical := movement.Canonical(trimmed); canonical != "" {
+		return []string{canonical}
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '/' || r == '+' || r == '|'
+	})
+	labels := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if piece := strings.TrimSpace(part); piece != "" {
+			labels = append(labels, piece)
+		}
+	}
+	return labels
+}
+
+func extractChunkCandidateLabels(description string) []string {
+	rest := description
+	var labels []string
+	for {
+		idx := strings.Index(rest, chunkCandidatePrefixPattern)
+		if idx < 0 {
+			break
+		}
+		after := rest[idx+len(chunkCandidatePrefixPattern):]
+		clause := after
+		if pipe := strings.Index(after, "|"); pipe >= 0 {
+			clause = after[:pipe]
+			rest = after[pipe+1:]
+		} else {
+			rest = ""
+		}
+		labels = append(labels, splitSegmentMovementLabels(clause)...)
+		if rest == "" {
+			break
+		}
+	}
+	return labels
+}
+
+// adaptivePass2FPS lowers WOD Pass 2 sampling only when every movement in the bout
+// (both Segment.Type and any Pass 1 chunk candidate list) is a known cyclic/Yoga (2 FPS)
+// or slow/step (3 FPS) movement. Any fast, mixed, ambiguous, or unrecognized movement
+// returns 0 so callers keep the full 5.0 FPS default.
+func adaptivePass2FPS(seg Segment) float64 {
+	labels := splitSegmentMovementLabels(seg.Type)
+	labels = append(labels, extractChunkCandidateLabels(seg.Description)...)
+	if len(labels) == 0 {
+		return 0
+	}
+
+	maxFPS := 0.0
+	for _, label := range labels {
+		canonical := movement.Canonical(label)
+		if canonical == "" {
+			return 0
+		}
+		fps, ok := pass2AdaptiveMovementFPS[canonical]
+		if !ok || fps <= 0 {
+			return 0
+		}
+		if fps > maxFPS {
+			maxFPS = fps
+		}
+	}
+	return maxFPS
+}
+
 func (w *Worker) resolvePass2SegmentOptions(workoutType string, seg Segment) (model string, fps float64) {
 	if NormalizeWorkoutType(workoutType) == WorkoutTypeWarmup {
 		return gemini.ModelHydrogen4, w.warmupPass2FPS()
@@ -2231,5 +2351,5 @@ func (w *Worker) resolvePass2SegmentOptions(workoutType string, seg Segment) (mo
 	if isUnknownSegment(seg) {
 		return gemini.ModelHydrogen4, 0
 	}
-	return "", 0
+	return "", adaptivePass2FPS(seg)
 }

@@ -10,7 +10,16 @@ import (
 	"google.golang.org/genai"
 )
 
-const batchCancelTimeout = 5 * time.Second
+const (
+	batchCancelTimeout     = 5 * time.Second
+	maxBatchErrorPollDelay = 60 * time.Second
+)
+
+var defaultBatchPollSchedule = []time.Duration{
+	10 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
 
 // BatchSegmentRequest describes a single video segment analysis item in a Gemini Batch API job.
 type BatchSegmentRequest struct {
@@ -318,6 +327,44 @@ func (c *Client) batchGenerateConfig(model, thinkingLevel string, resolution gen
 	return genConfig
 }
 
+func (c *Client) batchPollDelay(pollAttempt int) time.Duration {
+	if c.batchPollInterval > 0 {
+		return c.batchPollInterval
+	}
+	if c.customPollInterval {
+		return c.pollInterval
+	}
+	idx := pollAttempt - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(defaultBatchPollSchedule) {
+		idx = len(defaultBatchPollSchedule) - 1
+	}
+	return defaultBatchPollSchedule[idx]
+}
+
+func (c *Client) sleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	if c.customSleep {
+		c.sleep(d)
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *Client) runInlineBatchJob(ctx, createCtx context.Context, model string, inlined []*genai.InlinedRequest) ([]BatchSegmentResult, error) {
 	job, err := c.client.Batches.Create(createCtx, model, &genai.BatchJobSource{
 		InlinedRequests: inlined,
@@ -329,6 +376,7 @@ func (c *Client) runInlineBatchJob(ctx, createCtx context.Context, model string,
 		return nil, errors.New("batch job returned empty job name")
 	}
 
+	pollAttempt := 0
 	consecutiveErrors := 0
 	for {
 		status := evaluateBatchJobStatus(model, job, len(inlined))
@@ -338,20 +386,23 @@ func (c *Client) runInlineBatchJob(ctx, createCtx context.Context, model string,
 			}
 			return status.Results, nil
 		}
-		if ctx.Err() != nil {
+		pollAttempt++
+		if sleepErr := c.sleepWithContext(ctx, c.batchPollDelay(pollAttempt)); sleepErr != nil {
 			c.cancelBatchJobBestEffort(ctx, job.Name)
-			return nil, ctx.Err()
-		}
-		c.sleep(c.pollInterval)
-		if ctx.Err() != nil {
-			c.cancelBatchJobBestEffort(ctx, job.Name)
-			return nil, ctx.Err()
+			return nil, sleepErr
 		}
 		polled, getErr := c.client.Batches.Get(ctx, job.Name, nil)
 		if getErr != nil {
 			if isRetryableFileGetError(getErr) && consecutiveErrors < maxConsecutiveFileGetErrors {
 				consecutiveErrors++
-				c.sleep(c.pollInterval * time.Duration(consecutiveErrors))
+				errDelay := c.batchPollDelay(pollAttempt) * time.Duration(consecutiveErrors)
+				if !c.customPollInterval && c.batchPollInterval == 0 && errDelay > maxBatchErrorPollDelay {
+					errDelay = maxBatchErrorPollDelay
+				}
+				if sleepErr := c.sleepWithContext(ctx, errDelay); sleepErr != nil {
+					c.cancelBatchJobBestEffort(ctx, job.Name)
+					return nil, sleepErr
+				}
 				continue
 			}
 			c.cancelBatchJobBestEffort(ctx, job.Name)
@@ -373,7 +424,7 @@ func evaluateBatchJobStatus(model string, job *genai.BatchJob, expectedCount int
 		JobName: job.Name,
 		State:   job.State,
 	}
-	if job.State == genai.JobStateSucceeded {
+	if job.State == genai.JobStateSucceeded || job.State == genai.JobStatePartiallySucceeded {
 		status.Done = true
 		if job.Dest == nil || len(job.Dest.InlinedResponses) != expectedCount {
 			got := 0

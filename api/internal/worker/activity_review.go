@@ -231,10 +231,10 @@ const (
 	activityReviewAccMinCoverage     = 0.50
 )
 
-func activityReviewFrameGridOptions() FrameGridOptions {
+func (w *Worker) activityReviewFrameGridOptions() FrameGridOptions {
 	return FrameGridOptions{
 		FormatSecondsBadge: true,
-		ThinkingLevel:      "MEDIUM",
+		ThinkingLevel:      w.activityReviewThinkingLevel(),
 	}
 }
 
@@ -886,7 +886,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 				callCtx, cancel := context.WithTimeout(ctx, activityReviewWindowTimeout)
 				segStart := time.Duration(batch.WinStart * float64(time.Second))
 				segEnd := time.Duration(batch.WinEnd * float64(time.Second))
-				gridOpts := activityReviewFrameGridOptions()
+				gridOpts := w.activityReviewFrameGridOptions()
 				gridOpts.ReferenceImages = batchTrackingImages
 				var (
 					raw     string
@@ -913,7 +913,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 					if upErr != nil {
 						callErr = upErr
 					} else {
-						segCtx := gemini.WithThinkingLevel(callCtx, "MEDIUM")
+						segCtx := gemini.WithThinkingLevel(callCtx, w.activityReviewThinkingLevel())
 						if len(batchTrackingImages) > 0 {
 							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
 								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, batchTrackingImages,

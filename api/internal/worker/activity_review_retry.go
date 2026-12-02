@@ -1161,7 +1161,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			}
 			segStart := time.Duration(wi.slot.WinStart * float64(time.Second))
 			segEnd := time.Duration(wi.slot.WinEnd * float64(time.Second))
-			gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, activityReviewFrameGridOptions())
+			gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, w.activityReviewFrameGridOptions())
 			gridOpts.ReferenceImages = wi.trackingImages
 			if !frameGridEligible(segEnd-segStart, gridOpts) {
 				fallbackItems = append(fallbackItems, wi)
@@ -1516,7 +1516,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 
 	segStart := time.Duration(slot.WinStart * float64(time.Second))
 	segEnd := time.Duration(slot.WinEnd * float64(time.Second))
-	gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, activityReviewFrameGridOptions())
+	gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, w.activityReviewFrameGridOptions())
 	gridOpts.ReferenceImages = trackingImages
 
 	var (
@@ -1617,7 +1617,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 			if upErr != nil {
 				callErr = upErr
 			} else {
-				segCtx := gemini.WithThinkingLevel(callCtx, "MEDIUM")
+				segCtx := gemini.WithThinkingLevel(callCtx, w.activityReviewThinkingLevel())
 				if len(trackingImages) > 0 {
 					raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
 						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, trackingImages,

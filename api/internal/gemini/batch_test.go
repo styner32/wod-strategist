@@ -511,4 +511,175 @@ var _ = Describe("Gemini Batch API", func() {
 			Expect(gotCode).To(Equal(tc.expectedHTTP), "code=%d", tc.code)
 		}
 	})
+
+	It("uses default 10s -> 15s -> 30s batch polling backoff when PollInterval and BatchPollInterval are unset", func() {
+		var sleepCalls []time.Duration
+		backoffClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:     "test-key",
+			Model:      ModelCarbon4,
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+			Sleep: func(d time.Duration) {
+				sleepCalls = append(sleepCalls, d)
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name":     "batches/backoff-1",
+				"metadata": map[string]any{"state": "JOB_STATE_PENDING"},
+			})
+
+		for _, state := range []string{"JOB_STATE_PENDING", "JOB_STATE_RUNNING", "JOB_STATE_RUNNING"} {
+			transport.New(baseURL).
+				Get("/v1beta/batches/backoff-1").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":     "batches/backoff-1",
+					"metadata": map[string]any{"state": state},
+				})
+		}
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/backoff-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/backoff-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content":      map[string]any{"parts": []any{map[string]any{"text": "backoff done"}}},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		results, err := backoffClient.AnalyzeSegmentsBatch(context.Background(), ModelCarbon4, []BatchSegmentRequest{{
+			FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+			MIMEType: "video/mp4",
+			Start:    0,
+			End:      10 * time.Second,
+			Prompt:   "Analyze segment",
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(results).To(HaveLen(1))
+		Expect(results[0].Analysis).To(Equal("backoff done"))
+		Expect(sleepCalls).To(Equal([]time.Duration{
+			10 * time.Second,
+			15 * time.Second,
+			30 * time.Second,
+			30 * time.Second,
+		}))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("aborts promptly on context cancellation during real batch poll sleep and cancels remote job", func() {
+		realSleepClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:     "test-key",
+			Model:      ModelCarbon4,
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name":     "batches/cancel-sleep-1",
+				"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
+			})
+
+		transport.New(baseURL).
+			Post("/v1beta/batches/cancel-sleep-1:cancel").
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		started := time.Now()
+		_, err = realSleepClient.AnalyzeSegmentsBatch(ctx, ModelCarbon4, []BatchSegmentRequest{{
+			FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+			MIMEType: "video/mp4",
+			Start:    0,
+			End:      10 * time.Second,
+			Prompt:   "Analyze segment",
+		}})
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(time.Since(started)).To(BeNumerically("<", time.Second))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("treats JOB_STATE_PARTIALLY_SUCCEEDED as terminal and decodes succeeded items and per-item errors", func() {
+		transport.New(baseURL).
+			Get("/v1beta/batches/partial-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/partial-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_PARTIALLY_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content":      map[string]any{"parts": []any{map[string]any{"text": "item 0 ok"}}},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     110,
+											"candidatesTokenCount": 30,
+											"totalTokenCount":      140,
+										},
+									},
+								},
+								map[string]any{
+									"error": map[string]any{
+										"code":    14,
+										"message": "temporary backend unavailable",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		status, err := client.PollBatchJob(context.Background(), ModelHydrogen4, "batches/partial-1", 2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status.Done).To(BeTrue())
+		Expect(status.State).To(Equal(genai.JobStatePartiallySucceeded))
+		Expect(status.Err).NotTo(HaveOccurred())
+		Expect(status.Results).To(HaveLen(2))
+		Expect(status.Results[0].Err).NotTo(HaveOccurred())
+		Expect(status.Results[0].Analysis).To(Equal("item 0 ok"))
+		Expect(status.Results[0].Usage).NotTo(BeNil())
+		Expect(status.Results[0].Usage.PromptTokens).To(Equal(int32(110)))
+
+		var itemErr *BatchItemError
+		Expect(status.Results[1].Err).To(BeAssignableToTypeOf(itemErr))
+		code, ok := HTTPStatusCode(status.Results[1].Err)
+		Expect(ok).To(BeTrue())
+		Expect(code).To(Equal(503))
+		Expect(transport.Verify()).To(Succeed())
+	})
 })
