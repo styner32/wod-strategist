@@ -93,16 +93,6 @@ const (
    - movement 필드에는 실제로 관찰된 스트레칭 또는 모빌리티 동작의 공식 표준 영어 명칭(예: "Pigeon Pose", "Ankle Dorsiflexion Rock")을 기입하세요.
    - 반드시 아래 형식의 **highlights** JSON 코드 블록으로 출력하세요 (json이 아닌 highlights 태그 사용):
 ` + "```highlights\n" + `[{"start":"0:15","end":"0:25","type":"positive_form","movement":"Pigeon Pose","reason":"골반 수평 유지 및 충분한 고관절 굴곡 가동범위","confidence":0.92,"tags":["key_moment"]},{"start":"0:30","end":"0:40","type":"form_issue","movement":"Ankle Dorsiflexion Rock","reason":"발뒤꿈치 들림으로 인한 족배굴곡 제한","confidence":0.88}]` + "\n```"
-
-	RecoveryChunkPolicyPrompt = `
-
-## 웜업/쿨다운 코칭 정책 (Warmup & Cooldown Coaching Policy)
-- 이 구간은 웜업/쿨다운입니다. 기구 없이 수행하는 맨몸 동작, 관절 돌리기, 팔·몸통의 동적 가동성 동작과 자세 홀드도 실제 운동입니다. 기구를 들고 있지 않다는 이유로 [NO_EXERCISE]를 출력하지 마세요.
-- 대상 인물의 반복되는 궤적이나 유지 자세가 직접 보이면 시각 근거에 맞는 표준 영어 종목명으로 기록하세요. 운동은 보이지만 정확한 종목이 불명확하면 [EXERCISE: Unknown]을 사용하세요. 단순 서 있음·이동·준비와 직접 보이는 반복/홀드를 구분하고, 보이지 않는 동작을 만들어내지 마세요.
-- 페이스나 수행 강도(Intensity)를 높이라는 조언은 엄격히 금지됩니다.
-- 정적 스트레칭 홀드 및 요가 자세는 유효한 active exercise 세그먼트입니다. ([EXERCISE: Pigeon Pose] 등으로 라벨링)
-- 코칭 큐는 직접 보이는 신체 정렬, 가동 범위(ROM), 홀드 자세에 한정하세요.
-- 균형을 잃거나 정렬이 바뀌는 모습이 직접 보일 때만 동작을 완화하는 큐를 제시하세요. 통증이나 보상 원인을 추론하지 마세요.`
 )
 
 func analysisPromptFor(wt string) string {
@@ -114,13 +104,6 @@ func analysisPromptFor(wt string) string {
 	default:
 		return AnalysisPrompt
 	}
-}
-
-func scoreOutputPromptFor(wt string) string {
-	if IsRecoveryWorkoutType(wt) {
-		return RecoveryScoreOutputPrompt
-	}
-	return ScoreOutputPrompt
 }
 
 func highlightSelectionPromptFor(wt string) string {

@@ -2,6 +2,8 @@ project_id           = "your-gcp-project-id"
 region               = "asia-northeast3"
 db_password          = "secure-db-password"
 gemini_api_key       = "your-gemini-api-key"
+openai_api_key       = "your-openai-api-key"
+preferred_client     = "openai"
 environment          = "dev"
 jwt_secret           = "your-jwt-secret"
 cloudflare_api_token = "your-cloudflare-api-token"
@@ -22,9 +24,14 @@ enable_activity_counting   = false
 enable_tracking_continuity = true
 
 # Gemini thinking levels (LOW, MEDIUM, HIGH) and optional thought-summary logging
-gemini_thinking_chunk   = "LOW"
-gemini_thinking_level   = "HIGH"
+gemini_thinking_chunk           = "LOW"
+gemini_thinking_level           = "MEDIUM"
+gemini_thinking_activity_review = "LOW"
+gemini_warmup_pass2_fps = ""    # Empty string uses default 2.0 FPS (valid: 1..24)
 gemini_include_thoughts = false # Apply migration 000059 before setting true
+enable_gemini_batch        = true  # 50% discount for Pass 2 & activity review (with sync fallback)
+gemini_batch_enabled_tasks = "video:segment,activity:review"
+gemini_batch_timeout       = "30m"
 
 # Migrations 000052-000053 must be applied before deploying the API/worker,
 # whatever this flag is. It only gates additional paid highlight observations.

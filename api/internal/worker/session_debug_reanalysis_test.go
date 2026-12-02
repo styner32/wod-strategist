@@ -366,7 +366,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			MediaStartSecs: &start, MediaEndSecs: &end,
 		})
 
-		segments, _, _, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
+		segments, _, _, _, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
 			ChunkID: chunk.ID, MovementName: "Unknown",
 		}}, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
@@ -592,7 +592,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			Output: "## 세그먼트 1: Thruster (3:10 ~ 4:00)\n이전 쓰러스터 분석입니다.",
 		})
 
-		segments, skipped, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		segments, skipped, _, timelineAvailable, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(segments).To(BeEmpty())
 		Expect(skipped).To(BeEmpty())
@@ -608,7 +608,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			ExerciseType: "Thruster", ObservedSignals: `{"movement":"Thruster","activity_state":"exercise"}`,
 		})
 
-		_, _, _, failed, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		_, _, _, _, failed, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(failed).NotTo(BeEmpty())
 		Expect(storageTransport.Requests()).NotTo(BeEmpty())
@@ -620,7 +620,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 		storageTransport.Reset()
 
-		_, _, timelineAvailable, again, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		_, _, _, timelineAvailable, again, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(timelineAvailable).To(BeFalse())
 		Expect(again).To(BeEmpty(), "a skipped rebuild does not extend the retry window")
@@ -653,7 +653,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 		testhelpers.MockGCSDownloadWithBody(storageTransport, available.FilePath, videoBytes)
 
-		segments, _, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
+		segments, _, _, timelineAvailable, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, nil, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(segments).To(BeEmpty())
 		Expect(timelineAvailable).To(BeFalse())
@@ -685,7 +685,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		duration := w.MediaRunner.ProbeVideoDuration(context.Background(), local)
 		Expect(duration).To(BeNumerically(">", 0))
 
-		segments, skipped, timelineAvailable, _, err := w.buildSessionDebugSegments(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
+		segments, skipped, _, timelineAvailable, _, err := w.buildSessionDebugSegmentsWithTimeline(context.Background(), session.SessionID, profile.ID, []sessionDebugCorrection{{
 			ChunkID: duplicate.ID, MovementName: "Front Squat",
 		}}, WorkoutTypeWOD)
 		Expect(err).NotTo(HaveOccurred())
@@ -734,6 +734,73 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 
 		other, _ := w.storedProgressSegments(context.Background(), session.SessionID, profile.ID, WorkoutTypeWOD, reusableGeminiFile{URI: baseURL + "/files/other"})
 		Expect(other).To(BeEmpty(), "another source's intervals are never applied")
+	})
+
+	It("runs explicit gemini-4-carbon session reanalysis for WARMUP without downgrading to hydrogen or warmup FPS", func() {
+		warmupSession := testhelpers.CreateSession(database, &db.Session{
+			SessionID: "WARMUP-20261201-01JWARMUPREANALYSIS00", ProfileID: profile.ID,
+			WorkoutType: WorkoutTypeWarmup, WODDescription: "Shoulder & hip mobility",
+		})
+		warmupSourceURI := fmt.Sprintf("gs://test-bucket/videos/%d/%s/analysis.mp4", profile.ID, warmupSession.SessionID)
+		start, end := 0.0, 1.0
+		testhelpers.CreateChunkAnalysisResult(database, &db.ChunkAnalysisResult{
+			SessionID: warmupSession.SessionID, ProfileID: profile.ID, Status: "COMPLETED",
+			ExerciseType: "Pigeon Pose", ObservedSignals: `{"movement":"Pigeon Pose","activity_state":"exercise"}`,
+			MediaStartSecs: &start, MediaEndSecs: &end,
+		})
+		expires := time.Now().UTC().Add(time.Hour)
+		testhelpers.CreateSessionReanalysisRun(database, &db.SessionReanalysisRun{
+			SessionID: warmupSession.SessionID, ProfileID: profile.ID, Status: db.SessionReanalysisStatusCompleted,
+			SourceGCSURI: warmupSourceURI, GeminiFileURI: baseURL + "/files/warmup-reanalysis-cache",
+			GeminiFileName: "files/warmup-reanalysis-cache", GeminiMIMEType: "video/mp4", GeminiFileExpiresAt: &expires,
+		})
+		run := testhelpers.CreateSessionReanalysisRun(database, &db.SessionReanalysisRun{
+			SessionID: warmupSession.SessionID, ProfileID: profile.ID, Status: db.SessionReanalysisStatusQueued,
+			Model: gemini.ModelCarbon4, SourceGCSURI: warmupSourceURI, OriginalAnalysisSnapshot: db.JSONDocument(`{}`),
+		})
+		w.WarmupPass2FPS = 2.0
+
+		testhelpers.MockGCSDownloadWithBody(storageTransport, warmupSourceURI, videoBytes)
+		geminiTransport.New(baseURL).Get("/v1beta/files/warmup-reanalysis-cache").MatchHeader("X-Goog-Api-Key", apiKey).
+			Reply(http.StatusOK).JSON(map[string]any{"name": "files/warmup-reanalysis-cache", "state": "ACTIVE"})
+
+		analysisText := "정밀 재분석 결과입니다.\n" +
+			"```workout_observations\n" + `{"intervals":[{"start_secs":0,"end_secs":1.0,"activity":"exercise","movement":"Pigeon Pose","target_confirmed":true,"form_observations":[{"start_secs":0.1,"end_secs":0.5,"evidence":"steady hold"}],"rom_observations":[],"pace_observations":[]}],"unassessed":[]}` + "\n```"
+		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", apiKey).
+			MatchBodyContains(`"inlineData"`).
+			MatchBodyContains("프레임 그리드(Contact Sheet) 입력 안내").
+			Reply(http.StatusOK).JSON(map[string]any{
+			"candidates": []map[string]any{{
+				"content": map[string]any{"parts": []map[string]any{{"text": analysisText}}},
+			}},
+		})
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("workout_progress").
+			Reply(http.StatusOK).JSON(map[string]any{
+			"candidates": []map[string]any{{
+				"content": map[string]any{"parts": []map[string]any{{"text": `{"overall":85,"form":85,"intensity":0,"consistency":85,"movements":{"Pigeon Pose":{"form":85}},"summary":"좋습니다."}`}}},
+			}},
+		})
+
+		task, err := NewSessionDebugReanalysisTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleSessionDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		carbonCalls := 0
+		for _, req := range geminiTransport.Requests() {
+			if strings.Contains(req.URL, gemini.ModelCarbon4+":generateContent") {
+				carbonCalls++
+			}
+		}
+		Expect(carbonCalls).To(Equal(1))
+
+		var completed db.SessionReanalysisRun
+		Expect(database.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.Status).To(Equal(db.SessionReanalysisStatusCompleted))
+		Expect(completed.Model).To(Equal(gemini.ModelCarbon4))
 	})
 })
 

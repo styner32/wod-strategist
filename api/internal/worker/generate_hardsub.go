@@ -15,6 +15,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/subtitle"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -78,7 +79,7 @@ func (w *Worker) handleGenerateHardSubTask(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
 	}
 
-	ctx, slotWait := withMediaSlotWaitTracker(withWorkerMediaRuntime(ctx, w))
+	ctx, slotWait := media.WithWaitTracker(withWorkerMediaRuntime(ctx, w))
 
 	w.logger.Info("Processing hardsub generation",
 		zap.String("session_id", p.SessionID),
@@ -261,10 +262,6 @@ var ttsCleanupRegex = regexp.MustCompile(`\[(강점|개선|\d+\s*bpm)\]\s*`)
 //
 // Returns true if narration was successfully generated, false otherwise.
 func (w *Worker) generateChunkNarration(ctx context.Context, sessionID string, profileID uint, chunks []db.ChunkAnalysisResult, fitnessLevel, tmpDir, outputPath string) bool {
-	if w.GeminiClient == nil {
-		return false
-	}
-
 	tonePrefix := ttsToneDirectives[fitnessLevel] // empty string if unknown level
 
 	w.logger.Info("Generating TTS narration",
@@ -472,27 +469,6 @@ func (w *Worker) runFFmpegMixAudio(ctx context.Context, videoPath, audioPath, ou
 		return fmt.Errorf("narration changed source video duration: %w", err)
 	}
 	return nil
-}
-
-// videoHasAudioStream probes a video file to check if it contains an audio stream.
-func videoHasAudioStream(ctx context.Context, videoPath string) bool {
-	var output []byte
-	_, err := runMediaExec(ctx, "probe_has_audio", func(execCtx context.Context) error {
-		var runErr error
-		output, runErr = exec.CommandContext(execCtx, "ffprobe",
-			"-threads", mediaDecoderThreads(execCtx),
-			"-v", "error",
-			"-select_streams", "a",
-			"-show_entries", "stream=codec_type",
-			"-of", "csv=p=0",
-			videoPath,
-		).Output()
-		return runErr
-	})
-	if err != nil {
-		return false
-	}
-	return len(strings.TrimSpace(string(output))) > 0
 }
 
 // runFFmpegCmd is a generic FFmpeg runner with logging.

@@ -155,7 +155,7 @@ func SanitizeObservedSignals(raw string) string {
 	activityState, _ := values["activity_state"].(string)
 	fatigueEstablished, _ := values["fatigue_visually_established"].(bool)
 
-	if isNonExerciseMovement(movement) || isExplicitNonExerciseActivity(activityState) || strings.EqualFold(strings.TrimSpace(activityState), "unknown") {
+	if IsNonExerciseMovement(movement) || IsExplicitNonExerciseActivity(activityState) || strings.EqualFold(strings.TrimSpace(activityState), "unknown") {
 		clearFatigueSignals(values)
 	} else if fatigueEstablished {
 		evidenceTypes := AllowedFatigueEvidenceTypes(values["fatigue_evidence_types"])
@@ -304,8 +304,8 @@ func parseTargetPersonBlocks(blocks []string) (string, float64) {
 	}
 	merged.Confidence = conf
 	merged.Boxes = validTrackingBoxes(merged.Boxes)
-	merged.FrameRegion = sanitizeTrackingLabel(merged.FrameRegion)
-	merged.Station = sanitizeTrackingLabel(merged.Station)
+	merged.FrameRegion = SanitizeTrackingLabel(merged.FrameRegion)
+	merged.Station = SanitizeTrackingLabel(merged.Station)
 	merged.ReferenceImage = ""
 
 	cleanedJSON, err := json.Marshal(merged)
@@ -347,7 +347,7 @@ func parseMovementObservationBlocks(blocks []string, duration float64, exerciseT
 	for _, body := range blocks {
 		observations, _ = activity.Decode([]byte(body), 0, duration)
 	}
-	if isNonExerciseMovement(exerciseType) && observations.ActivityState == "exercise" {
+	if IsNonExerciseMovement(exerciseType) && observations.ActivityState == "exercise" {
 		observations = activity.Unknown(0, duration, "conflicting_exercise_state")
 	}
 	raw, _ := json.Marshal(observations)

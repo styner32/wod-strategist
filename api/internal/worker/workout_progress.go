@@ -17,6 +17,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
@@ -25,7 +26,7 @@ const workoutObservationPrompt = `
 
 ## Independent current-window workout observations
 Observe ONLY the target person in the exact current segment media bounds. Prior observations, scores, history and accumulated fatigue are not inputs. Do not produce a session score, fatigue/recovery estimate, strength conclusion or intensity interpretation here.
-Append a fenced workout_observations JSON block. All timestamps are absolute FULL VIDEO media seconds, inside the current segment. Preserve complete visible repetition cycles with start/completion times and direct visual evidence; never substitute estimated counts/cadence, workout targets or missing evidence. Incomplete cycles go to unassessed with reason incomplete_cycle. A long segment must retain separately timed early and late/set-level direct form, ROM and pace observations when visible; do not compress them into one judgment. Do not invent an early/late change when none is visible.
+Append a fenced workout_observations JSON block. All timestamps are absolute FULL VIDEO media seconds, inside the current segment. Preserve complete visible repetition cycles with start/completion times and direct visual evidence; never substitute estimated counts/cadence, workout targets or missing evidence. Incomplete cycles go to unassessed with reason incomplete_cycle. For continuous timed movements (Row, Run, Echo Bike, Bike Erg, Skierg, Farmer's Carry, Handstand Walk, Yoga holds), emit the continuous observed active span with unit "seconds" rather than individual strokes or steps as unit "reps". A long segment must retain separately timed early and late/set-level direct form, ROM and pace observations when visible; do not compress them into one judgment. Do not invent an early/late change when none is visible.
 Each exercise interval requires target_confirmed true and visible apparatus/body trajectory evidence. Use exercise|rest|unknown; only visibly observed rest may be rest. Cover the full current segment continuously from start to end without leaving uncovered time between intervals or unassessed spans: emit activity "rest" with target_confirmed true for visible standing, breathing or walking transitions between stations, and use unassessed only when target identity or visibility prevents classification. Camera/identity ambiguity and omitted time are unknown/unassessed, never rest or zero. User workout/load hints are plans, not performed evidence. Describe spinal/pelvic position only as visible and movement-specific; video cannot establish abdominal pressure, muscle activation or diagnosis.
 Every evidence string must describe visible positions, trajectories, completed cycles or timed pauses. Do not attribute a change to fatigue, reduced strength/force/power, weak muscles, compensation, pain, recovery or breathing intent, including hedged explanations. A slower cycle or wider stance is an observation, not proof of its cause.
 Schema:
@@ -88,7 +89,7 @@ func parseWorkoutObservations(text string, seg Segment, index int) ([]workoutpro
 					in.RepEvents[k].Start, in.RepEvents[k].End = normalizeSegmentBounds(in.RepEvents[k].Start, in.RepEvents[k].End, start, end)
 				}
 				in.Movement = resolveIntervalMovementFromEvents(in.Movement, in.RepEvents)
-				if strings.TrimSpace(in.Movement) == "" || isNonExerciseMovement(in.Movement) {
+				if strings.TrimSpace(in.Movement) == "" || video_analysis.IsNonExerciseMovement(in.Movement) {
 					in.Activity, in.Movement = "unknown", ""
 					in.RepEvents = []activity.Observation{}
 					gaps = append(gaps, workoutprogress.Gap{Start: in.Start, End: in.End, Clock: "media", Reason: "unknown_movement"})
@@ -105,7 +106,7 @@ func parseWorkoutObservations(text string, seg Segment, index int) ([]workoutpro
 				}
 				eventCanonical := activity.CanonicalMovement(event.Movement)
 				if in.Movement != "" && eventCanonical != activity.CanonicalMovement(in.Movement) {
-					if eventCanonical != "" && !isNonExerciseMovement(eventCanonical) && activity.UnitForMovement(eventCanonical) == activity.UnitForMovement(in.Movement) {
+					if eventCanonical != "" && !video_analysis.IsNonExerciseMovement(eventCanonical) && activity.UnitForMovement(eventCanonical) == activity.UnitForMovement(in.Movement) {
 						if isCompositeMovementUpgrade(in.Movement, eventCanonical) {
 							in.Movement = eventCanonical
 						}
@@ -181,8 +182,11 @@ func isCompositeMovementUpgrade(base, candidate string) bool {
 	if (c == "thruster" || c == "cluster") && (strings.Contains(b, "front squat") || strings.Contains(b, "push press") || strings.Contains(b, "clean")) {
 		return true
 	}
-	if c == "burpee broad jump" && (b == "burpee" || b == "broad jump") {
-		return true
+	switch c {
+	case "burpee broad jump":
+		return b == "burpee" || b == "broad jump"
+	case "bar-facing burpee", "burpee over bar":
+		return b == "burpee"
 	}
 	return false
 }
@@ -195,7 +199,7 @@ func resolveIntervalMovementFromEvents(intervalMovement string, events []activit
 	agreed := ""
 	for _, ev := range events {
 		evCanon := activity.CanonicalMovement(ev.Movement)
-		if evCanon == "" || isNonExerciseMovement(evCanon) {
+		if evCanon == "" || video_analysis.IsNonExerciseMovement(evCanon) {
 			continue
 		}
 		if isCompositeMovementUpgrade(current, evCanon) {
@@ -208,7 +212,7 @@ func resolveIntervalMovementFromEvents(intervalMovement string, events []activit
 		}
 	}
 	if agreed != "" && agreed != "*" && agreed != current {
-		if current == "" || isNonExerciseMovement(current) || !isCompositeMovementUpgrade(agreed, current) {
+		if current == "" || video_analysis.IsNonExerciseMovement(current) || !isCompositeMovementUpgrade(agreed, current) {
 			return agreed
 		}
 	}
@@ -371,12 +375,12 @@ func chunkPassingRestSplitTargetGuard(chunk db.ChunkAnalysisResult) bool {
 	if chunk.Status != "COMPLETED" || chunk.MediaStartSecs == nil || chunk.MediaEndSecs == nil || !activity.ValidInterval(*chunk.MediaStartSecs, *chunk.MediaEndSecs) {
 		return false
 	}
-	if chunk.TargetConfidence > 0 && chunk.TargetConfidence < trackingMinConfidence {
+	if chunk.TargetConfidence > 0 && chunk.TargetConfidence < video_analysis.TrackingMinConfidence {
 		return false
 	}
 	if strings.TrimSpace(chunk.TargetCues) != "" {
-		tp, ok := parseStoredTargetPerson(chunk.TargetCues)
-		if !ok || tp.Ambiguous || (tp.Confidence > 0 && tp.Confidence < trackingMinConfidence) {
+		tp, ok := video_analysis.ParseStoredTargetPerson(chunk.TargetCues)
+		if !ok || tp.Ambiguous || (tp.Confidence > 0 && tp.Confidence < video_analysis.TrackingMinConfidence) {
 			return false
 		}
 	}
@@ -430,7 +434,7 @@ func primaryConcreteFallbackMovement(events []activity.Observation) (string, []a
 	labelByKey := map[string]string{}
 	for _, ev := range events {
 		mov := strings.TrimSpace(ev.Movement)
-		if mov == "" || isNonExerciseMovement(mov) || strings.EqualFold(mov, "Unknown") {
+		if mov == "" || video_analysis.IsNonExerciseMovement(mov) || strings.EqualFold(mov, "Unknown") {
 			continue
 		}
 		key := strings.ToLower(activity.CanonicalMovement(mov))
@@ -506,11 +510,11 @@ func canSplitRestIntervalForChunkFallback(
 	pass2Intervals []workoutprogress.Interval,
 	restIn workoutprogress.Interval,
 ) bool {
-	if chunkIdx < 0 || chunkIdx >= len(candidates) || !candidates[chunkIdx].eligible || !isConcreteMovement(movement) || isNonExerciseMovement(movement) {
+	if chunkIdx < 0 || chunkIdx >= len(candidates) || !candidates[chunkIdx].eligible || !video_analysis.IsConcreteMovement(movement) || video_analysis.IsNonExerciseMovement(movement) {
 		return false
 	}
 	for _, adj := range pass2Intervals {
-		if adj.Activity != "exercise" || !isConcreteMovement(adj.Movement) || isNonExerciseMovement(adj.Movement) {
+		if adj.Activity != "exercise" || !video_analysis.IsConcreteMovement(adj.Movement) || video_analysis.IsNonExerciseMovement(adj.Movement) {
 			continue
 		}
 		touchesLeft := math.Abs(adj.End-restIn.Start) <= 1.05
@@ -538,13 +542,9 @@ func canSplitRestIntervalForChunkFallback(
 	return totalReps >= 2
 }
 
-// mergeChunkFallbackObservations restores verified chunk-level repetition events
+// mergeChunkFallbackObservationsWithOptions restores verified chunk-level repetition events
 // (target_state == "identified", activity_state == "exercise", complete == true)
 // when Pass 2 segment observation omitted or rejected the chunk window.
-func mergeChunkFallbackObservations(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult, workoutType string) ([]workoutprogress.Interval, []workoutprogress.Gap) {
-	return mergeChunkFallbackObservationsWithOptions(intervals, gaps, chunks, workoutType, true)
-}
-
 func mergeChunkFallbackObservationsWithOptions(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult, workoutType string, allowRestSplit bool) ([]workoutprogress.Interval, []workoutprogress.Gap) {
 	if len(chunks) == 0 {
 		return intervals, gaps
@@ -962,15 +962,15 @@ func (w *Worker) assessWorkoutProgress(ctx context.Context, p VideoAnalysisPaylo
 	if observedFacts == 0 {
 		return validateWorkoutProgressScore(`{"overall":null,"form":null,"intensity":null,"consistency":null,"movements":{},"summary":"유효한 운동 수행 관찰이 없어 전체 세션을 평가할 수 없습니다."}`, p, progress)
 	}
-	if w.GeminiClient == nil {
-		return "{}"
+	recordUsage := func(u *gemini.TokenUsage) {
+		if len(observe) > 0 && observe[0] != nil {
+			observe[0]("session:progress-assessment", u)
+		} else {
+			w.saveTokenUsage(p.SessionID, p.ProfileID, "session:progress-assessment", u)
+		}
 	}
-	text, usage, err := w.GeminiClient.ParseText(ctx, workoutProgressAssessmentPrompt(p, progress, w.lookupProfileString(p.ProfileID), assessmentContext))
-	if len(observe) > 0 && observe[0] != nil {
-		observe[0]("session:progress-assessment", usage)
-	} else {
-		w.saveTokenUsage(p.SessionID, p.ProfileID, "session:progress-assessment", usage)
-	}
+	text, usage, err := w.parseTextReasoning(ctx, workoutProgressAssessmentPrompt(p, progress, w.lookupProfileString(p.ProfileID), assessmentContext), recordUsage)
+	recordUsage(usage)
 	if err != nil {
 		return "{}"
 	}
@@ -1029,6 +1029,16 @@ func progressAssessedSpan(progress workoutprogress.Progress) (float64, float64) 
 	return from, to
 }
 
+func gapCoveredByObservedExercise(gap workoutprogress.Gap, intervals []workoutprogress.Interval) bool {
+	for _, in := range intervals {
+		if in.Activity == "exercise" && in.Start <= gap.Start+1e-6 && in.End >= gap.End-1e-6 {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Media outside [from, to] (pre-onset waiting, post-workout footage) and media
 // explicitly classified as non-exercise do not invalidate workout coverage.
 // Interior not_analyzed media (never classified or observed), budget-omitted
@@ -1037,6 +1047,9 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 	for _, gap := range progress.Unassessed {
 		switch {
 		case gap.Reason == "no_countable_evidence" || gap.Reason == "incomplete_cycle":
+		case gap.Clock == "media" &&
+			(gap.Reason == "unsupported_movement_or_unit" || gap.Reason == "unit_mismatch") &&
+			gapCoveredByObservedExercise(gap, progress.Intervals):
 		case gap.Clock == "capture" && gap.Reason == "recording_gap":
 		case gap.Clock == "media" && gap.Reason == skippedNonExerciseReason:
 		case gap.Clock == "media" && (gap.End <= from || gap.Start >= to):
@@ -1044,6 +1057,7 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 			return false
 		}
 	}
+
 	return true
 }
 
@@ -1052,7 +1066,7 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 func hasComparableProgressObservations(progress workoutprogress.Progress) bool {
 	windowsByMovement := map[string]map[string]workoutprogress.Observation{}
 	for _, in := range progress.Intervals {
-		if in.Activity != "exercise" || isNonExerciseMovement(in.Movement) {
+		if in.Activity != "exercise" || video_analysis.IsNonExerciseMovement(in.Movement) {
 			continue
 		}
 		name := activity.CanonicalMovement(in.Movement)
@@ -1120,7 +1134,7 @@ func validateWorkoutProgressScore(raw string, p VideoAnalysisPayload, progress w
 	formByMovement, paceByMovement := map[string]int{}, map[string]int{}
 	formCount, paceCount := 0, 0
 	for _, in := range progress.Intervals {
-		if in.Activity != "exercise" || isNonExerciseMovement(in.Movement) {
+		if in.Activity != "exercise" || video_analysis.IsNonExerciseMovement(in.Movement) {
 			continue
 		}
 		observed[in.Movement]++

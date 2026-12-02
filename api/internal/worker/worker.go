@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -161,7 +163,6 @@ type StorageClient interface {
 type GeminiClient interface {
 	// File-upload based analysis (used by chunk analysis, legacy path)
 	AnalyzeVideo(ctx context.Context, filePath, prompt string) (string, string, *gemini.TokenUsage, error)
-	AnalyzeVideoWithModel(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
 	AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
 	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
 	DeleteFile(ctx context.Context, name string) error
@@ -191,9 +192,30 @@ type GeminiClient interface {
 	GenerateSpeech(ctx context.Context, text, voiceName, outputPath string) (*gemini.TokenUsage, error)
 }
 
+type segmentBatchGeminiClient interface {
+	AnalyzeSegmentsBatch(ctx context.Context, model string, requests []gemini.BatchSegmentRequest) ([]gemini.BatchSegmentResult, error)
+}
+
+type frameGridBatchGeminiClient interface {
+	AnalyzeFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) ([]gemini.BatchSegmentResult, error)
+}
+
+type frameGridAsyncBatchGeminiClient interface {
+	SubmitFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) (*gemini.BatchJobStatus, error)
+	PollBatchJob(ctx context.Context, model, jobName string, expectedCount int) (*gemini.BatchJobStatus, error)
+	CancelBatchJob(ctx context.Context, jobName string) error
+}
+
 // QueueClient is the minimal interface over asynq.Client used by handlers.
 type QueueClient interface {
 	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
+}
+
+// OpenAIClient handles synchronous text-only generation for lightweight (Luna)
+// and heavy-reasoning (Astra) tasks, preserving token usage accounting.
+type OpenAIClient interface {
+	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
+	ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
 }
 
 type PipelineMode string
@@ -223,15 +245,22 @@ type Worker struct {
 	StorageClient          StorageClient
 	BucketName             string
 	GeminiClient           GeminiClient
+	OpenAIClient           OpenAIClient
+	PreferredClient        string
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
-	UseCache               bool // enable context caching for long video analysis
-	PipelineMode           PipelineMode
-	logger                 *zap.Logger
-	stretchHistoryRevision *int64
-	mediaLimiter           *mediaCPULimiter
-	activityReviewSleep    func(context.Context, time.Duration) error
+	UseCache                    bool            // enable context caching for long video analysis
+	PipelineMode                PipelineMode
+	WarmupPass2FPS              float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
+	ActivityReviewThinkingLevel string          // thinking level for activity:review; empty defaults to "LOW"
+	GeminiBatchEnabled          bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
+	GeminiBatchEnabledTasks map[string]bool // optional per-task allow-list; nil defaults to all eligible tasks when GeminiBatchEnabled is true
+	GeminiBatchTimeout      time.Duration   // optional per-batch timeout; 0 defaults to 20 minutes
+	logger                     *zap.Logger
+	stretchHistoryRevision     *int64
+	activityReviewSleep        func(context.Context, time.Duration) error
+	activityReviewBatchPollDelay func(pollCount int) time.Duration
 }
 
 func BoolPtr(v bool) *bool {
@@ -259,6 +288,97 @@ func (w *Worker) mediaCPUSlotsEnabled() bool {
 	return *w.MediaCPUSlotsEnabled
 }
 
+const (
+	defaultGeminiBatchTimeout            = 20 * time.Minute
+	defaultActivityReviewThinkingLevel   = "LOW"
+	GeminiBatchTaskVideoSegment          = "video:segment"
+	GeminiBatchTaskActivityReview        = "activity:review"
+)
+
+func (w *Worker) activityReviewThinkingLevel() string {
+	if w != nil {
+		if level := strings.ToUpper(strings.TrimSpace(w.ActivityReviewThinkingLevel)); level != "" {
+			return level
+		}
+	}
+	return defaultActivityReviewThinkingLevel
+}
+
+func (w *Worker) geminiBatchTimeout() time.Duration {
+	if w == nil || w.GeminiBatchTimeout <= 0 {
+		return defaultGeminiBatchTimeout
+	}
+	return w.GeminiBatchTimeout
+}
+
+func (w *Worker) geminiBatchEnabledForTask(task string) bool {
+	if w == nil || !w.GeminiBatchEnabled {
+		return false
+	}
+	if w.GeminiBatchEnabledTasks == nil {
+		return true
+	}
+	return w.GeminiBatchEnabledTasks[task]
+}
+
+func (w *Worker) segmentBatchClient() (segmentBatchGeminiClient, bool) {
+	if !w.geminiBatchEnabledForTask(GeminiBatchTaskVideoSegment) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(segmentBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(segmentBatchGeminiClient)
+	return bc, ok
+}
+
+func (w *Worker) frameGridBatchClient() (frameGridBatchGeminiClient, bool) {
+	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(frameGridBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(frameGridBatchGeminiClient)
+	return bc, ok
+}
+
+func (w *Worker) frameGridAsyncBatchClient() (frameGridAsyncBatchGeminiClient, bool) {
+	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(frameGridAsyncBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	return bc, ok
+}
+
+// activityReviewBatchPoller intentionally ignores GeminiBatchEnabled / GeminiBatchEnabledTasks
+// so already-submitted in-flight batch jobs drain cleanly if the flag is disabled mid-flight.
+func (w *Worker) activityReviewBatchPoller() (frameGridAsyncBatchGeminiClient, bool) {
+	if w == nil || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(frameGridAsyncBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	return bc, ok
+}
+
 func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, geminiClient GeminiClient, queueClient QueueClient, log *zap.Logger) *Worker {
 	if log == nil {
 		log = zap.NewNop()
@@ -274,7 +394,6 @@ func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, gemi
 		QueueClient:                      queueClient,
 		MediaRunner:                      media.NewRunner(true, log),
 		logger:                           log,
-		mediaLimiter:                     newMediaCPULimiter(),
 	}
 }
 
@@ -288,6 +407,77 @@ func (w *Worker) saveTokenUsageForRequest(sessionID string, profileID uint, task
 	if err := cost.RecordUsage(w.accountingDB(), sessionID, profileID, 0, taskType, requestKey, usage); err != nil {
 		w.logger.Error("Failed to save token usage", zap.String("session_id", sessionID), zap.String("task_type", taskType), zap.Error(err))
 	}
+}
+
+// Validate ensures required worker dependencies are configured before starting task servers.
+func (w *Worker) Validate() error {
+	if w == nil || w.GeminiClient == nil {
+		return errors.New("worker requires a non-nil GeminiClient")
+	}
+	if w.StorageClient == nil {
+		return errors.New("worker requires a non-nil StorageClient")
+	}
+	return nil
+}
+
+func (w *Worker) parseText(ctx context.Context, prompt string, onFallbackUsage ...func(*gemini.TokenUsage)) (string, *gemini.TokenUsage, error) {
+	return w.callTextClient(ctx, false, prompt, onFallbackUsage...)
+}
+
+func (w *Worker) parseTextReasoning(ctx context.Context, prompt string, onFallbackUsage ...func(*gemini.TokenUsage)) (string, *gemini.TokenUsage, error) {
+	return w.callTextClient(ctx, true, prompt, onFallbackUsage...)
+}
+
+func (w *Worker) callOpenAIText(ctx context.Context, reasoning bool, prompt string) (string, *gemini.TokenUsage, error) {
+	if reasoning {
+		return w.OpenAIClient.ParseTextReasoning(ctx, prompt)
+	}
+	return w.OpenAIClient.ParseText(ctx, prompt)
+}
+
+func notifyFallbackUsage(usage *gemini.TokenUsage, observers []func(*gemini.TokenUsage)) {
+	if usage == nil || len(observers) == 0 || observers[0] == nil {
+		return
+	}
+	observers[0](usage)
+}
+
+func (w *Worker) callTextClient(ctx context.Context, reasoning bool, prompt string, onFallbackUsage ...func(*gemini.TokenUsage)) (string, *gemini.TokenUsage, error) {
+	if w == nil {
+		return "", nil, errors.New("worker is nil")
+	}
+	preferOpenAI := strings.EqualFold(strings.TrimSpace(w.PreferredClient), "openai") && w.OpenAIClient != nil
+	if preferOpenAI {
+		text, usage, err := w.callOpenAIText(ctx, reasoning, prompt)
+		if err == nil {
+			return text, usage, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) {
+			return text, usage, err
+		}
+		notifyFallbackUsage(usage, onFallbackUsage)
+		if w.logger != nil {
+			w.logger.Warn("OpenAI text parsing failed, falling back to Gemini",
+				zap.Bool("reasoning", reasoning),
+				zap.Error(err))
+		}
+		return w.GeminiClient.ParseText(ctx, prompt)
+	}
+
+	text, usage, err := w.GeminiClient.ParseText(ctx, prompt)
+	if err == nil {
+		return text, usage, nil
+	}
+	if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) || w.OpenAIClient == nil {
+		return text, usage, err
+	}
+	notifyFallbackUsage(usage, onFallbackUsage)
+	if w.logger != nil {
+		w.logger.Warn("Gemini text parsing failed, falling back to OpenAI",
+			zap.Bool("reasoning", reasoning),
+			zap.Error(err))
+	}
+	return w.callOpenAIText(ctx, reasoning, prompt)
 }
 
 func NormalizeWorkoutType(wt string) string {
@@ -407,31 +597,15 @@ func (w *Worker) getDetailFromProfile(profile *db.Profile) string {
 	if profile == nil {
 		return ""
 	}
-	genderKo := "기타"
-	if profile.Gender != nil {
-		switch *profile.Gender {
-		case "male":
-			genderKo = "남"
-		case "female":
-			genderKo = "여"
-		}
-	}
-
-	levelKo := "중급"
-	switch profile.FitnessLevel {
-	case "beginner":
-		levelKo = "초급"
-	case "advanced":
-		levelKo = "고급"
-	}
-	if profile.BirthYear != nil && profile.BirthMonth != nil && profile.BirthDay != nil &&
-		profile.HeightCm != nil && profile.WeightKg != nil {
-		return fmt.Sprintf("생년월일: %d년 %d월 %d일, 성별: %s, 키: %dcm, 몸무게: %.1fkg, 피트니스 레벨: %s",
-			*profile.BirthYear, *profile.BirthMonth, *profile.BirthDay,
-			genderKo, *profile.HeightCm, *profile.WeightKg, levelKo)
-	}
-
-	return fmt.Sprintf("성별: %s, 피트니스 레벨: %s", genderKo, levelKo)
+	return promptpkg.FormatProfileSummary(promptpkg.ProfileSummary{
+		Gender:       profile.Gender,
+		FitnessLevel: profile.FitnessLevel,
+		BirthYear:    profile.BirthYear,
+		BirthMonth:   profile.BirthMonth,
+		BirthDay:     profile.BirthDay,
+		HeightCm:     profile.HeightCm,
+		WeightKg:     profile.WeightKg,
+	})
 }
 
 // lookupFitnessLevel returns the fitness level for the given profile ID.

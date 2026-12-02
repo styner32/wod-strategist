@@ -17,6 +17,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/wodeval"
@@ -109,12 +110,6 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	if isSessionReanalysisTerminal(run.Status) {
 		return nil
 	}
-	if w.StorageClient == nil || w.GeminiClient == nil {
-		_ = w.completeSessionDebugRun(ctx, run.ID, db.SessionReanalysisStatusFailed, started, map[string]any{
-			"safe_error": "The session re-analysis worker is not configured.",
-		})
-		return fmt.Errorf("session debug dependencies are not configured: %w", asynq.SkipRetry)
-	}
 
 	now := time.Now().UTC()
 	claim := w.DB.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).
@@ -202,12 +197,18 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	}
 	_ = json.Unmarshal(run.WODStartRequest, &storedStart)
 	wodStartRequest := storedStart.Seconds
+	taskAttempts := map[string]int{}
 	observeWODUsage := func(task string, usage *gemini.TokenUsage) {
 		if usage == nil {
 			return
 		}
 		apiCalls++
-		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, task, sessionReanalysisTaskRequestKey(run.ID, task), usage)
+		taskAttempts[task]++
+		requestKey := sessionReanalysisTaskRequestKey(run.ID, task)
+		if taskAttempts[task] > 1 {
+			requestKey = fmt.Sprintf("%s:attempt:%d", requestKey, taskAttempts[task])
+		}
+		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, task, requestKey, usage)
 		addSessionDebugUsage(&aggregate, usage)
 	}
 	newWOD := NormalizeWorkoutType(p.WorkoutType) == WorkoutTypeWOD
@@ -264,7 +265,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The re-analysis state could not be saved.", err)
 	}
 
-	wodContext := buildWODContext(target.WODDescription)
+	wodContext := promptpkg.BuildWODContext(target.WODDescription)
 	assessmentContext := buildSessionDebugAssessmentContext(target.Corrections)
 	var wodEvidence []wodSegmentEvidence
 	var progressIntervals []workoutprogress.Interval
@@ -315,7 +316,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 			prompt += wodSegmentEvidencePrompt
 		}
 		prompt += buildSessionDebugCorrectionContext(segCorrections)
-		prompt += ObservationOnlyOutputCheckPrompt
+		prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 		plannedMode := chunkDebugAnalysisMode(file.LocalPath != "", end-start)
 		promptRecord.WriteString(prompt + "\n#analysis-mode:" + plannedMode)
 
@@ -707,15 +708,11 @@ func (w *Worker) loadActiveSessionDebugCorrections(ctx context.Context, sessionI
 	return result, nil
 }
 
-// buildSessionDebugSegments returns the chunk segments to observe, the verified
-// media of chunks classified as non-exercise (by chunk analysis or a saved
-// correction), whether any chunk carries a verified merged-media interval, and
-// the fingerprint of the chunk rows when their legacy timeline rebuild failed.
-func (w *Worker) buildSessionDebugSegments(ctx context.Context, sessionID string, profileID uint, corrections []sessionDebugCorrection, workoutType string) ([]Segment, []Segment, bool, string, error) {
-	segments, skipped, _, timelineAvailable, rebuildFailed, err := w.buildSessionDebugSegmentsWithTimeline(ctx, sessionID, profileID, corrections, workoutType)
-	return segments, skipped, timelineAvailable, rebuildFailed, err
-}
-
+// buildSessionDebugSegmentsWithTimeline returns the chunk segments to observe,
+// the chunk timeline, the verified media of chunks classified as non-exercise
+// (by chunk analysis or a saved correction), whether any chunk carries a
+// verified merged-media interval, and the fingerprint of the chunk rows when
+// their legacy timeline rebuild failed.
 func (w *Worker) buildSessionDebugSegmentsWithTimeline(ctx context.Context, sessionID string, profileID uint, corrections []sessionDebugCorrection, workoutType string) ([]Segment, []Segment, []timelineChunk, bool, string, error) {
 	var chunks []db.ChunkAnalysisResult
 	if err := w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", sessionID, profileID).
@@ -766,9 +763,9 @@ func (w *Worker) buildSessionDebugSegmentsWithTimeline(ctx context.Context, sess
 	recovery := IsRecoveryWorkoutType(workoutType)
 	keepMovement := func(movement string) bool {
 		if recovery {
-			return !isWalkingActivity(movement)
+			return !video_analysis.IsWalkingActivity(movement)
 		}
-		return !isNonExerciseMovement(movement) || strings.EqualFold(movement, "Unknown")
+		return !video_analysis.IsNonExerciseMovement(movement) || strings.EqualFold(movement, "Unknown")
 	}
 	timeline := make([]timelineChunk, 0, len(chunks))
 	timelineAvailable := false
@@ -783,7 +780,7 @@ func (w *Worker) buildSessionDebugSegmentsWithTimeline(ctx context.Context, sess
 		tc := newTimelineChunk(chunk, workoutType)
 		if !strings.EqualFold(chunk.Status, "COMPLETED") {
 			// A failed chunk has no evidence; it can still be bridged when isolated.
-			tc.Class, tc.Movement, tc.Candidates = chunkUnclassified, "", nil
+			tc.Class, tc.Movement, tc.Candidates = video_analysis.ChunkUnclassified, "", nil
 		}
 		movement := tc.Movement
 		for _, correctionIndex := range byChunk[chunk.ID] {
@@ -793,30 +790,30 @@ func (w *Worker) buildSessionDebugSegmentsWithTimeline(ctx context.Context, sess
 			if correction.MovementName != "" {
 				movement = strings.TrimSpace(correction.MovementName)
 				tc.UserFixed = true
-				tc.Class = chunkExplicitRest
+				tc.Class = video_analysis.ChunkExplicitRest
 				if movement != "" && keepMovement(movement) {
-					tc.Class = chunkActive
+					tc.Class = video_analysis.ChunkActive
 				}
 			}
 			switch correction.ActivityState {
 			case "walking", "rest_setup", "not_exercise":
-				tc.Class, tc.UserFixed = chunkExplicitRest, true
+				tc.Class, tc.UserFixed = video_analysis.ChunkExplicitRest, true
 			case "unknown":
-				movement, tc.Class, tc.UserFixed = "Unknown", chunkActive, true
+				movement, tc.Class, tc.UserFixed = "Unknown", video_analysis.ChunkActive, true
 			case "exercise":
-				tc.Class, tc.UserFixed = chunkActive, true
+				tc.Class, tc.UserFixed = video_analysis.ChunkActive, true
 				if movement == "" {
 					movement = "Unknown"
 				}
 			}
 		}
-		if tc.Class == chunkActive && movement == "" {
+		if tc.Class == video_analysis.ChunkActive && movement == "" {
 			movement = "Unknown"
 			if recovery {
 				movement = "Mobility"
 			}
 		}
-		if tc.Class == chunkActive {
+		if tc.Class == video_analysis.ChunkActive {
 			tc.Movement, tc.Candidates = movement, addCandidate(nil, movement)
 		} else {
 			tc.Movement, tc.Candidates = "", nil
@@ -884,8 +881,8 @@ func sessionDebugTimelineIncomplete(chunks []db.ChunkAnalysisResult) bool {
 // timeline. It writes nothing unless every retained chunk was probed and the
 // rebuilt offsets agree with already verified ones.
 func (w *Worker) reconstructSessionDebugMediaIntervals(ctx context.Context, sessionID string, profileID uint, chunks []db.ChunkAnalysisResult) error {
-	if w.DB == nil || w.StorageClient == nil {
-		return errors.New("storage or db client unavailable")
+	if w.DB == nil {
+		return errors.New("db client unavailable")
 	}
 	intervals, err := w.retainedChunkTimeline(ctx, sessionID, profileID, "")
 	if err != nil {
@@ -968,8 +965,8 @@ func filterExerciseAndUnknownSegments(segments []Segment, workoutType string) ([
 		switch {
 		case movement == "":
 			seg.Type = "Unknown"
-		case recovery && isWalkingActivity(movement),
-			!recovery && isNonExerciseMovement(movement) && !strings.EqualFold(movement, "Unknown"):
+		case recovery && video_analysis.IsWalkingActivity(movement),
+			!recovery && video_analysis.IsNonExerciseMovement(movement) && !strings.EqualFold(movement, "Unknown"):
 			skipped = append(skipped, Segment{Start: seg.Start, End: seg.End, Type: "Rest"})
 			continue
 		}
@@ -981,7 +978,7 @@ func filterExerciseAndUnknownSegments(segments []Segment, workoutType string) ([
 func wodEvidenceFromObservedIntervals(intervals []workoutprogress.Interval) ([]wodSegmentEvidence, bool) {
 	out := make([]wodSegmentEvidence, 0, len(intervals))
 	for _, in := range intervals {
-		if in.Activity != "exercise" || isNonExerciseMovement(in.Movement) || !activity.ValidInterval(in.Start, in.End) {
+		if in.Activity != "exercise" || video_analysis.IsNonExerciseMovement(in.Movement) || !activity.ValidInterval(in.Start, in.End) {
 			continue
 		}
 		form := make([]string, 0, len(in.FormObservations)+len(in.ROMObservations))
@@ -1018,54 +1015,6 @@ func wodEvidenceFromObservedIntervals(intervals []workoutprogress.Interval) ([]w
 		})
 	}
 	return out, len(out) > 0
-}
-
-// buildSessionDebugFatigueContext applies only active structured corrections
-// before aggregating the original visual evidence. A saved "fatigued" value is
-// never allowed to create evidence that the production chunk did not contain.
-func (w *Worker) buildSessionDebugFatigueContext(ctx context.Context, sessionID string, profileID uint, corrections []sessionDebugCorrection) string {
-	var chunks []db.ChunkAnalysisResult
-	if err := w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ? AND status = ?", sessionID, profileID, "COMPLETED").
-		Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error; err != nil {
-		return ""
-	}
-	byChunk := make(map[uint][]sessionDebugCorrection)
-	for _, correction := range corrections {
-		byChunk[correction.ChunkID] = append(byChunk[correction.ChunkID], correction)
-	}
-	for index := range chunks {
-		var signals map[string]any
-		if json.Unmarshal([]byte(video_analysis.SanitizeObservedSignals(chunks[index].ObservedSignals)), &signals) != nil {
-			signals = map[string]any{}
-		}
-		for _, correction := range byChunk[chunks[index].ID] {
-			if correction.MovementName != "" {
-				chunks[index].ExerciseType = correction.MovementName
-				signals["movement"] = correction.MovementName
-				if isNonExerciseMovement(correction.MovementName) {
-					signals["fatigue_visually_established"] = false
-				}
-			}
-			switch correction.ActivityState {
-			case "walking", "rest_setup", "not_exercise":
-				signals["activity_state"] = correction.ActivityState
-				signals["fatigue_visually_established"] = false
-			case "unknown":
-				signals["activity_state"] = "unknown"
-				signals["fatigue_visually_established"] = false
-			case "exercise":
-				signals["activity_state"] = "exercise"
-			}
-			switch correction.FatigueState {
-			case "not_fatigued", "walking_rest", "unknown":
-				signals["fatigue_visually_established"] = false
-			}
-		}
-		if raw, err := json.Marshal(signals); err == nil {
-			chunks[index].ObservedSignals = string(raw)
-		}
-	}
-	return buildFatigueEvidenceContext(chunks)
 }
 
 func (w *Worker) prepareSessionDebugGeminiFile(ctx context.Context, run *db.SessionReanalysisRun) (reusableGeminiFile, int64, error) {

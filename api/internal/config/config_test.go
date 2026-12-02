@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"os"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -285,6 +286,7 @@ var _ = Describe("InitWorker", func() {
 		setEnv("REDIS_URL", "localhost:6379")
 		setEnv("GCS_BUCKET_NAME", "uploads-bucket")
 		setEnv("GEMINI_API_KEY", "gemini-key")
+		setEnv("GEMINI_WARMUP_PASS2_FPS", "")
 	})
 
 	It("returns the validated worker config", func() {
@@ -388,6 +390,77 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfgWithThoughts.GeminiIncludeThoughts).To(BeTrue())
 		})
 
+		It("defaults GEMINI_BATCH_ENABLED to false and accepts true", func() {
+			setEnv("GEMINI_BATCH_ENABLED", "")
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "")
+			setEnv("GEMINI_BATCH_TIMEOUT", "")
+
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.GeminiBatchEnabled).To(BeFalse())
+			Expect(cfg.GeminiBatchEnabledTasks).To(Equal([]string{
+				config.GeminiBatchTaskVideoSegment,
+				config.GeminiBatchTaskActivityReview,
+			}))
+			Expect(cfg.GeminiBatchTimeout).To(Equal(20 * time.Minute))
+
+			setEnv("GEMINI_BATCH_ENABLED", "true")
+			cfgEnabled, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgEnabled.GeminiBatchEnabled).To(BeTrue())
+		})
+
+		It("parses GEMINI_BATCH_ENABLED_TASKS subsets, normalization, and none", func() {
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "video:segment")
+			cfgSegOnly, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgSegOnly.GeminiBatchEnabledTasks).To(Equal([]string{config.GeminiBatchTaskVideoSegment}))
+
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "activity:review")
+			cfgActOnly, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgActOnly.GeminiBatchEnabledTasks).To(Equal([]string{config.GeminiBatchTaskActivityReview}))
+
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", " VIDEO:SEGMENT , activity:review , video:segment ")
+			cfgBoth, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgBoth.GeminiBatchEnabledTasks).To(Equal([]string{
+				config.GeminiBatchTaskVideoSegment,
+				config.GeminiBatchTaskActivityReview,
+			}))
+
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "none")
+			cfgNone, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgNone.GeminiBatchEnabledTasks).To(Equal([]string{}))
+		})
+
+		It("rejects invalid GEMINI_BATCH_ENABLED_TASKS values", func() {
+			for _, invalid := range []string{"chunk:analysis", "none,video:segment", ","} {
+				setEnv("GEMINI_BATCH_ENABLED_TASKS", invalid)
+				_, err := config.InitWorker()
+				Expect(err).To(HaveOccurred(), "expected error for %q", invalid)
+			}
+		})
+
+		It("parses valid GEMINI_BATCH_TIMEOUT values and rejects out-of-range or invalid durations", func() {
+			setEnv("GEMINI_BATCH_TIMEOUT", "10m")
+			cfg10m, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg10m.GeminiBatchTimeout).To(Equal(10 * time.Minute))
+
+			setEnv("GEMINI_BATCH_TIMEOUT", "90s")
+			cfg90s, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg90s.GeminiBatchTimeout).To(Equal(90 * time.Second))
+
+			for _, invalid := range []string{"0s", "-5m", "25h", "invalid"} {
+				setEnv("GEMINI_BATCH_TIMEOUT", invalid)
+				_, err := config.InitWorker()
+				Expect(err).To(HaveOccurred(), "expected error for %q", invalid)
+			}
+		})
+
 		It("accepts custom model, thinking level, chunk thinking level, and thinking budget", func() {
 			setEnv("GEMINI_MODEL", "gemini-3.1-pro-preview")
 			setEnv("GEMINI_THINKING_LEVEL", "MEDIUM")
@@ -417,6 +490,34 @@ var _ = Describe("InitWorker", func() {
 			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
 		})
 
+		It("defaults GEMINI_THINKING_ACTIVITY_REVIEW to LOW and accepts MEDIUM or HIGH while rejecting invalid levels", func() {
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "")
+			cfgDefault, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgDefault.GeminiThinkingActivityReview).To(Equal("LOW"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", " medium ")
+			cfgMedium, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgMedium.GeminiThinkingActivityReview).To(Equal("MEDIUM"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "HIGH")
+			cfgHigh, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgHigh.GeminiThinkingActivityReview).To(Equal("HIGH"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "MINIMAL")
+			_, err = config.InitWorker()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("not supported by Gemini 4 Hydrogen"))
+
+			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "ULTRA")
+			_, err = config.InitWorker()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("GEMINI_THINKING_ACTIVITY_REVIEW"))
+			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
+		})
+
 		It("accepts thinking budget of 0 (disable thinking) and -1 (dynamic thinking)", func() {
 			setEnv("GEMINI_THINKING_BUDGET", "0")
 			cfg0, err0 := config.InitWorker()
@@ -431,16 +532,11 @@ var _ = Describe("InitWorker", func() {
 			Expect(*cfgDyn.GeminiThinkingBudget).To(Equal(int32(-1)))
 		})
 
-		It("defaults GEMINI_CHUNK_FPS to 2.0 and accepts explicit 0 and fractional values within [1, 24]", func() {
+		It("defaults GEMINI_CHUNK_FPS to 2.0 and accepts configured values within [1, 24]", func() {
 			setEnv("GEMINI_CHUNK_FPS", "")
 			cfgDefault, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgDefault.GeminiChunkFPS).To(Equal(2.0))
-
-			setEnv("GEMINI_CHUNK_FPS", "0")
-			cfgZero, err := config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfgZero.GeminiChunkFPS).To(Equal(0.0))
 
 			setEnv("GEMINI_CHUNK_FPS", " 3.5 ")
 			cfgCustom, err := config.InitWorker()
@@ -452,12 +548,44 @@ var _ = Describe("InitWorker", func() {
 			func(value string) {
 				setEnv("GEMINI_CHUNK_FPS", value)
 				_, err := config.InitWorker()
-				Expect(err).To(MatchError(ContainSubstring("GEMINI_CHUNK_FPS must be 0 or between 1 and 24")))
+				Expect(err).To(MatchError(ContainSubstring("GEMINI_CHUNK_FPS must be between 1 and 24")))
 			},
+			Entry("zero", "0"),
 			Entry("negative", "-1"),
 			Entry("below 1", "0.5"),
 			Entry("above 24", "25"),
 			Entry("non-numeric", "bad"),
+		)
+
+		It("defaults GEMINI_WARMUP_PASS2_FPS to 2.0 and accepts configured values within [1, 24]", func() {
+			setEnv("GEMINI_WARMUP_PASS2_FPS", "")
+			cfgDefault, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgDefault.GeminiWarmupPass2FPS).To(Equal(2.0))
+
+			setEnv("GEMINI_WARMUP_PASS2_FPS", "1")
+			cfgOne, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgOne.GeminiWarmupPass2FPS).To(Equal(1.0))
+
+			setEnv("GEMINI_WARMUP_PASS2_FPS", " 3.5 ")
+			cfgCustom, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgCustom.GeminiWarmupPass2FPS).To(Equal(3.5))
+		})
+
+		DescribeTable("rejects invalid GEMINI_WARMUP_PASS2_FPS values at startup",
+			func(value string) {
+				setEnv("GEMINI_WARMUP_PASS2_FPS", value)
+				_, err := config.InitWorker()
+				Expect(err).To(MatchError(ContainSubstring("GEMINI_WARMUP_PASS2_FPS must be between 1 and 24")))
+			},
+			Entry("zero", "0"),
+			Entry("negative", "-1"),
+			Entry("below 1", "0.5"),
+			Entry("above 24", "25"),
+			Entry("non-numeric", "bad"),
+			Entry("NaN", "NaN"),
 		)
 
 		It("defaults WORKER_CONCURRENCY to 5, DB_MAX_OPEN_CONNS to 6, and DB_MAX_IDLE_CONNS to 2", func() {
@@ -513,6 +641,52 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfgDisabled.ActivityReviewWindowRetryEnabled).To(BeFalse())
 			Expect(cfgDisabled.Pass2RestFallbackSplitEnabled).To(BeFalse())
 			Expect(cfgDisabled.MediaCPUSlotsEnabled).To(BeFalse())
+		})
+
+		It("defaults OpenAI models and reasoning effort and honors overrides while rejecting none", func() {
+			setEnv("OPENAI_API_KEY", "")
+			setEnv("OPENAI_DEFAULT_MODEL", "")
+			setEnv("OPENAI_REASONING_MODEL", "")
+			setEnv("OPENAI_REASONING_EFFORT", "")
+			setEnv("PREFERRED_CLIENT", "")
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.OpenAIDefaultModel).To(Equal("gpt-6-luna"))
+			Expect(cfg.OpenAIReasoningModel).To(Equal("gpt-6.2-astra"))
+			Expect(cfg.OpenAIReasoningEffort).To(Equal("medium"))
+			Expect(cfg.PreferredClient).To(Equal("gemini"))
+
+			setEnv("OPENAI_API_KEY", "sk-override")
+			setEnv("OPENAI_DEFAULT_MODEL", "gpt-6.2-sol")
+			setEnv("OPENAI_REASONING_MODEL", "gpt-6.2-astra")
+			setEnv("OPENAI_REASONING_EFFORT", "HIGH")
+			cfgCustom, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgCustom.OpenAIAPIKey).To(Equal("sk-override"))
+			Expect(cfgCustom.OpenAIDefaultModel).To(Equal("gpt-6.2-sol"))
+			Expect(cfgCustom.OpenAIReasoningEffort).To(Equal("high"))
+			Expect(cfgCustom.PreferredClient).To(Equal("openai"))
+
+			setEnv("PREFERRED_CLIENT", "GEMINI")
+			cfgGeminiPreferred, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgGeminiPreferred.PreferredClient).To(Equal("gemini"))
+
+			setEnv("JWT_SIGNING_SECRET", "test-secret")
+			srvGeminiPreferred, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(srvGeminiPreferred.PreferredClient).To(Equal("gemini"))
+
+			setEnv("PREFERRED_CLIENT", "claude")
+			_, err = config.InitWorker()
+			Expect(err).To(MatchError(ContainSubstring("PREFERRED_CLIENT")))
+			_, err = config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("PREFERRED_CLIENT")))
+
+			setEnv("PREFERRED_CLIENT", "")
+			setEnv("OPENAI_REASONING_EFFORT", "none")
+			_, err = config.InitWorker()
+			Expect(err).To(MatchError(ContainSubstring("OPENAI_REASONING_EFFORT")))
 		})
 	})
 })

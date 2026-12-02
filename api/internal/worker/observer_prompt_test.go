@@ -24,7 +24,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		Expect(prompt).To(ContainSubstring("가능성"))
 		Expect(prompt).To(ContainSubstring("모든 JSON 문자열에 동일하게 적용"))
 		Expect(prompt).To(ContainSubstring("여러 세트를 하나의 긴 휴식으로 덮지 마세요"))
-		Expect(strings.HasSuffix(prompt, ObservationOnlyOutputCheckPrompt)).To(BeTrue())
+		Expect(strings.HasSuffix(prompt, promptpkg.ObservationOnlyOutputCheckPrompt)).To(BeTrue())
 		for _, obsolete := range []string{
 			"피로가 자세에 어떤 영향을", "힘의 누수(Force Leakage)",
 			"피로 신호로 인정", "피로는 운동 반복 중에만 판정",
@@ -88,7 +88,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 
 	DescribeTable("does not reintroduce muscle weakness or effort prescriptions through fitness policy",
 		func(level string) {
-			prompt := promptpkg.BaseChunkAnalysis() + promptpkg.LevelPolicy(level) + promptpkg.ObservedSignalsPrompt + ObservationOnlyOutputCheckPrompt
+			prompt := promptpkg.BaseChunkAnalysis() + promptpkg.LevelPolicy(level) + promptpkg.ObservedSignalsPrompt + promptpkg.ObservationOnlyOutputCheckPrompt
 			checkBoundary(prompt)
 			Expect(prompt).NotTo(ContainSubstring("피로를 무시"))
 			Expect(prompt).NotTo(ContainSubstring("수행 여유가 있어 보이면"))

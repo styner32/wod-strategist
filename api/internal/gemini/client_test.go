@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
+	"google.golang.org/genai"
 )
 
 var _ = Describe("Gemini client", func() {
@@ -202,7 +204,7 @@ var _ = Describe("Gemini client", func() {
 			Expect(transport.Requests()).To(HaveLen(5))
 		})
 
-		It("uploads, polls until active, and generates content with explicit model using AnalyzeVideoWithModel", func() {
+		It("uploads, polls until active, and generates content using configured model with AnalyzeVideo", func() {
 			transport.New(baseURL).
 				Post("/upload/v1beta/files").
 				MatchHeader("X-Goog-Upload-Protocol", "resumable").
@@ -263,7 +265,17 @@ var _ = Describe("Gemini client", func() {
 					},
 				})
 
-			result, geminiFile, _, err := client.AnalyzeVideoWithModel(context.Background(), videoPath, "analyze this", ModelHydrogen4)
+			hydrogenClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:       apiKey,
+				BaseURL:      baseURL,
+				Model:        ModelHydrogen4,
+				HTTPClient:   &http.Client{Transport: transport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			result, geminiFile, _, err := hydrogenClient.AnalyzeVideo(context.Background(), videoPath, "analyze this")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("flash 3.5 response"))
 			Expect(geminiFile).To(Equal("files/mock-file"))
@@ -383,10 +395,11 @@ var _ = Describe("Gemini client", func() {
 			Expect(promptIdx).To(BeNumerically(">", imgIdx), "prompt text must follow reference image")
 		})
 
-		It("attaches configured ChunkFPS only to chunk video calls and omits it from AnalyzeVideoWithModel", func() {
+		It("attaches configured ChunkFPS only to chunk video calls and omits it from AnalyzeVideo", func() {
 			chunkClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 				APIKey:       apiKey,
 				BaseURL:      baseURL,
+				Model:        ModelHydrogen4,
 				HTTPClient:   &http.Client{Transport: transport},
 				PollInterval: time.Millisecond,
 				Sleep:        func(time.Duration) {},
@@ -442,7 +455,7 @@ var _ = Describe("Gemini client", func() {
 			Expect(string(transport.Requests()[7].Body)).To(ContainSubstring(`"videoMetadata":{"fps":2}`))
 
 			mockUploadAndGenerate("full-video", "full video response")
-			_, _, _, err = chunkClient.AnalyzeVideoWithModel(context.Background(), videoPath, "full prompt", ModelHydrogen4)
+			_, _, _, err = chunkClient.AnalyzeVideo(context.Background(), videoPath, "full prompt")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(transport.Requests()[11].Body)).NotTo(ContainSubstring("videoMetadata"))
 		})
@@ -915,102 +928,7 @@ var _ = Describe("Gemini client", func() {
 		})
 	})
 
-	Describe("AnalyzeSegmentsBatch", func() {
-		const (
-			baseURL = "https://example.test"
-			apiKey  = "test-api-key"
-		)
-
-		It("submits an inline batch job with exact fractional videoMetadata offsets and returns completed responses", func() {
-			transport := testhelpers.NewMockTransport()
-
-			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
-				MatchHeader("X-Goog-Api-Key", apiKey).
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"name": "batches/mock-batch-1",
-					"metadata": map[string]any{
-						"state": "JOB_STATE_SUCCEEDED",
-						"output": map[string]any{
-							"inlinedResponses": map[string]any{
-								"inlinedResponses": []map[string]any{
-									{
-										"response": map[string]any{
-											"candidates": []map[string]any{{
-												"content": map[string]any{
-													"parts": []map[string]any{{"text": "segment 1 analysis"}},
-												},
-											}},
-											"usageMetadata": map[string]any{
-												"promptTokenCount":     100,
-												"candidatesTokenCount": 40,
-												"totalTokenCount":      140,
-											},
-										},
-									},
-									{
-										"response": map[string]any{
-											"candidates": []map[string]any{{
-												"content": map[string]any{
-													"parts": []map[string]any{{"text": "segment 2 analysis"}},
-												},
-											}},
-											"usageMetadata": map[string]any{
-												"promptTokenCount":     120,
-												"candidatesTokenCount": 50,
-												"totalTokenCount":      170,
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				})
-
-			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
-				APIKey:     apiKey,
-				BaseURL:    baseURL,
-				HTTPClient: &http.Client{Transport: transport},
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			results, err := client.AnalyzeSegmentsBatch(context.Background(), ModelCarbon4, []BatchSegmentRequest{
-				{
-					FileURI:  "https://example.test/files/mock-file",
-					MIMEType: "video/mp4",
-					Start:    10*time.Second + 250*time.Millisecond,
-					End:      20*time.Second + 500*time.Millisecond,
-					Prompt:   "Analyze segment 1",
-				},
-				{
-					FileURI:  "https://example.test/files/mock-file",
-					MIMEType: "video/mp4",
-					Start:    30 * time.Second,
-					End:      45*time.Second + 750*time.Millisecond,
-					Prompt:   "Analyze segment 2",
-				},
-			})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(results).To(HaveLen(2))
-			Expect(results[0].Analysis).To(Equal("segment 1 analysis"))
-			Expect(results[0].Usage).NotTo(BeNil())
-			Expect(results[0].Usage.TotalTokens).To(Equal(int32(140)))
-			Expect(results[1].Analysis).To(Equal("segment 2 analysis"))
-			Expect(results[1].Usage).NotTo(BeNil())
-			Expect(results[1].Usage.TotalTokens).To(Equal(int32(170)))
-			Expect(transport.Verify()).To(Succeed())
-
-			body := string(transport.Requests()[0].Body)
-			Expect(body).To(ContainSubstring(`"startOffset":"10.250s"`))
-			Expect(body).To(ContainSubstring(`"endOffset":"20.500s"`))
-			Expect(body).To(ContainSubstring(`"startOffset":"30s"`))
-			Expect(body).To(ContainSubstring(`"endOffset":"45.750s"`))
-		})
-	})
-
-	Describe("AnalyzeFrameGrids", func() {
+	Describe("AnalyzeFrameGridsWithModel", func() {
 		const (
 			baseURL = "https://example.test"
 			apiKey  = "test-api-key"
@@ -1050,11 +968,12 @@ var _ = Describe("Gemini client", func() {
 			sheet1 := encodeJPEG(makeTestImage(64, 32))
 			sheet2 := encodeJPEG(makeTestImage(64, 16))
 
-			result, usage, err := client.AnalyzeFrameGrids(
+			result, usage, err := client.AnalyzeFrameGridsWithModel(
 				context.Background(),
 				[][]byte{sheet1, sheet2},
 				"image/jpeg",
 				"Analyze these frame grids",
+				"",
 			)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("Burpee Over Bar 4 reps observed"))
@@ -1077,7 +996,7 @@ var _ = Describe("Gemini client", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			_, _, err = client.AnalyzeFrameGrids(context.Background(), nil, "image/jpeg", "prompt")
+			_, _, err = client.AnalyzeFrameGridsWithModel(context.Background(), nil, "image/jpeg", "prompt", ModelCarbon4)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("at least one frame grid image is required"))
 
@@ -1164,6 +1083,221 @@ var _ = Describe("Gemini client", func() {
 			Expect(videoIdx).To(BeNumerically(">", 0))
 			Expect(imgIdx).To(BeNumerically(">", videoIdx), "reference image must follow video segment")
 			Expect(promptIdx).To(BeNumerically(">", imgIdx), "prompt text must follow reference image")
+		})
+	})
+
+	Describe("WithSegmentFPS", func() {
+		const (
+			baseURL = "https://example.test"
+			apiKey  = "test-api-key"
+		)
+
+		It("overrides VideoMetadata.FPS in AnalyzeSegmentWithModelAndImages when set in context", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": "warmup analyzed"}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx := WithSegmentFPS(context.Background(), 2.0)
+			result, _, err := client.AnalyzeSegmentWithModelAndImages(
+				ctx, "https://example.test/files/warmup", "video/mp4",
+				10*time.Second, 40*time.Second, "Analyze warmup", ModelHydrogen4, nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal("warmup analyzed"))
+			Expect(transport.Verify()).To(Succeed())
+
+			var body struct {
+				Contents []struct {
+					Parts []struct {
+						VideoMetadata *struct {
+							StartOffset string   `json:"startOffset"`
+							EndOffset   string   `json:"endOffset"`
+							FPS         *float64 `json:"fps"`
+						} `json:"videoMetadata"`
+					} `json:"parts"`
+				} `json:"contents"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &body)).To(Succeed())
+			Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+			Expect(body.Contents[0].Parts[0].VideoMetadata.StartOffset).To(Equal("10s"))
+			Expect(body.Contents[0].Parts[0].VideoMetadata.EndOffset).To(Equal("40s"))
+			Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+			Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(2.0))
+		})
+
+		It("keeps the default 5 FPS when context does not override segment FPS", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelCarbon4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": "wod analyzed"}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			result, _, err := client.AnalyzeSegmentWithModelAndImages(
+				context.Background(), "https://example.test/files/wod", "video/mp4",
+				10*time.Second, 40*time.Second, "Analyze wod", ModelCarbon4, nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal("wod analyzed"))
+			Expect(transport.Verify()).To(Succeed())
+
+			var body struct {
+				Contents []struct {
+					Parts []struct {
+						VideoMetadata *struct {
+							FPS *float64 `json:"fps"`
+						} `json:"videoMetadata"`
+					} `json:"parts"`
+				} `json:"contents"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &body)).To(Succeed())
+			Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+			Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+			Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(5.0))
+		})
+	})
+
+	Describe("QueryVideoFlash", func() {
+		const (
+			baseURL = "https://example.test"
+			apiKey  = "test-api-key"
+		)
+
+		It("applies WithVideoInterval, WithMediaResolution, WithSegmentFPS, and WithThinkingLevel to the wire payload", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": `{"seconds":489}`}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx := WithThinkingLevel(
+				WithSegmentFPS(
+					WithMediaResolution(
+						WithVideoInterval(
+							context.Background(),
+							455*time.Second+500*time.Millisecond,
+							515*time.Second+250*time.Millisecond,
+						),
+						genai.MediaResolutionLow,
+					),
+					1.0,
+				),
+				"LOW",
+			)
+			result, _, err := client.QueryVideoFlash(ctx, "https://example.test/files/wod-start", "video/mp4", "Locate onset")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(`{"seconds":489}`))
+			Expect(transport.Verify()).To(Succeed())
+
+			var body struct {
+				Contents []struct {
+					Parts []struct {
+						VideoMetadata *struct {
+							StartOffset string   `json:"startOffset"`
+							EndOffset   string   `json:"endOffset"`
+							FPS         *float64 `json:"fps"`
+						} `json:"videoMetadata"`
+					} `json:"parts"`
+				} `json:"contents"`
+				GenerationConfig struct {
+					MediaResolution string `json:"mediaResolution"`
+					ThinkingConfig  struct {
+						ThinkingLevel string `json:"thinkingLevel"`
+					} `json:"thinkingConfig"`
+				} `json:"generationConfig"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &body)).To(Succeed())
+			Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+			Expect(body.Contents[0].Parts[0].VideoMetadata.StartOffset).To(Equal("455.500s"))
+			Expect(body.Contents[0].Parts[0].VideoMetadata.EndOffset).To(Equal("515.250s"))
+			Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+			Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(1.0))
+			Expect(body.GenerationConfig.MediaResolution).To(Equal("MEDIA_RESOLUTION_LOW"))
+			Expect(body.GenerationConfig.ThinkingConfig.ThinkingLevel).To(Equal("LOW"))
+		})
+
+		It("preserves default HIGH media resolution and omits videoMetadata when context options are unset", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": "verified"}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			result, _, err := client.QueryVideoFlash(context.Background(), "https://example.test/files/verify", "video/mp4", "Verify")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal("verified"))
+			Expect(transport.Verify()).To(Succeed())
+
+			var body struct {
+				Contents []struct {
+					Parts []struct {
+						VideoMetadata any `json:"videoMetadata"`
+					} `json:"parts"`
+				} `json:"contents"`
+				GenerationConfig struct {
+					MediaResolution string `json:"mediaResolution"`
+				} `json:"generationConfig"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &body)).To(Succeed())
+			Expect(body.Contents[0].Parts[0].VideoMetadata).To(BeNil())
+			Expect(body.GenerationConfig.MediaResolution).To(Equal("MEDIA_RESOLUTION_HIGH"))
 		})
 	})
 })

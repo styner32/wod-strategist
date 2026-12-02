@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
@@ -119,6 +121,30 @@ func main() {
 	}
 
 	w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, geminiClient, queueClient, logger.Log)
+	w.PreferredClient = cfg.PreferredClient
+	if cfg.OpenAIAPIKey != "" {
+		openaiClient, openaiErr := openai.NewClient(logger.Log, openai.Options{
+			APIKey:          cfg.OpenAIAPIKey,
+			DefaultModel:    cfg.OpenAIDefaultModel,
+			ReasoningModel:  cfg.OpenAIReasoningModel,
+			ReasoningEffort: cfg.OpenAIReasoningEffort,
+		})
+		if openaiErr != nil {
+			logger.Log.Warn("Failed to create OpenAI client; continuing with Gemini only", zap.Error(openaiErr))
+		} else {
+			w.OpenAIClient = openaiClient
+			logger.Log.Info("OpenAI client initialized",
+				zap.String("preferred_client", w.PreferredClient),
+				zap.String("default_model", openaiClient.DefaultModel()),
+				zap.String("reasoning_model", openaiClient.ReasoningModel()))
+		}
+	}
+	if strings.EqualFold(w.PreferredClient, config.PreferredClientOpenAI) && w.OpenAIClient == nil {
+		logger.Log.Warn("PREFERRED_CLIENT=openai requested without active OpenAI client; falling back to Gemini")
+	}
+	if err := w.Validate(); err != nil {
+		logger.Log.Fatal("Worker validation failed", zap.Error(err))
+	}
 	w.QueueInspector = asynq.NewInspector(redisOpt)
 	defer w.QueueInspector.Close()
 	w.CaptureFeedbackEnabled = cfg.CaptureFeedbackEnabled
@@ -132,6 +158,14 @@ func main() {
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
 	w.UseCache = cfg.UseCache
 	w.PipelineMode = worker.PipelineMode(cfg.PipelineMode)
+	w.WarmupPass2FPS = cfg.GeminiWarmupPass2FPS
+	w.ActivityReviewThinkingLevel = cfg.GeminiThinkingActivityReview
+	w.GeminiBatchEnabled = cfg.GeminiBatchEnabled
+	w.GeminiBatchEnabledTasks = make(map[string]bool, len(cfg.GeminiBatchEnabledTasks))
+	for _, task := range cfg.GeminiBatchEnabledTasks {
+		w.GeminiBatchEnabledTasks[task] = true
+	}
+	w.GeminiBatchTimeout = cfg.GeminiBatchTimeout
 
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)
@@ -168,6 +202,10 @@ func main() {
 	logger.Log.Info("Starting worker server",
 		zap.Int("concurrency", cfg.Concurrency),
 		zap.Int("db_max_open_conns", cfg.DBMaxOpenConns),
+		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
+		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
+		zap.Strings("gemini_batch_enabled_tasks", cfg.GeminiBatchEnabledTasks),
+		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
 	)
 
 	// Create a channel to listen for signals

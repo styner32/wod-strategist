@@ -1,4 +1,4 @@
-import { buildUnassessedIntervals, confirmedPerformanceInput, diagnosePerformanceDraft, extractSuggestedMovements, extractWodLoads, findCoveringConfirmedRecord, getContiguousExerciseSpan, incompleteRepCount, isDisplayableProgressGap, observedReps, performanceDraft, summarizeWorkoutMovements, timelineProgressIntervals, type WorkoutProgressInterval, type PerformanceRecord } from "./workoutProgress";
+import { buildUnassessedIntervals, confirmedPerformanceInput, diagnosePerformanceDraft, extractSuggestedMovements, extractWodLoads, findCoveringConfirmedRecord, getContiguousExerciseSpan, incompleteRepCount, isDisplayableProgressGap, normalizeMovementName, observedReps, performanceDraft, summarizeWorkoutMovements, timelineProgressIntervals, type WorkoutProgressInterval, type PerformanceRecord } from "./workoutProgress";
 import { withoutWorkoutEvidence } from "./analysisEvidence";
 const interval: WorkoutProgressInterval = { id: "set-1", start_secs: 10, end_secs: 70, activity: "exercise", movement: "Power Clean", load: { value: 135, unit: "lb", basis: "total", status: "pending_confirmation" }, observation_refs: [], rep_events: [{ movement: "Power Clean", unit: "reps", start_secs: 12, end_secs: 16, complete: true, evidence: "Complete cycle" }, { movement: "Power Clean", unit: "reps", start_secs: 17, end_secs: 20, complete: false, evidence: "Occluded lockout" }] };
 it("uses complete repetition evidence but preserves missing counts rather than zero", () => {
@@ -50,6 +50,16 @@ it("defaults loadMode and basis across lunge variants and burpee broad jump whil
   expect(confirmedPerformanceInput(powerClean, { ...performanceDraft(powerClean), reviewed: true })).toBeNull();
   expect(extractSuggestedMovements("200ft dumbbell overhead lunge")).toEqual(["DB Overhead Walking Lunge"]);
   expect(extractSuggestedMovements("AMRAP 10m\n20 dumbbell lunges")).toEqual(["DB Lunge"]);
+});
+it("extracts Bar-Facing Burpee and Burpee Over Bar without collapsing them into generic Burpee", () => {
+  expect(extractSuggestedMovements("10 BFBs / 12 BOBs")).toEqual(["Bar-Facing Burpee", "Burpee Over Bar"]);
+  expect(normalizeMovementName("BFBs")).toBe("Bar-Facing Burpee");
+  expect(normalizeMovementName("BOBs")).toBe("Burpee Over Bar");
+  expect(extractSuggestedMovements("If a set is broken: 3 Bar-Facing Burpees")).toEqual(["Bar-Facing Burpee"]);
+  expect(extractSuggestedMovements("10 Burpees Over Bar")).toEqual(["Burpee Over Bar"]);
+  expect(extractSuggestedMovements("10 바 페이싱 버피 / 10 버피 오버 바")).toEqual(["Bar-Facing Burpee", "Burpee Over Bar"]);
+  expect(performanceDraft({ ...interval, movement: "Bar-Facing Burpee", load: null }).loadMode).toBe("none");
+  expect(performanceDraft({ ...interval, movement: "Burpee Over Bar", load: null }).loadMode).toBe("none");
 });
 it("resets stale confirmed values to current candidate evidence", () => {
   const stale = { status: "needs_confirmation", start_secs: 20, end_secs: 40, reps: 99, load: { value: 225, unit: "lb", basis: "total" } } as PerformanceRecord;

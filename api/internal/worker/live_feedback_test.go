@@ -85,22 +85,11 @@ var _ = Describe("Live coaching evidence window", func() {
 		prior.StartSecs = nil
 		Expect(recentCoachingSources(current, []db.ChunkAnalysisResult{prior})).To(BeEmpty())
 	})
-	It("requires both media and capture adjacency for review context", func() {
-		a, b, c := liveTestRow(1, 0, 10), liveTestRow(2, 10, 20), liveTestRow(3, 20, 30)
-		start, end, ok := reviewBounds([]db.ChunkAnalysisResult{a, b, c}, 1)
-		Expect(ok).To(BeTrue())
-		Expect(start).To(Equal(0.0))
-		Expect(end).To(Equal(30.0))
-		paused := 21.0
-		c.StartSecs = &paused
-		_, end, ok = reviewBounds([]db.ChunkAnalysisResult{a, b, c}, 1)
-		Expect(ok).To(BeTrue())
-		Expect(end).To(Equal(20.0))
-	})
-	It("configures activity review frame grids with decimal seconds badges and MEDIUM thinking", func() {
-		opts := activityReviewFrameGridOptions()
+	It("configures activity review frame grids with decimal seconds badges and LOW default thinking", func() {
+		opts := (&Worker{}).activityReviewFrameGridOptions()
 		Expect(opts.FormatSecondsBadge).To(BeTrue())
-		Expect(opts.ThinkingLevel).To(Equal("MEDIUM"))
+		Expect(opts.ThinkingLevel).To(Equal("LOW"))
+		Expect((&Worker{ActivityReviewThinkingLevel: " medium "}).activityReviewFrameGridOptions().ThinkingLevel).To(Equal("MEDIUM"))
 		Expect(frameGridEligible(30*time.Second, opts)).To(BeTrue())
 		Expect(frameGridEligible(50*time.Second, opts)).To(BeTrue())
 	})
@@ -521,10 +510,32 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			body := string(request.Body)
 			Expect(body).To(ContainSubstring(`"inlineData"`))
 			Expect(body).To(ContainSubstring(`"mimeType":"image/jpeg"`))
-			Expect(body).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
+			Expect(body).To(ContainSubstring(`"thinkingLevel":"LOW"`))
 			Expect(body).To(ContainSubstring("절대 media 초"))
 			Expect(body).NotTo(ContainSubstring("videoMetadata"))
 		}
+	})
+	It("applies configured ActivityReviewThinkingLevel override to activity review requests", func() {
+		w.ActivityReviewThinkingLevel = "MEDIUM"
+		first := createRow(0, 10)
+		rows := []db.ChunkAnalysisResult{first}
+		version := activity.SourceVersion(rows)
+		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+object, []byte("video"))
+		mockFile("10s")
+		mockGeneration("```movement_observations\n" + string(liveTestObservations(2, 5)) + "\n```")
+		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, version, object, 1})
+		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		foundGenerate := false
+		for _, request := range transport.Requests() {
+			if strings.Contains(request.URL, ":generateContent") {
+				foundGenerate = true
+				Expect(string(request.Body)).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
+			}
+		}
+		Expect(foundGenerate).To(BeTrue())
 	})
 	It("rejects a stale review before reading video or changing newer results", func() {
 		createRow(0, 10)
@@ -1059,7 +1070,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		for i := 0; i < 2; i++ {
 			transport.New(base).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-				MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
+				MatchBodyContains(`"thinkingLevel":"LOW"`).
 				MatchBodyContains(`"mimeType":"image/jpeg"`).
 				MatchBodyContains("초록 박스와 TARGET 라벨").
 				Reply(200).

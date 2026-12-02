@@ -133,7 +133,9 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"ghd sit up":        {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.3, QuadsSquat: 0.4, CoreMidline: 1.0, CardioMetabolic: 0.4},
 
 	// Bodyweight & Plyo
-	"burpee":        {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 1.0},
+	"burpee":            {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 1.0},
+	"bar facing burpee": {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 1.0},
+	"burpee over bar":   {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 1.0},
 	"push up":       {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.4},
 	"push-up":       {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.4},
 	"air squat":     {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.4, CardioMetabolic: 0.5},

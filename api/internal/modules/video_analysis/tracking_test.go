@@ -18,8 +18,9 @@ import (
 )
 
 type fakeChunkStorage struct {
-	files      map[string][]byte
-	downloaded []string
+	files       map[string][]byte
+	downloaded  []string
+	generations []int64
 }
 
 func (f *fakeChunkStorage) DownloadFile(_ context.Context, gcsURI, destPath string) error {
@@ -31,7 +32,8 @@ func (f *fakeChunkStorage) DownloadFile(_ context.Context, gcsURI, destPath stri
 	return os.WriteFile(destPath, data, 0o600)
 }
 
-func (f *fakeChunkStorage) DownloadFileWithGeneration(ctx context.Context, gcsURI string, _ int64, destPath string) error {
+func (f *fakeChunkStorage) DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error {
+	f.generations = append(f.generations, generation)
 	return f.DownloadFile(ctx, gcsURI, destPath)
 }
 
@@ -379,5 +381,81 @@ var _ = Describe("hasPriorTravelingMovement", func() {
 			{ExerciseType: "Air Squat"},
 			{ExerciseType: "Burpee Broad Jump"},
 		})).To(BeTrue())
+	})
+})
+
+var _ = Describe("ClassifyChunkActivity", func() {
+	It("distinguishes explicit rest, unclassified gaps, visible event overrides, and recovery rules", func() {
+		class, _ := ClassifyChunkActivity(db.ChunkAnalysisResult{}, "wod")
+		Expect(class).To(Equal(ChunkUnclassified))
+
+		class, _ = ClassifyChunkActivity(db.ChunkAnalysisResult{
+			MovementObservations: db.NullableJSONDocument(`{"version":1,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`),
+		}, "wod")
+		Expect(class).To(Equal(ChunkExplicitRest))
+
+		class, mov := ClassifyChunkActivity(db.ChunkAnalysisResult{
+			ObservedSignals:      `{"activity_state":"rest"}`,
+			MovementObservations: db.NullableJSONDocument(`{"version":1,"target_state":"identified","activity_state":"rest","events":[{"movement":"Thruster","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"press"}],"unassessed":[]}`),
+		}, "wod")
+		Expect(class).To(Equal(ChunkActive))
+		Expect(mov).To(Equal("Thruster"))
+
+		class, _ = ClassifyChunkActivity(db.ChunkAnalysisResult{
+			ExerciseType:    "Rest",
+			ObservedSignals: `{"activity_state":"rest_setup"}`,
+		}, "warmup")
+		Expect(class).To(Equal(ChunkActive))
+
+		class, _ = ClassifyChunkActivity(db.ChunkAnalysisResult{
+			ExerciseType: "Walking",
+		}, "cooldown")
+		Expect(class).To(Equal(ChunkExplicitRest))
+	})
+})
+
+var _ = Describe("IsNonExerciseMovement", func() {
+	DescribeTable("classifies exercise vs non-exercise movement labels",
+		func(value string, want bool) {
+			Expect(IsNonExerciseMovement(value)).To(Equal(want))
+		},
+		Entry("empty", "", true),
+		Entry("unknown", "Unknown", true),
+		Entry("walking", "Walking", true),
+		Entry("rest setup", "rest_setup", true),
+		Entry("no exercise tag", "[NO_EXERCISE]", true),
+		Entry("rest prefix", "rest between sets", true),
+		Entry("real movement", "Power Clean", false),
+	)
+})
+
+var _ = Describe("IsExplicitNonExerciseActivity", func() {
+	DescribeTable("identifies explicit non-exercise activity labels without matching empty or unknown",
+		func(value string, want bool) {
+			Expect(IsExplicitNonExerciseActivity(value)).To(Equal(want))
+		},
+		Entry("empty is not explicit", "", false),
+		Entry("unknown is not explicit", "unknown", false),
+		Entry("walking", "walking", true),
+		Entry("rest setup", "rest_setup", true),
+		Entry("no exercise", "[NO_EXERCISE]", true),
+		Entry("exercise", "exercise", false),
+	)
+})
+
+var _ = Describe("DownloadTrackingReference", func() {
+	It("falls back to storageClient.BucketName, supports explicit bucket override, and returns nil safely", func() {
+		storage := &fakeChunkStorage{
+			files: map[string][]byte{
+				"gs://test-bucket/videos/1/s/ref.jpg":   []byte("default-bucket"),
+				"gs://custom-bucket/videos/1/s/ref.jpg": []byte("custom-bucket"),
+			},
+		}
+
+		Expect(DownloadTrackingReference(context.Background(), nil, "b", "videos/1/s/ref.jpg")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), storage, "b", "")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), storage, "", "videos/1/s/ref.jpg")).To(Equal([]byte("default-bucket")))
+		Expect(DownloadTrackingReference(context.Background(), storage, "custom-bucket", "videos/1/s/ref.jpg")).To(Equal([]byte("custom-bucket")))
+		Expect(DownloadTrackingReference(context.Background(), storage, "", "videos/1/s/missing.jpg")).To(BeNil())
 	})
 })

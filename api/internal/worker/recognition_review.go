@@ -19,6 +19,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/recognitionreview"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -90,9 +91,6 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 	var batches []recognitionreview.Batch
 	if json.Unmarshal(run.Snapshot, &snapshot) != nil || json.Unmarshal(run.Batches, &batches) != nil || len(batches) == 0 || snapshot.Evaluation.SourceVersion != run.SourceVersion {
 		return w.finishRecognitionReview(ctx, &run, nil, started, db.RecognitionReviewStatusFailed, "The saved diagnostic evidence is unavailable.")
-	}
-	if w.StorageClient == nil || w.GeminiClient == nil {
-		return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusFailed, "The diagnostic worker is not configured.")
 	}
 	now := time.Now().UTC()
 	updates := map[string]any{"status": db.RecognitionReviewStatusRunning, "updated_at": now, "safe_error": ""}
@@ -744,7 +742,7 @@ func (w *Worker) recognitionTrackingInputs(ctx context.Context, snapshot recogni
 		if chunk.Status != "" && !strings.EqualFold(chunk.Status, "COMPLETED") {
 			continue
 		}
-		if person, ok := parseStoredTargetPerson(chunk.TargetCues); ok && person.ReferenceImage != "" {
+		if person, ok := video_analysis.ParseStoredTargetPerson(chunk.TargetCues); ok && person.ReferenceImage != "" {
 			row := db.ChunkAnalysisResult{
 				Status:               "COMPLETED",
 				ExerciseType:         chunk.ExerciseType,
@@ -752,12 +750,12 @@ func (w *Worker) recognitionTrackingInputs(ctx context.Context, snapshot recogni
 				SkipReason:           chunk.SkipReason,
 				MovementObservations: db.NullableJSONDocument(chunk.MovementObservations),
 			}
-			class, _ := classifyChunkActivity(row, WorkoutTypeWOD)
+			class, _ := video_analysis.ClassifyChunkActivity(row, WorkoutTypeWOD)
 			refs = append(refs, trackingReferenceRef{
 				Start:  *chunk.MediaStartSecs,
 				End:    *chunk.MediaEndSecs,
 				Object: person.ReferenceImage,
-				Active: class == chunkActive,
+				Active: class == video_analysis.ChunkActive,
 			})
 		}
 	}

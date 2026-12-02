@@ -72,7 +72,8 @@ var _ = Describe("server-split media mapping", func() {
 		profile := testhelpers.CreateProfile(database, &db.Profile{})
 		w := &Worker{DB: database, logger: zap.NewNop()}
 
-		w.saveChunkResult(
+		w.saveChunkResultWithContext(
+			context.Background(),
 			VideoAnalysisPayload{SessionID: "split-media-session", ProfileID: profile.ID},
 			"gs://test-bucket/videos/1/split-media-session/split_chunk_000.mp4",
 			30.25,
@@ -97,7 +98,7 @@ var _ = Describe("server-split media mapping", func() {
 		Expect(*result.MediaEndSecs).To(Equal(60.5))
 	})
 
-	It("deduplicates repeated saveChunkResult writes and skips pause-shifted mobile intervals", func() {
+	It("deduplicates repeated saveChunkResultWithContext writes", func() {
 		database, err := testhelpers.InitDB()
 		Expect(err).NotTo(HaveOccurred())
 		testhelpers.CleanupDB(database)
@@ -119,14 +120,11 @@ var _ = Describe("server-split media mapping", func() {
 			MediaEndSecs:   &medEnd,
 		})
 
-		Expect(w.chunkAlreadyAnalyzed(sessionID, 0.0)).To(BeTrue(), "media interval [0, 10) is already covered by mobile_000.mp4")
-		Expect(w.chunkAlreadyAnalyzed(sessionID, 10.0)).To(BeFalse(), "media interval [10, 20) is uncovered")
-
 		splitURI := "gs://test-bucket/videos/1/" + sessionID + "/split_chunk_001.mp4"
 		p := VideoAnalysisPayload{SessionID: sessionID, ProfileID: profile.ID}
-		w.saveChunkResult(p, splitURI, 10.0, 20.0, "FAILED", "", "An internal error occurred during chunk analysis.", "{}", nil, "")
-		w.saveChunkResult(p, splitURI, 10.0, 20.0, "COMPLETED", "Burpee", "steady pace", "{}", nil, "")
-		w.saveChunkResult(p, splitURI, 10.0, 20.0, "COMPLETED", "Burpee", "duplicate retry", "{}", nil, "")
+		w.saveChunkResultWithContext(context.Background(), p, splitURI, 10.0, 20.0, "FAILED", "", "An internal error occurred during chunk analysis.", "{}", nil, "")
+		w.saveChunkResultWithContext(context.Background(), p, splitURI, 10.0, 20.0, "COMPLETED", "Burpee", "steady pace", "{}", nil, "")
+		w.saveChunkResultWithContext(context.Background(), p, splitURI, 10.0, 20.0, "COMPLETED", "Burpee", "duplicate retry", "{}", nil, "")
 
 		var splitRows []db.ChunkAnalysisResult
 		Expect(database.Where("session_id = ? AND file_path = ?", sessionID, splitURI).Find(&splitRows).Error).To(Succeed())

@@ -249,7 +249,7 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 
 		for _, row := range recordRows {
 			sessionID := strings.TrimSpace(row.SessionID)
-			recordsBySession[sessionID] = append(recordsBySession[sessionID], performanceRecordResponse(row))
+			recordsBySession[sessionID] = append(recordsBySession[sessionID], PerformanceRecordResponse(row))
 		}
 	}
 
@@ -284,7 +284,7 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 	return nil
 }
 
-func performanceRecordResponse(row db.PerformanceRecord) workoutprogress.Record {
+func PerformanceRecordResponse(row db.PerformanceRecord) workoutprogress.Record {
 	record := workoutprogress.Record{ID: row.ID, SessionID: row.SessionID, IntervalID: row.IntervalID, SourceVersion: row.SourceVersion, Status: row.Status, Outcome: workoutprogress.NormalizedOutcome(row.Outcome), Movement: row.Movement, Start: row.StartSecs, End: row.EndSecs, Reps: row.Reps, LoadKG: row.LoadKG, Measurement: row.Measurement, Technique: row.Technique, WorkoutPrescription: row.WorkoutPrescription, RepsPerMinute: row.RepsPerMinute, RateBasis: row.RateBasis, MedianCycleSeconds: row.MedianCycleSeconds, PerformedAt: row.PerformedAt, ConfirmedAt: row.ConfirmedAt}
 	record.ElapsedSeconds = row.ElapsedSeconds
 	record.PerformedAtSource = row.PerformedAtSource

@@ -74,6 +74,14 @@ resource "google_cloud_run_v2_service" "api" {
         value = var.gemini_api_key
       }
       env {
+        name  = "OPENAI_API_KEY"
+        value = var.openai_api_key
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = var.preferred_client
+      }
+      env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
       }
@@ -182,6 +190,14 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = var.gemini_api_key
       }
       env {
+        name  = "OPENAI_API_KEY"
+        value = var.openai_api_key
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = var.preferred_client
+      }
+      env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
       }
@@ -204,6 +220,26 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "GEMINI_THINKING_LEVEL"
         value = var.gemini_thinking_level
+      }
+      env {
+        name  = "GEMINI_THINKING_ACTIVITY_REVIEW"
+        value = var.gemini_thinking_activity_review
+      }
+      env {
+        name  = "GEMINI_WARMUP_PASS2_FPS"
+        value = var.gemini_warmup_pass2_fps
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED"
+        value = tostring(var.enable_gemini_batch)
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED_TASKS"
+        value = var.gemini_batch_enabled_tasks
+      }
+      env {
+        name  = "GEMINI_BATCH_TIMEOUT"
+        value = var.gemini_batch_timeout
       }
       env {
         name  = "ENABLE_CAPTURE_FEEDBACK"

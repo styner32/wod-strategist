@@ -486,5 +486,94 @@ var _ = Describe("Create", func() {
 			Expect(dbConn.Model(&db.Session{}).Where("profile_id = ?", profile.ID).Count(&count).Error).NotTo(HaveOccurred())
 			Expect(count).To(Equal(int64(1)))
 		})
+
+		It("never returns another session_id when concurrent requests share an idempotency_key with different session_ids", func() {
+			const (
+				sid1 = "WOD-20260407-01ARZ3NDEKTSV4RRFFQ69G5FA1"
+				sid2 = "WOD-20260407-01ARZ3NDEKTSV4RRFFQ69G5FA2"
+			)
+			requested := []string{sid1, sid2, sid1, sid2, sid1, sid2}
+			results := make([]*db.Session, len(requested))
+			errs := make([]error, len(requested))
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+
+			for i, sid := range requested {
+				wg.Add(1)
+				go func(idx int, reqSID string) {
+					defer wg.Done()
+					<-start
+					results[idx], errs[idx] = Create(ctx, dbConn, CreateSessionAttr{
+						ProfileID:      profile.ID,
+						SessionID:      reqSID,
+						IdempotencyKey: "race-conflict-key",
+					})
+				}(i, sid)
+			}
+
+			close(start)
+			wg.Wait()
+
+			var winnerSID string
+			var conflicts int
+			for i, reqSID := range requested {
+				if errs[i] == nil {
+					Expect(results[i].SessionID).To(Equal(reqSID))
+					if winnerSID == "" {
+						winnerSID = results[i].SessionID
+					} else {
+						Expect(results[i].SessionID).To(Equal(winnerSID))
+					}
+				} else {
+					Expect(errors.Is(errs[i], ErrIdempotencyConflict)).To(BeTrue(), "idx=%d err=%v", i, errs[i])
+					conflicts++
+				}
+			}
+			Expect(winnerSID).NotTo(BeEmpty())
+			Expect(conflicts).To(Equal(len(requested) / 2))
+		})
+
+		It("returns ErrSessionProfileConflict when concurrent requests use the same session_id on different profiles", func() {
+			const sid = "WOD-20260407-01ARZ3NDEKTSV4RRFFQ69G5FAB"
+			profiles := []uint{profile.ID, otherProfile.ID, profile.ID, otherProfile.ID}
+			results := make([]*db.Session, len(profiles))
+			errs := make([]error, len(profiles))
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+
+			for i, pid := range profiles {
+				wg.Add(1)
+				go func(idx int, profileID uint) {
+					defer wg.Done()
+					<-start
+					results[idx], errs[idx] = Create(ctx, dbConn, CreateSessionAttr{
+						ProfileID:      profileID,
+						SessionID:      sid,
+						IdempotencyKey: "",
+					})
+				}(i, pid)
+			}
+
+			close(start)
+			wg.Wait()
+
+			var winnerProfile uint
+			var conflicts int
+			for i, pid := range profiles {
+				if errs[i] == nil {
+					Expect(results[i].ProfileID).To(Equal(pid))
+					if winnerProfile == 0 {
+						winnerProfile = results[i].ProfileID
+					} else {
+						Expect(results[i].ProfileID).To(Equal(winnerProfile))
+					}
+				} else {
+					Expect(errors.Is(errs[i], ErrSessionProfileConflict)).To(BeTrue(), "idx=%d err=%v", i, errs[i])
+					conflicts++
+				}
+			}
+			Expect(winnerProfile).NotTo(BeZero())
+			Expect(conflicts).To(Equal(len(profiles) / 2))
+		})
 	})
 })

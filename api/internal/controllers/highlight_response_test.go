@@ -18,7 +18,7 @@ var _ = Describe("normalizeHighlightResultsForResponse session fatigue", func() 
 			},
 		}
 
-		normalized := normalizeHighlightResultsForResponse(results)
+		normalized := normalizeHighlightResultsForResponseWithSchema(results, 0)
 		Expect(normalized).To(HaveLen(1))
 
 		fatigueRes := normalized[0].SessionFatigue
@@ -53,7 +53,7 @@ var _ = Describe("normalizeHighlightResultsForResponse session fatigue", func() 
 			},
 		}
 
-		normalized := normalizeHighlightResultsForResponse(results)
+		normalized := normalizeHighlightResultsForResponseWithSchema(results, 0)
 		Expect(normalized[0].SessionFatigue).NotTo(BeNil())
 
 		fatigueRes := normalized[0].SessionFatigue
@@ -78,7 +78,7 @@ var _ = Describe("normalizeHighlightResultsForResponse session fatigue", func() 
 			},
 		}
 
-		normalized := normalizeHighlightResultsForResponse(results)
+		normalized := normalizeHighlightResultsForResponseWithSchema(results, 0)
 		for _, res := range normalized {
 			Expect(res.SessionFatigue).To(BeNil(), "result %s expected SessionFatigue to be nil", res.SessionID)
 		}

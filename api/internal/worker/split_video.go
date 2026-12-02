@@ -131,7 +131,7 @@ func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p 
 			}
 			probeChan := make(chan probeResult, 1)
 			go func() {
-				score, pErr := probeMotionScore(ctx, path)
+				score, pErr := w.MediaRunner.ProbeMotionScore(ctx, path)
 				probeChan <- probeResult{score: score, err: pErr}
 			}()
 
@@ -264,57 +264,11 @@ func readSplitVideoPackets(ctx context.Context, path string) ([]splitVideoPacket
 	return document.Packets, nil
 }
 
-func splitChunkMediaInterval(cursor, probedDuration, totalDuration float64) (float64, float64) {
-	start := cursor
-	duration := probedDuration
-	if duration <= 0 {
-		duration = float64(splitChunkDurationSecs)
-	}
-	end := start + duration
-	if totalDuration > 0 && end > totalDuration {
-		end = totalDuration
-	}
-	if end < start {
-		end = start
-	}
-	return start, end
-}
-
-func (w *Worker) lookupAppearanceCues(profileID uint, sessionID string) []string {
-	if w == nil || w.DB == nil {
-		return nil
-	}
-	if profileID == 0 && sessionID != "" {
-		var sess db.Session
-		if err := w.DB.Where("session_id = ?", sessionID).First(&sess).Error; err == nil {
-			profileID = sess.ProfileID
-		}
-	}
-	var cues []string
-	if profileID != 0 {
-		var profile db.Profile
-		if err := w.DB.First(&profile, profileID).Error; err == nil {
-			if text := extractAppearanceText(profile.Appearance); text != "" {
-				cues = append(cues, text)
-			}
-		}
-	}
-	if sessionID != "" {
-		var hint db.SessionAppearanceHint
-		if err := w.DB.Where("session_id = ?", sessionID).First(&hint).Error; err == nil {
-			if text := extractAppearanceText(hint.Hints); text != "" {
-				cues = append(cues, text)
-			}
-		}
-	}
-	return cues
-}
-
 // analyzeChunkInline runs chunk analysis on a local file synchronously.
 // This mirrors the core logic of HandleChunkAnalysisWithSessionTask but without
 // the queue/unmarshal overhead — the file is already local.
 func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI string, p VideoAnalysisPayload, startSecs, endSecs float64, motionScore *float64) error {
-	normalizedHints := normalizeMovementHintsForWOD(p.Movements, p.WODDescription)
+	normalizedHints := promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription)
 	var fitnessLevel string
 	if !IsRecoveryWorkoutType(p.WorkoutType) {
 		fitnessLevel = w.lookupFitnessLevel(p.ProfileID)
@@ -326,7 +280,7 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		MovementHints:             p.Movements,
 		Injuries:                  p.Injuries,
 		PersonalProfile:           w.lookupProfileString(p.ProfileID),
-		AppearanceCues:            w.lookupAppearanceCues(p.ProfileID, p.SessionID),
+		AppearanceCues:            video_analysis.LoadAppearanceCues(ctx, w.DB, p.ProfileID, p.SessionID),
 		HeartRateBPM:              p.HeartRateBPM,
 		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
 		TrackingContinuityEnabled: w.TrackingContinuityEnabled,
@@ -366,11 +320,6 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		zap.Float64("end_secs", endSecs))
 
 	return nil
-}
-
-// saveChunkResult persists a ChunkAnalysisResult to the database idempotently.
-func (w *Worker) saveChunkResult(p VideoAnalysisPayload, gcsURI string, startSecs, endSecs float64, status, exerciseType, output, observedSignals string, motionScore *float64, skipReason string) {
-	w.saveChunkResultWithContext(context.Background(), p, gcsURI, startSecs, endSecs, status, exerciseType, output, observedSignals, motionScore, skipReason)
 }
 
 func (w *Worker) saveChunkResultWithContext(ctx context.Context, p VideoAnalysisPayload, gcsURI string, startSecs, endSecs float64, status, exerciseType, output, observedSignals string, motionScore *float64, skipReason string) {
@@ -416,13 +365,6 @@ func (w *Worker) loadCompletedSessionChunks(ctx context.Context, sessionID strin
 		return nil
 	}
 	return chunks
-}
-
-// chunkAlreadyAnalyzed checks if a COMPLETED chunk record already covers the
-// given merged-media interval.
-func (w *Worker) chunkAlreadyAnalyzed(sessionID string, startSecs float64) bool {
-	endSecs := startSecs + float64(splitChunkDurationSecs)
-	return db.IntervalCoveredByChunks(startSecs, endSecs, w.loadCompletedSessionChunks(context.Background(), sessionID))
 }
 
 // runFFmpegSplit uses FFmpeg's segment muxer to split a video into chunks

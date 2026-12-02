@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/gemini"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -507,11 +508,6 @@ func (w *Worker) sanitizeAndPersistStretchRecommendations(ctx context.Context, i
 	return sanitized
 }
 
-func sanitizeStretchRecommendations(items []StretchRecommendation, current []MobilityObservation, history []db.MobilityRestriction, resolver map[string]string) []StretchRecommendation {
-	w := &Worker{}
-	return w.sanitizeAndPersistStretchRecommendations(context.Background(), items, current, history, resolver)
-}
-
 func (w *Worker) recommendStretches(ctx context.Context, profileID uint, sessionID string, current []MobilityObservation, injuries []string) string {
 	if w.DB == nil {
 		return "[]"
@@ -540,14 +536,12 @@ func (w *Worker) recommendStretches(ctx context.Context, profileID uint, session
 		return "[]"
 	}
 
-	if w.GeminiClient == nil {
-		return "[]"
-	}
-
 	catalogNames, resolver := w.loadStretchCatalog(ctx)
 
 	prompt := BuildStretchRecommendationPrompt(assessableCurrent, history, injuries, catalogNames)
-	output, usage, parseErr := w.GeminiClient.ParseText(ctx, prompt)
+	output, usage, parseErr := w.parseText(ctx, prompt, func(u *gemini.TokenUsage) {
+		w.saveTokenUsage(sessionID, profileID, "session:stretch-recommendations", u)
+	})
 	w.saveTokenUsage(sessionID, profileID, "session:stretch-recommendations", usage)
 	if parseErr != nil {
 		w.logger.Error("Gemini parseText failed for stretch recommendations", zap.Error(parseErr))

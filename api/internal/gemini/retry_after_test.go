@@ -16,7 +16,7 @@ var _ = Describe("Retry-After and HTTP status extraction", func() {
 
 	DescribeTable("parses Retry-After header values",
 		func(raw string, wantDur time.Duration, wantOK bool) {
-			got, ok := ParseRetryAfterHeader(raw, now)
+			got, ok := parseRetryAfterHeader(raw, now)
 			Expect(ok).To(Equal(wantOK))
 			if wantOK {
 				Expect(got).To(BeNumerically("~", wantDur, time.Millisecond))

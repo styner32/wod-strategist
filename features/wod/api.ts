@@ -151,21 +151,21 @@ export interface ProcessWorkoutChunkOptions extends ProcessWorkoutVideoOptions {
 }
 
 /**
- * Determines whether an error represents a 4xx client error (e.g., 400 Bad Request, 401, 403, 404, 422).
- * 4xx errors are not retryable as identical requests will fail identically.
+ * Determines whether an error represents a non-retryable 4xx client error
+ * (e.g., 400 Bad Request, 401, 403, 404, 422), excluding transient 408 and 429.
  */
 export function is4xxError(error: unknown): boolean {
   if (!error) return false;
   const status = (error as any)?.status;
   if (typeof status === "number") {
-    return status >= 400 && status < 500;
+    return status >= 400 && status < 500 && status !== 408 && status !== 429;
   }
   const message = (error as any)?.message;
   if (typeof message === "string") {
     const match = message.match(/(?:API Error \[|HTTP\s+)(\d{3})/i);
     if (match) {
       const code = parseInt(match[1], 10);
-      return code >= 400 && code < 500;
+      return code >= 400 && code < 500 && code !== 408 && code !== 429;
     }
     if (message.includes("Unauthorized") || message.includes("Forbidden")) {
       return true;

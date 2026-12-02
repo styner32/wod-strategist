@@ -254,4 +254,179 @@ var _ = Describe("Movement evidence and accumulation", func() {
 		Expect(doc.Events[1].Movement).To(Equal("Hang Power Clean"))
 		Expect(doc.Unassessed).To(BeEmpty())
 	})
+
+	It("clamps small IEEE-754 and 2-decimal frame-grid rounding drift at window boundaries while rejecting out-of-tolerance or negative bounds", func() {
+		// WOD Row 2-decimal frame-grid rounding at winStart (574.5333333333328 -> 574.53).
+		wodWinStart, wodWinEnd := 574.5333333333328, 624.066666666666
+		wodDoc, err := Decode(
+			observationJSON(Observation{
+				Movement: "Row",
+				Unit:     "seconds",
+				Start:    574.53,
+				End:      615.03,
+				Complete: true,
+				Evidence: "continuous rowing",
+			}),
+			wodWinStart,
+			wodWinEnd,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(wodDoc.Events).To(HaveLen(1))
+		Expect(wodDoc.Events[0].Start).To(Equal(wodWinStart))
+		Expect(wodDoc.Events[0].End).To(Equal(615.03))
+		owned := Own(wodDoc, 584.4333333333328, 614.1333333333328)
+		Expect(owned.Events).To(HaveLen(1))
+		Expect(owned.Events[0].Start).To(Equal(584.4333333333328))
+		Expect(owned.Events[0].End).To(Equal(614.1333333333328))
+
+		// WARMUP IEEE-754 drift at winStart (138.70000000000002 -> 138.70).
+		warmupWinStart, warmupWinEnd := 138.70000000000002, 188.20000000000005
+		warmupDoc, err := Decode(
+			observationJSON(Observation{
+				Movement: "Air Squat",
+				Unit:     "reps",
+				Start:    138.70,
+				End:      141.00,
+				Complete: true,
+				Evidence: "squat cycle",
+			}),
+			warmupWinStart,
+			warmupWinEnd,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warmupDoc.Events).To(HaveLen(1))
+		Expect(warmupDoc.Events[0].Start).To(Equal(warmupWinStart))
+
+		// WOD & WARMUP last-window IEEE-754 drift at winEnd on unassessed intervals.
+		wodLastRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "rest",
+			"events": [],
+			"unassessed": [{"start_secs": 825.73, "end_secs": 826.6, "reason": "target_out_of_frame"}]
+		}`)
+		wodLastEnd := 826.5999999999989
+		wodLastDoc, err := Decode(wodLastRaw, 812.2333333333322, wodLastEnd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(wodLastDoc.Unassessed).To(HaveLen(1))
+		Expect(wodLastDoc.Unassessed[0].End).To(Equal(wodLastEnd))
+
+		warmupLastRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 1059.85, "end_secs": 1061.0, "reason": "target_not_visible"}]
+		}`)
+		warmupLastEnd := 1060.9999999999984
+		warmupLastDoc, err := Decode(warmupLastRaw, 1040.0999999999983, warmupLastEnd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warmupLastDoc.Unassessed).To(HaveLen(1))
+		Expect(warmupLastDoc.Unassessed[0].End).To(Equal(warmupLastEnd))
+
+		// Reject out-of-tolerance drift and negative timestamps.
+		_, err = Decode(observationJSON(Observation{Movement: "Air Squat", Unit: "reps", Start: 138.70 - 0.1, End: 141.0, Complete: true, Evidence: "out of tolerance start"}), 138.70, 188.20)
+		Expect(err).To(HaveOccurred())
+		_, err = Decode(observationJSON(Observation{Movement: "Air Squat", Unit: "reps", Start: 185.0, End: 188.20 + 0.1, Complete: true, Evidence: "out of tolerance end"}), 138.70, 188.20)
+		Expect(err).To(HaveOccurred())
+		_, err = Decode(observationJSON(Observation{Movement: "Air Squat", Unit: "reps", Start: -0.01, End: 2.0, Complete: true, Evidence: "negative start"}), 0, 10)
+		Expect(err).To(HaveOccurred())
+		_, err = Decode([]byte(`{"version":1,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[{"start_secs":185.0,"end_secs":188.30,"reason":"target_not_visible"}]}`), 138.70, 188.20)
+		Expect(err).To(HaveOccurred())
+	})
+
+	DescribeTable("keeps observations with the wrong unit unassessed", func(movement, unit string, complete bool) {
+		event := Observation{Movement: movement, Unit: unit, Start: 1, End: 4, Complete: complete, Evidence: "visible movement"}
+		doc, err := Decode(observationJSON(event), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Events).To(BeEmpty())
+		Expect(doc.Unassessed).To(ConsistOf(Interval{Start: 1, End: 4, Movement: movement, Reason: "unit_mismatch"}))
+	},
+		Entry("incomplete Bar-Facing Burpee in seconds", "Bar-Facing Burpee", "seconds", false),
+		Entry("completed Burpee Over Bar in seconds", "Burpee Over Bar", "seconds", true),
+		Entry("run in repetitions", "Run", "reps", true),
+	)
+
+	It("counts Bar-Facing Burpee and Burpee Over Bar repetitions cleanly", func() {
+		doc, err := Decode(
+			observationJSON(
+				Observation{Movement: "Bar-Facing Burpee", Unit: "reps", Start: 1, End: 4, Complete: true, Evidence: "burpee facing bar and jump over"},
+				Observation{Movement: "Lateral Burpees Over Bar", Unit: "reps", Start: 5, End: 8, Complete: true, Evidence: "lateral burpee over barbell"},
+			),
+			0,
+			10,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Unassessed).To(BeEmpty())
+		Expect(doc.Events).To(HaveLen(2))
+		Expect(doc.Events[0].Movement).To(Equal("Bar-Facing Burpee"))
+		Expect(doc.Events[1].Movement).To(Equal("Burpee Over Bar"))
+	})
+
+	It("accepts boundary-truncated continuous seconds observations when complete is false and clips cleanly via Own", func() {
+		partialRow := Observation{
+			Movement: "Row",
+			Unit:     "seconds",
+			Start:    0,
+			End:      20,
+			Complete: false,
+			Evidence: "continuous rowing across chunk boundary",
+		}
+		doc, err := Decode(observationJSON(partialRow), 0, 20)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Unassessed).To(BeEmpty())
+		Expect(doc.Events).To(HaveLen(1))
+		Expect(doc.Events[0].Complete).To(BeTrue())
+
+		first := Own(doc, 0, 10)
+		second := Own(doc, 10, 20)
+		Expect(first.Events).To(HaveLen(1))
+		Expect(first.Events[0].Start).To(Equal(0.0))
+		Expect(first.Events[0].End).To(Equal(10.0))
+		Expect(second.Events).To(HaveLen(1))
+		Expect(second.Events[0].Start).To(Equal(10.0))
+		Expect(second.Events[0].End).To(Equal(20.0))
+
+		// Verify reps with complete=false still records incomplete_cycle.
+		partialRep := Observation{
+			Movement: "Air Squat",
+			Unit:     "reps",
+			Start:    8,
+			End:      10,
+			Complete: false,
+			Evidence: "descended without standing",
+		}
+		repDoc, err := Decode(observationJSON(partialRep), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(repDoc.Events).To(BeEmpty())
+		Expect(repDoc.Unassessed).To(HaveLen(1))
+		Expect(repDoc.Unassessed[0].Reason).To(Equal("incomplete_cycle"))
+	})
+
+	It("aligns and validates unsupported_movement_or_unit intervals before promoting them", func() {
+		winStart, winEnd := 138.70000000000002, 188.20
+		driftRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 138.70, "end_secs": 141.0, "reason": "unsupported_movement_or_unit", "movement": "Hang Power Clean"}]
+		}`)
+		doc, err := Decode(driftRaw, winStart, winEnd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Unassessed).To(BeEmpty())
+		Expect(doc.Events).To(HaveLen(1))
+		Expect(doc.Events[0].Movement).To(Equal("Hang Power Clean"))
+		Expect(doc.Events[0].Start).To(Equal(winStart))
+
+		outOfToleranceRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 138.60, "end_secs": 141.0, "reason": "unsupported_movement_or_unit", "movement": "Hang Power Clean"}]
+		}`)
+		_, err = Decode(outOfToleranceRaw, 138.70, winEnd)
+		Expect(err).To(HaveOccurred())
+	})
 })

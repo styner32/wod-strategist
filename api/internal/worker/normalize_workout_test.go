@@ -207,4 +207,23 @@ var _ = Describe("normalize workout", func() {
 		Expect(calledObserve).To(BeFalse())
 		Expect(transport.Requests()).To(BeEmpty())
 	})
+
+	It("treats Bar-Facing Burpee and Burpee Over Bar as unweighted movements when splitting combined WOD clauses", func() {
+		Expect(isUnweightedMovement("Bar-Facing Burpee")).To(BeTrue())
+		Expect(isUnweightedMovement("Burpee Over Bar")).To(BeTrue())
+
+		rawCombined := "```movements\n{\n  \"movements\": [\n    {\n      \"movement\": \"5 Power Cleans (135/95 lb) / 3 Bar-Facing Burpees\",\n      \"weight_raw\": \"\",\n      \"weight_kg\": null,\n      \"reps\": \"\",\n      \"is_main\": true\n    }\n  ]\n}\n```"
+		items, err := ParseNormalizedWorkoutOutput(rawCombined)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(items).To(HaveLen(2))
+		Expect(items[0].Movement).To(Equal("Power Clean"))
+		Expect(items[0].Reps).To(Equal("5"))
+		Expect(items[0].WeightRaw).To(Equal("135/95 lb"))
+		Expect(items[0].IsMain).To(BeTrue())
+		Expect(items[1].Movement).To(Equal("Bar-Facing Burpee"))
+		Expect(items[1].Reps).To(Equal("3"))
+		Expect(items[1].WeightRaw).To(BeEmpty())
+		Expect(items[1].WeightKG).To(BeNil())
+		Expect(items[1].IsMain).To(BeFalse())
+	})
 })

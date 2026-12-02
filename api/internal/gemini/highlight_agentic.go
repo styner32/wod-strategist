@@ -11,5 +11,5 @@ func (c *Client) AnalyzeHighlightAgentic(ctx context.Context, fileURI, mimeType,
 	clone := *c
 	clone.thinkingLevel = "HIGH"
 	clone.thinkingBudget = nil
-	return clone.CompareVideoModeStream(ctx, fileURI, mimeType, prompt, genai.MediaProcessingAgentic, StreamComparisonOptions{MediaResolution: genai.MediaResolutionLow})
+	return clone.compareVideoModeStream(ctx, fileURI, mimeType, prompt, genai.MediaProcessingAgentic, StreamComparisonOptions{MediaResolution: genai.MediaResolutionLow})
 }

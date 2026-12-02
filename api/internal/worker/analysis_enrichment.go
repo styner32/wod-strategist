@@ -18,6 +18,7 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -818,7 +819,7 @@ func agenticHighlightPrompt(b AgenticHighlights, it AgenticHighlight) string {
 	return fmt.Sprintf(`Independently observe the target person in this workout video. Return Korean observations in one JSON object, without markdown fences. Video duration: %.3f seconds. Parent playback interval: %.3f–%.3f seconds. Inspect only this parent and up to two seconds of context: %.3f–%.3f seconds. Focus evidence timestamps: %s. All timestamps use the FULL VIDEO clock in seconds. These are candidate windows, not proof of exercise. Do not search elsewhere. Whole-video access means these instructions do not technically restrict tool navigation.
 %s
 Do not assign background athletes' movements to the target. If identity is ambiguous, report unclear rather than choose a person. Fast-exit rule: on your initial overview of the allowed context window, if no visible person matches the target's persistent appearance cues (athlete out of frame or occluded), stop zooming/cropping immediately and return target_status "absent" and activity "unclear" without scanning outside the context window or substituting a center bystander. Distinguish no exercise from an unknown exercise. Include positive technique as well as issues. Do not infer motion across gaps. Minimize redundant inspections. Prior labels and judgments are deliberately omitted.
-Schema: {"target_status":"confirmed|unclear|absent", "activity":"exercise|none|unclear", "movement":"visible movement name or Unknown", "direct_observation":"visible apparatus contact, position and motion", "evidence":[{"start":0.0,"end":0.0,"observation":"direct observation"}], "continuity":"동작 연속성 (연속적, 중단/끊김 등 상태와 구체적 이유를 한국어로 작성)", "noteworthy":["positive features or concerns"], "limitations":["uncertainties"]}. Evidence must be inside the context window. When target is not confirmed do not assert exercise or a movement.`, b.Duration, start, end, math.Max(0, start-2), math.Min(b.Duration, end+2), focus, b.Person) + ObservationOnlyRulesPrompt + ObservationOnlyOutputCheckPrompt
+Schema: {"target_status":"confirmed|unclear|absent", "activity":"exercise|none|unclear", "movement":"visible movement name or Unknown", "direct_observation":"visible apparatus contact, position and motion", "evidence":[{"start":0.0,"end":0.0,"observation":"direct observation"}], "continuity":"동작 연속성 (연속적, 중단/끊김 등 상태와 구체적 이유를 한국어로 작성)", "noteworthy":["positive features or concerns"], "limitations":["uncertainties"]}. Evidence must be inside the context window. When target is not confirmed do not assert exercise or a movement.`, b.Duration, start, end, math.Max(0, start-2), math.Min(b.Duration, end+2), focus, b.Person) + promptpkg.ObservationOnlyRulesPrompt + promptpkg.ObservationOnlyOutputCheckPrompt
 }
 func validateAgenticObservation(raw string, b AgenticHighlights, it AgenticHighlight) (*AgenticObservation, error) {
 	var out AgenticObservation
@@ -939,7 +940,9 @@ func (w *Worker) generateAnalysisSummary(ctx context.Context, a db.AnalysisResul
 	var usage *gemini.TokenUsage
 	err := sourceErr
 	if err == nil {
-		text, usage, err = w.GeminiClient.ParseText(ctx, prompt)
+		text, usage, err = w.parseTextReasoning(ctx, prompt, func(u *gemini.TokenUsage) {
+			w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "analysis:summary", "summary:"+s.RunID+":fallback-primary", u)
+		})
 	}
 	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "analysis:summary", "summary:"+s.RunID, usage)
 	var result SummaryContent

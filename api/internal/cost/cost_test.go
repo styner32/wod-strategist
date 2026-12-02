@@ -325,3 +325,71 @@ var _ = Describe("Batch API 50% discount", func() {
 	})
 })
 
+var _ = Describe("OpenAI pricing", func() {
+	DescribeTable("returns exact rates for GPT-6 Luna, Sol, and GPT-6.2 Astra",
+		func(model string, wantInput, wantOutput float64) {
+			rate := cost.GetModelRate(model)
+			Expect(rate.PromptPerMillion).To(Equal(wantInput))
+			Expect(rate.CandidatePerMillion).To(Equal(wantOutput))
+			dated := cost.GetModelRateAt(model, cost.ArgonStandardPricingStartsAt)
+			Expect(dated).To(Equal(rate))
+		},
+		Entry("gpt-6-luna", "gpt-6-luna", 0.10, 0.50),
+		Entry("gpt-6.2-luna alias", " GPT-6.2-LUNA ", 0.10, 0.50),
+		Entry("gpt-6.2-sol", "gpt-6.2-sol", 2.00, 10.00),
+		Entry("gpt-6.2-astra", "gpt-6.2-astra", 8.00, 40.00),
+		Entry("dated/variant astra fallback", "gpt-6.2-astra-2026-10-01", 8.00, 40.00),
+	)
+
+	It("prices Astra split visible and reasoning tokens once without double-counting", func() {
+		// input=1M @ $8 = $8.00; visible=200k + reasoning=300k = 500k @ $40 = $20.00; total = $28.00.
+		// Luna: input=1M @ $0.10 + output=500k @ $0.50 = $0.35. Total session = $28.35.
+		rows := []db.TokenUsage{
+			{
+				Model:           "gpt-6.2-astra",
+				TaskType:        "video:wod-synthesis",
+				PromptTokens:    1000000,
+				CandidateTokens: 200000,
+				TotalTokens:     1500000,
+				UsageMetadata:   db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":200000,"thoughtsTokenCount":300000,"totalTokenCount":1500000}`),
+			},
+			{
+				Model:           "gpt-6-luna",
+				TaskType:        "session:normalize-workout",
+				PromptTokens:    1000000,
+				CandidateTokens: 500000,
+				TotalTokens:     1500000,
+			},
+		}
+
+		session := cost.CalculateSessionCost("openai-session", rows)
+		Expect(session.CostUSD).To(Equal(28.35))
+		Expect(session.ThinkingTokens).To(Equal(int64(300000)))
+		Expect(session.ByModel).To(HaveLen(2))
+		Expect(session.ByModel[0].Key).To(Equal("gpt-6.2-astra"))
+		Expect(session.ByModel[0].CostUSD).To(Equal(28.00))
+		Expect(session.ByModel[1].Key).To(Equal("gpt-6-luna"))
+		Expect(session.ByModel[1].CostUSD).To(Equal(0.35))
+
+		total := cost.CalculateTotalCost(rows)
+		Expect(total.CostUSD).To(Equal(28.35))
+
+		aggregate := cost.CalculateTotalCostFromAggregates([]cost.ModelTokenAggregate{
+			{
+				Model:           "gpt-6.2-astra",
+				PromptTokens:    1000000,
+				CandidateTokens: 200000,
+				ThinkingTokens:  300000,
+				TotalTokens:     1500000,
+			},
+			{
+				Model:           "gpt-6-luna",
+				PromptTokens:    1000000,
+				CandidateTokens: 500000,
+				TotalTokens:     1500000,
+			},
+		})
+		Expect(aggregate).To(Equal(total))
+	})
+})
+

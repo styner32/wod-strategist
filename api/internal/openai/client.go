@@ -1,0 +1,445 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wod-strategist/api/internal/gemini"
+	"go.uber.org/zap"
+)
+
+const (
+	ModelGPT6Luna          = "gpt-6-luna"
+	ModelGPT62Astra        = "gpt-6.2-astra"
+	ModelGPT62Sol          = "gpt-6.2-sol"
+	DefaultReasoningEffort = "medium"
+
+	defaultBaseURL        = "https://api.openai.com/v1"
+	defaultRequestTimeout = 3 * time.Minute
+	maxResponseBytes      = 4 << 20
+)
+
+// Options configures an OpenAI Responses API client.
+type Options struct {
+	APIKey          string
+	BaseURL         string
+	HTTPClient      *http.Client
+	DefaultModel    string
+	ReasoningModel  string
+	ReasoningEffort string
+}
+
+// Client invokes OpenAI's Responses API for text and inline-image tasks.
+type Client struct {
+	apiKey          string
+	baseURL         string
+	httpClient      *http.Client
+	logger          *zap.Logger
+	defaultModel    string
+	reasoningModel  string
+	reasoningEffort string
+}
+
+// ValidateReasoningEffort checks whether effort is supported by GPT-6.2 Astra.
+// Explicitly rejects "none", which Astra does not permit.
+func ValidateReasoningEffort(effort string) error {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "medium", "high", "xhigh", "max":
+		return nil
+	default:
+		return fmt.Errorf("invalid OPENAI_REASONING_EFFORT %q: must be one of low, medium, high, xhigh, max", effort)
+	}
+}
+
+// NewClient constructs an OpenAI Responses API client with validated options.
+func NewClient(logger *zap.Logger, opts Options) (*Client, error) {
+	apiKey := strings.TrimSpace(opts.APIKey)
+	if apiKey == "" {
+		return nil, errors.New("openai API key is required")
+	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = defaultBaseURL
+	}
+
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultRequestTimeout}
+	}
+
+	defaultModel := strings.TrimSpace(opts.DefaultModel)
+	if defaultModel == "" {
+		defaultModel = ModelGPT6Luna
+	}
+
+	reasoningModel := strings.TrimSpace(opts.ReasoningModel)
+	if reasoningModel == "" {
+		reasoningModel = ModelGPT62Astra
+	}
+
+	effort := strings.ToLower(strings.TrimSpace(opts.ReasoningEffort))
+	if effort == "" {
+		effort = DefaultReasoningEffort
+	}
+	if err := ValidateReasoningEffort(effort); err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		apiKey:          apiKey,
+		baseURL:         baseURL,
+		httpClient:      httpClient,
+		logger:          logger,
+		defaultModel:    defaultModel,
+		reasoningModel:  reasoningModel,
+		reasoningEffort: effort,
+	}, nil
+}
+
+// DefaultModel returns the model used for lightweight text and image tasks.
+func (c *Client) DefaultModel() string {
+	if c == nil {
+		return ""
+	}
+	return c.defaultModel
+}
+
+// ReasoningModel returns the model used for heavy-reasoning text synthesis tasks.
+func (c *Client) ReasoningModel() string {
+	if c == nil {
+		return ""
+	}
+	return c.reasoningModel
+}
+
+func isReasoningModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "astra")
+}
+
+// ParseText sends a text prompt using the configured default model (gpt-6-luna).
+func (c *Client) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	if c == nil {
+		return "", nil, errors.New("openai client is nil")
+	}
+	c.logger.Info("Parsing text with OpenAI",
+		zap.String("model", c.defaultModel),
+		zap.Int("prompt_length", len(prompt)))
+
+	text, usage, err := c.createResponse(ctx, c.defaultModel, false, []inputContent{
+		{Type: "input_text", Text: prompt},
+	})
+	if err != nil {
+		return "", usage, fmt.Errorf("failed to parse text: %w", err)
+	}
+	c.logger.Info("OpenAI text parsed", zap.String("model", usageModelOr(usage, c.defaultModel)), zap.Int("response_length", len(text)))
+	return text, usage, nil
+}
+
+// ParseTextReasoning sends a text prompt using the configured heavy-reasoning model (gpt-6.2-astra).
+func (c *Client) ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
+	if c == nil {
+		return "", nil, errors.New("openai client is nil")
+	}
+	c.logger.Info("Parsing text with OpenAI reasoning model",
+		zap.String("model", c.reasoningModel),
+		zap.String("reasoning_effort", c.reasoningEffort),
+		zap.Int("prompt_length", len(prompt)))
+
+	text, usage, err := c.createResponse(ctx, c.reasoningModel, true, []inputContent{
+		{Type: "input_text", Text: prompt},
+	})
+	if err != nil {
+		return "", usage, fmt.Errorf("failed to parse reasoning text: %w", err)
+	}
+	c.logger.Info("OpenAI reasoning text parsed", zap.String("model", usageModelOr(usage, c.reasoningModel)), zap.Int("response_length", len(text)))
+	return text, usage, nil
+}
+
+// ParseImage analyzes an inline JPEG/PNG image with the configured default model (gpt-6-luna).
+func (c *Client) ParseImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, *gemini.TokenUsage, error) {
+	if c == nil {
+		return "", nil, errors.New("openai client is nil")
+	}
+	if len(imageBytes) == 0 {
+		return "", nil, errors.New("image bytes are required")
+	}
+	resolvedMIME := strings.TrimSpace(mimeType)
+	if resolvedMIME == "" {
+		resolvedMIME = gemini.DetectImageMIME(imageBytes)
+	}
+	if resolvedMIME == "" {
+		resolvedMIME = "image/jpeg"
+	}
+
+	c.logger.Info("Parsing image with OpenAI",
+		zap.String("model", c.defaultModel),
+		zap.Int("image_bytes", len(imageBytes)),
+		zap.String("mime_type", resolvedMIME))
+
+	dataURL := "data:" + resolvedMIME + ";base64," + base64.StdEncoding.EncodeToString(imageBytes)
+	text, usage, err := c.createResponse(ctx, c.defaultModel, false, []inputContent{
+		{Type: "input_image", ImageURL: dataURL},
+		{Type: "input_text", Text: prompt},
+	})
+	if err != nil {
+		return "", usage, fmt.Errorf("failed to parse image: %w", err)
+	}
+	c.logger.Info("OpenAI image parsed", zap.String("model", usageModelOr(usage, c.defaultModel)), zap.Int("response_length", len(text)))
+	return text, usage, nil
+}
+
+func usageModelOr(usage *gemini.TokenUsage, fallback string) string {
+	if usage != nil && strings.TrimSpace(usage.Model) != "" {
+		return usage.Model
+	}
+	return fallback
+}
+
+type responsesRequest struct {
+	Model     string          `json:"model"`
+	Reasoning *reasoningParam `json:"reasoning,omitempty"`
+	Input     []inputMessage  `json:"input"`
+}
+
+type reasoningParam struct {
+	Effort string `json:"effort"`
+}
+
+type inputMessage struct {
+	Role    string         `json:"role"`
+	Content []inputContent `json:"content"`
+}
+
+type inputContent struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+}
+
+type responsesReply struct {
+	Model             string `json:"model"`
+	Status            string `json:"status"`
+	IncompleteDetails *struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	OutputText string `json:"output_text"`
+	Output     []struct {
+		Type    string `json:"type"`
+		Phase   string `json:"phase,omitempty"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"output"`
+	Usage *responsesUsage `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+	} `json:"error"`
+}
+
+type responsesUsage struct {
+	InputTokens        int64 `json:"input_tokens"`
+	OutputTokens       int64 `json:"output_tokens"`
+	TotalTokens        int64 `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+func (c *Client) createResponse(ctx context.Context, model string, useReasoning bool, contents []inputContent) (string, *gemini.TokenUsage, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	reqBody := responsesRequest{
+		Model: model,
+		Input: []inputMessage{{
+			Role:    "user",
+			Content: contents,
+		}},
+	}
+	if useReasoning || isReasoningModel(model) {
+		reqBody.Reasoning = &reasoningParam{Effort: c.reasoningEffort}
+	}
+
+	encoded, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", nil, fmt.Errorf("encode openai request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/responses", bytes.NewReader(encoded))
+	if err != nil {
+		return "", nil, fmt.Errorf("build openai request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return "", nil, fmt.Errorf("read openai response: %w", err)
+	}
+
+	var reply responsesReply
+	unmarshalErr := json.Unmarshal(body, &reply)
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		errMsg := strings.TrimSpace(string(body))
+		if unmarshalErr == nil && reply.Error != nil && strings.TrimSpace(reply.Error.Message) != "" {
+			errMsg = reply.Error.Message
+		}
+		if errMsg == "" {
+			errMsg = http.StatusText(resp.StatusCode)
+		}
+		retryAfter, _ := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+		return "", nil, &gemini.RetryAfterError{
+			Err:        fmt.Errorf("openai API error (%d): %s", resp.StatusCode, errMsg),
+			RetryAfter: retryAfter,
+			StatusCode: resp.StatusCode,
+		}
+	}
+	if unmarshalErr != nil {
+		return "", nil, fmt.Errorf("decode openai response: %w", unmarshalErr)
+	}
+
+	usedModel := strings.TrimSpace(reply.Model)
+	if usedModel == "" {
+		usedModel = model
+	}
+	usage := tokenUsageFromReply(reply.Usage, usedModel)
+
+	if status := strings.ToLower(strings.TrimSpace(reply.Status)); status != "" && status != "completed" {
+		reason := ""
+		if reply.IncompleteDetails != nil && strings.TrimSpace(reply.IncompleteDetails.Reason) != "" {
+			reason = reply.IncompleteDetails.Reason
+		} else if reply.Error != nil && strings.TrimSpace(reply.Error.Message) != "" {
+			reason = reply.Error.Message
+		}
+		if reason != "" {
+			return "", usage, fmt.Errorf("openai response not completed (status=%s, reason=%s)", status, reason)
+		}
+		return "", usage, fmt.Errorf("openai response not completed (status=%s)", status)
+	}
+
+	text := extractOutputText(&reply)
+	if text == "" {
+		return "", usage, errors.New("no content from openai response")
+	}
+	return text, usage, nil
+}
+
+func extractOutputText(reply *responsesReply) string {
+	if reply == nil {
+		return ""
+	}
+	if len(reply.Output) == 0 {
+		return reply.OutputText
+	}
+	var (
+		finalAnswer     strings.Builder
+		defaultMessages strings.Builder
+		hasFinalAnswer  bool
+	)
+	for _, item := range reply.Output {
+		itemType := strings.ToLower(strings.TrimSpace(item.Type))
+		if itemType != "" && itemType != "message" {
+			continue
+		}
+		phase := strings.ToLower(strings.TrimSpace(item.Phase))
+		if phase != "" && phase != "final_answer" {
+			continue
+		}
+		for _, part := range item.Content {
+			partType := strings.ToLower(strings.TrimSpace(part.Type))
+			if partType != "" && partType != "output_text" && partType != "text" {
+				continue
+			}
+			if phase == "final_answer" {
+				hasFinalAnswer = true
+				finalAnswer.WriteString(part.Text)
+			} else {
+				defaultMessages.WriteString(part.Text)
+			}
+		}
+	}
+	if hasFinalAnswer {
+		return finalAnswer.String()
+	}
+	return defaultMessages.String()
+}
+
+// tokenUsageFromReply converts OpenAI Responses usage into gemini.TokenUsage without
+// double-counting reasoning_tokens: cost.CalculateSessionCost bills CandidateTokens + ThinkingTokens,
+// while OpenAI's output_tokens already includes output_tokens_details.reasoning_tokens.
+func tokenUsageFromReply(raw *responsesUsage, model string) *gemini.TokenUsage {
+	if raw == nil {
+		return nil
+	}
+	input := raw.InputTokens
+	total := raw.TotalTokens
+	var reasoning int64
+	if raw.OutputTokensDetails != nil {
+		reasoning = raw.OutputTokensDetails.ReasoningTokens
+	}
+	visibleOutput := raw.OutputTokens - reasoning
+	if visibleOutput < 0 {
+		visibleOutput = 0
+	}
+	if total == 0 && (input > 0 || raw.OutputTokens > 0) {
+		total = input + raw.OutputTokens
+	}
+	details := &gemini.ComparisonUsage{
+		Input:  &input,
+		Output: &visibleOutput,
+		Total:  &total,
+	}
+	if reasoning > 0 {
+		details.Thinking = &reasoning
+	}
+	if raw.InputTokensDetails != nil && raw.InputTokensDetails.CachedTokens > 0 {
+		cached := raw.InputTokensDetails.CachedTokens
+		details.Cached = &cached
+	}
+	return gemini.UsageFromComparisonWithThoughts(details, model, "")
+}
+
+func parseRetryAfterHeader(raw string, now time.Time) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseFloat(trimmed, 64); err == nil {
+		if secs > 0 {
+			return time.Duration(secs * float64(time.Second)), true
+		}
+		return 0, false
+	}
+	if parsed, err := http.ParseTime(trimmed); err == nil {
+		if delay := parsed.Sub(now); delay > 0 {
+			return delay, true
+		}
+	}
+	return 0, false
+}

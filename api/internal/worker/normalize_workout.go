@@ -168,7 +168,7 @@ func isUnweightedMovement(canon string) bool {
 		return true
 	}
 	switch canon {
-	case "Burpee", "Burpee Broad Jump", "Broad Jump", "Pull-up", "Chest to Bar", "Bar Muscle-up", "Ring Muscle-up",
+	case "Burpee", "Bar-Facing Burpee", "Burpee Over Bar", "Burpee Broad Jump", "Broad Jump", "Pull-up", "Chest to Bar", "Bar Muscle-up", "Ring Muscle-up",
 		"Toes to Bar", "Handstand Push-up", "Handstand Walk", "Rope Climb", "Ring Dip", "Pistol", "Wall Walk",
 		"GHD Sit-up", "Push-up", "Air Squat", "Sit-up", "Lunge", "Walking Lunge", "Reverse Lunge", "Jumping Lunge",
 		"Box Jump", "Box Jump Over", "Burpee Box Jump Over", "Box Step-up", "Box Step-over":
@@ -378,19 +378,17 @@ func (w *Worker) normalizeWorkout(ctx context.Context, sessionID string, profile
 		}
 	}
 
-	if w.GeminiClient == nil {
-		w.logger.Warn("Gemini client not configured for workout normalization", zap.String("session_id", sessionID))
-		return ""
-	}
-
 	gender := w.lookupGender(profileID)
 	prompt := BuildNormalizedWorkoutPrompt(trimmedDesc, hints, gender)
-	raw, usage, err := w.GeminiClient.ParseText(ctx, prompt)
-	if len(observe) > 0 && observe[0] != nil {
-		observe[0]("session:normalize-workout", usage)
-	} else {
-		w.saveTokenUsage(sessionID, profileID, "session:normalize-workout", usage)
+	recordUsage := func(u *gemini.TokenUsage) {
+		if len(observe) > 0 && observe[0] != nil {
+			observe[0]("session:normalize-workout", u)
+		} else {
+			w.saveTokenUsage(sessionID, profileID, "session:normalize-workout", u)
+		}
 	}
+	raw, usage, err := w.parseText(ctx, prompt, recordUsage)
+	recordUsage(usage)
 	if err != nil {
 		w.logger.Warn("Failed to parse text for workout normalization",
 			zap.String("session_id", sessionID),

@@ -61,6 +61,16 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 				}
 			}
 		})
+
+		It("maps Bar-Facing Burpee and Burpee Over Bar (including BFB/BOB aliases) to jump-over-bar burpee weights", func() {
+			for _, name := range []string{"Bar-Facing Burpee", "BFB", "Burpee Over Bar", "BOB"} {
+				w := fatigue.GetMovementWeights(name)
+				Expect(w.CardioMetabolic).To(Equal(1.0), name)
+				Expect(w.ShouldersPush).To(Equal(0.6), name)
+				Expect(w.QuadsSquat).To(BeNumerically(">=", 0.6), name)
+				Expect(w.PosteriorChain).To(BeNumerically(">=", 0.4), name)
+			}
+		})
 	})
 
 	Context("ComputeSessionMuscleLoads", func() {

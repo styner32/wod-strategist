@@ -25,24 +25,16 @@ func workoutLoadSchemaVersion(c *gin.Context) int {
 	return 0
 }
 
-// normalizeHighlightResultsForResponse upgrades recognized legacy highlight
+// normalizeHighlightResultsForResponseWithSchema upgrades recognized legacy highlight
 // arrays to the v2 playback-event contract without changing stored rows. An
 // unrecognized legacy shape is preserved so older clients do not lose data.
 // It also populates session_fatigue dynamically for completed workouts.
-func normalizeHighlightResultsForResponse(results []db.AnalysisResult) []db.AnalysisResult {
-	return normalizeHighlightResultsForResponseWithSchema(results, 0)
-}
-
 func normalizeHighlightResultsForResponseWithSchema(results []db.AnalysisResult, schemaVersion int) []db.AnalysisResult {
 	for i := range results {
 		results[i].HighlightSegments = normalizeHighlightJSONForResponse(results[i].HighlightSegments)
 		populateSessionFatigueWithSchema(&results[i], schemaVersion)
 	}
 	return results
-}
-
-func populateSessionFatigue(res *db.AnalysisResult) {
-	populateSessionFatigueWithSchema(res, 0)
 }
 
 type sensorSummaryFreshness struct {
