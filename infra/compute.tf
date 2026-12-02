@@ -226,6 +226,18 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = var.gemini_warmup_pass2_fps
       }
       env {
+        name  = "GEMINI_BATCH_ENABLED"
+        value = tostring(var.enable_gemini_batch)
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED_TASKS"
+        value = var.gemini_batch_enabled_tasks
+      }
+      env {
+        name  = "GEMINI_BATCH_TIMEOUT"
+        value = var.gemini_batch_timeout
+      }
+      env {
         name  = "ENABLE_CAPTURE_FEEDBACK"
         value = tostring(var.enable_capture_feedback)
       }

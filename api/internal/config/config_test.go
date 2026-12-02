@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"os"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -387,6 +388,77 @@ var _ = Describe("InitWorker", func() {
 			cfgWithThoughts, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgWithThoughts.GeminiIncludeThoughts).To(BeTrue())
+		})
+
+		It("defaults GEMINI_BATCH_ENABLED to false and accepts true", func() {
+			setEnv("GEMINI_BATCH_ENABLED", "")
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "")
+			setEnv("GEMINI_BATCH_TIMEOUT", "")
+
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.GeminiBatchEnabled).To(BeFalse())
+			Expect(cfg.GeminiBatchEnabledTasks).To(Equal([]string{
+				config.GeminiBatchTaskVideoSegment,
+				config.GeminiBatchTaskActivityReview,
+			}))
+			Expect(cfg.GeminiBatchTimeout).To(Equal(20 * time.Minute))
+
+			setEnv("GEMINI_BATCH_ENABLED", "true")
+			cfgEnabled, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgEnabled.GeminiBatchEnabled).To(BeTrue())
+		})
+
+		It("parses GEMINI_BATCH_ENABLED_TASKS subsets, normalization, and none", func() {
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "video:segment")
+			cfgSegOnly, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgSegOnly.GeminiBatchEnabledTasks).To(Equal([]string{config.GeminiBatchTaskVideoSegment}))
+
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "activity:review")
+			cfgActOnly, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgActOnly.GeminiBatchEnabledTasks).To(Equal([]string{config.GeminiBatchTaskActivityReview}))
+
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", " VIDEO:SEGMENT , activity:review , video:segment ")
+			cfgBoth, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgBoth.GeminiBatchEnabledTasks).To(Equal([]string{
+				config.GeminiBatchTaskVideoSegment,
+				config.GeminiBatchTaskActivityReview,
+			}))
+
+			setEnv("GEMINI_BATCH_ENABLED_TASKS", "none")
+			cfgNone, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgNone.GeminiBatchEnabledTasks).To(Equal([]string{}))
+		})
+
+		It("rejects invalid GEMINI_BATCH_ENABLED_TASKS values", func() {
+			for _, invalid := range []string{"chunk:analysis", "none,video:segment", ","} {
+				setEnv("GEMINI_BATCH_ENABLED_TASKS", invalid)
+				_, err := config.InitWorker()
+				Expect(err).To(HaveOccurred(), "expected error for %q", invalid)
+			}
+		})
+
+		It("parses valid GEMINI_BATCH_TIMEOUT values and rejects out-of-range or invalid durations", func() {
+			setEnv("GEMINI_BATCH_TIMEOUT", "10m")
+			cfg10m, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg10m.GeminiBatchTimeout).To(Equal(10 * time.Minute))
+
+			setEnv("GEMINI_BATCH_TIMEOUT", "90s")
+			cfg90s, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg90s.GeminiBatchTimeout).To(Equal(90 * time.Second))
+
+			for _, invalid := range []string{"0s", "-5m", "25h", "invalid"} {
+				setEnv("GEMINI_BATCH_TIMEOUT", invalid)
+				_, err := config.InitWorker()
+				Expect(err).To(HaveOccurred(), "expected error for %q", invalid)
+			}
 		})
 
 		It("accepts custom model, thinking level, chunk thinking level, and thinking budget", func() {

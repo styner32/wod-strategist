@@ -192,6 +192,20 @@ type GeminiClient interface {
 	GenerateSpeech(ctx context.Context, text, voiceName, outputPath string) (*gemini.TokenUsage, error)
 }
 
+type segmentBatchGeminiClient interface {
+	AnalyzeSegmentsBatch(ctx context.Context, model string, requests []gemini.BatchSegmentRequest) ([]gemini.BatchSegmentResult, error)
+}
+
+type frameGridBatchGeminiClient interface {
+	AnalyzeFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) ([]gemini.BatchSegmentResult, error)
+}
+
+type frameGridAsyncBatchGeminiClient interface {
+	SubmitFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) (*gemini.BatchJobStatus, error)
+	PollBatchJob(ctx context.Context, model, jobName string, expectedCount int) (*gemini.BatchJobStatus, error)
+	CancelBatchJob(ctx context.Context, jobName string) error
+}
+
 // QueueClient is the minimal interface over asynq.Client used by handlers.
 type QueueClient interface {
 	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
@@ -236,12 +250,16 @@ type Worker struct {
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
-	UseCache               bool    // enable context caching for long video analysis
+	UseCache               bool          // enable context caching for long video analysis
 	PipelineMode           PipelineMode
-	WarmupPass2FPS         float64 // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
-	logger                 *zap.Logger
-	stretchHistoryRevision *int64
-	activityReviewSleep    func(context.Context, time.Duration) error
+	WarmupPass2FPS          float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
+	GeminiBatchEnabled      bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
+	GeminiBatchEnabledTasks map[string]bool // optional per-task allow-list; nil defaults to all eligible tasks when GeminiBatchEnabled is true
+	GeminiBatchTimeout      time.Duration   // optional per-batch timeout; 0 defaults to 20 minutes
+	logger                     *zap.Logger
+	stretchHistoryRevision     *int64
+	activityReviewSleep        func(context.Context, time.Duration) error
+	activityReviewBatchPollDelay func(pollCount int) time.Duration
 }
 
 func BoolPtr(v bool) *bool {
@@ -267,6 +285,87 @@ func (w *Worker) mediaCPUSlotsEnabled() bool {
 		return true
 	}
 	return *w.MediaCPUSlotsEnabled
+}
+
+const (
+	defaultGeminiBatchTimeout     = 20 * time.Minute
+	GeminiBatchTaskVideoSegment   = "video:segment"
+	GeminiBatchTaskActivityReview = "activity:review"
+)
+
+func (w *Worker) geminiBatchTimeout() time.Duration {
+	if w == nil || w.GeminiBatchTimeout <= 0 {
+		return defaultGeminiBatchTimeout
+	}
+	return w.GeminiBatchTimeout
+}
+
+func (w *Worker) geminiBatchEnabledForTask(task string) bool {
+	if w == nil || !w.GeminiBatchEnabled {
+		return false
+	}
+	if w.GeminiBatchEnabledTasks == nil {
+		return true
+	}
+	return w.GeminiBatchEnabledTasks[task]
+}
+
+func (w *Worker) segmentBatchClient() (segmentBatchGeminiClient, bool) {
+	if !w.geminiBatchEnabledForTask(GeminiBatchTaskVideoSegment) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(segmentBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(segmentBatchGeminiClient)
+	return bc, ok
+}
+
+func (w *Worker) frameGridBatchClient() (frameGridBatchGeminiClient, bool) {
+	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(frameGridBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(frameGridBatchGeminiClient)
+	return bc, ok
+}
+
+func (w *Worker) frameGridAsyncBatchClient() (frameGridAsyncBatchGeminiClient, bool) {
+	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(frameGridAsyncBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	return bc, ok
+}
+
+// activityReviewBatchPoller intentionally ignores GeminiBatchEnabled / GeminiBatchEnabledTasks
+// so already-submitted in-flight batch jobs drain cleanly if the flag is disabled mid-flight.
+func (w *Worker) activityReviewBatchPoller() (frameGridAsyncBatchGeminiClient, bool) {
+	if w == nil || w.GeminiClient == nil {
+		return nil, false
+	}
+	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
+		if _, innerOK := sw.GeminiClient.(frameGridAsyncBatchGeminiClient); !innerOK {
+			return nil, false
+		}
+		return sw, true
+	}
+	bc, ok := w.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	return bc, ok
 }
 
 func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, geminiClient GeminiClient, queueClient QueueClient, log *zap.Logger) *Worker {

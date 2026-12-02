@@ -455,6 +455,17 @@ func ExtractFrameGridsForInterval(
 	return sheets, slotWait, extractDur, nil
 }
 
+func buildPreparedFrameGridPayload(sheets []FrameGridSheet, prompt string, opts FrameGridOptions) ([][]byte, string) {
+	opts = normalizeFrameGridOptions(opts)
+	images := FrameGridImageBytes(sheets)
+	fullPrompt := prompt + buildFrameGridPromptContext(sheets, opts)
+	if len(opts.ReferenceImages) > 0 {
+		images = append(images, opts.ReferenceImages...)
+		fullPrompt += fmt.Sprintf("\n- 이어지는 마지막 %d장은 프레임 그리드가 아니라 대상 인물 추적 기준 이미지입니다(초록 박스, TARGET 표시).", len(opts.ReferenceImages))
+	}
+	return images, fullPrompt
+}
+
 // AnalyzePreparedFrameGrids runs Gemini inference on pre-extracted contact sheets
 // and optional tracking reference images without touching FFmpeg or disk.
 func (w *Worker) AnalyzePreparedFrameGrids(
@@ -467,12 +478,7 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 		return "", nil, errors.New("worker is nil")
 	}
 	opts = normalizeFrameGridOptions(opts)
-	images := FrameGridImageBytes(sheets)
-	fullPrompt := prompt + buildFrameGridPromptContext(sheets, opts)
-	if len(opts.ReferenceImages) > 0 {
-		images = append(images, opts.ReferenceImages...)
-		fullPrompt += fmt.Sprintf("\n- 이어지는 마지막 %d장은 프레임 그리드가 아니라 대상 인물 추적 기준 이미지입니다(초록 박스, TARGET 표시).", len(opts.ReferenceImages))
-	}
+	images, fullPrompt := buildPreparedFrameGridPayload(sheets, prompt, opts)
 	callCtx := ctx
 	if strings.TrimSpace(opts.ThinkingLevel) != "" {
 		callCtx = gemini.WithThinkingLevel(ctx, opts.ThinkingLevel)

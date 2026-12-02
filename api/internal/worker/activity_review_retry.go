@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -28,10 +29,15 @@ import (
 )
 
 const (
-	activityReviewMaxWindowAttempts = 3
-	activityReviewAICallTimeout     = 180 * time.Second
-	activityReviewLeaseDuration     = 210 * time.Second
-	activityReviewMaxRetryAfter     = 5 * time.Minute
+	activityReviewMaxWindowAttempts      = 3
+	activityReviewAICallTimeout          = 180 * time.Second
+	activityReviewLeaseDuration          = 210 * time.Second
+	activityReviewMaxRetryAfter          = 5 * time.Minute
+	activityReviewBatchMaxRawBytes       = 8 * 1024 * 1024
+	activityReviewBatchMaxSingleRawBytes = 14 * 1024 * 1024
+	activityReviewBatchMaxItems            = 10
+	activityReviewBatchPollTimeout         = 30 * time.Second
+	activityReviewBatchPollLeaseDuration   = 60 * time.Second
 )
 
 var (
@@ -40,12 +46,25 @@ var (
 	errActivityWindowExhausted  = errors.New("activity review window attempt budget exhausted")
 )
 
+type activityReviewBatchJob struct {
+	JobName      string     `json:"job_name"`
+	Model        string     `json:"model"`
+	WindowKeys   []string   `json:"window_keys"`
+	AttemptNums  []int      `json:"attempt_nums"`
+	SubmittedAt  time.Time  `json:"submitted_at"`
+	PollCount    int        `json:"poll_count"`
+	LastPolledAt *time.Time `json:"last_polled_at,omitempty"`
+}
+
 type activityReviewWindowLedger struct {
-	SourceVersion   string                     `json:"source_version"`
-	MediaGeneration int64                      `json:"media_generation"`
-	ReviewVersion   int                        `json:"review_version"`
-	AutoReviews     []activity.ReviewedChunk   `json:"auto_reviews,omitempty"`
-	Windows         []activityReviewWindowSlot `json:"windows"`
+	SourceVersion     string                     `json:"source_version"`
+	MediaGeneration   int64                      `json:"media_generation"`
+	ReviewVersion     int                        `json:"review_version"`
+	AutoReviews       []activity.ReviewedChunk   `json:"auto_reviews,omitempty"`
+	Windows           []activityReviewWindowSlot `json:"windows"`
+	BatchJobs         []activityReviewBatchJob   `json:"batch_jobs,omitempty"`
+	PendingCancelJobs []string                   `json:"pending_cancel_jobs,omitempty"`
+	BatchPollSeq      int                        `json:"batch_poll_seq,omitempty"`
 }
 
 type activityReviewWindowSlot struct {
@@ -62,9 +81,44 @@ type activityReviewWindowSlot struct {
 	NextAttemptAt    *time.Time               `json:"next_attempt_at,omitempty"`
 	LeaseToken       string                   `json:"lease_token,omitempty"`
 	LeaseExpiresAt   *time.Time               `json:"lease_expires_at,omitempty"`
+	BatchJobName     string                   `json:"batch_job_name,omitempty"`
+	SyncOnly         bool                     `json:"sync_only,omitempty"`
 	LastStage        string                   `json:"last_stage,omitempty"`
 	LastError        string                   `json:"last_error,omitempty"`
 	ChunkReviews     []activity.ReviewedChunk `json:"chunk_reviews,omitempty"`
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	seen := make(map[string]bool, len(dst)+len(items))
+	out := make([]string, 0, len(dst)+len(items))
+	for _, s := range dst {
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	for _, s := range items {
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func batchJobNames(jobs []activityReviewBatchJob) []string {
+	if len(jobs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(jobs))
+	for _, j := range jobs {
+		if trimmed := strings.TrimSpace(j.JobName); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	return names
 }
 
 func newActivityReviewLeaseToken() string {
@@ -198,11 +252,15 @@ func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
+	var batchErr *gemini.BatchItemError
+	if errors.As(err, &batchErr) && batchErr.Code == 10 {
+		return true
+	}
 	if code, ok := gemini.HTTPStatusCode(err); ok {
-		if code == 429 || (code >= 500 && code <= 599) {
+		if code == 429 || (code >= 500 && code <= 599 && code != 501) {
 			return true
 		}
-		if code >= 400 && code < 500 {
+		if (code >= 400 && code < 500) || code == 501 {
 			return false
 		}
 	}
@@ -244,11 +302,16 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	workerToken := newActivityReviewLeaseToken()
 
 	var (
-		session        db.Session
-		rows           []db.ChunkAnalysisResult
-		ledger         activityReviewWindowLedger
-		claimedIndices []int
-		doneEarly      bool
+		session                  db.Session
+		rows                     []db.ChunkAnalysisResult
+		ledger                   activityReviewWindowLedger
+		claimedIndices           []int
+		claimedBatchJobs         []activityReviewBatchJob
+		pendingCancelJobsToDrain []string
+		doneEarly                bool
+		rescheduleOnExternalLease bool
+		reschedulePollSeq        int
+		rescheduleDelay          time.Duration
 	)
 
 	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
@@ -262,17 +325,46 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			return err
 		}
 		rows = activity.CanonicalChunks(txRows)
+		var existingLedger activityReviewWindowLedger
+		hasParsedLedger := len(session.ActivityReviewAttempts) > 0 &&
+			json.Unmarshal(session.ActivityReviewAttempts, &existingLedger) == nil
+		hasMatchingLedger := hasParsedLedger &&
+			existingLedger.SourceVersion == p.SourceVersion &&
+			existingLedger.MediaGeneration == p.Generation &&
+			existingLedger.ReviewVersion == activity.Version
+
+		clearSupersededBatchJobs := func() error {
+			if !hasMatchingLedger {
+				return nil
+			}
+			hadActiveJobs := len(existingLedger.BatchJobs) > 0
+			if hadActiveJobs {
+				existingLedger.PendingCancelJobs = appendUniqueStrings(existingLedger.PendingCancelJobs, batchJobNames(existingLedger.BatchJobs)...)
+				existingLedger.BatchJobs = nil
+			}
+			pendingCancelJobsToDrain = appendUniqueStrings(pendingCancelJobsToDrain, existingLedger.PendingCancelJobs...)
+			if !hadActiveJobs {
+				return nil
+			}
+			rawLedger, lErr := json.Marshal(existingLedger)
+			if lErr != nil {
+				return lErr
+			}
+			return tx.Model(&session).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+		}
+
 		if activity.SourceVersion(rows) != p.SourceVersion {
 			doneEarly = true
-			return nil
+			return clearSupersededBatchJobs()
 		}
 
 		var stored activity.Summary
 		_ = json.Unmarshal(session.ActivitySummary, &stored)
 		currentGeneration, _ := strconv.ParseInt(stored.MediaGeneration, 10, 64)
-		if stored.SourceVersion == p.SourceVersion && currentGeneration > p.Generation {
+		if (stored.SourceVersion == p.SourceVersion && currentGeneration > p.Generation) ||
+			(hasParsedLedger && existingLedger.SourceVersion == p.SourceVersion && existingLedger.MediaGeneration > p.Generation) {
 			doneEarly = true
-			return nil
+			return clearSupersededBatchJobs()
 		}
 		if currentGeneration != p.Generation {
 			stored = activity.Summary{}
@@ -281,7 +373,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		initialSummary := activity.Build(rows, &stored)
 		if initialSummary.ReviewState == "completed" {
 			doneEarly = true
-			return nil
+			return clearSupersededBatchJobs()
 		}
 		if !w.ActivityCountingEnabled {
 			initialSummary.MediaGeneration = strconv.FormatInt(p.Generation, 10)
@@ -291,19 +383,26 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			if mErr != nil {
 				return mErr
 			}
-			doneEarly = true
-			return tx.Model(&session).Updates(map[string]any{
+			updates := map[string]any{
 				"activity_summary":               db.JSONDocument(rawSummary),
 				"activity_summary_cache_version": activity.SummaryCacheVersion,
-			}).Error
+			}
+			if hasParsedLedger {
+				hadActiveJobs := len(existingLedger.BatchJobs) > 0
+				if hadActiveJobs {
+					existingLedger.PendingCancelJobs = appendUniqueStrings(existingLedger.PendingCancelJobs, batchJobNames(existingLedger.BatchJobs)...)
+					existingLedger.BatchJobs = nil
+					if rawLedger, lErr := json.Marshal(existingLedger); lErr == nil {
+						updates["activity_review_attempts"] = db.NullableJSONDocument(rawLedger)
+					}
+				}
+				pendingCancelJobsToDrain = appendUniqueStrings(pendingCancelJobsToDrain, existingLedger.PendingCancelJobs...)
+			}
+			doneEarly = true
+			return tx.Model(&session).Updates(updates).Error
 		}
 
-		var existingLedger activityReviewWindowLedger
-		ledgerLoaded := len(session.ActivityReviewAttempts) > 0 &&
-			json.Unmarshal(session.ActivityReviewAttempts, &existingLedger) == nil &&
-			existingLedger.SourceVersion == p.SourceVersion &&
-			existingLedger.MediaGeneration == p.Generation &&
-			existingLedger.ReviewVersion == activity.Version
+		ledgerLoaded := hasMatchingLedger
 
 		if !ledgerLoaded && stored.SourceVersion == p.SourceVersion && currentGeneration == p.Generation && stored.ReviewState == "partial" && len(stored.Reviews) > 0 {
 			allTerminal := true
@@ -315,6 +414,19 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			}
 			if allTerminal {
 				doneEarly = true
+				if hasParsedLedger {
+					hadActiveJobs := len(existingLedger.BatchJobs) > 0
+					if hadActiveJobs {
+						existingLedger.PendingCancelJobs = appendUniqueStrings(existingLedger.PendingCancelJobs, batchJobNames(existingLedger.BatchJobs)...)
+						existingLedger.BatchJobs = nil
+					}
+					pendingCancelJobsToDrain = appendUniqueStrings(pendingCancelJobsToDrain, existingLedger.PendingCancelJobs...)
+					if hadActiveJobs {
+						if rawLedger, lErr := json.Marshal(existingLedger); lErr == nil {
+							return tx.Model(&session).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+						}
+					}
+				}
 				return nil
 			}
 		}
@@ -422,6 +534,10 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				}
 				ledger.AutoReviews = rebuiltAuto
 				ledger.Windows = rebuiltWindows
+				if len(ledger.BatchJobs) > 0 {
+					ledger.PendingCancelJobs = appendUniqueStrings(ledger.PendingCancelJobs, batchJobNames(ledger.BatchJobs)...)
+					ledger.BatchJobs = nil
+				}
 			}
 		} else {
 			previous := make(map[uint]activity.ReviewedChunk, len(initialSummary.Reviews))
@@ -506,25 +622,87 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				}
 				windows = append(windows, slot)
 			}
+			var carriedCancelJobs []string
+			if hasParsedLedger {
+				carriedCancelJobs = appendUniqueStrings(existingLedger.PendingCancelJobs, batchJobNames(existingLedger.BatchJobs)...)
+			}
 			ledger = activityReviewWindowLedger{
-				SourceVersion:   p.SourceVersion,
-				MediaGeneration: p.Generation,
-				ReviewVersion:   activity.Version,
-				AutoReviews:     autoReviews,
-				Windows:         windows,
+				SourceVersion:     p.SourceVersion,
+				MediaGeneration:   p.Generation,
+				ReviewVersion:     activity.Version,
+				AutoReviews:       autoReviews,
+				Windows:           windows,
+				PendingCancelJobs: carriedCancelJobs,
 			}
 		}
 
 		now := time.Now().UTC()
 		activeExternalLeases := 0
+		activeBatchJobs := make(map[string]activityReviewBatchJob, len(ledger.BatchJobs))
+		keptBatchJobs := make([]activityReviewBatchJob, 0, len(ledger.BatchJobs))
+		claimedBatchJobs = nil
+		var earliestExternalLease *time.Time
+		recordExternalLeaseExpiry := func(exp *time.Time) {
+			if exp == nil {
+				return
+			}
+			if earliestExternalLease == nil || exp.Before(*earliestExternalLease) {
+				expCopy := *exp
+				earliestExternalLease = &expCopy
+			}
+		}
+		for _, job := range ledger.BatchJobs {
+			if strings.TrimSpace(job.JobName) == "" {
+				continue
+			}
+			var jobWinIndices []int
+			hasExternalLease := false
+			for _, wk := range job.WindowKeys {
+				for idx := range ledger.Windows {
+					win := &ledger.Windows[idx]
+					if win.Key == wk && win.State == "pending" && win.BatchJobName == job.JobName {
+						if win.LeaseToken != "" && win.LeaseExpiresAt != nil && win.LeaseExpiresAt.After(now) {
+							hasExternalLease = true
+							recordExternalLeaseExpiry(win.LeaseExpiresAt)
+						}
+						jobWinIndices = append(jobWinIndices, idx)
+						break
+					}
+				}
+			}
+			if len(jobWinIndices) == 0 {
+				continue
+			}
+			keptBatchJobs = append(keptBatchJobs, job)
+			activeBatchJobs[job.JobName] = job
+			if hasExternalLease {
+				activeExternalLeases++
+				continue
+			}
+			exp := now.Add(activityReviewBatchPollLeaseDuration)
+			for _, idx := range jobWinIndices {
+				ledger.Windows[idx].LeaseToken = workerToken
+				ledger.Windows[idx].LeaseExpiresAt = &exp
+			}
+			claimedBatchJobs = append(claimedBatchJobs, job)
+		}
+		ledger.BatchJobs = keptBatchJobs
+
 		claimedIndices = nil
 		for i := range ledger.Windows {
 			win := &ledger.Windows[i]
 			if win.State != "pending" {
 				continue
 			}
+			if win.BatchJobName != "" {
+				if _, active := activeBatchJobs[win.BatchJobName]; active {
+					continue
+				}
+				win.BatchJobName = ""
+			}
 			if win.LeaseToken != "" && win.LeaseExpiresAt != nil && win.LeaseExpiresAt.After(now) {
 				activeExternalLeases++
+				recordExternalLeaseExpiry(win.LeaseExpiresAt)
 				continue
 			}
 			if win.ReservedAttempts >= activityReviewMaxWindowAttempts {
@@ -540,9 +718,33 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			claimedIndices = append(claimedIndices, i)
 		}
 
-		if len(claimedIndices) == 0 {
+		if (activeExternalLeases > 0 || len(ledger.BatchJobs) > 0) && w.QueueClient != nil &&
+			(activeExternalLeases > 0 || (len(claimedIndices) == 0 && len(claimedBatchJobs) == 0)) {
+			ledger.BatchPollSeq++
+			rescheduleOnExternalLease = true
+			reschedulePollSeq = ledger.BatchPollSeq
+			if earliestExternalLease != nil {
+				rescheduleDelay = time.Until(*earliestExternalLease) + time.Second
+				if rescheduleDelay < time.Second {
+					rescheduleDelay = time.Second
+				}
+			} else {
+				rescheduleDelay = w.nextActivityReviewBatchPollDelay(0, now)
+			}
+		}
+
+		pendingCancelJobsToDrain = appendUniqueStrings(pendingCancelJobsToDrain, ledger.PendingCancelJobs...)
+
+		if len(claimedIndices) == 0 && len(claimedBatchJobs) == 0 {
 			doneEarly = true
-			if activeExternalLeases > 0 {
+			if activeExternalLeases > 0 || len(ledger.BatchJobs) > 0 {
+				if rescheduleOnExternalLease || len(pendingCancelJobsToDrain) > 0 {
+					rawLedger, lErr := json.Marshal(ledger)
+					if lErr != nil {
+						return lErr
+					}
+					return tx.Model(&session).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+				}
 				return nil
 			}
 			anyFailed := false
@@ -589,11 +791,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	if err != nil {
 		return err
 	}
-	if doneEarly {
-		return nil
-	}
-
-	releaseActiveLeasesOnAbort := true
+	releaseActiveLeasesOnAbort := !doneEarly
 	defer func() {
 		if !releaseActiveLeasesOnAbort {
 			return
@@ -603,7 +801,216 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		_ = w.releaseActivityReviewWorkerLeases(cleanupCtx, p, workerToken)
 	}()
 
-	// Download merged.mp4 once for all claimed windows in this task execution.
+	if rescheduleOnExternalLease && w.QueueClient != nil {
+		if enqErr := w.enqueueActivityReviewBatchPoll(ctx, p, reschedulePollSeq, rescheduleDelay); enqErr != nil {
+			if errors.Is(enqErr, db.ErrSessionWorkCancelled) {
+				return enqErr
+			}
+			return fmt.Errorf("enqueue delayed activity review poll after external lease: %w", enqErr)
+		}
+	}
+	hasPendingCancelToRetry := false
+	if len(pendingCancelJobsToDrain) > 0 {
+		if cancelErr := w.drainPendingCancelBatchJobs(ctx, p, pendingCancelJobsToDrain); cancelErr != nil {
+			if doneEarly && !rescheduleOnExternalLease {
+				return cancelErr
+			}
+			hasPendingCancelToRetry = true
+			w.logger.Warn("deferred pending batch cancel retry so current activity review can proceed",
+				zap.String("session_id", p.SessionID),
+				zap.Int("pending_cancel_count", len(pendingCancelJobsToDrain)),
+				zap.Error(cancelErr))
+		}
+	}
+	if doneEarly {
+		return nil
+	}
+
+	slotsByKey := make(map[string]activityReviewWindowSlot, len(ledger.Windows))
+	for _, s := range ledger.Windows {
+		slotsByKey[s.Key] = s
+	}
+
+	var syncOnlyIndices []int
+	retryNextAttemptByKey := make(map[string]time.Time)
+	scheduledStillRunningPoll := false
+	if len(claimedBatchJobs) > 0 {
+		poller, hasPoller := w.activityReviewBatchPoller()
+		var (
+			stillRunningJobs []activityReviewBatchJob
+			minPollDelay     time.Duration
+			hasStillRunning  bool
+		)
+		markJobIndicesForSync := func(job activityReviewBatchJob) {
+			for _, wk := range job.WindowKeys {
+				for idx := range ledger.Windows {
+					if ledger.Windows[idx].Key == wk && ledger.Windows[idx].State == "pending" {
+						ledger.Windows[idx].BatchJobName = ""
+						syncOnlyIndices = append(syncOnlyIndices, idx)
+						break
+					}
+				}
+			}
+		}
+		for _, job := range claimedBatchJobs {
+			if !hasPoller {
+				if remErr := w.removeActivityReviewBatchJob(ctx, p, workerToken, job.JobName, true, false); remErr != nil && !errors.Is(remErr, errActivitySourceSuperseded) {
+					return remErr
+				}
+				markJobIndicesForSync(job)
+				continue
+			}
+
+			pollCtx, cancelPoll := context.WithTimeout(ctx, activityReviewBatchPollTimeout)
+			pollRes, pollErr := poller.PollBatchJob(pollCtx, job.Model, job.JobName, len(job.WindowKeys))
+			cancelPoll()
+			if pollErr != nil && (ctx.Err() != nil || errors.Is(pollErr, db.ErrSessionWorkCancelled)) {
+				if errors.Is(pollErr, db.ErrSessionWorkCancelled) {
+					_ = poller.CancelBatchJob(ctx, job.JobName)
+				}
+				return pollErr
+			}
+			if pollErr != nil && !isRetryableActivityReviewAIError(ctx, pollErr) {
+				statusCode, _ := gemini.HTTPStatusCode(pollErr)
+				retainForCancel := false
+				if statusCode != http.StatusNotFound {
+					cancelCtx, cancelCancel := context.WithTimeout(ctx, 10*time.Second)
+					cancelErr := poller.CancelBatchJob(cancelCtx, job.JobName)
+					cancelCancel()
+					if cancelErr != nil && !isTerminalBatchCancelError(cancelErr) {
+						retainForCancel = true
+						hasPendingCancelToRetry = true
+						w.logger.Warn("failed to cancel failed-poll activity review batch job; retaining job ID for retry",
+							zap.String("session_id", p.SessionID),
+							zap.String("job_name", job.JobName),
+							zap.Error(cancelErr))
+					}
+				}
+				w.logger.Warn("activity review batch poll failed with non-retryable error; falling back to synchronous window execution",
+					zap.String("session_id", p.SessionID),
+					zap.String("job_name", job.JobName),
+					zap.Int("window_count", len(job.WindowKeys)),
+					zap.Error(pollErr))
+				if remErr := w.removeActivityReviewBatchJob(ctx, p, workerToken, job.JobName, true, retainForCancel); remErr != nil && !errors.Is(remErr, errActivitySourceSuperseded) {
+					return remErr
+				}
+				markJobIndicesForSync(job)
+				continue
+			}
+
+			timedOut := time.Since(job.SubmittedAt) >= w.geminiBatchTimeout()
+			if pollErr != nil || pollRes == nil || !pollRes.Done {
+				if timedOut {
+					retainForCancel := false
+					cancelCtx, cancelCancel := context.WithTimeout(ctx, 10*time.Second)
+					cancelErr := poller.CancelBatchJob(cancelCtx, job.JobName)
+					cancelCancel()
+					if cancelErr != nil && !isTerminalBatchCancelError(cancelErr) {
+						retainForCancel = true
+						hasPendingCancelToRetry = true
+						w.logger.Warn("failed to cancel timed-out activity review batch job; retaining job ID for retry",
+							zap.String("session_id", p.SessionID),
+							zap.String("job_name", job.JobName),
+							zap.Error(cancelErr))
+					}
+					w.logger.Warn("activity review batch job timed out; falling back to synchronous window execution",
+						zap.String("session_id", p.SessionID),
+						zap.String("job_name", job.JobName),
+						zap.Int("window_count", len(job.WindowKeys)),
+						zap.Duration("timeout", w.geminiBatchTimeout()),
+						zap.Error(pollErr))
+					if remErr := w.removeActivityReviewBatchJob(ctx, p, workerToken, job.JobName, true, retainForCancel); remErr != nil && !errors.Is(remErr, errActivitySourceSuperseded) {
+						return remErr
+					}
+					markJobIndicesForSync(job)
+					continue
+				}
+				now := time.Now().UTC()
+				job.PollCount++
+				job.LastPolledAt = &now
+				stillRunningJobs = append(stillRunningJobs, job)
+				d := w.nextActivityReviewBatchPollDelay(job.PollCount, job.SubmittedAt)
+				if !hasStillRunning || d < minPollDelay {
+					minPollDelay = d
+					hasStillRunning = true
+				}
+				continue
+			}
+
+			if pollRes.Err != nil {
+				w.logger.Warn("activity review batch job ended without usable results; falling back to synchronous window execution",
+					zap.String("session_id", p.SessionID),
+					zap.String("job_name", job.JobName),
+					zap.Int("window_count", len(job.WindowKeys)),
+					zap.String("state", string(pollRes.State)),
+					zap.Error(pollRes.Err))
+				if remErr := w.removeActivityReviewBatchJob(ctx, p, workerToken, job.JobName, true, false); remErr != nil && !errors.Is(remErr, errActivitySourceSuperseded) {
+					return remErr
+				}
+				markJobIndicesForSync(job)
+				continue
+			}
+
+			retryNextAt, applyErr := w.applyActivityReviewBatchResults(ctx, p, rows, slotsByKey, workerToken, job.WindowKeys, job.AttemptNums, pollRes.Results)
+			if applyErr != nil {
+				return applyErr
+			}
+			if remErr := w.removeActivityReviewBatchJob(ctx, p, workerToken, job.JobName, false, false); remErr != nil && !errors.Is(remErr, errActivitySourceSuperseded) {
+				return remErr
+			}
+			for wk, nextAt := range retryNextAt {
+				retryNextAttemptByKey[wk] = nextAt
+				for idx := range ledger.Windows {
+					if ledger.Windows[idx].Key == wk {
+						syncOnlyIndices = append(syncOnlyIndices, idx)
+						break
+					}
+				}
+			}
+		}
+
+		if len(stillRunningJobs) > 0 {
+			pollSeq, polledErr := w.recordActivityReviewBatchPolled(ctx, p, workerToken, stillRunningJobs)
+			if polledErr != nil {
+				if errors.Is(polledErr, errActivitySourceSuperseded) {
+					releaseActiveLeasesOnAbort = false
+					return nil
+				}
+				return polledErr
+			}
+			if w.QueueClient != nil {
+				if enqErr := w.enqueueActivityReviewBatchPoll(ctx, p, pollSeq, minPollDelay); enqErr != nil {
+					if errors.Is(enqErr, db.ErrSessionWorkCancelled) {
+						return enqErr
+					}
+					return fmt.Errorf("enqueue delayed activity review poll: %w", enqErr)
+				}
+				scheduledStillRunningPoll = true
+			}
+		}
+	}
+
+	if len(claimedIndices) == 0 && len(syncOnlyIndices) == 0 {
+		if err := checkSessionWork(ctx); err != nil {
+			return err
+		}
+		if err := w.finalizeActivityReviewLedger(ctx, p, workerToken); err != nil {
+			if errors.Is(err, errActivitySourceSuperseded) {
+				releaseActiveLeasesOnAbort = false
+				return nil
+			}
+			return err
+		}
+		releaseActiveLeasesOnAbort = false
+		if hasPendingCancelToRetry && !rescheduleOnExternalLease && !scheduledStillRunningPoll {
+			if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
+				return cleanupErr
+			}
+		}
+		return nil
+	}
+
+	// Download merged.mp4 once for all remaining windows in this task execution.
 	reader, err := w.StorageClient.NewReaderWithGeneration(ctx, p.Object, p.Generation)
 	if err != nil {
 		return err
@@ -681,6 +1088,11 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			return err
 		}
 		releaseActiveLeasesOnAbort = false
+		if hasPendingCancelToRetry && !rescheduleOnExternalLease && !scheduledStillRunningPoll {
+			if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
+				return cleanupErr
+			}
+		}
 		return nil
 	}
 
@@ -693,21 +1105,261 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		slot           activityReviewWindowSlot
 		trackingPrompt string
 		trackingImages [][]byte
+		preparedSheets []FrameGridSheet
 	}
-	workItems := make([]preparedWindowInputs, 0, len(claimedIndices))
-	for _, slotIdx := range claimedIndices {
+	buildPreparedInput := func(slotIdx int) preparedWindowInputs {
 		slot := ledger.Windows[slotIdx]
+		if nextAt, hasBackoff := retryNextAttemptByKey[slot.Key]; hasBackoff {
+			slot.NextAttemptAt = &nextAt
+		}
 		var trackingPrompt string
 		var trackingImages [][]byte
 		if slot.Valid && slot.WinEnd <= duration+0.001 {
 			trackingPrompt, trackingImages = w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
 		}
-		workItems = append(workItems, preparedWindowInputs{
+		return preparedWindowInputs{
 			slotIdx:        slotIdx,
 			slot:           slot,
 			trackingPrompt: trackingPrompt,
 			trackingImages: trackingImages,
-		})
+		}
+	}
+	workItems := make([]preparedWindowInputs, 0, len(claimedIndices))
+	fallbackItems := make([]preparedWindowInputs, 0, len(syncOnlyIndices)+len(claimedIndices))
+	for _, slotIdx := range claimedIndices {
+		wi := buildPreparedInput(slotIdx)
+		if wi.slot.SyncOnly {
+			fallbackItems = append(fallbackItems, wi)
+			continue
+		}
+		workItems = append(workItems, wi)
+	}
+	for _, slotIdx := range syncOnlyIndices {
+		fallbackItems = append(fallbackItems, buildPreparedInput(slotIdx))
+	}
+
+	var submittedPollSeq int
+	asyncClient, asyncOK := w.frameGridAsyncBatchClient()
+	syncBatchClient, syncBatchOK := w.frameGridBatchClient()
+	useAsyncBatch := asyncOK && w.QueueClient != nil && localProbed && len(workItems) > 0
+	useBlockingBatch := !useAsyncBatch && syncBatchOK && w.QueueClient == nil && localProbed && len(workItems) > 0
+
+	if useAsyncBatch || useBlockingBatch {
+		type batchPreparedItem struct {
+			wi            preparedWindowInputs
+			prompt        string
+			images        [][]byte
+			thinkingLevel string
+			rawBytes      int
+		}
+		now := time.Now().UTC()
+		batchReady := make([]batchPreparedItem, 0, len(workItems))
+		for _, wi := range workItems {
+			if !wi.slot.Valid || wi.slot.WinEnd > duration+0.001 || (wi.slot.NextAttemptAt != nil && wi.slot.NextAttemptAt.After(now)) {
+				fallbackItems = append(fallbackItems, wi)
+				continue
+			}
+			segStart := time.Duration(wi.slot.WinStart * float64(time.Second))
+			segEnd := time.Duration(wi.slot.WinEnd * float64(time.Second))
+			gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, activityReviewFrameGridOptions())
+			gridOpts.ReferenceImages = wi.trackingImages
+			if !frameGridEligible(segEnd-segStart, gridOpts) {
+				fallbackItems = append(fallbackItems, wi)
+				continue
+			}
+			sheets, _, _, extErr := ExtractFrameGridsForInterval(
+				withWorkerMediaRuntime(ctx, w), localPath, segStart, segEnd, gridOpts,
+			)
+			if extErr != nil {
+				var firstChunkID uint
+				if len(wi.slot.ChunkIDs) > 0 {
+					firstChunkID = wi.slot.ChunkIDs[0]
+				}
+				w.logger.Warn("frame grid extraction failed for activity review batch window; falling back to synchronous execution",
+					zap.String("session_id", p.SessionID),
+					zap.String("window_key", wi.slot.Key),
+					zap.Uint("chunk_id", firstChunkID),
+					zap.Error(extErr))
+				fallbackItems = append(fallbackItems, wi)
+				continue
+			}
+			wi.preparedSheets = sheets
+			basePrompt := buildActivityReviewWindowPrompt(session, rows, wi.slot, target, wi.trackingPrompt)
+			images, fullPrompt := buildPreparedFrameGridPayload(sheets, basePrompt, gridOpts)
+			rawBytes := len(fullPrompt)
+			for _, img := range images {
+				rawBytes += len(img)
+			}
+			if rawBytes > activityReviewBatchMaxSingleRawBytes {
+				fallbackItems = append(fallbackItems, wi)
+				continue
+			}
+			batchReady = append(batchReady, batchPreparedItem{
+				wi:            wi,
+				prompt:        fullPrompt,
+				images:        images,
+				thinkingLevel: normalizeFrameGridOptions(gridOpts).ThinkingLevel,
+				rawBytes:      rawBytes,
+			})
+		}
+
+		subBatches := partitionActivityReviewBatchItems(len(batchReady), func(i int) int { return batchReady[i].rawBytes }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)
+		for _, indices := range subBatches {
+			if err := checkSessionWork(ctx); err != nil {
+				return err
+			}
+			type reservedBatchItem struct {
+				item       batchPreparedItem
+				attemptNum int
+			}
+			reserved := make([]reservedBatchItem, 0, len(indices))
+			lease := activityReviewLeaseDuration
+			if useBlockingBatch {
+				lease += w.geminiBatchTimeout()
+			}
+			for _, idx := range indices {
+				item := batchReady[idx]
+				attemptNum, reserveErr := w.reserveActivityReviewWindowAttemptWithLease(ctx, p, item.wi.slot.Key, workerToken, lease)
+				if reserveErr != nil {
+					if errors.Is(reserveErr, errActivityWindowExhausted) || errors.Is(reserveErr, errActivityWindowLeaseLost) || errors.Is(reserveErr, errActivitySourceSuperseded) {
+						continue
+					}
+					return reserveErr
+				}
+				reserved = append(reserved, reservedBatchItem{item: item, attemptNum: attemptNum})
+			}
+			if len(reserved) == 0 {
+				continue
+			}
+
+			reqs := make([]gemini.BatchFrameGridRequest, 0, len(reserved))
+			winKeys := make([]string, 0, len(reserved))
+			attemptNums := make([]int, 0, len(reserved))
+			byKey := make(map[string]preparedWindowInputs, len(reserved))
+			for _, r := range reserved {
+				reqs = append(reqs, gemini.BatchFrameGridRequest{
+					Images:        r.item.images,
+					MIMEType:      "image/jpeg",
+					Prompt:        r.item.prompt,
+					ThinkingLevel: r.item.thinkingLevel,
+				})
+				winKeys = append(winKeys, r.item.wi.slot.Key)
+				attemptNums = append(attemptNums, r.attemptNum)
+				byKey[r.item.wi.slot.Key] = r.item.wi
+			}
+
+			if useAsyncBatch {
+				submitCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
+				submitStatus, submitErr := asyncClient.SubmitFrameGridsBatch(submitCtx, gemini.ModelHydrogen4, reqs)
+				cancel()
+				if submitErr != nil && (ctx.Err() != nil || errors.Is(submitErr, db.ErrSessionWorkCancelled)) {
+					return submitErr
+				}
+				if submitErr != nil || submitStatus == nil {
+					w.logger.Warn("activity review async batch submit failed; falling back to synchronous window execution",
+						zap.String("session_id", p.SessionID),
+						zap.Int("window_count", len(reserved)),
+						zap.Error(submitErr))
+					if syncErr := w.markActivityReviewWindowsSyncOnly(ctx, p, workerToken, winKeys); syncErr != nil && !errors.Is(syncErr, errActivitySourceSuperseded) {
+						return syncErr
+					}
+					for _, r := range reserved {
+						fallbackItems = append(fallbackItems, r.item.wi)
+					}
+					continue
+				}
+				if !submitStatus.Done {
+					submittedAt := time.Now().UTC()
+					pollSeq, subErr := w.recordActivityReviewBatchSubmitted(ctx, p, workerToken, activityReviewBatchJob{
+						JobName:     submitStatus.JobName,
+						Model:       gemini.ModelHydrogen4,
+						WindowKeys:  winKeys,
+						AttemptNums: attemptNums,
+						SubmittedAt: submittedAt,
+					})
+					if subErr != nil {
+						cancelCtx, cancelCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+						cancelErr := asyncClient.CancelBatchJob(cancelCtx, submitStatus.JobName)
+						cancelCancel()
+						if cancelErr != nil && !isTerminalBatchCancelError(cancelErr) {
+							w.logger.Warn("failed to cancel unrecorded activity review batch job; retaining job ID for retry",
+								zap.String("session_id", p.SessionID),
+								zap.String("job_name", submitStatus.JobName),
+								zap.Error(cancelErr))
+							w.appendPendingCancelBatchJob(ctx, p, submitStatus.JobName)
+						}
+						if errors.Is(subErr, errActivitySourceSuperseded) {
+							releaseActiveLeasesOnAbort = false
+							return nil
+						}
+						return subErr
+					}
+					submittedPollSeq = pollSeq
+					continue
+				}
+				if submitStatus.Err != nil || len(submitStatus.Results) != len(reserved) {
+					batchErr := submitStatus.Err
+					if batchErr == nil {
+						batchErr = fmt.Errorf("unexpected activity review batch result count: got %d, want %d", len(submitStatus.Results), len(reserved))
+					}
+					w.logger.Warn("activity review batch completed with error; falling back to synchronous window execution",
+						zap.String("session_id", p.SessionID),
+						zap.Int("window_count", len(reserved)),
+						zap.Error(batchErr))
+					if syncErr := w.markActivityReviewWindowsSyncOnly(ctx, p, workerToken, winKeys); syncErr != nil && !errors.Is(syncErr, errActivitySourceSuperseded) {
+						return syncErr
+					}
+					for _, r := range reserved {
+						fallbackItems = append(fallbackItems, r.item.wi)
+					}
+					continue
+				}
+				retryNextAt, applyErr := w.applyActivityReviewBatchResults(ctx, p, rows, slotsByKey, workerToken, winKeys, attemptNums, submitStatus.Results)
+				if applyErr != nil {
+					return applyErr
+				}
+				for wk, nextAt := range retryNextAt {
+					wi := byKey[wk]
+					wi.slot.NextAttemptAt = &nextAt
+					fallbackItems = append(fallbackItems, wi)
+				}
+				continue
+			}
+
+			batchCtx, cancel := context.WithTimeout(ctx, w.geminiBatchTimeout())
+			batchResults, batchErr := syncBatchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.ModelHydrogen4, reqs)
+			cancel()
+			if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
+				return batchErr
+			}
+			if batchErr != nil || len(batchResults) != len(reserved) {
+				if batchErr == nil {
+					batchErr = fmt.Errorf("unexpected activity review batch result count: got %d, want %d", len(batchResults), len(reserved))
+				}
+				w.logger.Warn("activity review batch failed; falling back to synchronous window execution",
+					zap.String("session_id", p.SessionID),
+					zap.Int("window_count", len(reserved)),
+					zap.Error(batchErr))
+				if syncErr := w.markActivityReviewWindowsSyncOnly(ctx, p, workerToken, winKeys); syncErr != nil && !errors.Is(syncErr, errActivitySourceSuperseded) {
+					return syncErr
+				}
+				for _, r := range reserved {
+					fallbackItems = append(fallbackItems, r.item.wi)
+				}
+				continue
+			}
+			retryNextAt, applyErr := w.applyActivityReviewBatchResults(ctx, p, rows, slotsByKey, workerToken, winKeys, attemptNums, batchResults)
+			if applyErr != nil {
+				return applyErr
+			}
+			for wk, nextAt := range retryNextAt {
+				wi := byKey[wk]
+				wi.slot.NextAttemptAt = &nextAt
+				fallbackItems = append(fallbackItems, wi)
+			}
+		}
+	} else {
+		fallbackItems = append(fallbackItems, workItems...)
 	}
 
 	sem := make(chan struct{}, maxConcurrentSegmentAnalyses)
@@ -727,14 +1379,14 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		errMu.Unlock()
 	}
 
-	for _, item := range workItems {
+	for _, item := range fallbackItems {
 		wg.Add(1)
 		go func(wi preparedWindowInputs) {
 			defer wg.Done()
 			if err := w.executeActivityReviewWindowWithRetry(
 				ctx, p, session, rows, localPath, duration, localProbed,
 				ensureUploaded, target, wi.slot, wi.trackingPrompt, wi.trackingImages,
-				workerToken, sem,
+				wi.preparedSheets, workerToken, sem,
 			); err != nil {
 				recordFatal(err)
 			}
@@ -748,6 +1400,17 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	if err := checkSessionWork(ctx); err != nil {
 		return err
 	}
+	scheduledSubmittedPoll := false
+	if submittedPollSeq > 0 && w.QueueClient != nil {
+		delay := w.nextActivityReviewBatchPollDelay(0, time.Now().UTC())
+		if enqErr := w.enqueueActivityReviewBatchPoll(ctx, p, submittedPollSeq, delay); enqErr != nil {
+			if errors.Is(enqErr, db.ErrSessionWorkCancelled) {
+				return enqErr
+			}
+			return fmt.Errorf("enqueue delayed activity review poll: %w", enqErr)
+		}
+		scheduledSubmittedPoll = true
+	}
 	if err := w.finalizeActivityReviewLedger(ctx, p, workerToken); err != nil {
 		if errors.Is(err, errActivitySourceSuperseded) {
 			releaseActiveLeasesOnAbort = false
@@ -756,7 +1419,76 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		return err
 	}
 	releaseActiveLeasesOnAbort = false
+	if hasPendingCancelToRetry && !rescheduleOnExternalLease && !scheduledStillRunningPoll && !scheduledSubmittedPoll {
+		if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
+			return cleanupErr
+		}
+	}
 	return nil
+}
+
+func partitionActivityReviewBatchItems(n int, sizeFn func(int) int, maxRawBytes, maxItems int) [][]int {
+	if n <= 0 {
+		return nil
+	}
+	if maxItems <= 0 {
+		maxItems = activityReviewBatchMaxItems
+	}
+	if maxRawBytes <= 0 {
+		maxRawBytes = activityReviewBatchMaxRawBytes
+	}
+	var groups [][]int
+	var current []int
+	currentBytes := 0
+	for i := 0; i < n; i++ {
+		sz := sizeFn(i)
+		if len(current) > 0 && (len(current) >= maxItems || currentBytes+sz > maxRawBytes) {
+			groups = append(groups, current)
+			current = nil
+			currentBytes = 0
+		}
+		current = append(current, i)
+		currentBytes += sz
+	}
+	if len(current) > 0 {
+		groups = append(groups, current)
+	}
+	return groups
+}
+
+func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysisResult, slot activityReviewWindowSlot, target, trackingPrompt string) string {
+	batchPolicy := ""
+	if hasActivityBatchTravelingPolicyContext(session, rows, slot.Indices) {
+		batchPolicy = promptpkg.TravelingMovementPolicyPrompt
+	}
+	return promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt + fmt.Sprintf(
+		"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
+		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
+	)
+}
+
+func parseAndOwnActivityReviewWindow(raw string, slot activityReviewWindowSlot, rows []db.ChunkAnalysisResult) ([]activity.ReviewedChunk, error) {
+	document := strings.TrimSpace(raw)
+	for _, m := range liveBlocks.FindAllStringSubmatch(raw, -1) {
+		if strings.EqualFold(m[1], "movement_observations") {
+			document = m[2]
+			break
+		}
+	}
+	doc, parseErr := activity.Decode([]byte(stripJSONFence(document)), slot.WinStart, slot.WinEnd)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	chunkReviews := make([]activity.ReviewedChunk, 0, len(slot.Indices))
+	for _, idx := range slot.Indices {
+		chunkRow := rows[idx]
+		chunkReviews = append(chunkReviews, activity.ReviewedChunk{
+			ChunkID:      chunkRow.ID,
+			State:        "completed",
+			Observations: activity.Own(doc, *chunkRow.MediaStartSecs, *chunkRow.MediaEndSecs),
+		})
+	}
+	return chunkReviews, nil
 }
 
 func (w *Worker) executeActivityReviewWindowWithRetry(
@@ -772,6 +1504,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 	slot activityReviewWindowSlot,
 	trackingPrompt string,
 	trackingImages [][]byte,
+	preExtractedSheets []FrameGridSheet,
 	workerToken string,
 	sem chan struct{},
 ) error {
@@ -779,14 +1512,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, "out_of_bounds", "invalid or out-of-bounds activity review window")
 	}
 
-	batchPolicy := ""
-	if hasActivityBatchTravelingPolicyContext(session, rows, slot.Indices) {
-		batchPolicy = promptpkg.TravelingMovementPolicyPrompt
-	}
-	prompt := promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt + fmt.Sprintf(
-		"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
-		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
-	)
+	prompt := buildActivityReviewWindowPrompt(session, rows, slot, target, trackingPrompt)
 
 	segStart := time.Duration(slot.WinStart * float64(time.Second))
 	segEnd := time.Duration(slot.WinEnd * float64(time.Second))
@@ -799,6 +1525,10 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		useVideoFallback bool
 		firstChunkID     uint
 	)
+	if len(preExtractedSheets) > 0 {
+		preparedSheets = preExtractedSheets
+		framesReady = true
+	}
 	if len(slot.ChunkIDs) > 0 {
 		firstChunkID = slot.ChunkIDs[0]
 	}
@@ -953,14 +1683,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		}
 
 		parseStart := time.Now()
-		document := strings.TrimSpace(raw)
-		for _, m := range liveBlocks.FindAllStringSubmatch(raw, -1) {
-			if strings.EqualFold(m[1], "movement_observations") {
-				document = m[2]
-				break
-			}
-		}
-		doc, parseErr := activity.Decode([]byte(stripJSONFence(document)), slot.WinStart, slot.WinEnd)
+		chunkReviews, parseErr := parseAndOwnActivityReviewWindow(raw, slot, rows)
 		parseMs := time.Since(parseStart).Milliseconds()
 		if parseErr != nil {
 			w.logger.Warn("activity review window attempt failed",
@@ -984,16 +1707,6 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 				zap.Error(parseErr),
 			)
 			return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, "parse", parseErr.Error())
-		}
-
-		chunkReviews := make([]activity.ReviewedChunk, 0, len(slot.Indices))
-		for _, idx := range slot.Indices {
-			chunkRow := rows[idx]
-			chunkReviews = append(chunkReviews, activity.ReviewedChunk{
-				ChunkID:      chunkRow.ID,
-				State:        "completed",
-				Observations: activity.Own(doc, *chunkRow.MediaStartSecs, *chunkRow.MediaEndSecs),
-			})
 		}
 
 		w.logger.Info("activity review window",
@@ -1095,6 +1808,13 @@ func findActivityReviewWindowByKey(ledger *activityReviewWindowLedger, key strin
 }
 
 func (w *Worker) reserveActivityReviewWindowAttempt(ctx context.Context, p activityReviewPayload, windowKey, workerToken string) (int, error) {
+	return w.reserveActivityReviewWindowAttemptWithLease(ctx, p, windowKey, workerToken, activityReviewLeaseDuration)
+}
+
+func (w *Worker) reserveActivityReviewWindowAttemptWithLease(ctx context.Context, p activityReviewPayload, windowKey, workerToken string, leaseDuration time.Duration) (int, error) {
+	if leaseDuration <= 0 {
+		leaseDuration = activityReviewLeaseDuration
+	}
 	var attempt int
 	err := w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, stored *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
 		slot := findActivityReviewWindowByKey(ledger, windowKey)
@@ -1114,7 +1834,7 @@ func (w *Worker) reserveActivityReviewWindowAttempt(ctx context.Context, p activ
 		}
 		slot.ReservedAttempts++
 		attempt = slot.ReservedAttempts
-		exp := time.Now().UTC().Add(activityReviewLeaseDuration)
+		exp := time.Now().UTC().Add(leaseDuration)
 		slot.LeaseExpiresAt = &exp
 		slot.NextAttemptAt = nil
 		return false, "", nil
@@ -1142,6 +1862,8 @@ func (w *Worker) recordActivityReviewWindowBackoff(
 		exp := nextAttemptAt.Add(activityReviewLeaseDuration)
 		slot.LeaseExpiresAt = &exp
 		slot.NextAttemptAt = &nextAttemptAt
+		slot.BatchJobName = ""
+		slot.SyncOnly = true
 		slot.LastStage = stage
 		slot.LastError = truncateActivityReviewError(errMsg)
 		return false, "", nil
@@ -1164,6 +1886,8 @@ func (w *Worker) saveActivityReviewWindowSuccess(
 		slot.LeaseToken = ""
 		slot.LeaseExpiresAt = nil
 		slot.NextAttemptAt = nil
+		slot.BatchJobName = ""
+		slot.SyncOnly = false
 		slot.LastStage = ""
 		slot.LastError = ""
 		state := stored.ReviewState
@@ -1189,6 +1913,8 @@ func (w *Worker) markActivityReviewWindowFailed(
 		slot.LeaseToken = ""
 		slot.LeaseExpiresAt = nil
 		slot.NextAttemptAt = nil
+		slot.BatchJobName = ""
+		slot.SyncOnly = false
 		slot.LastStage = stage
 		slot.LastError = truncateActivityReviewError(errMsg)
 		state := stored.ReviewState
@@ -1216,6 +1942,8 @@ func (w *Worker) failOverlongActivityReviewWindows(ctx context.Context, p activi
 				slot.LeaseToken = ""
 				slot.LeaseExpiresAt = nil
 				slot.NextAttemptAt = nil
+				slot.BatchJobName = ""
+				slot.SyncOnly = false
 				slot.LastStage = "duration_exceeded"
 			}
 		}
@@ -1234,6 +1962,14 @@ func (w *Worker) finalizeActivityReviewLedger(ctx context.Context, p activityRev
 		hasFailed := false
 		for i := range ledger.Windows {
 			slot := &ledger.Windows[i]
+			if slot.State == "pending" && slot.BatchJobName != "" {
+				if slot.LeaseToken == workerToken {
+					slot.LeaseToken = ""
+					slot.LeaseExpiresAt = nil
+				}
+				hasPending = true
+				continue
+			}
 			if slot.State == "pending" && slot.LeaseToken == workerToken {
 				if slot.ReservedAttempts >= activityReviewMaxWindowAttempts {
 					slot.State = "failed"
@@ -1265,6 +2001,514 @@ func (w *Worker) finalizeActivityReviewLedger(ctx context.Context, p activityRev
 		}
 		return true, "completed", nil
 	})
+}
+
+func (w *Worker) nextActivityReviewBatchPollDelay(pollCount int, submittedAt time.Time) time.Duration {
+	var delay time.Duration
+	customHook := w != nil && w.activityReviewBatchPollDelay != nil
+	if customHook {
+		delay = w.activityReviewBatchPollDelay(pollCount)
+	} else {
+		switch {
+		case pollCount <= 0:
+			delay = 15 * time.Second
+		case pollCount == 1:
+			delay = 30 * time.Second
+		case pollCount == 2:
+			delay = 45 * time.Second
+		default:
+			delay = 60 * time.Second
+		}
+	}
+	remaining := w.geminiBatchTimeout() - time.Since(submittedAt)
+	if remaining > 0 && remaining < delay && !(customHook && delay < time.Second) {
+		delay = remaining
+		if delay < time.Second {
+			delay = time.Second
+		}
+	}
+	if delay <= 0 {
+		delay = time.Second
+	}
+	return delay
+}
+
+func (w *Worker) enqueueActivityReviewBatchPoll(ctx context.Context, p activityReviewPayload, pollSeq int, delay time.Duration) error {
+	if w == nil || w.QueueClient == nil {
+		return nil
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	task := asynq.NewTask(TypeActivityReview, data, asynq.MaxRetry(2), asynq.Timeout(20*time.Minute))
+	taskID := fmt.Sprintf("activity-poll:%d:%s:%s:%d:%d", p.ProfileID, p.SessionID, p.SourceVersion, p.Generation, pollSeq)
+	_, err = w.QueueClient.Enqueue(task, asynq.ProcessIn(delay), asynq.TaskID(taskID))
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		return nil
+	}
+	return err
+}
+
+func (w *Worker) recordActivityReviewBatchSubmitted(ctx context.Context, p activityReviewPayload, workerToken string, job activityReviewBatchJob) (int, error) {
+	var pollSeq int
+	err := w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, stored *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
+		keySet := make(map[string]bool, len(job.WindowKeys))
+		for _, wk := range job.WindowKeys {
+			keySet[wk] = true
+		}
+		for i := range ledger.Windows {
+			slot := &ledger.Windows[i]
+			if keySet[slot.Key] && slot.State == "pending" && slot.LeaseToken == workerToken {
+				slot.BatchJobName = job.JobName
+				slot.LeaseToken = ""
+				slot.LeaseExpiresAt = nil
+				slot.NextAttemptAt = nil
+			}
+		}
+		ledger.BatchJobs = append(ledger.BatchJobs, job)
+		ledger.BatchPollSeq++
+		pollSeq = ledger.BatchPollSeq
+		state := stored.ReviewState
+		if state == "" || state == "queued" {
+			state = "running"
+		}
+		return true, state, nil
+	})
+	return pollSeq, err
+}
+
+func (w *Worker) recordActivityReviewBatchPolled(ctx context.Context, p activityReviewPayload, workerToken string, polledJobs []activityReviewBatchJob) (int, error) {
+	var pollSeq int
+	err := w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, _ *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
+		byName := make(map[string]activityReviewBatchJob, len(polledJobs))
+		for _, j := range polledJobs {
+			byName[j.JobName] = j
+		}
+		for i := range ledger.BatchJobs {
+			if updated, ok := byName[ledger.BatchJobs[i].JobName]; ok {
+				ledger.BatchJobs[i].PollCount = updated.PollCount
+				ledger.BatchJobs[i].LastPolledAt = updated.LastPolledAt
+			}
+		}
+		for i := range ledger.Windows {
+			slot := &ledger.Windows[i]
+			if slot.State == "pending" && slot.LeaseToken == workerToken {
+				if _, ok := byName[slot.BatchJobName]; ok {
+					slot.LeaseToken = ""
+					slot.LeaseExpiresAt = nil
+				}
+			}
+		}
+		ledger.BatchPollSeq++
+		pollSeq = ledger.BatchPollSeq
+		return false, "", nil
+	})
+	return pollSeq, err
+}
+
+func (w *Worker) markActivityReviewWindowsSyncOnly(ctx context.Context, p activityReviewPayload, workerToken string, windowKeys []string) error {
+	if len(windowKeys) == 0 {
+		return nil
+	}
+	keySet := make(map[string]bool, len(windowKeys))
+	for _, wk := range windowKeys {
+		keySet[wk] = true
+	}
+	return w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, _ *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
+		for i := range ledger.Windows {
+			slot := &ledger.Windows[i]
+			if slot.State == "pending" && keySet[slot.Key] && slot.LeaseToken == workerToken {
+				slot.SyncOnly = true
+				slot.BatchJobName = ""
+			}
+		}
+		return false, "", nil
+	})
+}
+
+// isTerminalBatchCancelError reports whether a CancelBatchJob result proves
+// the remote batch job no longer exists and can safely be dropped from
+// pending cancellation tracking. Auth/permission/precondition/rate/server
+// errors (such as 400, 401, 403, 408, 409, 429, 5xx) do NOT prove the remote
+// job ended and must retain the job ID for retry.
+func isTerminalBatchCancelError(err error) bool {
+	if err == nil {
+		return true
+	}
+	code, hasCode := gemini.HTTPStatusCode(err)
+	return hasCode && (code == http.StatusNotFound || code == http.StatusGone)
+}
+
+func (w *Worker) appendPendingCancelBatchJob(ctx context.Context, p activityReviewPayload, jobName string) {
+	trimmed := strings.TrimSpace(jobName)
+	if w == nil || w.DB == nil || trimmed == "" || p.ProfileID == 0 || strings.TrimSpace(p.SessionID) == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	if txErr := w.DB.WithContext(cleanupCtx).Transaction(func(tx *gorm.DB) error {
+		var locked db.Session
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+			First(&locked).Error; err != nil {
+			return err
+		}
+		if len(locked.ActivityReviewAttempts) == 0 {
+			return nil
+		}
+		var currentLedger activityReviewWindowLedger
+		if err := json.Unmarshal(locked.ActivityReviewAttempts, &currentLedger); err != nil {
+			return nil
+		}
+		currentLedger.PendingCancelJobs = appendUniqueStrings(currentLedger.PendingCancelJobs, trimmed)
+		rawLedger, err := json.Marshal(currentLedger)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&locked).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+	}); txErr != nil && w.logger != nil {
+		w.logger.Warn("failed to persist uncancelled activity review batch job ID",
+			zap.String("session_id", p.SessionID),
+			zap.String("job_name", trimmed),
+			zap.Error(txErr))
+	}
+}
+
+func (w *Worker) schedulePendingBatchCancelCleanup(ctx context.Context, p activityReviewPayload) error {
+	if w == nil || w.DB == nil || w.QueueClient == nil || p.ProfileID == 0 || strings.TrimSpace(p.SessionID) == "" {
+		return nil
+	}
+	var pollSeq int
+	txErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
+		var locked db.Session
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+			First(&locked).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if len(locked.ActivityReviewAttempts) == 0 {
+			return nil
+		}
+		var currentLedger activityReviewWindowLedger
+		if err := json.Unmarshal(locked.ActivityReviewAttempts, &currentLedger); err != nil {
+			return nil
+		}
+		if currentLedger.SourceVersion != p.SourceVersion ||
+			currentLedger.MediaGeneration != p.Generation ||
+			currentLedger.ReviewVersion != activity.Version ||
+			len(currentLedger.PendingCancelJobs) == 0 {
+			return nil
+		}
+		currentLedger.BatchPollSeq++
+		pollSeq = currentLedger.BatchPollSeq
+		rawLedger, err := json.Marshal(currentLedger)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&locked).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+	})
+	if txErr != nil {
+		if errors.Is(txErr, db.ErrSessionWorkCancelled) {
+			return txErr
+		}
+		return fmt.Errorf("reserve activity review poll seq for pending batch cancellation: %w", txErr)
+	}
+	if pollSeq <= 0 {
+		return nil
+	}
+	delay := w.nextActivityReviewBatchPollDelay(0, time.Now().UTC())
+	if enqErr := w.enqueueActivityReviewBatchPoll(ctx, p, pollSeq, delay); enqErr != nil {
+		if errors.Is(enqErr, db.ErrSessionWorkCancelled) {
+			return enqErr
+		}
+		return fmt.Errorf("enqueue delayed cleanup task for pending batch cancellation: %w", enqErr)
+	}
+	return nil
+}
+
+func (w *Worker) drainPendingCancelBatchJobs(ctx context.Context, p activityReviewPayload, jobNames []string) error {
+	uniqueNames := appendUniqueStrings(nil, jobNames...)
+	if len(uniqueNames) == 0 || w == nil || w.DB == nil || p.ProfileID == 0 || strings.TrimSpace(p.SessionID) == "" {
+		return nil
+	}
+	poller, ok := w.activityReviewBatchPoller()
+	if !ok {
+		return nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	resolved := make(map[string]bool, len(uniqueNames))
+	var firstTransientErr error
+	for _, name := range uniqueNames {
+		if cancelErr := poller.CancelBatchJob(cleanupCtx, name); cancelErr != nil {
+			if isTerminalBatchCancelError(cancelErr) {
+				resolved[name] = true
+				continue
+			}
+			w.logger.Warn("failed to cancel superseded activity review batch job; retaining job ID for retry",
+				zap.String("session_id", p.SessionID),
+				zap.String("job_name", name),
+				zap.Error(cancelErr))
+			if firstTransientErr == nil {
+				firstTransientErr = cancelErr
+			}
+			continue
+		}
+		resolved[name] = true
+	}
+
+	if len(resolved) > 0 {
+		if txErr := w.DB.WithContext(cleanupCtx).Transaction(func(tx *gorm.DB) error {
+			var locked db.Session
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+				First(&locked).Error; err != nil {
+				return err
+			}
+			if len(locked.ActivityReviewAttempts) == 0 {
+				return nil
+			}
+			var currentLedger activityReviewWindowLedger
+			if err := json.Unmarshal(locked.ActivityReviewAttempts, &currentLedger); err != nil {
+				return nil
+			}
+			keptPending := make([]string, 0, len(currentLedger.PendingCancelJobs))
+			for _, jName := range currentLedger.PendingCancelJobs {
+				trimmed := strings.TrimSpace(jName)
+				if trimmed == "" || resolved[trimmed] {
+					continue
+				}
+				keptPending = append(keptPending, trimmed)
+			}
+			currentLedger.PendingCancelJobs = keptPending
+			rawLedger, err := json.Marshal(currentLedger)
+			if err != nil {
+				return err
+			}
+			return tx.Model(&locked).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+		}); txErr != nil && firstTransientErr == nil {
+			firstTransientErr = txErr
+		}
+	}
+
+	return firstTransientErr
+}
+
+func (w *Worker) cancelActivityReviewBatchJobs(ctx context.Context, p activityReviewPayload) error {
+	if w == nil || w.DB == nil || p.ProfileID == 0 || strings.TrimSpace(p.SessionID) == "" {
+		return nil
+	}
+	poller, ok := w.activityReviewBatchPoller()
+	if !ok {
+		return nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	var session db.Session
+	if err := w.DB.WithContext(cleanupCtx).
+		Select("id, activity_review_attempts").
+		Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+		First(&session).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if len(session.ActivityReviewAttempts) == 0 {
+		return nil
+	}
+	var ledger activityReviewWindowLedger
+	if err := json.Unmarshal(session.ActivityReviewAttempts, &ledger); err != nil {
+		return nil
+	}
+	allJobNames := appendUniqueStrings(ledger.PendingCancelJobs, batchJobNames(ledger.BatchJobs)...)
+	if len(allJobNames) == 0 {
+		return nil
+	}
+
+	resolved := make(map[string]bool, len(allJobNames))
+	var firstTransientErr error
+	for _, name := range allJobNames {
+		if cancelErr := poller.CancelBatchJob(cleanupCtx, name); cancelErr != nil {
+			if isTerminalBatchCancelError(cancelErr) {
+				resolved[name] = true
+				continue
+			}
+			w.logger.Warn("failed to cancel archived activity review batch job; retaining job ID for retry",
+				zap.String("session_id", p.SessionID),
+				zap.String("job_name", name),
+				zap.Error(cancelErr))
+			if firstTransientErr == nil {
+				firstTransientErr = cancelErr
+			}
+			continue
+		}
+		resolved[name] = true
+	}
+
+	if len(resolved) > 0 {
+		if txErr := w.DB.WithContext(cleanupCtx).Transaction(func(tx *gorm.DB) error {
+			var locked db.Session
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+				First(&locked).Error; err != nil {
+				return err
+			}
+			if len(locked.ActivityReviewAttempts) == 0 {
+				return nil
+			}
+			var currentLedger activityReviewWindowLedger
+			if err := json.Unmarshal(locked.ActivityReviewAttempts, &currentLedger); err != nil {
+				return nil
+			}
+			kept := make([]activityReviewBatchJob, 0, len(currentLedger.BatchJobs))
+			for _, j := range currentLedger.BatchJobs {
+				name := strings.TrimSpace(j.JobName)
+				if name == "" || resolved[name] {
+					continue
+				}
+				kept = append(kept, j)
+			}
+			currentLedger.BatchJobs = kept
+			keptPending := make([]string, 0, len(currentLedger.PendingCancelJobs))
+			for _, jName := range currentLedger.PendingCancelJobs {
+				trimmed := strings.TrimSpace(jName)
+				if trimmed == "" || resolved[trimmed] {
+					continue
+				}
+				keptPending = append(keptPending, trimmed)
+			}
+			currentLedger.PendingCancelJobs = keptPending
+			for i := range currentLedger.Windows {
+				slot := &currentLedger.Windows[i]
+				if slot.State == "pending" && resolved[slot.BatchJobName] {
+					slot.BatchJobName = ""
+					slot.LeaseToken = ""
+					slot.LeaseExpiresAt = nil
+				}
+			}
+			rawLedger, err := json.Marshal(currentLedger)
+			if err != nil {
+				return err
+			}
+			return tx.Model(&locked).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+		}); txErr != nil && firstTransientErr == nil {
+			firstTransientErr = txErr
+		}
+	}
+
+	return firstTransientErr
+}
+
+func (w *Worker) removeActivityReviewBatchJob(ctx context.Context, p activityReviewPayload, workerToken, jobName string, clearWindowJobName, retainForCancel bool) error {
+	return w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, _ *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
+		kept := make([]activityReviewBatchJob, 0, len(ledger.BatchJobs))
+		for _, j := range ledger.BatchJobs {
+			if j.JobName != jobName {
+				kept = append(kept, j)
+			}
+		}
+		ledger.BatchJobs = kept
+		if retainForCancel {
+			ledger.PendingCancelJobs = appendUniqueStrings(ledger.PendingCancelJobs, jobName)
+		}
+		if clearWindowJobName {
+			exp := time.Now().UTC().Add(activityReviewLeaseDuration)
+			for i := range ledger.Windows {
+				slot := &ledger.Windows[i]
+				if slot.State == "pending" && slot.BatchJobName == jobName {
+					slot.BatchJobName = ""
+					slot.SyncOnly = true
+					if slot.LeaseToken == workerToken {
+						slot.LeaseExpiresAt = &exp
+					}
+				}
+			}
+		}
+		return false, "", nil
+	})
+}
+
+func (w *Worker) applyActivityReviewBatchResults(
+	ctx context.Context,
+	p activityReviewPayload,
+	rows []db.ChunkAnalysisResult,
+	slotsByKey map[string]activityReviewWindowSlot,
+	workerToken string,
+	windowKeys []string,
+	attemptNums []int,
+	batchResults []gemini.BatchSegmentResult,
+) (map[string]time.Time, error) {
+	retryNextAt := make(map[string]time.Time)
+	for j, res := range batchResults {
+		if j >= len(windowKeys) || j >= len(attemptNums) {
+			break
+		}
+		windowKey := windowKeys[j]
+		attemptNum := attemptNums[j]
+		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, windowKey, attemptNum)
+		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review:batch", reqKey, res.Usage)
+
+		slot, ok := slotsByKey[windowKey]
+		if !ok {
+			continue
+		}
+		var firstChunkID uint
+		if len(slot.ChunkIDs) > 0 {
+			firstChunkID = slot.ChunkIDs[0]
+		}
+		if res.Err != nil {
+			if err := checkSessionWork(ctx); err != nil {
+				return nil, err
+			}
+			retryable := isRetryableActivityReviewAIError(ctx, res.Err) && attemptNum < activityReviewMaxWindowAttempts
+			if !retryable {
+				if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, "ai_call", res.Err.Error()); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			delay := activityReviewRetryDelay(attemptNum, res.Err)
+			nextAt := time.Now().UTC().Add(delay)
+			if err := w.recordActivityReviewWindowBackoff(ctx, p, windowKey, workerToken, "ai_call", res.Err.Error(), nextAt); err != nil {
+				if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
+					continue
+				}
+				return nil, err
+			}
+			retryNextAt[windowKey] = nextAt
+			continue
+		}
+
+		chunkReviews, parseErr := parseAndOwnActivityReviewWindow(res.Analysis, slot, rows)
+		if parseErr != nil {
+			w.logger.Warn("activity review batch window attempt failed",
+				zap.String("session_id", p.SessionID),
+				zap.String("window_key", windowKey),
+				zap.Uint("chunk_id", firstChunkID),
+				zap.String("stage", "parse"),
+				zap.Int("attempt", attemptNum),
+				zap.Error(parseErr))
+			if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, "parse", parseErr.Error()); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := w.saveActivityReviewWindowSuccess(ctx, p, windowKey, workerToken, chunkReviews); err != nil {
+			if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
+				continue
+			}
+			return nil, err
+		}
+	}
+	return retryNextAt, nil
 }
 
 func (w *Worker) releaseActivityReviewWorkerLeases(ctx context.Context, p activityReviewPayload, workerToken string) error {

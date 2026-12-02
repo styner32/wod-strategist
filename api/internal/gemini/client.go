@@ -87,6 +87,7 @@ type exactSegmentOffsets struct {
 }
 
 type exactSegmentOffsetsContextKey struct{}
+type exactBatchSegmentOffsetsContextKey struct{}
 type thinkingLevelContextKey struct{}
 type segmentFPSContextKey struct{}
 type videoIntervalContextKey struct{}
@@ -138,6 +139,12 @@ func HTTPStatusCode(err error) (int, bool) {
 	var ra *RetryAfterError
 	if errors.As(err, &ra) && ra.StatusCode > 0 {
 		return ra.StatusCode, true
+	}
+	var batchErr *BatchItemError
+	if errors.As(err, &batchErr) {
+		if code, ok := batchErr.HTTPStatusCode(); ok {
+			return code, true
+		}
 	}
 	return 0, false
 }
@@ -256,7 +263,8 @@ type exactSegmentOffsetsTransport struct {
 
 func (t exactSegmentOffsetsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	offsets, ok := req.Context().Value(exactSegmentOffsetsContextKey{}).(exactSegmentOffsets)
-	if !ok || req.Body == nil {
+	batchOffsets, batchOK := req.Context().Value(exactBatchSegmentOffsetsContextKey{}).([]exactSegmentOffsets)
+	if (!ok && !batchOK) || req.Body == nil {
 		return t.base.RoundTrip(req)
 	}
 
@@ -272,7 +280,11 @@ func (t exactSegmentOffsetsTransport) RoundTrip(req *http.Request) (*http.Respon
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode segment analysis request: %w", err)
 	}
-	if !replaceVideoMetadataOffsets(payload, offsets) {
+	if batchOK {
+		if !replaceBatchVideoMetadataOffsets(payload, batchOffsets) {
+			return nil, fmt.Errorf("batch segment analysis request is missing video metadata")
+		}
+	} else if !replaceVideoMetadataOffsets(payload, offsets) {
 		return nil, fmt.Errorf("segment analysis request is missing video metadata")
 	}
 	body, err = json.Marshal(payload)
@@ -287,6 +299,34 @@ func (t exactSegmentOffsetsTransport) RoundTrip(req *http.Request) (*http.Respon
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 	return t.base.RoundTrip(forward)
+}
+
+func replaceBatchVideoMetadataOffsets(payload map[string]any, batchOffsets []exactSegmentOffsets) bool {
+	if len(batchOffsets) == 0 {
+		return false
+	}
+	idx := 0
+	var walk func(node any)
+	walk = func(node any) {
+		switch v := node.(type) {
+		case map[string]any:
+			if _, hasContents := v["contents"]; hasContents && idx < len(batchOffsets) {
+				if replaceVideoMetadataOffsets(v, batchOffsets[idx]) {
+					idx++
+					return
+				}
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(payload)
+	return idx == len(batchOffsets)
 }
 
 func replaceVideoMetadataOffsets(payload map[string]any, offsets exactSegmentOffsets) bool {

@@ -1,0 +1,514 @@
+package gemini
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/testhelpers"
+	"go.uber.org/zap"
+	"google.golang.org/genai"
+)
+
+var _ = Describe("Gemini Batch API", func() {
+	const baseURL = "https://batch.test"
+	var (
+		transport *testhelpers.MockTransport
+		client    *Client
+	)
+
+	BeforeEach(func() {
+		transport = testhelpers.NewMockTransport()
+		budget := int32(4096)
+		var err error
+		client, err = NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:          "test-key",
+			Model:           ModelCarbon4,
+			BaseURL:         baseURL,
+			ThinkingBudget:  &budget,
+			IncludeThoughts: true,
+			HTTPClient:      &http.Client{Transport: transport},
+			PollInterval:    time.Millisecond,
+			Sleep:           func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("submits AnalyzeSegmentsBatch with exact fractional offsets, per-item FPS, tracking images, polling, usage, and MAX_TOKENS handling", func() {
+		var mu sync.Mutex
+		var createBodies []string
+		observerRT := argonRequestObserver(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v1beta/models/"+ModelCarbon4+":batchGenerateContent" && req.Body != nil {
+				raw, _ := io.ReadAll(req.Body)
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				mu.Lock()
+				createBodies = append(createBodies, string(raw))
+				mu.Unlock()
+			}
+			return transport.RoundTrip(req)
+		})
+		budget := int32(2048)
+		obsClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:          "test-key",
+			Model:           ModelCarbon4,
+			BaseURL:         baseURL,
+			ThinkingBudget:  &budget,
+			IncludeThoughts: true,
+			HTTPClient:      &http.Client{Transport: observerRT},
+			PollInterval:    time.Millisecond,
+			Sleep:           func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/seg-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/seg-job-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/seg-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/seg-job-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/seg-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content": map[string]any{
+													"parts": []any{
+														map[string]any{"text": "step 1 thought\n", "thought": true},
+														map[string]any{"text": "Segment 1 clean reps"},
+													},
+												},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     120,
+											"candidatesTokenCount": 45,
+											"thoughtsTokenCount":   15,
+											"totalTokenCount":      180,
+										},
+									},
+								},
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "MAX_TOKENS",
+												"content": map[string]any{
+													"parts": []any{
+														map[string]any{"text": "truncated segment 2"},
+													},
+												},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     90,
+											"candidatesTokenCount": 32768,
+											"totalTokenCount":      32858,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		jpegBytes := []byte{0xff, 0xd8, 0xff, 0xd9}
+		results, err := obsClient.AnalyzeSegmentsBatch(context.Background(), ModelCarbon4, []BatchSegmentRequest{
+			{
+				FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+				MIMEType: "video/mp4",
+				Start:    0,
+				End:      47500 * time.Millisecond,
+				FPS:      5.0,
+				Prompt:   "Analyze snatch",
+				Images:   [][]byte{jpegBytes},
+			},
+			{
+				FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+				MIMEType: "video/mp4",
+				Start:    47500 * time.Millisecond,
+				End:      90 * time.Second,
+				FPS:      2.0,
+				Prompt:   "Analyze warmup",
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(results).To(HaveLen(2))
+		Expect(results[0].Err).NotTo(HaveOccurred())
+		Expect(results[0].Analysis).To(Equal("Segment 1 clean reps"))
+		Expect(results[0].Usage).NotTo(BeNil())
+		Expect(results[0].Usage.Model).To(Equal(ModelCarbon4))
+		Expect(results[0].Usage.PromptTokens).To(Equal(int32(120)))
+		Expect(results[0].Usage.CandidateTokens).To(Equal(int32(45)))
+		Expect(results[0].Usage.Details).NotTo(BeNil())
+		Expect(results[0].Usage.Details.Thinking).NotTo(BeNil())
+		Expect(*results[0].Usage.Details.Thinking).To(Equal(int64(15)))
+		Expect(results[0].Usage.ThoughtSummary).To(ContainSubstring("step 1 thought"))
+
+		Expect(results[1].Err).To(HaveOccurred())
+		Expect(results[1].Err.Error()).To(ContainSubstring("MAX_TOKENS"))
+		Expect(results[1].Usage).NotTo(BeNil())
+		Expect(results[1].Usage.PromptTokens).To(Equal(int32(90)))
+
+		Expect(transport.Verify()).To(Succeed())
+
+		mu.Lock()
+		Expect(createBodies).To(HaveLen(1))
+		body := createBodies[0]
+		mu.Unlock()
+		Expect(body).To(ContainSubstring(`"startOffset":"0s"`))
+		Expect(body).To(ContainSubstring(`"endOffset":"47.500s"`))
+		Expect(body).To(ContainSubstring(`"startOffset":"47.500s"`))
+		Expect(body).To(ContainSubstring(`"endOffset":"90s"`))
+		Expect(body).To(ContainSubstring(`"fps":5`))
+		Expect(body).To(ContainSubstring(`"fps":2`))
+		Expect(body).To(ContainSubstring(`"mediaResolution":"MEDIA_RESOLUTION_MEDIUM"`))
+		Expect(body).To(ContainSubstring(`"mimeType":"image/jpeg"`))
+		Expect(body).To(ContainSubstring(`"maxOutputTokens":32768`))
+		Expect(body).NotTo(ContainSubstring("thinkingBudget"))
+	})
+
+	It("cancels the remote batch job when context is cancelled while polling", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelHydrogen4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/cancel-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		cancelOnSleepClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:       "test-key",
+			Model:        ModelHydrogen4,
+			BaseURL:      baseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep: func(time.Duration) {
+				cancel()
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/batches/cancel-job-1:cancel").
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+
+		_, err = cancelOnSleepClient.AnalyzeSegmentsBatch(ctx, ModelHydrogen4, []BatchSegmentRequest{{
+			FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+			MIMEType: "video/mp4",
+			Start:    0,
+			End:      10 * time.Second,
+			Prompt:   "Analyze segment",
+		}})
+		Expect(err).To(MatchError(context.Canceled))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("submits AnalyzeFrameGridsBatch with high media resolution, per-item thinking levels, and inline images", func() {
+		var captured map[string]any
+		observerRT := argonRequestObserver(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v1beta/models/"+ModelHydrogen4+":batchGenerateContent" && req.Body != nil {
+				raw, _ := io.ReadAll(req.Body)
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				Expect(json.Unmarshal(raw, &captured)).To(Succeed())
+			}
+			return transport.RoundTrip(req)
+		})
+		fgClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:       "test-key",
+			Model:        ModelHydrogen4,
+			BaseURL:      baseURL,
+			HTTPClient:   &http.Client{Transport: observerRT},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelHydrogen4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/grid-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content": map[string]any{
+													"parts": []any{
+														map[string]any{"text": `{"version":1,"events":[{"movement":"Air Squat","unit":"reps","complete":true}]}`},
+													},
+												},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     200,
+											"candidatesTokenCount": 30,
+											"totalTokenCount":      230,
+										},
+									},
+								},
+								map[string]any{
+									"error": map[string]any{
+										"code":    500,
+										"message": "internal item error",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		img := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
+		results, err := fgClient.AnalyzeFrameGridsBatch(context.Background(), ModelHydrogen4, []BatchFrameGridRequest{
+			{
+				Images:        [][]byte{img},
+				MIMEType:      "image/jpeg",
+				Prompt:        "Count air squats",
+				ThinkingLevel: "LOW",
+			},
+			{
+				Images:        [][]byte{img},
+				MIMEType:      "image/jpeg",
+				Prompt:        "Count wallballs",
+				ThinkingLevel: "MEDIUM",
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(results).To(HaveLen(2))
+		Expect(results[0].Err).NotTo(HaveOccurred())
+		Expect(results[0].Analysis).To(ContainSubstring("Air Squat"))
+		Expect(results[0].Usage).NotTo(BeNil())
+		Expect(results[0].Usage.PromptTokens).To(Equal(int32(200)))
+		Expect(results[1].Err).To(HaveOccurred())
+		Expect(results[1].Err.Error()).To(ContainSubstring("internal item error"))
+
+		Expect(transport.Verify()).To(Succeed())
+
+		rawCaptured, err := json.Marshal(captured)
+		Expect(err).NotTo(HaveOccurred())
+		bodyStr := string(rawCaptured)
+		Expect(bodyStr).To(ContainSubstring(string(genai.MediaResolutionHigh)))
+		Expect(bodyStr).To(ContainSubstring(`"thinkingLevel":"LOW"`))
+		Expect(bodyStr).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
+		Expect(client).NotTo(BeNil())
+	})
+
+	It("supports non-blocking SubmitFrameGridsBatch, PollBatchJob, and CancelBatchJob", func() {
+		fgClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:       "test-key",
+			Model:        ModelHydrogen4,
+			BaseURL:      baseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelHydrogen4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/nonblock-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		img := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
+		submitted, err := fgClient.SubmitFrameGridsBatch(context.Background(), ModelHydrogen4, []BatchFrameGridRequest{{
+			Images:        [][]byte{img},
+			MIMEType:      "image/jpeg",
+			Prompt:        "Count air squats",
+			ThinkingLevel: "LOW",
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(submitted.JobName).To(Equal("batches/nonblock-1"))
+		Expect(submitted.Done).To(BeFalse())
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/nonblock-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/nonblock-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+		poll1, err := fgClient.PollBatchJob(context.Background(), ModelHydrogen4, "batches/nonblock-1", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(poll1.Done).To(BeFalse())
+		Expect(poll1.State).To(Equal(genai.JobStateRunning))
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/nonblock-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/nonblock-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content": map[string]any{
+													"parts": []any{map[string]any{"text": "async rep output"}},
+												},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     150,
+											"candidatesTokenCount": 25,
+											"totalTokenCount":      175,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		poll2, err := fgClient.PollBatchJob(context.Background(), ModelHydrogen4, "batches/nonblock-1", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(poll2.Done).To(BeTrue())
+		Expect(poll2.Err).NotTo(HaveOccurred())
+		Expect(poll2.Results).To(HaveLen(1))
+		Expect(poll2.Results[0].Analysis).To(Equal("async rep output"))
+		Expect(poll2.Results[0].Usage).NotTo(BeNil())
+		Expect(poll2.Results[0].Usage.PromptTokens).To(Equal(int32(150)))
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/nonblock-failed").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/nonblock-failed",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_FAILED",
+				},
+			})
+		pollFailed, err := fgClient.PollBatchJob(context.Background(), ModelHydrogen4, "batches/nonblock-failed", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pollFailed.Done).To(BeTrue())
+		Expect(pollFailed.Err).To(HaveOccurred())
+		Expect(pollFailed.State).To(Equal(genai.JobStateFailed))
+
+		transport.New(baseURL).
+			Post("/v1beta/batches/nonblock-cancel:cancel").
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+		Expect(fgClient.CancelBatchJob(context.Background(), "batches/nonblock-cancel")).To(Succeed())
+		Expect(fgClient.CancelBatchJob(context.Background(), "")).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("cancels the remote batch job on terminal Batches.Get poll failure even when ctx is still active", func() {
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/poll-fail-cancel-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/poll-fail-cancel-1").
+			Reply(http.StatusBadRequest).
+			JSON(map[string]any{"error": map[string]any{"code": 400, "message": "invalid job poll"}})
+
+		transport.New(baseURL).
+			Post("/v1beta/batches/poll-fail-cancel-1:cancel").
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+
+		_, err := client.AnalyzeSegmentsBatch(context.Background(), ModelCarbon4, []BatchSegmentRequest{{
+			FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+			MIMEType: "video/mp4",
+			Start:    0,
+			End:      10 * time.Second,
+			Prompt:   "Analyze segment",
+		}})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("poll batch job batches/poll-fail-cancel-1"))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("classifies per-item BatchItemError gRPC and HTTP codes via HTTPStatusCode", func() {
+		code8 := int32(8)   // RESOURCE_EXHAUSTED -> 429
+		code14 := int32(14) // UNAVAILABLE -> 503
+		code4 := int32(4)   // DEADLINE_EXCEEDED -> 504
+		code503 := int32(503)
+		code3 := int32(3)   // INVALID_ARGUMENT -> 400
+		code12 := int32(12) // UNIMPLEMENTED -> 501
+
+		cases := []struct {
+			code         int32
+			expectedHTTP int
+		}{
+			{code8, 429},
+			{code14, 503},
+			{code4, 504},
+			{code503, 503},
+			{code3, 400},
+			{code12, 501},
+		}
+		for i, tc := range cases {
+			c := tc.code
+			res := parseBatchInlinedResponse(i, ModelHydrogen4, &genai.InlinedResponse{
+				Error: &genai.JobError{Code: &c, Message: "item error"},
+			})
+			Expect(res.Err).To(HaveOccurred())
+			var itemErr *BatchItemError
+			Expect(res.Err).To(BeAssignableToTypeOf(itemErr))
+			gotCode, ok := HTTPStatusCode(res.Err)
+			Expect(ok).To(BeTrue(), "code=%d", tc.code)
+			Expect(gotCode).To(Equal(tc.expectedHTTP), "code=%d", tc.code)
+		}
+	})
+})

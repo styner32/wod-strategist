@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/wod-strategist/api/internal/db"
@@ -21,6 +22,11 @@ const (
 
 	PreferredClientGemini = "gemini"
 	PreferredClientOpenAI = "openai"
+
+	DefaultGeminiBatchTimeout     = 20 * time.Minute
+	maxGeminiBatchTimeout         = 24 * time.Hour
+	GeminiBatchTaskVideoSegment   = "video:segment"
+	GeminiBatchTaskActivityReview = "activity:review"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -84,8 +90,11 @@ type Worker struct {
 	GeminiThinkingChunk  string  // GEMINI_THINKING_CHUNK — default "LOW"
 	GeminiChunkFPS       float64 // GEMINI_CHUNK_FPS — default 2.0; valid range [1, 24]
 	GeminiWarmupPass2FPS float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
-	GeminiThinkingBudget *int32  // GEMINI_THINKING_BUDGET — optional token count
-	UseCache             bool    // GEMINI_USE_CACHE — enable context caching for long videos
+	GeminiThinkingBudget    *int32        // GEMINI_THINKING_BUDGET — optional token count
+	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
+	GeminiBatchEnabledTasks []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
+	GeminiBatchTimeout      time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
+	UseCache                bool          // GEMINI_USE_CACHE — enable context caching for long videos
 	PipelineMode         string  // PIPELINE_MODE — legacy, optimized, compare
 }
 
@@ -213,6 +222,8 @@ func InitWorker() (Worker, error) {
 
 	chunkFPS, chunkFPSErr := parseFPS("GEMINI_CHUNK_FPS")
 	warmupPass2FPS, warmupPass2FPSErr := parseFPS("GEMINI_WARMUP_PASS2_FPS")
+	batchTasks, batchTasksErr := parseGeminiBatchEnabledTasks(os.Getenv("GEMINI_BATCH_ENABLED_TASKS"))
+	batchTimeout, batchTimeoutErr := parseGeminiBatchTimeout(os.Getenv("GEMINI_BATCH_TIMEOUT"))
 	concurrency, concurrencyErr := parsePositiveIntWithDefault("WORKER_CONCURRENCY", defaultWorkerConcurrency)
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
@@ -247,9 +258,12 @@ func InitWorker() (Worker, error) {
 		GeminiThinkingLevel:  thinkingLevel,
 		GeminiThinkingChunk:  thinkingChunk,
 		GeminiChunkFPS:       chunkFPS,
-		GeminiThinkingBudget: thinkingBudget,
-		GeminiWarmupPass2FPS: warmupPass2FPS,
-		UseCache:             strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
+		GeminiThinkingBudget:    thinkingBudget,
+		GeminiWarmupPass2FPS:    warmupPass2FPS,
+		GeminiBatchEnabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
+		GeminiBatchEnabledTasks: batchTasks,
+		GeminiBatchTimeout:      batchTimeout,
+		UseCache:                strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
 		PipelineMode:         pMode,
 	}
 
@@ -274,6 +288,8 @@ func InitWorker() (Worker, error) {
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
 		warmupPass2FPSErr,
+		batchTasksErr,
+		batchTimeoutErr,
 	); err != nil {
 		return Worker{}, err
 	}
@@ -479,4 +495,59 @@ func validatePreferredClient(preferred string) error {
 	default:
 		return fmt.Errorf("invalid PREFERRED_CLIENT %q: must be one of %s, %s", preferred, PreferredClientGemini, PreferredClientOpenAI)
 	}
+}
+
+func parseGeminiBatchEnabledTasks(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []string{GeminiBatchTaskVideoSegment, GeminiBatchTaskActivityReview}, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]bool, len(parts))
+	tasks := make([]string, 0, len(parts))
+	hasNone := false
+	for _, part := range parts {
+		token := strings.ToLower(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+		if token == "none" {
+			hasNone = true
+			continue
+		}
+		if token != GeminiBatchTaskVideoSegment && token != GeminiBatchTaskActivityReview {
+			return nil, fmt.Errorf("GEMINI_BATCH_ENABLED_TASKS contains unsupported task %q (allowed: video:segment, activity:review, or none)", token)
+		}
+		if !seen[token] {
+			seen[token] = true
+			tasks = append(tasks, token)
+		}
+	}
+
+	if hasNone {
+		if len(tasks) > 0 {
+			return nil, fmt.Errorf(`GEMINI_BATCH_ENABLED_TASKS cannot combine "none" with other tasks`)
+		}
+		return []string{}, nil
+	}
+	if len(tasks) == 0 {
+		return nil, fmt.Errorf("GEMINI_BATCH_ENABLED_TASKS must specify video:segment, activity:review, or none")
+	}
+	return tasks, nil
+}
+
+func parseGeminiBatchTimeout(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultGeminiBatchTimeout, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("GEMINI_BATCH_TIMEOUT must be a valid duration (e.g. 20m), got %q: %w", raw, err)
+	}
+	if d <= 0 || d > maxGeminiBatchTimeout {
+		return 0, fmt.Errorf("GEMINI_BATCH_TIMEOUT must be > 0 and <= 24h, got %s", d)
+	}
+	return d, nil
 }

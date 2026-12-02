@@ -341,6 +341,55 @@ func (g *sessionWorkGemini) AnalyzeHighlightAgentic(ctx context.Context, fileURI
 	}
 	return g.GeminiClient.AnalyzeHighlightAgentic(ctx, fileURI, mimeType, prompt)
 }
+func (g *sessionWorkGemini) AnalyzeSegmentsBatch(ctx context.Context, model string, requests []gemini.BatchSegmentRequest) ([]gemini.BatchSegmentResult, error) {
+	if err := checkSessionWork(ctx); err != nil {
+		return nil, err
+	}
+	bc, ok := g.GeminiClient.(segmentBatchGeminiClient)
+	if !ok {
+		return nil, errors.New("gemini client does not support segment batch analysis")
+	}
+	return bc.AnalyzeSegmentsBatch(ctx, model, requests)
+}
+func (g *sessionWorkGemini) AnalyzeFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) ([]gemini.BatchSegmentResult, error) {
+	if err := checkSessionWork(ctx); err != nil {
+		return nil, err
+	}
+	bc, ok := g.GeminiClient.(frameGridBatchGeminiClient)
+	if !ok {
+		return nil, errors.New("gemini client does not support frame grid batch analysis")
+	}
+	return bc.AnalyzeFrameGridsBatch(ctx, model, requests)
+}
+func (g *sessionWorkGemini) SubmitFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) (*gemini.BatchJobStatus, error) {
+	if err := checkSessionWork(ctx); err != nil {
+		return nil, err
+	}
+	bc, ok := g.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	if !ok {
+		return nil, errors.New("gemini client does not support async frame grid batch submission")
+	}
+	return bc.SubmitFrameGridsBatch(ctx, model, requests)
+}
+func (g *sessionWorkGemini) PollBatchJob(ctx context.Context, model, jobName string, expectedCount int) (*gemini.BatchJobStatus, error) {
+	if err := checkSessionWork(ctx); err != nil {
+		return nil, err
+	}
+	bc, ok := g.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	if !ok {
+		return nil, errors.New("gemini client does not support async batch polling")
+	}
+	return bc.PollBatchJob(ctx, model, jobName, expectedCount)
+}
+func (g *sessionWorkGemini) CancelBatchJob(ctx context.Context, jobName string) error {
+	bc, ok := g.GeminiClient.(frameGridAsyncBatchGeminiClient)
+	if !ok {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return bc.CancelBatchJob(cleanup, jobName)
+}
 
 type sessionWorkOpenAI struct{ OpenAIClient }
 
@@ -397,10 +446,21 @@ func (w *Worker) HandleActivityReviewTask(ctx context.Context, t *asynq.Task) er
 
 	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
 	if err != nil {
+		if errors.Is(err, db.ErrSessionWorkCancelled) {
+			if cancelErr := w.cancelActivityReviewBatchJobs(ctx, p); cancelErr != nil {
+				return cancelErr
+			}
+		}
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleActivityReviewTask(workCtx, t))
+	runErr := w.scopedSessionWorker(workCtx).handleActivityReviewTask(workCtx, t)
+	if errors.Is(runErr, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(workCtx), db.ErrSessionWorkCancelled) {
+		if cancelErr := w.cancelActivityReviewBatchJobs(ctx, p); cancelErr != nil {
+			return cancelErr
+		}
+	}
+	return sessionWorkResult(workCtx, runErr)
 }
 
 func (w *Worker) HandleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) error {

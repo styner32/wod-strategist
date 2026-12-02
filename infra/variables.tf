@@ -69,6 +69,24 @@ variable "gemini_include_thoughts" {
   default     = true
 }
 
+variable "enable_gemini_batch" {
+  description = "Enable Gemini Batch API (50% discount) for Pass 2 segment analysis and activity review with automatic synchronous fallback"
+  type        = bool
+  default     = true
+}
+
+variable "gemini_batch_enabled_tasks" {
+  description = "Comma-separated list of eligible tasks allowed to use Gemini Batch API (video:segment, activity:review, or none)"
+  type        = string
+  default     = "video:segment,activity:review"
+}
+
+variable "gemini_batch_timeout" {
+  description = "Per-batch Gemini Batch API timeout as a Go duration (e.g. 20m; must be > 0 and <= 24h)"
+  type        = string
+  default     = "20m"
+}
+
 variable "openai_api_key" {
   description = "API Key for OpenAI API"
   type        = string
