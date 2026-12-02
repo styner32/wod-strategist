@@ -33,7 +33,7 @@ const (
 	activityReviewAICallTimeout          = 180 * time.Second
 	activityReviewLeaseDuration          = 210 * time.Second
 	activityReviewMaxRetryAfter          = 5 * time.Minute
-	activityReviewBatchMaxRawBytes       = 8 * 1024 * 1024
+	activityReviewBatchMaxRawBytes       = 12 * 1024 * 1024
 	activityReviewBatchMaxSingleRawBytes = 14 * 1024 * 1024
 	activityReviewBatchMaxItems            = 10
 	activityReviewBatchPollTimeout         = 30 * time.Second

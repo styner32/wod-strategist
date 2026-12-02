@@ -38,6 +38,19 @@ var _ = Describe("Batch API integration", func() {
 			}))
 		})
 
+		It("packs two 5 MiB windows into one sub-batch and splits three 5 MiB windows under activityReviewBatchMaxRawBytes", func() {
+			twoFiveMiB := []int{5 * 1024 * 1024, 5 * 1024 * 1024}
+			Expect(partitionActivityReviewBatchItems(len(twoFiveMiB), func(i int) int { return twoFiveMiB[i] }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)).To(Equal([][]int{
+				{0, 1},
+			}))
+
+			threeFiveMiB := []int{5 * 1024 * 1024, 5 * 1024 * 1024, 5 * 1024 * 1024}
+			Expect(partitionActivityReviewBatchItems(len(threeFiveMiB), func(i int) int { return threeFiveMiB[i] }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)).To(Equal([][]int{
+				{0, 1},
+				{2},
+			}))
+		})
+
 		It("returns nil when item count is non-positive", func() {
 			Expect(partitionActivityReviewBatchItems(0, func(int) int { return 1 }, 100, 10)).To(BeNil())
 		})

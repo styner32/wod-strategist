@@ -26,7 +26,7 @@ const workoutObservationPrompt = `
 
 ## Independent current-window workout observations
 Observe ONLY the target person in the exact current segment media bounds. Prior observations, scores, history and accumulated fatigue are not inputs. Do not produce a session score, fatigue/recovery estimate, strength conclusion or intensity interpretation here.
-Append a fenced workout_observations JSON block. All timestamps are absolute FULL VIDEO media seconds, inside the current segment. Preserve complete visible repetition cycles with start/completion times and direct visual evidence; never substitute estimated counts/cadence, workout targets or missing evidence. Incomplete cycles go to unassessed with reason incomplete_cycle. A long segment must retain separately timed early and late/set-level direct form, ROM and pace observations when visible; do not compress them into one judgment. Do not invent an early/late change when none is visible.
+Append a fenced workout_observations JSON block. All timestamps are absolute FULL VIDEO media seconds, inside the current segment. Preserve complete visible repetition cycles with start/completion times and direct visual evidence; never substitute estimated counts/cadence, workout targets or missing evidence. Incomplete cycles go to unassessed with reason incomplete_cycle. For continuous timed movements (Row, Run, Echo Bike, Bike Erg, Skierg, Farmer's Carry, Handstand Walk, Yoga holds), emit the continuous observed active span with unit "seconds" rather than individual strokes or steps as unit "reps". A long segment must retain separately timed early and late/set-level direct form, ROM and pace observations when visible; do not compress them into one judgment. Do not invent an early/late change when none is visible.
 Each exercise interval requires target_confirmed true and visible apparatus/body trajectory evidence. Use exercise|rest|unknown; only visibly observed rest may be rest. Cover the full current segment continuously from start to end without leaving uncovered time between intervals or unassessed spans: emit activity "rest" with target_confirmed true for visible standing, breathing or walking transitions between stations, and use unassessed only when target identity or visibility prevents classification. Camera/identity ambiguity and omitted time are unknown/unassessed, never rest or zero. User workout/load hints are plans, not performed evidence. Describe spinal/pelvic position only as visible and movement-specific; video cannot establish abdominal pressure, muscle activation or diagnosis.
 Every evidence string must describe visible positions, trajectories, completed cycles or timed pauses. Do not attribute a change to fatigue, reduced strength/force/power, weak muscles, compensation, pain, recovery or breathing intent, including hedged explanations. A slower cycle or wider stance is an observation, not proof of its cause.
 Schema:
@@ -1026,6 +1026,16 @@ func progressAssessedSpan(progress workoutprogress.Progress) (float64, float64) 
 	return from, to
 }
 
+func gapCoveredByObservedExercise(gap workoutprogress.Gap, intervals []workoutprogress.Interval) bool {
+	for _, in := range intervals {
+		if in.Activity == "exercise" && in.Start <= gap.Start+1e-6 && in.End >= gap.End-1e-6 {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Media outside [from, to] (pre-onset waiting, post-workout footage) and media
 // explicitly classified as non-exercise do not invalidate workout coverage.
 // Interior not_analyzed media (never classified or observed), budget-omitted
@@ -1034,6 +1044,9 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 	for _, gap := range progress.Unassessed {
 		switch {
 		case gap.Reason == "no_countable_evidence" || gap.Reason == "incomplete_cycle":
+		case gap.Clock == "media" &&
+			(gap.Reason == "unsupported_movement_or_unit" || gap.Reason == "unit_mismatch") &&
+			gapCoveredByObservedExercise(gap, progress.Intervals):
 		case gap.Clock == "capture" && gap.Reason == "recording_gap":
 		case gap.Clock == "media" && gap.Reason == skippedNonExerciseReason:
 		case gap.Clock == "media" && (gap.End <= from || gap.Start >= to):
@@ -1041,6 +1054,7 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 			return false
 		}
 	}
+
 	return true
 }
 

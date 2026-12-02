@@ -13,6 +13,7 @@ import (
 )
 
 const Version = 1
+const boundaryRoundingTolerance = 0.02
 
 type LocalizedText struct {
 	KO string `json:"ko"`
@@ -158,17 +159,20 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 	if !ValidInterval(start, end) || json.Unmarshal(raw, &doc) != nil || doc.Version != Version || doc.Events == nil || doc.Unassessed == nil {
 		return Unknown(start, end, "invalid_observations"), errors.New("invalid movement observations")
 	}
+
 	doc.DurationSecs = end - start
 	switch doc.TargetState {
 	case "identified", "ambiguous", "not_visible", "unknown":
 	default:
 		return Unknown(start, end, "invalid_target"), errors.New("invalid target state")
 	}
+
 	switch doc.ActivityState {
 	case "exercise", "rest", "unknown":
 	default:
 		return Unknown(start, end, "invalid_activity"), errors.New("invalid activity state")
 	}
+
 	if doc.TargetState != "identified" || doc.ActivityState == "unknown" {
 		m := observedMovements(doc.Events, doc.Unassessed)
 		reason := "unassessable_target_or_activity"
@@ -181,16 +185,25 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 		}
 		return out, nil
 	}
+
 	if doc.ActivityState == "rest" && len(doc.Events) > 0 {
 		return Unknown(start, end, "conflicting_activity"), errors.New("events during rest")
 	}
+
 	sort.Slice(doc.Events, func(i, j int) bool { return doc.Events[i].Start < doc.Events[j].Start })
 	previousEnd := start
 	accepted := make([]Observation, 0, len(doc.Events))
-	for _, event := range doc.Events {
-		if !ValidInterval(event.Start, event.End) || event.Start < start || event.End > end || event.Start < previousEnd || strings.TrimSpace(event.Evidence) == "" {
+	for i := range doc.Events {
+		// to update the value in place, event is passed by value
+		doc.Events[i].Start, doc.Events[i].End = alignToWindow(doc.Events[i].Start, doc.Events[i].End, start, end)
+		event := doc.Events[i]
+
+		if !ValidInterval(event.Start, event.End) ||
+			event.Start < start || event.End > end ||
+			event.Start < previousEnd || strings.TrimSpace(event.Evidence) == "" {
 			return Unknown(start, end, "invalid_event"), errors.New("invalid or overlapping event")
 		}
+
 		previousEnd = event.End
 		rawMovement := event.Movement
 		event.Movement = CanonicalMovement(event.Movement)
@@ -202,14 +215,33 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 			doc.Unassessed = append(doc.Unassessed, Interval{Start: event.Start, End: event.End, Reason: "unsupported_movement_or_unit", Movement: m})
 			continue
 		}
+
 		if !event.Complete {
-			doc.Unassessed = append(doc.Unassessed, Interval{Start: event.Start, End: event.End, Reason: "incomplete_cycle", Movement: event.Movement})
-			continue
+			if event.Unit == "seconds" {
+				event.Complete = true
+			} else {
+				doc.Unassessed = append(doc.Unassessed, Interval{Start: event.Start, End: event.End, Reason: "incomplete_cycle", Movement: event.Movement})
+				continue
+			}
 		}
+
 		accepted = append(accepted, event)
 	}
+
 	remainingGaps := make([]Interval, 0, len(doc.Unassessed))
-	for _, gap := range doc.Unassessed {
+	for i := range doc.Unassessed {
+		doc.Unassessed[i].Start, doc.Unassessed[i].End = alignToWindow(
+			doc.Unassessed[i].Start,
+			doc.Unassessed[i].End,
+			start,
+			end,
+		)
+		gap := doc.Unassessed[i]
+
+		if !ValidInterval(gap.Start, gap.End) || gap.Start < start || gap.End > end || gap.Reason == "" {
+			return Unknown(start, end, "invalid_gap"), errors.New("invalid unassessed interval")
+		}
+
 		if gap.Reason == "unsupported_movement_or_unit" && gap.Movement != "" {
 			canonical := CanonicalMovement(gap.Movement)
 			if canonical != "" {
@@ -225,16 +257,13 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 				continue
 			}
 		}
+
 		remainingGaps = append(remainingGaps, gap)
 	}
+
 	doc.Unassessed = remainingGaps
 	sort.Slice(accepted, func(i, j int) bool { return accepted[i].Start < accepted[j].Start })
 
-	for _, gap := range doc.Unassessed {
-		if !ValidInterval(gap.Start, gap.End) || gap.Start < start || gap.End > end || gap.Reason == "" {
-			return Unknown(start, end, "invalid_gap"), errors.New("invalid unassessed interval")
-		}
-	}
 	// A claimed event intersecting an unassessable interval is not countable.
 	doc.Events = nil
 	prevEnd := start
@@ -254,9 +283,11 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 			prevEnd = event.End
 		}
 	}
+
 	if doc.Events == nil {
 		doc.Events = []Observation{}
 	}
+
 	if doc.ActivityState == "exercise" && len(doc.Events) == 0 && len(doc.Unassessed) == 0 {
 		doc.Unassessed = append(doc.Unassessed, Interval{Start: start, End: end, Reason: "no_countable_evidence"})
 	}
@@ -293,4 +324,14 @@ func Own(doc Observations, start, end float64) Observations {
 		}
 	}
 	return result
+}
+
+func alignToWindow(start, end, winStart, winEnd float64) (float64, float64) {
+	if start >= 0 && start < winStart && winStart-start <= boundaryRoundingTolerance {
+		start = winStart
+	}
+	if end > winEnd && end-winEnd <= boundaryRoundingTolerance {
+		end = winEnd
+	}
+	return start, end
 }

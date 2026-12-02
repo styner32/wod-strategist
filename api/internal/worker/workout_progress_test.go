@@ -249,6 +249,74 @@ var _ = Describe("Independent workout progress helpers", func() {
 		paused := workoutprogress.Build([]workoutprogress.Interval{in}, []workoutprogress.Gap{{Start: 50, End: 60, Clock: "capture", Reason: "unverified_capture_mapping"}}, "source")
 		Expect(progressCoverageComplete(paused, 10, 30)).To(BeFalse())
 	})
+
+	It("treats count-only unsupported_movement_or_unit and unit_mismatch gaps inside observed exercise intervals as complete coverage", func() {
+		rowIn := workoutprogress.Interval{
+			ID:               "row-set",
+			Start:            10,
+			End:              40,
+			Activity:         "exercise",
+			Movement:         "Row",
+			ObservationRefs:  []string{"seg-0"},
+			RepEvents:        []activity.Observation{{Start: 11, End: 13, Movement: "Row", Unit: "reps", Complete: true, Evidence: "stroke"}},
+			FormObservations: []workoutprogress.Observation{observation(11, 13, "neutral back"), observation(34, 36, "steady drive")},
+			PaceObservations: []workoutprogress.Observation{observation(11, 36, "continuous steady rowing")},
+		}
+		customIn := workoutprogress.Interval{
+			ID:               "custom-set",
+			Start:            40,
+			End:              70,
+			Activity:         "exercise",
+			Movement:         "Sled Push",
+			ObservationRefs:  []string{"seg-1"},
+			RepEvents:        []activity.Observation{{Start: 42, End: 48, Movement: "Sled Push", Unit: "reps", Complete: true, Evidence: "pushed sled"}},
+			FormObservations: []workoutprogress.Observation{observation(42, 48, "low torso"), observation(60, 66, "steady drive")},
+			PaceObservations: []workoutprogress.Observation{observation(42, 66, "continuous push")},
+		}
+
+		insideCountOnly := workoutprogress.Build([]workoutprogress.Interval{rowIn, customIn}, nil, "source")
+		Expect(insideCountOnly.Unassessed).To(ContainElements(
+			workoutprogress.Gap{Start: 11, End: 13, Clock: "media", Reason: "unit_mismatch", Movement: "Row"},
+			workoutprogress.Gap{Start: 42, End: 48, Clock: "media", Reason: "unsupported_movement_or_unit", Movement: "Sled Push"},
+		))
+
+		from, to := progressAssessedSpan(insideCountOnly)
+		Expect(progressCoverageComplete(insideCountOnly, from, to)).To(BeTrue())
+
+		score := validateWorkoutProgressScore(
+			`{"form":80,"intensity":85,"consistency":90,"movements":{},"summary":"observed WOD"}`,
+			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD},
+			insideCountOnly,
+		)
+		Expect(score).To(MatchJSON(`{"overall":84,"form":80,"intensity":85,"consistency":90,"movements":{},"summary":"observed WOD"}`))
+
+		// Outside observed exercise intervals (or inside rest/unknown, or non-count-only gaps) must still fail coverage.
+		outsideUnsupported := workoutprogress.Build(
+			[]workoutprogress.Interval{rowIn},
+			[]workoutprogress.Gap{{Start: 40, End: 45, Clock: "media", Reason: "unsupported_movement_or_unit", Movement: "Unknown Move"}},
+			"source",
+		)
+		from, to = progressAssessedSpan(outsideUnsupported)
+		Expect(progressCoverageComplete(outsideUnsupported, from, to)).To(BeFalse())
+
+		restUnitMismatch := workoutprogress.Build(
+			[]workoutprogress.Interval{
+				{ID: "rest-a", Start: 10, End: 30, Activity: "rest", ObservationRefs: []string{"seg-0"}},
+			},
+			[]workoutprogress.Gap{{Start: 12, End: 14, Clock: "media", Reason: "unit_mismatch", Movement: "Row"}},
+			"source",
+		)
+		from, to = progressAssessedSpan(restUnitMismatch)
+		Expect(progressCoverageComplete(restUnitMismatch, from, to)).To(BeFalse())
+
+		insideNotVisible := workoutprogress.Build(
+			[]workoutprogress.Interval{rowIn},
+			[]workoutprogress.Gap{{Start: 15, End: 18, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		from, to = progressAssessedSpan(insideNotVisible)
+		Expect(progressCoverageComplete(insideNotVisible, from, to)).To(BeFalse())
+	})
 	It("attaches only unambiguous planned loads as confirmation candidates", func() {
 		items := []workoutprogress.Interval{interval()}
 		attachProgressLoadCandidates(items, `[{"movement":"Power Clean","weight_raw":"135lb"}]`)
@@ -343,6 +411,9 @@ var _ = Describe("Independent workout progress helpers", func() {
 		result := validateWorkoutProgressScore(`{"overall":100,"form":100,"intensity":100,"consistency":100,"movements":{"Power Clean":{"form":100}},"summary":"확인 불가"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD}, progress)
 		Expect(result).To(MatchJSON(`{"overall":null,"form":null,"intensity":null,"consistency":null,"movements":{},"summary":"확인 불가"}`))
 		Expect(workoutObservationPrompt).To(ContainSubstring("Do not produce a session score"))
+		Expect(workoutObservationPrompt).To(ContainSubstring(`continuous observed active span with unit "seconds"`))
+		Expect(workoutObservationPrompt).NotTo(ContainSubstring("Walking Lunge"))
+		Expect(workoutObservationPrompt).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
 		Expect(workoutProgressAssessmentPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, progress, "", "")).To(ContainSubstring("controlled progressive ROM/depth expansion"))
 		Expect(promptpkg.BaseChunkAnalysis()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
 	})

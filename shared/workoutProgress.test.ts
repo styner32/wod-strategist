@@ -51,6 +51,13 @@ it("defaults loadMode and basis across lunge variants and burpee broad jump whil
   expect(extractSuggestedMovements("200ft dumbbell overhead lunge")).toEqual(["DB Overhead Walking Lunge"]);
   expect(extractSuggestedMovements("AMRAP 10m\n20 dumbbell lunges")).toEqual(["DB Lunge"]);
 });
+it("extracts Bar-Facing Burpee and Burpee Over Bar without collapsing them into generic Burpee", () => {
+  expect(extractSuggestedMovements("If a set is broken: 3 Bar-Facing Burpees")).toEqual(["Bar-Facing Burpee"]);
+  expect(extractSuggestedMovements("10 Burpees Over Bar")).toEqual(["Burpee Over Bar"]);
+  expect(extractSuggestedMovements("10 바 페이싱 버피 / 10 버피 오버 바")).toEqual(["Bar-Facing Burpee", "Burpee Over Bar"]);
+  expect(performanceDraft({ ...interval, movement: "Bar-Facing Burpee", load: null }).loadMode).toBe("none");
+  expect(performanceDraft({ ...interval, movement: "Burpee Over Bar", load: null }).loadMode).toBe("none");
+});
 it("resets stale confirmed values to current candidate evidence", () => {
   const stale = { status: "needs_confirmation", start_secs: 20, end_secs: 40, reps: 99, load: { value: 225, unit: "lb", basis: "total" } } as PerformanceRecord;
   expect(performanceDraft(interval, stale)).toMatchObject({ start: "10", end: "70", reps: "1", weight: "135", reviewed: false });

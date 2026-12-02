@@ -168,7 +168,7 @@ func isUnweightedMovement(canon string) bool {
 		return true
 	}
 	switch canon {
-	case "Burpee", "Burpee Broad Jump", "Broad Jump", "Pull-up", "Chest to Bar", "Bar Muscle-up", "Ring Muscle-up",
+	case "Burpee", "Bar-Facing Burpee", "Burpee Over Bar", "Burpee Broad Jump", "Broad Jump", "Pull-up", "Chest to Bar", "Bar Muscle-up", "Ring Muscle-up",
 		"Toes to Bar", "Handstand Push-up", "Handstand Walk", "Rope Climb", "Ring Dip", "Pistol", "Wall Walk",
 		"GHD Sit-up", "Push-up", "Air Squat", "Sit-up", "Lunge", "Walking Lunge", "Reverse Lunge", "Jumping Lunge",
 		"Box Jump", "Box Jump Over", "Burpee Box Jump Over", "Box Step-up", "Box Step-over":

@@ -1,0 +1,23 @@
+# Movement Catalog Memory
+
+## Static catalog touchpoints
+When adding a canonical movement or aliases across the static catalog, update these files together:
+1. `api/internal/movement/catalog.go`: add the canonical name to `MovementGroups` (appropriate category) and EN/KR variants/abbreviations/internal plurals to `rawAliases` (keys must match `NormalizeKey` space-separated lowercase form; no duplicate keys). Update `walkingLungeMovements` / `IsTraveling` / `IsTravelingPolicyMovement` only for floor-traversing movements.
+2. `api/internal/activity/observations.go`: `UnitForMovement` defaults to `"reps"`; add timed/distance movements explicitly to the `"seconds"` switch if needed.
+3. `api/internal/worker/normalize_workout.go`: add unweighted/bodyweight movements to `isUnweightedMovement` so WOD clause splitting (e.g. `5 Power Cleans (135/95 lb) / 3 Bar-Facing Burpees`) does not inherit barbell weights.
+4. `api/internal/fatigue/fatigue.go`: add the `NormalizeKey` entry to `movementLoadCatalog` so `GetMovementWeights` does not fall back to generic partial/default weights.
+5. `shared/workoutProgress.ts`: add regex patterns to `WOD_MOVEMENT_PATTERNS` **before** more generic parent patterns (e.g., `Bar-Facing Burpee` and `Burpee Over Bar` before `Burpee`), and verify `BODYWEIGHT_MOVEMENT_PATTERNS` vs `WEIGHTED_MODIFIER_PATTERN` / `WEIGHTED_MOVEMENT_PATTERNS` in `isLikelyBodyweightMovement`.
+
+## Key invariants
+- **Ambiguity guard:** `IsAmbiguous` in `api/internal/movement/catalog.go` rejects unspecified variants (`Snatch`, `Clean`, `Squat`, `Press`, `Muscle-up`, `Dip`, etc.) so `Canonical` returns `""` and `fatigue.GetMovementWeights` skips partial matches.
+- **Stationary vs traveling:** Stationary movements around equipment (e.g., `Bar-Facing Burpee`, `Burpee Over Bar`, `Box Jump Over`) must keep `IsTraveling == false` and `IsTravelingPolicyMovement == false`.
+- **Unit & pattern order:** Duration movements require `"seconds"` in `UnitForMovement`. In `shared/workoutProgress.ts`, `extractSuggestedMovements` strips matched substrings sequentially from `WOD_MOVEMENT_PATTERNS`, so specific multi-word patterns must precede generic patterns like `/burpees?|버피/i`.
+- **Metadata endpoint:** `GET /api/v1/movements` (`ListMovements` in `api/internal/controllers/handlers.go`) currently serves a flat string slice.
+
+## TODO: Dynamic Movement Catalog & Web Management
+- [ ] **Schema & migrations:** Add `movements` and `movement_aliases` tables via `golang-migrate` (mirroring `stretches`/`stretch_aliases` in `api/internal/db/stretch.go` and schema rules in [migrations.md](migrations.md)): `name`, `normalized_key` (unique), `category`, `unit` (`reps` | `seconds`), `load_mode` (`none` | `weighted` | `optional`), `is_traveling`, and optional `muscle_weights`.
+- [ ] **Runtime merge & cache:** Merge the static `movement` catalog (fallback) with DB `movements` and `movement_aliases` (following `loadStretchCatalog` in `api/internal/worker/stretch_recommendations.go`), backed by a short-TTL cache with write invalidation across the API server and worker.
+- [ ] **CRUD & metadata APIs:** Expose `GET/POST/PUT/DELETE /api/v1/movements` and `POST /api/v1/movements/:id/aliases` returning `unit`, `load_mode`, and `aliases` so web/mobile/shared consume a single source of truth; protect built-in static movements from deletion; settle global vs user-scoped write authorization before shipping (see the `/stretches` authorization TODO in [docs/fix-spec-2026-09-07.md](../fix-spec-2026-09-07.md)).
+- [ ] **Web inline recovery actions:** On `unsupported_movement_or_unit` / unrecognized movements in `web/src/history/components/ActivitySummaryPanel.tsx` and `web/src/history/components/WorkoutProgressPanel.tsx`, let users either map the raw name as an alias to an existing canonical movement or create a new movement, then recompute/recover stored `unsupported_movement_or_unit` gaps in `activity_summary` (`api/internal/activity/summary.go`) and `workout_progress` (`api/internal/workoutprogress/progress.go`) without re-running Gemini video analysis.
+- [ ] **Dedicated web catalog manager page:** Add `/movements/manage` (modeled on `web/src/stretches/StretchCatalogManagePage.tsx`) for searching, editing, adding aliases, and managing custom movements.
+- [ ] **Prompt & OCR follow-ups:** Instruct `buildWODParsePrompt` (`api/internal/controllers/image_handlers.go`) to normalize movement names inside `wod_description` as well as `movements`; evaluate passing `movement.All()` into `MovementObservationPrompt` (`api/internal/modules/prompt/constants.go`) and `workoutObservationPrompt` (`api/internal/worker/workout_progress.go`); evaluate conservative single-unique-match typo tolerance in `movement.Canonical`.
