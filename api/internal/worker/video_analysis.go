@@ -1058,68 +1058,136 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			}
 		}
 
+		type pass2BatchUnitOutcome struct {
+			skippedForHeadroom bool
+			results            []gemini.BatchSegmentResult
+			err                error
+			fatalCancelErr     error
+		}
+		outcomes := make([]pass2BatchUnitOutcome, len(batchUnits))
+		if len(batchUnits) > 0 {
+			batchGroupCtx, cancelBatchGroup := context.WithCancel(ctx)
+			defer cancelBatchGroup()
+
+			concurrency := len(batchUnits)
+			if concurrency > maxConcurrentPass2Batches {
+				concurrency = maxConcurrentPass2Batches
+			}
+			sem := make(chan struct{}, concurrency)
+			var batchWG sync.WaitGroup
+
+			for unitIdx, unit := range batchUnits {
+				batchWG.Add(1)
+				go func(idx int, u pass2BatchUnit) {
+					defer batchWG.Done()
+					select {
+					case sem <- struct{}{}:
+					case <-batchGroupCtx.Done():
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchGroupCtx.Err()}
+						return
+					}
+					defer func() { <-sem }()
+
+					if err := batchGroupCtx.Err(); err != nil {
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: err}
+						return
+					}
+
+					remainingWaves := pass2BatchRemainingWaves(idx, len(batchUnits), maxConcurrentPass2Batches)
+					groupTimeout, canBatch := pass2BatchTimeout(batchGroupCtx, w.geminiBatchTimeout(), remainingWaves)
+					if !canBatch {
+						outcomes[idx] = pass2BatchUnitOutcome{skippedForHeadroom: true}
+						return
+					}
+
+					reqs := make([]gemini.BatchSegmentRequest, 0, len(u.items))
+					for _, item := range u.items {
+						effFPS := 5.0
+						if item.fps > 0 {
+							effFPS = item.fps
+						}
+						w.logger.Info("Pass 2: Analyzing segment",
+							zap.Int("segment", item.idx+1),
+							zap.Int("total", len(windows)),
+							zap.String("type", item.seg.Type),
+							zap.Duration("start", item.start),
+							zap.Duration("end", item.end),
+							zap.String("model", u.model),
+							zap.Float64("fps", effFPS),
+							zap.Bool("score_prompt", false),
+							zap.Bool("flash_model", item.model == gemini.ModelHydrogen4),
+							zap.Bool("batch", true),
+							zap.Int("tracking_references", len(item.images)))
+						reqs = append(reqs, gemini.BatchSegmentRequest{
+							FileURI:  upload.FileURI,
+							MIMEType: upload.MIMEType,
+							Start:    item.start,
+							End:      item.end,
+							FPS:      effFPS,
+							Prompt:   item.prompt,
+							Images:   item.images,
+						})
+					}
+
+					batchCtx, cancel := context.WithTimeout(batchGroupCtx, groupTimeout)
+					batchResults, batchErr := batchClient.AnalyzeSegmentsBatch(batchCtx, u.model, reqs)
+					cancel()
+					if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchErr}
+						cancelBatchGroup()
+						return
+					}
+					if batchGroupCtx.Err() != nil {
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchGroupCtx.Err()}
+						return
+					}
+					outcomes[idx] = pass2BatchUnitOutcome{results: batchResults, err: batchErr}
+				}(unitIdx, unit)
+			}
+			batchWG.Wait()
+		}
+
+		for _, out := range outcomes {
+			if errors.Is(out.fatalCancelErr, db.ErrSessionWorkCancelled) {
+				return out.fatalCancelErr
+			}
+		}
+		for _, out := range outcomes {
+			if out.fatalCancelErr != nil {
+				return out.fatalCancelErr
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		var syncFallback []preparedPass2Window
 		for unitIdx, unit := range batchUnits {
 			groupModel := unit.model
 			group := unit.items
-			groupTimeout, canBatch := pass2BatchTimeout(ctx, w.geminiBatchTimeout(), len(batchUnits)-unitIdx)
-			if !canBatch {
+			out := outcomes[unitIdx]
+			if out.skippedForHeadroom {
 				w.logger.Warn("Insufficient task deadline headroom for Pass 2 batch; using synchronous analysis",
 					zap.String("session_id", p.SessionID),
 					zap.String("model", groupModel),
 					zap.Int("segment_count", len(group)))
-				runPass2Sync(group)
+				syncFallback = append(syncFallback, group...)
 				continue
 			}
-
-			reqs := make([]gemini.BatchSegmentRequest, 0, len(group))
-			for _, item := range group {
-				effFPS := 5.0
-				if item.fps > 0 {
-					effFPS = item.fps
-				}
-				w.logger.Info("Pass 2: Analyzing segment",
-					zap.Int("segment", item.idx+1),
-					zap.Int("total", len(windows)),
-					zap.String("type", item.seg.Type),
-					zap.Duration("start", item.start),
-					zap.Duration("end", item.end),
-					zap.String("model", groupModel),
-					zap.Float64("fps", effFPS),
-					zap.Bool("score_prompt", false),
-					zap.Bool("flash_model", item.model == gemini.ModelHydrogen4),
-					zap.Bool("batch", true),
-					zap.Int("tracking_references", len(item.images)))
-				reqs = append(reqs, gemini.BatchSegmentRequest{
-					FileURI:  upload.FileURI,
-					MIMEType: upload.MIMEType,
-					Start:    item.start,
-					End:      item.end,
-					FPS:      effFPS,
-					Prompt:   item.prompt,
-					Images:   item.images,
-				})
-			}
-
-			batchCtx, cancel := context.WithTimeout(ctx, groupTimeout)
-			batchResults, batchErr := batchClient.AnalyzeSegmentsBatch(batchCtx, groupModel, reqs)
-			cancel()
-			if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
-				return batchErr
-			}
-			if batchErr != nil || len(batchResults) != len(group) {
+			if out.err != nil || len(out.results) != len(group) {
+				batchErr := out.err
 				if batchErr == nil {
-					batchErr = fmt.Errorf("unexpected batch result count: got %d, want %d", len(batchResults), len(group))
+					batchErr = fmt.Errorf("unexpected batch result count: got %d, want %d", len(out.results), len(group))
 				}
 				w.logger.Warn("Pass 2 batch segment analysis failed; falling back to synchronous analysis",
 					zap.String("session_id", p.SessionID),
 					zap.String("model", groupModel),
 					zap.Int("segment_count", len(group)),
 					zap.Error(batchErr))
-				runPass2Sync(group)
+				syncFallback = append(syncFallback, group...)
 				continue
 			}
-			var retrySyncGroup []preparedPass2Window
-			for j, br := range batchResults {
+			for j, br := range out.results {
 				if br.Err != nil && isRetryableActivityReviewAIError(ctx, br.Err) {
 					w.logger.Warn("Pass 2 batch item hit transient error; retrying segment synchronously",
 						zap.String("session_id", p.SessionID),
@@ -1130,7 +1198,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 						apiCalls++
 						w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment:batch", br.Usage)
 					}
-					retrySyncGroup = append(retrySyncGroup, group[j])
+					syncFallback = append(syncFallback, group[j])
 					continue
 				}
 				segResults[group[j].idx] = segmentAnalysisResult{
@@ -1140,12 +1208,10 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 					taskType: "video:segment:batch",
 				}
 			}
-			if len(retrySyncGroup) > 0 {
-				runPass2Sync(retrySyncGroup)
-			}
 		}
-		if len(oversizedSync) > 0 {
-			runPass2Sync(oversizedSync)
+		syncFallback = append(syncFallback, oversizedSync...)
+		if len(syncFallback) > 0 {
+			runPass2Sync(syncFallback)
 		}
 	} else {
 		runPass2Sync(preparedWindows)
@@ -2160,7 +2226,8 @@ const (
 	pass2SyncFallbackHeadroom          = 10 * time.Minute
 	videoSegmentBatchMaxRawBytes       = 8 * 1024 * 1024  // 8 MiB raw -> ~10.7 MiB base64 JSON, well under 20 MB inline limit
 	videoSegmentBatchMaxSingleRawBytes = 14 * 1024 * 1024 // 14 MiB raw -> ~18.7 MiB base64 JSON max for a single-segment batch
-	videoSegmentBatchMaxItems          = 10
+	videoSegmentBatchMaxItems          = 25
+	maxConcurrentPass2Batches          = 4
 )
 
 func pass2WindowInlineRawBytes(prompt string, images [][]byte) int {
@@ -2198,6 +2265,18 @@ func partitionInlineBatchIndices(rawSizes []int, maxRawBytes, maxSingleRawBytes,
 		batches = append(batches, mapped)
 	}
 	return batches, oversized
+}
+
+func pass2BatchRemainingWaves(unitIdx, totalUnits, maxConcurrent int) int {
+	if totalUnits <= 0 || maxConcurrent <= 0 {
+		return 1
+	}
+	totalWaves := (totalUnits + maxConcurrent - 1) / maxConcurrent
+	remaining := totalWaves - (unitIdx / maxConcurrent)
+	if remaining < 1 {
+		return 1
+	}
+	return remaining
 }
 
 func pass2BatchTimeout(ctx context.Context, configured time.Duration, remainingGroups int) (time.Duration, bool) {

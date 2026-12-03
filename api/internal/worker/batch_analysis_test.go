@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -159,6 +161,36 @@ var _ = Describe("Batch API integration", func() {
 			defer cancel9()
 			_, ok = pass2BatchTimeout(ctx9m, 20*time.Minute, 1)
 			Expect(ok).To(BeFalse())
+		})
+
+		It("packs 12 small Pass 2 segments into one batch under videoSegmentBatchMaxItems and computes remaining parallel waves", func() {
+			Expect(videoSegmentBatchMaxItems).To(Equal(25))
+			Expect(maxConcurrentPass2Batches).To(Equal(4))
+
+			sizes := make([]int, 12)
+			for i := range sizes {
+				sizes[i] = 200 * 1024
+			}
+			batches, oversized := partitionInlineBatchIndices(
+				sizes,
+				videoSegmentBatchMaxRawBytes,
+				videoSegmentBatchMaxSingleRawBytes,
+				videoSegmentBatchMaxItems,
+			)
+			Expect(oversized).To(BeEmpty())
+			Expect(batches).To(HaveLen(1))
+			Expect(batches[0]).To(HaveLen(12))
+
+			for idx := 0; idx < 4; idx++ {
+				Expect(pass2BatchRemainingWaves(idx, 4, 4)).To(Equal(1))
+			}
+			Expect(pass2BatchRemainingWaves(0, 5, 4)).To(Equal(2))
+			Expect(pass2BatchRemainingWaves(3, 5, 4)).To(Equal(2))
+			Expect(pass2BatchRemainingWaves(4, 5, 4)).To(Equal(1))
+
+			Expect(pass2BatchRemainingWaves(0, 9, 4)).To(Equal(3))
+			Expect(pass2BatchRemainingWaves(4, 9, 4)).To(Equal(2))
+			Expect(pass2BatchRemainingWaves(8, 9, 4)).To(Equal(1))
 		})
 
 		It("classifies transient BatchItemError gRPC codes as retryable and non-transient ones as fatal", func() {
@@ -648,6 +680,277 @@ var _ = Describe("Batch API integration", func() {
 			var batchUsages []db.TokenUsage
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment:batch").Find(&batchUsages).Error).To(Succeed())
 			Expect(batchUsages).To(HaveLen(2))
+		})
+
+		It("submits and polls multiple Pass 2 sub-batches concurrently", func() {
+			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARALLEL000"
+			ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
+			ref1Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_1.jpg", profile.ID, sessionID)
+			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
+			seedPass2ChunksWithTracking(sessionID, ref0Obj, ref1Obj)
+			mockFileUploadAndSource(sessionID)
+
+			ref0Bytes := bytes.Repeat([]byte{0xFF}, 4*1024*1024+512*1024)
+			ref1Bytes := bytes.Repeat([]byte{0xEE}, 4*1024*1024+512*1024)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref1Obj, ref1Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+
+			transport := testhelpers.NewMockTransport()
+			mockGeminiUpload(transport)
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"0s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/parallel-0",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_SUCCEEDED",
+						"output": map[string]any{
+							"inlinedResponses": map[string]any{
+								"inlinedResponses": []any{
+									map[string]any{
+										"response": map[string]any{
+											"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
+											"usageMetadata": map[string]any{"promptTokenCount": 510, "candidatesTokenCount": 90, "totalTokenCount": 600},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"47.500s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/parallel-1",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_SUCCEEDED",
+						"output": map[string]any{
+							"inlinedResponses": map[string]any{
+								"inlinedResponses": []any{
+									map[string]any{
+										"response": map[string]any{
+											"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Pull-up", 50, 90)}}}}},
+											"usageMetadata": map[string]any{"promptTokenCount": 610, "candidatesTokenCount": 95, "totalTokenCount": 705},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			mockFinalAssessment(transport)
+
+			var arrived atomic.Int32
+			bothArrived := make(chan struct{})
+			var closeOnce sync.Once
+			parallelRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost && strings.Contains(req.URL.Path, ":batchGenerateContent") {
+					if arrived.Add(1) == 2 {
+						closeOnce.Do(func() { close(bothArrived) })
+					}
+					select {
+					case <-bothArrived:
+					case <-time.After(3 * time.Second):
+						return nil, errors.New("timed out waiting for concurrent Pass 2 batch requests")
+					}
+				}
+				return transport.RoundTrip(req)
+			})
+			attachGeminiClient(parallelRT)
+
+			Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoTask(sessionID, WorkoutTypeWarmup))).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+
+			var result db.AnalysisResult
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&result).Error).To(Succeed())
+			Expect(result.Status).To(Equal("COMPLETED"))
+
+			var batchUsages []db.TokenUsage
+			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment:batch").Find(&batchUsages).Error).To(Succeed())
+			Expect(batchUsages).To(HaveLen(2))
+		})
+
+		It("falls back synchronously only for failed Pass 2 sub-batches while preserving completed sub-batches", func() {
+			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARTIAL000"
+			ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
+			ref1Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_1.jpg", profile.ID, sessionID)
+			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
+			seedPass2ChunksWithTracking(sessionID, ref0Obj, ref1Obj)
+			mockFileUploadAndSource(sessionID)
+
+			ref0Bytes := bytes.Repeat([]byte{0xFF}, 4*1024*1024+512*1024)
+			ref1Bytes := bytes.Repeat([]byte{0xEE}, 4*1024*1024+512*1024)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref1Obj, ref1Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+
+			transport := testhelpers.NewMockTransport()
+			mockGeminiUpload(transport)
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"0s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/partial-ok-0",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_SUCCEEDED",
+						"output": map[string]any{
+							"inlinedResponses": map[string]any{
+								"inlinedResponses": []any{
+									map[string]any{
+										"response": map[string]any{
+											"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
+											"usageMetadata": map[string]any{"promptTokenCount": 510, "candidatesTokenCount": 90, "totalTokenCount": 600},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"47.500s"`).
+				Reply(http.StatusInternalServerError).
+				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "sub-batch 1 failed"}})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains(`"startOffset":"47.500s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Pull-up", 50, 90)}}}}},
+					"usageMetadata": map[string]any{"promptTokenCount": 610, "candidatesTokenCount": 95, "totalTokenCount": 705},
+				})
+			mockFinalAssessment(transport)
+			attachGeminiClient(transport)
+
+			Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoTask(sessionID, WorkoutTypeWarmup))).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+
+			var result db.AnalysisResult
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&result).Error).To(Succeed())
+			Expect(result.Status).To(Equal("COMPLETED"))
+
+			var batchUsages []db.TokenUsage
+			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment:batch").Find(&batchUsages).Error).To(Succeed())
+			Expect(batchUsages).To(HaveLen(1))
+
+			var syncUsages []db.TokenUsage
+			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment").Find(&syncUsages).Error).To(Succeed())
+			Expect(syncUsages).To(HaveLen(1))
+		})
+
+		It("propagates cancellation across concurrent Pass 2 sub-batches and skips synchronous fallback", func() {
+			const sessionID = "WARMUP-20261201-01JBATCHPASS2CANCEL0000"
+			ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
+			ref1Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_1.jpg", profile.ID, sessionID)
+			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
+			seedPass2ChunksWithTracking(sessionID, ref0Obj, ref1Obj)
+			mockFileUploadAndSource(sessionID)
+
+			ref0Bytes := bytes.Repeat([]byte{0xFF}, 4*1024*1024+512*1024)
+			ref1Bytes := bytes.Repeat([]byte{0xEE}, 4*1024*1024+512*1024)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref1Obj, ref1Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+
+			transport := testhelpers.NewMockTransport()
+			mockGeminiUpload(transport)
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"0s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":     "batches/cancel-par-0",
+					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
+				})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"47.500s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":     "batches/cancel-par-1",
+					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
+				})
+			transport.New(geminiBaseURL).
+				Get("/v1beta/batches/cancel-par-0").
+				SetOptional().
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":     "batches/cancel-par-0",
+					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
+				})
+			transport.New(geminiBaseURL).
+				Get("/v1beta/batches/cancel-par-1").
+				SetOptional().
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":     "batches/cancel-par-1",
+					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
+				})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/batches/cancel-par-0:cancel").
+				Reply(http.StatusOK).
+				JSON(map[string]any{})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/batches/cancel-par-1:cancel").
+				Reply(http.StatusOK).
+				JSON(map[string]any{})
+			transport.New(geminiBaseURL).
+				Delete("/v1beta/files/mock-batch-video").
+				Reply(http.StatusOK).
+				JSON(map[string]any{})
+
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			defer cancelRun()
+
+			var createArrived atomic.Int32
+			bothCreatesArrived := make(chan struct{})
+			var closeCreateOnce sync.Once
+			var pollArrived atomic.Int32
+			bothPollsArrived := make(chan struct{})
+			var closePollOnce sync.Once
+
+			parallelRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost && strings.Contains(req.URL.Path, ":batchGenerateContent") {
+					if createArrived.Add(1) == 2 {
+						closeCreateOnce.Do(func() { close(bothCreatesArrived) })
+					}
+					select {
+					case <-bothCreatesArrived:
+					case <-time.After(3 * time.Second):
+						return nil, errors.New("timed out waiting for concurrent Pass 2 batch creates")
+					}
+				}
+				if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/v1beta/batches/") {
+					if pollArrived.Add(1) == 2 {
+						cancelRun()
+						closePollOnce.Do(func() { close(bothPollsArrived) })
+					}
+					select {
+					case <-bothPollsArrived:
+					case <-time.After(3 * time.Second):
+						return nil, errors.New("timed out waiting for concurrent Pass 2 batch polls")
+					}
+				}
+				return transport.RoundTrip(req)
+			})
+			attachGeminiClient(parallelRT)
+
+			err := w.HandleVideoAnalysisTask(runCtx, makeVideoTask(sessionID, WorkoutTypeWarmup))
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(transport.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+
+			var segUsages []db.TokenUsage
+			Expect(dbConn.Where("session_id = ? AND task_type IN ?", sessionID, []string{"video:segment", "video:segment:batch"}).Find(&segUsages).Error).To(Succeed())
+			Expect(segUsages).To(BeEmpty())
 		})
 
 		It("routes a Pass 2 segment with inline tracking references over 14 MiB raw directly to synchronous analysis", func() {

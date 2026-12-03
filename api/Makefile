@@ -78,6 +78,9 @@ deploy-worker: ## Deploy Worker to Cloud Run Worker Pools
 	gcloud beta run worker-pools deploy $(WORKER_SERVICE_NAME) --image $(IMAGE_REPO)/worker:latest --region $(REGION) --project $(PROJECT_ID)
 
 deploy-worker-http: ## Deploy HTTP Worker (Cloud Tasks pilot) to Cloud Run
+ifndef WORKER_HTTP_SERVICE_NAME
+	$(error WORKER_HTTP_SERVICE_NAME is not set)
+endif
 	gcloud run deploy $(WORKER_HTTP_SERVICE_NAME) --image $(IMAGE_REPO)/worker:latest --region $(REGION) --project $(PROJECT_ID)
 
 migrate-up-remote: ## Run up migrations remotely
