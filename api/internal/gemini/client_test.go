@@ -368,7 +368,7 @@ var _ = Describe("Gemini client", func() {
 				})
 
 			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				Post("/v1beta/models/" + ModelHydrogen4 + ":generateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"candidates": []map[string]any{{
@@ -1298,6 +1298,246 @@ var _ = Describe("Gemini client", func() {
 			Expect(json.Unmarshal(transport.Requests()[0].Body, &body)).To(Succeed())
 			Expect(body.Contents[0].Parts[0].VideoMetadata).To(BeNil())
 			Expect(body.GenerationConfig.MediaResolution).To(Equal("MEDIA_RESOLUTION_HIGH"))
+		})
+	})
+
+	Describe("WithResponseSchema", func() {
+		const (
+			baseURL = "https://example.test"
+			apiKey  = "test-api-key"
+		)
+
+		It("round-trips a schema through context and ignores nil schemas", func() {
+			Expect(ResponseSchemaFromContext(context.Background())).To(BeNil())
+			Expect(ResponseSchemaFromContext(nil)).To(BeNil())
+			Expect(ResponseSchemaFromContext(WithResponseSchema(context.Background(), nil))).To(BeNil())
+
+			schema := &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"has_exercise": {Type: genai.TypeBoolean},
+				},
+				Required: []string{"has_exercise"},
+			}
+			Expect(ResponseSchemaFromContext(WithResponseSchema(context.Background(), schema))).To(Equal(schema))
+		})
+
+		It("sets responseMimeType and responseSchema on AnalyzeChunkVideo while preserving ThinkingConfig and ChunkFPS", func() {
+			transport := testhelpers.NewMockTransport()
+			videoPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
+			Expect(os.WriteFile(videoPath, []byte("fake-mp4"), 0o644)).To(Succeed())
+
+			transport.New(baseURL).
+				Post("/upload/v1beta/files").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Url", baseURL+"/upload-session").
+				JSON(map[string]any{})
+			transport.New(baseURL).
+				Post("/upload-session").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Status", "final").
+				JSON(map[string]any{
+					"file": map[string]any{
+						"name":     "files/schema-chunk",
+						"uri":      "https://example.test/files/schema-chunk",
+						"mimeType": "video/mp4",
+					},
+				})
+			transport.New(baseURL).
+				Get("/v1beta/files/schema-chunk").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":  "files/schema-chunk",
+					"state": "ACTIVE",
+				})
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{
+								{"text": `{"has_exercise":true,"exercise_type":"Deadlift","coaching_feedback":"좋습니다."}`},
+							},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:             apiKey,
+				BaseURL:            baseURL,
+				Model:              ModelHydrogen4,
+				ThinkingLevelChunk: "LOW",
+				ChunkFPS:           2.0,
+				HTTPClient:         &http.Client{Transport: transport},
+				PollInterval:       time.Millisecond,
+				Sleep:              func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			schema := &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"has_exercise":  {Type: genai.TypeBoolean},
+					"exercise_type": {Type: genai.TypeString},
+				},
+				Required: []string{"has_exercise", "exercise_type"},
+			}
+			ctx := WithResponseSchema(context.Background(), schema)
+			result, _, _, err := client.AnalyzeChunkVideo(ctx, videoPath, "analyze chunk", ModelHydrogen4)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(ContainSubstring(`"exercise_type":"Deadlift"`))
+			Expect(transport.Verify()).To(Succeed())
+
+			var body struct {
+				Contents []struct {
+					Parts []struct {
+						VideoMetadata *struct {
+							FPS *float64 `json:"fps"`
+						} `json:"videoMetadata"`
+					} `json:"parts"`
+				} `json:"contents"`
+				GenerationConfig struct {
+					ResponseMIMEType string `json:"responseMimeType"`
+					ResponseSchema   *struct {
+						Type       string         `json:"type"`
+						Required   []string       `json:"required"`
+						Properties map[string]any `json:"properties"`
+					} `json:"responseSchema"`
+					ThinkingConfig struct {
+						ThinkingLevel string `json:"thinkingLevel"`
+					} `json:"thinkingConfig"`
+				} `json:"generationConfig"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[3].Body, &body)).To(Succeed())
+			Expect(body.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+			Expect(body.GenerationConfig.ResponseSchema).NotTo(BeNil())
+			Expect(body.GenerationConfig.ResponseSchema.Type).To(Equal("OBJECT"))
+			Expect(body.GenerationConfig.ResponseSchema.Required).To(ConsistOf("has_exercise", "exercise_type"))
+			Expect(body.GenerationConfig.ResponseSchema.Properties).To(HaveKey("has_exercise"))
+			Expect(body.GenerationConfig.ResponseSchema.Properties).To(HaveKey("exercise_type"))
+			Expect(body.GenerationConfig.ThinkingConfig.ThinkingLevel).To(Equal("LOW"))
+			Expect(body.Contents[0].Parts[0].VideoMetadata).NotTo(BeNil())
+			Expect(body.Contents[0].Parts[0].VideoMetadata.FPS).NotTo(BeNil())
+			Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(2.0))
+		})
+
+		It("applies WithResponseSchema to AnalyzeChunkVideoWithImages and AnalyzeSegmentWithModel, and omits it when unset", func() {
+			transport := testhelpers.NewMockTransport()
+			videoPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
+			Expect(os.WriteFile(videoPath, []byte("fake-mp4"), 0o644)).To(Succeed())
+
+			transport.New(baseURL).
+				Post("/upload/v1beta/files").
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Url", baseURL+"/upload-session").
+				JSON(map[string]any{})
+			transport.New(baseURL).
+				Post("/upload-session").
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Status", "final").
+				JSON(map[string]any{
+					"file": map[string]any{
+						"name":     "files/schema-chunk-img",
+						"uri":      "https://example.test/files/schema-chunk-img",
+						"mimeType": "video/mp4",
+					},
+				})
+			transport.New(baseURL).
+				Get("/v1beta/files/schema-chunk-img").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":  "files/schema-chunk-img",
+					"state": "ACTIVE",
+				})
+			transport.New(baseURL).
+				Post("/v1beta/models/" + ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": `{"has_exercise":true}`}},
+						},
+					}},
+				})
+			transport.New(baseURL).
+				Post("/v1beta/models/" + ModelCarbon4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": `{"has_exercise":true}`}},
+						},
+					}},
+				})
+			transport.New(baseURL).
+				Post("/v1beta/models/" + ModelCarbon4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": "plain segment"}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:       apiKey,
+				BaseURL:      baseURL,
+				Model:        ModelHydrogen4,
+				HTTPClient:   &http.Client{Transport: transport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			schema := &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"has_exercise": {Type: genai.TypeBoolean},
+				},
+				Required: []string{"has_exercise"},
+			}
+			ctx := WithResponseSchema(context.Background(), schema)
+			ref := encodeJPEG(makeTestImage(16, 16))
+			_, _, _, err = client.AnalyzeChunkVideoWithImages(ctx, videoPath, "chunk img prompt", ModelHydrogen4, [][]byte{ref})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, _, err = client.AnalyzeSegmentWithModel(
+				ctx, "https://example.test/files/segment", "video/mp4",
+				10*time.Second, 20*time.Second, "segment json", ModelCarbon4,
+			)
+			Expect(err).NotTo(HaveOccurred())
+
+			_, _, err = client.AnalyzeSegmentWithModel(
+				context.Background(), "https://example.test/files/segment", "video/mp4",
+				10*time.Second, 20*time.Second, "segment plain", ModelCarbon4,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(transport.Verify()).To(Succeed())
+
+			imgGenBody := string(transport.Requests()[3].Body)
+			videoIdx := strings.Index(imgGenBody, `"fileUri":"https://example.test/files/schema-chunk-img"`)
+			imgIdx := strings.Index(imgGenBody, `"mimeType":"image/jpeg"`)
+			promptIdx := strings.Index(imgGenBody, `"text":"chunk img prompt"`)
+			Expect(videoIdx).To(BeNumerically(">", 0))
+			Expect(imgIdx).To(BeNumerically(">", videoIdx))
+			Expect(promptIdx).To(BeNumerically(">", imgIdx))
+			Expect(imgGenBody).To(ContainSubstring(`"responseMimeType":"application/json"`))
+			Expect(imgGenBody).To(ContainSubstring(`"responseSchema"`))
+
+			segSchemaBody := string(transport.Requests()[4].Body)
+			Expect(segSchemaBody).To(ContainSubstring(`"responseMimeType":"application/json"`))
+			Expect(segSchemaBody).To(ContainSubstring(`"responseSchema"`))
+			Expect(segSchemaBody).To(ContainSubstring(`"videoMetadata"`))
+
+			segPlainBody := string(transport.Requests()[5].Body)
+			Expect(segPlainBody).NotTo(ContainSubstring(`"responseMimeType"`))
+			Expect(segPlainBody).NotTo(ContainSubstring(`"responseSchema"`))
 		})
 	})
 })

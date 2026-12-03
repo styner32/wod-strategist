@@ -643,12 +643,18 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 	c.logger.Info("File uploaded", zap.Any("file", file), zap.String("mime_type", mimeType))
 
 	// Generate content — single multimodal turn with video first for better temporal grounding
-	var genConfig *genai.GenerateContentConfig
+	genConfig := &genai.GenerateContentConfig{}
 	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
-		genConfig = &genai.GenerateContentConfig{
-			ThinkingConfig: tc,
-		}
+		genConfig.ThinkingConfig = tc
 	}
+
+	schema := ResponseSchemaFromContext(ctx)
+	if schema != nil {
+		genConfig.ResponseSchema = schema
+		genConfig.ResponseMIMEType = "application/json"
+		genConfig.ResponseSchema.Type = "OBJECT"
+	}
+
 	parts := make([]*genai.Part, 0, len(images)+2)
 	videoPart := &genai.Part{FileData: &genai.FileData{FileURI: uploadResult.URI, MIMEType: mimeType}}
 	if fps > 0 {
@@ -1042,13 +1048,22 @@ func (c *Client) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, 
 	genConfig := &genai.GenerateContentConfig{
 		MediaResolution: genai.MediaResolution(genai.MediaResolutionMedium),
 	}
+
 	thinkingLevel := thinkingLevelFromContext(ctx, c.thinkingLevel)
 	if strings.TrimSpace(thinkingLevel) == "" {
 		thinkingLevel = "HIGH"
 	}
+
 	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
 		genConfig.ThinkingConfig = tc
 	}
+
+	if schema := ResponseSchemaFromContext(ctx); schema != nil {
+		genConfig.ResponseSchema = schema
+		genConfig.ResponseMIMEType = "application/json"
+		genConfig.ResponseSchema.Type = "OBJECT"
+	}
+
 	segmentParts := make([]*genai.Part, 0, len(images)+2)
 	segmentParts = append(segmentParts, videoPart)
 	for _, img := range images {
