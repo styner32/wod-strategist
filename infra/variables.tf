@@ -181,3 +181,9 @@ variable "enable_agentic_highlights" {
   type        = bool
   default     = false
 }
+
+variable "cloud_tasks_enabled_types" {
+  description = "Comma-separated task types routed to Cloud Tasks (set to \"activity:review\" to enable the HTTP worker pilot; empty keeps all tasks on Redis Asynq)"
+  type        = string
+  default     = ""
+}

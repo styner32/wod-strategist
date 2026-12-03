@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
+	"google.golang.org/api/cloudtasks/v2"
 )
 
 func main() {
@@ -55,36 +58,6 @@ func main() {
 
 	logger.Log.Info("Redis connection established", zap.String("redis_addr", redisAddr))
 
-	// Start Asynq Server (Worker for video processing)
-	srv := asynq.NewServer(
-		redisOpt,
-		asynq.Config{
-			Concurrency: cfg.Concurrency,
-		},
-	)
-
-	// Start dedicated Asynq Server for sensor telemetry (Concurrency: 1)
-	sensorSrv := asynq.NewServer(
-		redisOpt,
-		asynq.Config{
-			Concurrency: 1,
-			Queues: map[string]int{
-				worker.SensorQueueName: 1,
-			},
-		},
-	)
-
-	// Media CPU work has its own bounded queues; network-bound AI work retains
-	// the existing concurrency without multiplying per-recording FFmpeg jobs.
-	chunkMediaSrv := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Queues:      map[string]int{worker.RecordingChunkQueueName: 1},
-	})
-	sessionMediaSrv := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Queues:      map[string]int{worker.RecordingSessionQueueName: 1},
-	})
-
 	storageClient, err := storage.NewClient(context.Background(), cfg.GCSBucketName)
 	if err != nil {
 		logger.Log.Fatal("Failed to create storage client", zap.Error(err))
@@ -103,9 +76,28 @@ func main() {
 		logger.Log.Fatal("Failed to create gemini client", zap.Error(err))
 	}
 
-	// Create Asynq client for enqueueing tasks from workers (e.g. merge → analysis)
-	queueClient := asynq.NewClient(redisOpt)
-	defer queueClient.Close()
+	// Create Asynq client for Redis queueing and Cloud Tasks fallback.
+	redisQueueClient := asynq.NewClient(redisOpt)
+	defer redisQueueClient.Close()
+
+	var queueClient worker.QueueClient = redisQueueClient
+	if len(cfg.CloudTasksEnabledTypes) > 0 {
+		ctService, ctErr := cloudtasks.NewService(context.Background())
+		if ctErr != nil {
+			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
+		}
+		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
+			EnabledTypes:   cfg.CloudTasksEnabledTypes,
+			QueuePath:      cfg.CloudTasksQueuePath,
+			TargetURL:      cfg.CloudTasksTargetURL,
+			ServiceAccount: cfg.CloudTasksServiceAccount,
+			Logger:         logger.Log,
+		})
+		logger.Log.Info("Cloud Tasks routing configured",
+			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
+			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
+	}
 
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")
@@ -167,6 +159,77 @@ func main() {
 	}
 	w.GeminiBatchTimeout = cfg.GeminiBatchTimeout
 
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
+	if cfg.WorkerMode == config.WorkerModeHTTP {
+		runHTTPWorker(cfg, w, quit)
+		logger.Log.Info("Worker exiting")
+		return
+	}
+
+	runAsynqWorker(cfg, redisOpt, w, queueClient, quit)
+	logger.Log.Info("Worker exiting")
+}
+
+func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
+	httpSrv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           w.NewHTTPTaskHandler(cfg.CloudTasksEnabledTypes),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      35 * time.Minute,
+	}
+
+	logger.Log.Info("Starting HTTP worker server",
+		zap.String("port", cfg.Port),
+		zap.Strings("cloud_tasks_enabled_types", cfg.CloudTasksEnabledTypes),
+		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
+		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
+		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
+	)
+
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Log.Fatal("could not run HTTP worker server", zap.Error(err))
+		}
+	}()
+
+	<-quit
+	logger.Log.Info("Shutting down HTTP worker...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Log.Warn("HTTP worker shutdown error", zap.Error(err))
+	}
+}
+
+func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.Worker, queueClient worker.QueueClient, quit <-chan os.Signal) {
+	srv := asynq.NewServer(
+		redisOpt,
+		asynq.Config{
+			Concurrency: cfg.Concurrency,
+		},
+	)
+	sensorSrv := asynq.NewServer(
+		redisOpt,
+		asynq.Config{
+			Concurrency: 1,
+			Queues: map[string]int{
+				worker.SensorQueueName: 1,
+			},
+		},
+	)
+	chunkMediaSrv := asynq.NewServer(redisOpt, asynq.Config{
+		Concurrency: 1,
+		Queues:      map[string]int{worker.RecordingChunkQueueName: 1},
+	})
+	sessionMediaSrv := asynq.NewServer(redisOpt, asynq.Config{
+		Concurrency: 1,
+		Queues:      map[string]int{worker.RecordingSessionQueueName: 1},
+	})
+
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)
 	mux.HandleFunc(worker.TypeVideoAnalysis, w.HandleVideoAnalysisTask)
@@ -190,16 +253,15 @@ func main() {
 	sensorMux := asynq.NewServeMux()
 	sensorMux.HandleFunc(worker.TypeSensorTelemetry, w.HandleSensorTelemetryTask)
 
-	// Sensor recovery manager
 	recoveryCtx, cancelRecovery := context.WithCancel(context.Background())
 	defer cancelRecovery()
-	recoveryMgr := worker.NewSensorRecoveryManager(dbConn, queueClient, logger.Log)
+	recoveryMgr := worker.NewSensorRecoveryManager(w.DB, queueClient, logger.Log)
 	go recoveryMgr.Start(recoveryCtx, 10*time.Second)
 	go w.RunEnrichmentRecovery(recoveryCtx)
 	go w.RunRecordingMediaRecovery(recoveryCtx)
 
-	// Run blocks and handles signals
 	logger.Log.Info("Starting worker server",
+		zap.String("worker_mode", cfg.WorkerMode),
 		zap.Int("concurrency", cfg.Concurrency),
 		zap.Int("db_max_open_conns", cfg.DBMaxOpenConns),
 		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
@@ -208,18 +270,11 @@ func main() {
 		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
 	)
 
-	// Create a channel to listen for signals
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
-	// Start video worker in a goroutine
 	go func() {
 		if err := srv.Run(mux); err != nil {
 			logger.Log.Fatal("could not run asynq video server", zap.Error(err))
 		}
 	}()
-
-	// Start sensor worker in a goroutine
 	go func() {
 		if err := sensorSrv.Run(sensorMux); err != nil {
 			logger.Log.Fatal("could not run asynq sensor server", zap.Error(err))
@@ -236,7 +291,6 @@ func main() {
 		}
 	}()
 
-	// Wait for signal
 	<-quit
 	logger.Log.Info("Shutting down worker...")
 
@@ -245,6 +299,4 @@ func main() {
 	sessionMediaSrv.Shutdown()
 	sensorSrv.Shutdown()
 	srv.Shutdown()
-
-	logger.Log.Info("Worker exiting")
 }

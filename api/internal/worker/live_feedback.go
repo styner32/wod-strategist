@@ -240,7 +240,18 @@ func (w *Worker) refreshLiveActivity(ctx context.Context, result *db.ChunkAnalys
 	}
 
 	if reviewNeeded && w.ActivityCountingEnabled {
-		return w.enqueueActivityReview(ctx, VideoAnalysisPayload{ProfileID: result.ProfileID, SessionID: result.SessionID}, fmt.Sprintf("gs://%s/videos/%d/%s/merged.mp4", w.BucketName, result.ProfileID, result.SessionID))
+		if err := w.enqueueActivityReview(ctx, VideoAnalysisPayload{ProfileID: result.ProfileID, SessionID: result.SessionID}, fmt.Sprintf("gs://%s/videos/%d/%s/merged.mp4", w.BucketName, result.ProfileID, result.SessionID)); err != nil {
+			if errors.Is(err, errActivityReviewEnqueueFailed) {
+				if w.logger != nil {
+					w.logger.Warn("activity review enqueue failed during chunk refresh; manual resume available",
+						zap.String("session_id", result.SessionID),
+						zap.Uint("profile_id", result.ProfileID),
+						zap.Error(err))
+				}
+				return nil
+			}
+			return err
+		}
 	}
 	return nil
 }

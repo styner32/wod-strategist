@@ -14,3 +14,16 @@ resource "google_project_iam_member" "run_sa_token_creator" {
   role    = "roles/iam.serviceAccountTokenCreator"
   member  = "serviceAccount:${google_service_account.run_sa.email}"
 }
+
+# 3. Allow the Service Account to enqueue Cloud Tasks jobs and actAs itself for OIDC dispatch
+resource "google_project_iam_member" "run_sa_cloudtasks_enqueuer" {
+  project = var.project_id
+  role    = "roles/cloudtasks.enqueuer"
+  member  = "serviceAccount:${google_service_account.run_sa.email}"
+}
+
+resource "google_service_account_iam_member" "run_sa_self_act_as" {
+  service_account_id = google_service_account.run_sa.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.run_sa.email}"
+}

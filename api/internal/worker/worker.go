@@ -43,7 +43,10 @@ const (
 
 type contextKey string
 
-const retryCountContextKey contextKey = "retry_count"
+const (
+	retryCountContextKey contextKey = "retry_count"
+	maxRetryContextKey   contextKey = "max_retry"
+)
 
 // WithRetryCount returns a context with an overridden retry count (primarily for tests).
 func WithRetryCount(ctx context.Context, retryCount int) context.Context {
@@ -58,6 +61,27 @@ func getRetryCount(ctx context.Context) int {
 		return count
 	}
 	return 0
+}
+
+// WithMaxRetry returns a context with an overridden max retry count (used by HTTP tasks and tests).
+func WithMaxRetry(ctx context.Context, maxRetry int) context.Context {
+	return context.WithValue(ctx, maxRetryContextKey, maxRetry)
+}
+
+func getMaxRetry(ctx context.Context, defaultMax int) int {
+	if maxRetry, ok := ctx.Value(maxRetryContextKey).(int); ok {
+		if maxRetry < 0 {
+			return 0
+		}
+		return maxRetry
+	}
+	if maxRetry, ok := asynq.GetMaxRetry(ctx); ok {
+		if maxRetry < 0 {
+			return 0
+		}
+		return maxRetry
+	}
+	return defaultMax
 }
 
 // SensorTelemetryPayload is the minimal queue message for sensor processing.

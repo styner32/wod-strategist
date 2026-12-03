@@ -822,7 +822,15 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 			return err
 		}
 		if err := w.enqueueActivityReview(ctx, payload, uri); err != nil {
-			return err
+			if !errors.Is(err, errActivityReviewEnqueueFailed) {
+				return err
+			}
+			if w.logger != nil {
+				w.logger.Warn("activity review enqueue failed after merge; continuing main video analysis",
+					zap.String("session_id", run.SessionID),
+					zap.Uint("profile_id", run.ProfileID),
+					zap.Error(err))
+			}
 		}
 		if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).Where("id = ?", run.ID).Update("activity_dispatched", true).Error; err != nil {
 			return err

@@ -278,6 +278,47 @@ var _ = Describe("InitServer", func() {
 			Expect(cfg.DevAllowedOrigins).To(Equal([]string{"http://localhost:3000", "https://qa.example.com"}))
 		})
 	})
+
+	Context("CloudTasks", func() {
+		It("defaults Cloud Tasks routing to disabled and parses valid settings", func() {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_TARGET_URL", "")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
+
+			cfgDefault, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgDefault.CloudTasksEnabledTypes).To(BeEmpty())
+
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+
+			cfgCustom, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgCustom.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskActivityReview}))
+			Expect(cfgCustom.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
+			Expect(cfgCustom.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
+			Expect(cfgCustom.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
+		})
+
+		It("rejects invalid Cloud Tasks settings on InitServer", func() {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "video:segment")
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_ENABLED_TYPES")))
+
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "bad")
+			_, err = config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_QUEUE_PATH")))
+
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_TARGET_URL", "/tasks")
+			_, err = config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_TARGET_URL")))
+		})
+	})
 })
 
 var _ = Describe("InitWorker", func() {
@@ -688,5 +729,63 @@ var _ = Describe("InitWorker", func() {
 			_, err = config.InitWorker()
 			Expect(err).To(MatchError(ContainSubstring("OPENAI_REASONING_EFFORT")))
 		})
+	})
+
+	Context("WorkerMode and CloudTasks", func() {
+		It("defaults WORKER_MODE to asynq, PORT to 8080, and Cloud Tasks routing to disabled", func() {
+			setEnv("WORKER_MODE", "")
+			setEnv("PORT", "")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_TARGET_URL", "")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
+
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeAsynq))
+			Expect(cfg.Port).To(Equal("8080"))
+			Expect(cfg.CloudTasksEnabledTypes).To(BeEmpty())
+			Expect(cfg.CloudTasksQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
+			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
+		})
+
+		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
+			setEnv("WORKER_MODE", " HTTP ")
+			setEnv("PORT", "9090")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review ")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeHTTP))
+			Expect(cfg.Port).To(Equal("9090"))
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskActivityReview}))
+			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
+			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
+			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
+
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			cfgNone, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgNone.CloudTasksEnabledTypes).To(BeEmpty())
+		})
+
+		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",
+			func(envName, value, substr string) {
+				setEnv(envName, value)
+				_, err := config.InitWorker()
+				Expect(err).To(MatchError(ContainSubstring(substr)))
+			},
+			Entry("invalid WORKER_MODE", "WORKER_MODE", "grpc", "WORKER_MODE"),
+			Entry("invalid PORT", "PORT", "abc", "PORT"),
+			Entry("unsupported Cloud Tasks type", "CLOUD_TASKS_ENABLED_TYPES", "video:segment", "CLOUD_TASKS_ENABLED_TYPES"),
+			Entry("none combined with Cloud Tasks type", "CLOUD_TASKS_ENABLED_TYPES", "none,activity:review", "CLOUD_TASKS_ENABLED_TYPES"),
+			Entry("malformed queue path", "CLOUD_TASKS_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_QUEUE_PATH"),
+			Entry("invalid target URL scheme", "CLOUD_TASKS_TARGET_URL", "ftp://worker/tasks", "CLOUD_TASKS_TARGET_URL"),
+			Entry("missing target URL host", "CLOUD_TASKS_TARGET_URL", "/tasks", "CLOUD_TASKS_TARGET_URL"),
+		)
 	})
 })

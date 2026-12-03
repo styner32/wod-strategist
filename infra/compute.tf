@@ -123,6 +123,26 @@ resource "google_cloud_run_v2_service" "api" {
         value = "production"
       }
       env {
+        name  = "DB_MAX_OPEN_CONNS"
+        value = "5"
+      }
+      env {
+        name  = "CLOUD_TASKS_ENABLED_TYPES"
+        value = var.cloud_tasks_enabled_types
+      }
+      env {
+        name  = "CLOUD_TASKS_QUEUE_PATH"
+        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_TARGET_URL"
+        value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
+      }
+      env {
+        name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
+        value = google_service_account.run_sa.email
+      }
+      env {
         name  = "ENABLE_CHUNK_REANALYSIS"
         value = tostring(var.enable_chunk_reanalysis)
       }
@@ -264,6 +284,22 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "PIPELINE_MODE"
         value = var.pipeline_mode
+      }
+      env {
+        name  = "CLOUD_TASKS_ENABLED_TYPES"
+        value = var.cloud_tasks_enabled_types
+      }
+      env {
+        name  = "CLOUD_TASKS_QUEUE_PATH"
+        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_TARGET_URL"
+        value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
+      }
+      env {
+        name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
+        value = google_service_account.run_sa.email
       }
     }
   }

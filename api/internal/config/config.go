@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +28,10 @@ const (
 	maxGeminiBatchTimeout         = 24 * time.Hour
 	GeminiBatchTaskVideoSegment   = "video:segment"
 	GeminiBatchTaskActivityReview = "activity:review"
+
+	WorkerModeAsynq              = "asynq"
+	WorkerModeHTTP               = "http"
+	CloudTasksTaskActivityReview = "activity:review"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -48,6 +53,10 @@ type Common struct {
 	RedisURL                 string
 	GCSBucketName            string
 	AppEnv                   string
+	CloudTasksEnabledTypes   []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePath      string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
+	CloudTasksTargetURL      string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -97,6 +106,9 @@ type Worker struct {
 	GeminiBatchTimeout      time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
 	UseCache                bool          // GEMINI_USE_CACHE — enable context caching for long videos
 	PipelineMode         string  // PIPELINE_MODE — legacy, optimized, compare
+
+	WorkerMode string // WORKER_MODE — "asynq" (default) or "http" (Cloud Run HTTP worker)
+	Port       string // PORT — HTTP listen port in WORKER_MODE=http; defaults to "8080"
 }
 
 var loadEnvOnce sync.Once
@@ -109,6 +121,7 @@ func InitServer() (Server, error) {
 		appEnv = "production"
 	}
 	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
+	cloudTasksEnabledTypes, cloudTasksQueuePath, cloudTasksTargetURL, cloudTasksServiceAccount, cloudTasksErr := loadCloudTasksConfig()
 
 	cfg := Server{
 		Common: Common{
@@ -123,6 +136,10 @@ func InitServer() (Server, error) {
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
+			CloudTasksEnabledTypes:   cloudTasksEnabledTypes,
+			CloudTasksQueuePath:      cloudTasksQueuePath,
+			CloudTasksTargetURL:      cloudTasksTargetURL,
+			CloudTasksServiceAccount: cloudTasksServiceAccount,
 		},
 		JWTSigningSecret:           strings.TrimSpace(os.Getenv("JWT_SIGNING_SECRET")),
 		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -172,6 +189,9 @@ func InitServer() (Server, error) {
 		quotaErr,
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
+		cloudTasksErr,
+		validateCloudTasksQueuePath(cfg.CloudTasksQueuePath),
+		validateCloudTasksTargetURL(cfg.CloudTasksTargetURL),
 	); err != nil {
 		return Server{}, err
 	}
@@ -234,6 +254,12 @@ func InitWorker() (Worker, error) {
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
 	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
+	workerMode, workerModeErr := parseWorkerMode(os.Getenv("WORKER_MODE"))
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = defaultPort
+	}
+	cloudTasksEnabledTypes, cloudTasksQueuePath, cloudTasksTargetURL, cloudTasksServiceAccount, cloudTasksErr := loadCloudTasksConfig()
 
 	cfg := Worker{
 		CaptureFeedbackEnabled:           strings.EqualFold(os.Getenv("ENABLE_CAPTURE_FEEDBACK"), "true"),
@@ -257,6 +283,10 @@ func InitWorker() (Worker, error) {
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
+			CloudTasksEnabledTypes:   cloudTasksEnabledTypes,
+			CloudTasksQueuePath:      cloudTasksQueuePath,
+			CloudTasksTargetURL:      cloudTasksTargetURL,
+			CloudTasksServiceAccount: cloudTasksServiceAccount,
 		},
 		Concurrency:          concurrency,
 		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -272,6 +302,8 @@ func InitWorker() (Worker, error) {
 		GeminiBatchTimeout:      batchTimeout,
 		UseCache:                strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
 		PipelineMode:         pMode,
+		WorkerMode:               workerMode,
+		Port:                     port,
 	}
 
 	if err := validateRequired(
@@ -298,6 +330,11 @@ func InitWorker() (Worker, error) {
 		warmupPass2FPSErr,
 		batchTasksErr,
 		batchTimeoutErr,
+		workerModeErr,
+		validatePort(cfg.Port),
+		cloudTasksErr,
+		validateCloudTasksQueuePath(cfg.CloudTasksQueuePath),
+		validateCloudTasksTargetURL(cfg.CloudTasksTargetURL),
 	); err != nil {
 		return Worker{}, err
 	}
@@ -506,9 +543,32 @@ func validatePreferredClient(preferred string) error {
 }
 
 func parseGeminiBatchEnabledTasks(raw string) ([]string, error) {
+	defaultAndAllowed := []string{GeminiBatchTaskVideoSegment, GeminiBatchTaskActivityReview}
+	return parseTaskListEnv("GEMINI_BATCH_ENABLED_TASKS", raw, defaultAndAllowed, defaultAndAllowed)
+}
+
+func loadCloudTasksConfig() ([]string, string, string, string, error) {
+	enabledTypes, err := parseCloudTasksEnabledTypes(os.Getenv("CLOUD_TASKS_ENABLED_TYPES"))
+	return enabledTypes,
+		strings.TrimSpace(os.Getenv("CLOUD_TASKS_QUEUE_PATH")),
+		strings.TrimSpace(os.Getenv("CLOUD_TASKS_TARGET_URL")),
+		strings.TrimSpace(os.Getenv("CLOUD_TASKS_SERVICE_ACCOUNT")),
+		err
+}
+
+func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
+	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{CloudTasksTaskActivityReview})
+}
+
+func parseTaskListEnv(envName, raw string, defaultTasks, allowedTasks []string) ([]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return []string{GeminiBatchTaskVideoSegment, GeminiBatchTaskActivityReview}, nil
+		return append([]string(nil), defaultTasks...), nil
+	}
+
+	allowed := make(map[string]bool, len(allowedTasks))
+	for _, t := range allowedTasks {
+		allowed[t] = true
 	}
 
 	parts := strings.Split(trimmed, ",")
@@ -524,8 +584,8 @@ func parseGeminiBatchEnabledTasks(raw string) ([]string, error) {
 			hasNone = true
 			continue
 		}
-		if token != GeminiBatchTaskVideoSegment && token != GeminiBatchTaskActivityReview {
-			return nil, fmt.Errorf("GEMINI_BATCH_ENABLED_TASKS contains unsupported task %q (allowed: video:segment, activity:review, or none)", token)
+		if !allowed[token] {
+			return nil, fmt.Errorf("%s contains unsupported task %q (allowed: %s, or none)", envName, token, strings.Join(allowedTasks, ", "))
 		}
 		if !seen[token] {
 			seen[token] = true
@@ -535,14 +595,49 @@ func parseGeminiBatchEnabledTasks(raw string) ([]string, error) {
 
 	if hasNone {
 		if len(tasks) > 0 {
-			return nil, fmt.Errorf(`GEMINI_BATCH_ENABLED_TASKS cannot combine "none" with other tasks`)
+			return nil, fmt.Errorf(`%s cannot combine "none" with other tasks`, envName)
 		}
 		return []string{}, nil
 	}
 	if len(tasks) == 0 {
-		return nil, fmt.Errorf("GEMINI_BATCH_ENABLED_TASKS must specify video:segment, activity:review, or none")
+		return nil, fmt.Errorf("%s must specify %s, or none", envName, strings.Join(allowedTasks, ", "))
 	}
 	return tasks, nil
+}
+
+func parseWorkerMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return WorkerModeAsynq, nil
+	}
+	switch mode {
+	case WorkerModeAsynq, WorkerModeHTTP:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid WORKER_MODE %q: must be one of %s, %s", raw, WorkerModeAsynq, WorkerModeHTTP)
+	}
+}
+
+func validateCloudTasksQueuePath(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 6 || parts[0] != "projects" || parts[1] == "" || parts[2] != "locations" || parts[3] == "" || parts[4] != "queues" || parts[5] == "" {
+		return fmt.Errorf("CLOUD_TASKS_QUEUE_PATH must match projects/<project>/locations/<location>/queues/<queue>, got %q", raw)
+	}
+	return nil
+}
+
+func validateCloudTasksTargetURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("CLOUD_TASKS_TARGET_URL must be a valid http:// or https:// URL, got %q", raw)
+	}
+	return nil
 }
 
 func parseGeminiBatchTimeout(raw string) (time.Duration, error) {

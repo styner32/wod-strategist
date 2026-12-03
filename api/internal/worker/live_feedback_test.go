@@ -446,7 +446,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		mockFile("20s")
 		// Adjacent chunks [0,10] and [10,20] merge into one Batch-3 review window; the cross-boundary rep is owned once by (10,20].
 		mockGeneration("```movement_observations\n" + string(liveTestObservations(8, 12)) + "\n```")
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, version, object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: version, Object: object, Generation: 1})
 		task := asynq.NewTask(TypeActivityReview, payload)
 		Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -492,7 +492,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+object, videoBytes)
 		// No mockFile(...) — Files API upload must NOT be called when local MP4 probes validly.
 		mockGeneration("```movement_observations\n" + string(liveTestObservations(8, 12)) + "\n```")
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, version, object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: version, Object: object, Generation: 1})
 		task := asynq.NewTask(TypeActivityReview, payload)
 		Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
 
@@ -524,7 +524,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+object, []byte("video"))
 		mockFile("10s")
 		mockGeneration("```movement_observations\n" + string(liveTestObservations(2, 5)) + "\n```")
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, version, object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: version, Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
@@ -539,7 +539,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 	})
 	It("rejects a stale review before reading video or changing newer results", func() {
 		createRow(0, 10)
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, "outdated", fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID), 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: "outdated", Object: fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID), Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 	})
@@ -611,7 +611,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+object, []byte("video"))
 		mockFile("10s")
 		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").Reply(400).JSON(map[string]any{"error": map[string]any{"code": 400, "message": "failed review"}})
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(rows), object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(WithRetryCount(context.Background(), 2), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary
@@ -636,7 +636,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
 		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+object, overlongBytes)
 
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(rows), object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 
 		Expect(transport.Requests()).To(BeEmpty(), "overlong activity review must not call Gemini")
@@ -670,7 +670,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		}
 		rows := []db.ChunkAnalysisResult{createRestRow(0, 10), createRestRow(10, 20), createRestRow(20, 30)}
 		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(rows), object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 
 		Expect(storageTransport.Requests()).To(BeEmpty(), "all-rest review must skip GCS merged.mp4 download")
@@ -762,7 +762,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Unassessed: []activity.Interval{},
 		})
 		mockGeneration("```movement_observations\n" + string(recoveredObs) + "\n```")
-		wodPayload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(wodRows), wodObject, 1})
+		wodPayload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(wodRows), Object: wodObject, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, wodPayload))).To(Succeed())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var wodSummary activity.Summary
@@ -829,7 +829,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			createRestRow(warmupSID, 20, 30),
 		}
 		warmupObj := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, warmupSID)
-		warmupPayload, _ := json.Marshal(activityReviewPayload{warmupSID, profile.ID, activity.SourceVersion(warmupRows), warmupObj, 1})
+		warmupPayload, _ := json.Marshal(ActivityReviewPayload{SessionID: warmupSID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(warmupRows), Object: warmupObj, Generation: 1})
 		prevTransportCount := len(transport.Requests())
 		prevStorageCount := len(storageTransport.Requests())
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, warmupPayload))).To(Succeed())
@@ -893,7 +893,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				})
 		}
 
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(rows), object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -1011,7 +1011,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Reply(200).
 			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movement_observations\n" + string(batch2Obs) + "\n```"}}}}}})
 
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(rows), object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -1083,7 +1083,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				})
 		}
 
-		payload, _ := json.Marshal(activityReviewPayload{session.SessionID, profile.ID, activity.SourceVersion(rows), object, 1})
+		payload, _ := json.Marshal(ActivityReviewPayload{SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: object, Generation: 1})
 		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())

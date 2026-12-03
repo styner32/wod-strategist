@@ -13,3 +13,11 @@ output "db_instance_connection_name" {
 output "vpc_connector" {
   value = google_vpc_access_connector.connector.id
 }
+
+output "worker_http_url" {
+  value = google_cloud_run_v2_service.worker_http.uri
+}
+
+output "activity_review_queue_path" {
+  value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+}

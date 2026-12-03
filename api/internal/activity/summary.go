@@ -44,6 +44,8 @@ type Summary struct {
 	Movements       []Total         `json:"movements"`
 	Unassessed      []Gap           `json:"unassessed"`
 	Reviews         []ReviewedChunk `json:"reviews"`
+	CanResume       bool            `json:"can_resume,omitempty"`
+	ResumeReason    string          `json:"resume_reason,omitempty"`
 }
 
 // CanonicalChunks agrees with original-result persistence: completed wins, then

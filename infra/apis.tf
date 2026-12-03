@@ -9,7 +9,8 @@ resource "google_project_service" "apis" {
     "vpcaccess.googleapis.com",
     "artifactregistry.googleapis.com",
     "secretmanager.googleapis.com",
-    "storage.googleapis.com"
+    "storage.googleapis.com",
+    "cloudtasks.googleapis.com"
   ])
 
   service            = each.key

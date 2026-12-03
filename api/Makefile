@@ -19,7 +19,7 @@ GINKGO_FLAGS ?= -ginkgo.succinct -ginkgo.silence-skips
 
 GIT_SHA := $(shell git rev-parse --short HEAD)
 
-.PHONY: run run-worker migrate-create migrate-up migrate-down get-ip update-image-api update-image-worker update-image-migrate deploy-api deploy-worker migrate-up-remote test-live-prepare test-live test-live-list live-test-prepare live-test live-test-list help test tf-apply
+.PHONY: run run-worker migrate-create migrate-up migrate-down get-ip update-image-api update-image-worker update-image-migrate deploy-api deploy-worker deploy-worker-http migrate-up-remote test-live-prepare test-live test-live-list live-test-prepare live-test live-test-list help test tf-apply
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $1, $2}'
@@ -76,6 +76,9 @@ deploy-api: ## Deploy API to Cloud Run
 
 deploy-worker: ## Deploy Worker to Cloud Run Worker Pools
 	gcloud beta run worker-pools deploy $(WORKER_SERVICE_NAME) --image $(IMAGE_REPO)/worker:latest --region $(REGION) --project $(PROJECT_ID)
+
+deploy-worker-http: ## Deploy HTTP Worker (Cloud Tasks pilot) to Cloud Run
+	gcloud run deploy $(WORKER_HTTP_SERVICE_NAME) --image $(IMAGE_REPO)/worker:latest --region $(REGION) --project $(PROJECT_ID)
 
 migrate-up-remote: ## Run up migrations remotely
 	gcloud run jobs execute $(MIGRATE_SERVICE_NAME) --region $(REGION) --project $(PROJECT_ID)

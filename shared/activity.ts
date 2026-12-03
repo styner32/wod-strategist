@@ -38,9 +38,14 @@ export interface ActivitySummary {
   movements: { movement: string; unit: "reps" | "seconds"; count: number; seconds: number }[];
   unassessed: { chunk_id?: number; clock: "capture" | "media" | "chunk"; start_secs: number | null; end_secs: number | null; reason: string; movement?: string }[];
   reviews: { chunk_id: number; state: string; observations: MovementObservations }[];
+  can_resume?: boolean;
+  resume_reason?: string;
 }
 export function activitySummaryPath(sessionId: string, profileId: number): string {
   return `/sessions/${encodeURIComponent(sessionId)}/activity-summary?profile_id=${profileId}`;
+}
+export function activityReviewResumePath(sessionId: string, profileId: number): string {
+  return `/sessions/${encodeURIComponent(sessionId)}/activity-review/resume?profile_id=${profileId}`;
 }
 export function activityReviewPending(summary?: ActivitySummary | null): boolean {
   return !!summary?.available && ["provisional", "queued", "running"].includes(summary.review_state);

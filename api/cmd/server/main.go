@@ -30,7 +30,9 @@ import (
 	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/server"
 	"github.com/wod-strategist/api/internal/storage"
+	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
+	"google.golang.org/api/cloudtasks/v2"
 )
 
 var GitCommit = "dev"
@@ -70,6 +72,25 @@ func main() {
 	redisOpt := asynq.RedisClientOpt{Addr: redisAddr, DB: 5} // Use DB 5 for Asynq tasks
 	client := asynq.NewClient(redisOpt)
 	defer client.Close()
+
+	var queueClient controllers.QueueClient = client
+	if len(cfg.CloudTasksEnabledTypes) > 0 {
+		ctService, ctErr := cloudtasks.NewService(context.Background())
+		if ctErr != nil {
+			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
+		}
+		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
+			EnabledTypes:   cfg.CloudTasksEnabledTypes,
+			QueuePath:      cfg.CloudTasksQueuePath,
+			TargetURL:      cfg.CloudTasksTargetURL,
+			ServiceAccount: cfg.CloudTasksServiceAccount,
+			Logger:         logger.Log,
+		})
+		logger.Log.Info("Cloud Tasks routing configured for API",
+			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
+			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
+	}
 
 	// Initialize Storage Client
 	storageClient, err := storage.NewClient(context.Background(), cfg.GCSBucketName)
@@ -130,7 +151,7 @@ func main() {
 
 	handlers, err := controllers.New(controllers.Config{
 		DB:                         dbConn,
-		QueueClient:                client,
+		QueueClient:                queueClient,
 		AnalysisResults:            controllers.NewGormAnalysisResultRepository(dbConn),
 		Profiles:                   controllers.NewGormProfileRepository(dbConn),
 		HighlightResults:           controllers.NewGormHighlightResultRepository(dbConn),
