@@ -36,11 +36,13 @@ type BatchSegmentRequest struct {
 
 // BatchFrameGridRequest describes a single frame-grid image analysis item in a Gemini Batch API job.
 type BatchFrameGridRequest struct {
-	Images        [][]byte
-	MIMEType      string
-	Prompt        string
-	ThinkingLevel string
-	Metadata      map[string]string
+	Images          [][]byte
+	MIMEType        string
+	Prompt          string
+	ThinkingLevel   string
+	ResponseSchema  *genai.Schema
+	MaxOutputTokens int32
+	Metadata        map[string]string
 }
 
 // BatchSegmentResult holds the output and token usage for one item in a Gemini Batch API job.
@@ -137,7 +139,13 @@ func (c *Client) AnalyzeSegmentsBatch(ctx context.Context, model string, request
 	if strings.TrimSpace(thinkingLevel) == "" {
 		thinkingLevel = "HIGH"
 	}
-	baseConfig := c.batchGenerateConfig(model, thinkingLevel, genai.MediaResolutionMedium)
+	baseConfig := c.batchGenerateConfig(
+		model,
+		thinkingLevel,
+		genai.MediaResolutionMedium,
+		ResponseSchemaFromContext(ctx),
+		MaxOutputTokensFromContext(ctx),
+	)
 
 	inlined := make([]*genai.InlinedRequest, 0, len(requests))
 	offsets := make([]exactSegmentOffsets, 0, len(requests))
@@ -268,6 +276,8 @@ func (c *Client) buildFrameGridInlinedRequests(ctx context.Context, model string
 	}
 
 	defaultLevel := thinkingLevelFromContext(ctx, c.thinkingLevel)
+	ctxSchema := ResponseSchemaFromContext(ctx)
+	ctxMaxTokens := MaxOutputTokensFromContext(ctx)
 	inlined := make([]*genai.InlinedRequest, 0, len(requests))
 	for reqIdx, req := range requests {
 		if len(req.Images) == 0 {
@@ -298,7 +308,15 @@ func (c *Client) buildFrameGridInlinedRequests(ctx context.Context, model string
 		if level == "" {
 			level = defaultLevel
 		}
-		cfg := c.batchGenerateConfig(model, level, genai.MediaResolutionHigh)
+		reqSchema := req.ResponseSchema
+		if reqSchema == nil {
+			reqSchema = ctxSchema
+		}
+		reqMaxTokens := req.MaxOutputTokens
+		if reqMaxTokens <= 0 {
+			reqMaxTokens = ctxMaxTokens
+		}
+		cfg := c.batchGenerateConfig(model, level, genai.MediaResolutionHigh, reqSchema, reqMaxTokens)
 		inlined = append(inlined, &genai.InlinedRequest{
 			Model: model,
 			Contents: []*genai.Content{{
@@ -312,7 +330,7 @@ func (c *Client) buildFrameGridInlinedRequests(ctx context.Context, model string
 	return model, inlined, nil
 }
 
-func (c *Client) batchGenerateConfig(model, thinkingLevel string, resolution genai.MediaResolution) *genai.GenerateContentConfig {
+func (c *Client) batchGenerateConfig(model, thinkingLevel string, resolution genai.MediaResolution, schema *genai.Schema, maxOutputTokens int32) *genai.GenerateContentConfig {
 	genConfig := &genai.GenerateContentConfig{
 		MediaResolution: resolution,
 	}
@@ -330,6 +348,13 @@ func (c *Client) batchGenerateConfig(model, thinkingLevel string, resolution gen
 		thinking := *genConfig.ThinkingConfig
 		thinking.ThinkingBudget = nil
 		genConfig.ThinkingConfig = &thinking
+	}
+	if schema != nil {
+		genConfig.ResponseMIMEType = "application/json"
+		genConfig.ResponseSchema = schema
+	}
+	if maxOutputTokens > 0 {
+		genConfig.MaxOutputTokens = maxOutputTokens
 	}
 	return genConfig
 }
@@ -492,7 +517,7 @@ func parseBatchInlinedResponse(index int, model string, item *genai.InlinedRespo
 	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
 		return BatchSegmentResult{Usage: usage, Err: errors.New("no content from batch analysis")}
 	}
-	if isGemini4FrontierModel(model) && resp.Candidates[0].FinishReason == genai.FinishReasonMaxTokens {
+	if resp.Candidates[0].FinishReason == genai.FinishReasonMaxTokens {
 		return BatchSegmentResult{Usage: usage, Err: fmt.Errorf("%s output is incomplete: MAX_TOKENS", model)}
 	}
 	return BatchSegmentResult{

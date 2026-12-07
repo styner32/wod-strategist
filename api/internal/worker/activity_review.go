@@ -1146,6 +1146,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 				)
 				started := time.Now()
 				callCtx, cancel := context.WithTimeout(ctx, activityReviewWindowTimeout)
+				structuredCtx := withActivityReviewStructuredOutput(callCtx)
 				segStart := time.Duration(batch.WinStart * float64(time.Second))
 				segEnd := time.Duration(batch.WinEnd * float64(time.Second))
 				gridOpts := w.activityReviewFrameGridOptions()
@@ -1160,7 +1161,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 				useFrameGrid := localProbed && frameGridEligible(segEnd-segStart, gridOpts)
 				if useFrameGrid {
 					raw, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
-						callCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelHydrogen4, gridOpts,
+						structuredCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelHydrogen4, gridOpts,
 					)
 				}
 				if !useFrameGrid || (callErr != nil && len(sheets) == 0) {
@@ -1175,7 +1176,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 					if upErr != nil {
 						callErr = upErr
 					} else {
-						segCtx := gemini.WithThinkingLevel(callCtx, w.activityReviewThinkingLevel())
+						segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
 						if len(batchTrackingImages) > 0 {
 							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
 								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, batchTrackingImages,

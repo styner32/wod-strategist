@@ -98,7 +98,7 @@ type Worker struct {
 	GeminiThinkingLevel          string  // GEMINI_THINKING_LEVEL — default "HIGH"
 	GeminiThinkingChunk          string  // GEMINI_THINKING_CHUNK — default "LOW"
 	GeminiThinkingActivityReview string  // GEMINI_THINKING_ACTIVITY_REVIEW — default "LOW"
-	GeminiChunkFPS               float64 // GEMINI_CHUNK_FPS — default 2.0; valid range [1, 24]
+	GeminiChunkFPS               float64 // GEMINI_CHUNK_FPS — default 2.0; 0 omits explicit FPS metadata; otherwise [1, 24]
 	GeminiWarmupPass2FPS         float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
 	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
 	GeminiBatchEnabledTasks []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
@@ -237,8 +237,8 @@ func InitWorker() (Worker, error) {
 		thinkingActivityReview = "LOW"
 	}
 
-	chunkFPS, chunkFPSErr := parseFPS("GEMINI_CHUNK_FPS")
-	warmupPass2FPS, warmupPass2FPSErr := parseFPS("GEMINI_WARMUP_PASS2_FPS")
+	chunkFPS, chunkFPSErr := parseFPS("GEMINI_CHUNK_FPS", true)
+	warmupPass2FPS, warmupPass2FPSErr := parseFPS("GEMINI_WARMUP_PASS2_FPS", false)
 	batchTasks, batchTasksErr := parseGeminiBatchEnabledTasks(os.Getenv("GEMINI_BATCH_ENABLED_TASKS"))
 	batchTimeout, batchTimeoutErr := parseGeminiBatchTimeout(os.Getenv("GEMINI_BATCH_TIMEOUT"))
 	concurrency, concurrencyErr := parsePositiveIntWithDefault("WORKER_CONCURRENCY", defaultWorkerConcurrency)
@@ -432,14 +432,23 @@ func parsePositiveIntWithDefault(name string, fallback int) (int, error) {
 	return value, nil
 }
 
-// parseFPS defaults to 2.0 FPS when unset and accepts a number in [1, 24].
-func parseFPS(name string) (float64, error) {
+// parseFPS defaults to 2.0 FPS when unset.
+// When allowZero is true, 0 is valid and means omit explicit FPS metadata.
+// Every other value must be in [1, 24].
+func parseFPS(name string, allowZero bool) (float64, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
 		return 2.0, nil
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || (value < 1 || value > 24) {
+	outOfRange := value < 1 || value > 24
+	if allowZero && value == 0 {
+		outOfRange = false
+	}
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || outOfRange {
+		if allowZero {
+			return 0, fmt.Errorf("%s must be 0 or between 1 and 24, got %q", name, raw)
+		}
 		return 0, fmt.Errorf("%s must be between 1 and 24, got %q", name, raw)
 	}
 	return value, nil

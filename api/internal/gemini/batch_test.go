@@ -678,4 +678,165 @@ var _ = Describe("Gemini Batch API", func() {
 		Expect(code).To(Equal(503))
 		Expect(transport.Verify()).To(Succeed())
 	})
+
+	It("serializes responseSchema and maxOutputTokens for frame-grid batches with per-request precedence and rejects MAX_TOKENS on ModelHydrogen4", func() {
+		var captured struct {
+			Batch struct {
+				InputConfig struct {
+					Requests struct {
+						Requests []struct {
+							Request struct {
+								GenerationConfig struct {
+									ResponseMIMEType string `json:"responseMimeType"`
+									MaxOutputTokens  int32  `json:"maxOutputTokens"`
+									ResponseSchema   struct {
+										Type       string   `json:"type"`
+										Required   []string `json:"required"`
+										Properties map[string]struct {
+											Type string `json:"type"`
+										} `json:"properties"`
+									} `json:"responseSchema"`
+								} `json:"generationConfig"`
+							} `json:"request"`
+						} `json:"requests"`
+					} `json:"requests"`
+				} `json:"inputConfig"`
+			} `json:"batch"`
+		}
+		observerRT := frontierRequestObserver(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v1beta/models/"+ModelHydrogen4+":batchGenerateContent" && req.Body != nil {
+				raw, _ := io.ReadAll(req.Body)
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				Expect(json.Unmarshal(raw, &captured)).To(Succeed())
+			}
+			return transport.RoundTrip(req)
+		})
+		fgClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:       "test-key",
+			Model:        ModelHydrogen4,
+			BaseURL:      baseURL,
+			HTTPClient:   &http.Client{Transport: observerRT},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/"+ModelHydrogen4+":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/schema-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		ctxSchema := &genai.Schema{
+			Type:     genai.TypeObject,
+			Required: []string{"ctx_field"},
+			Properties: map[string]*genai.Schema{
+				"ctx_field": {Type: genai.TypeString},
+			},
+		}
+		reqSchema := &genai.Schema{
+			Type:     genai.TypeObject,
+			Required: []string{"req_field"},
+			Properties: map[string]*genai.Schema{
+				"req_field": {Type: genai.TypeBoolean},
+			},
+		}
+		ctx := WithMaxOutputTokens(WithResponseSchema(context.Background(), ctxSchema), 4096)
+		img := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
+
+		submitted, err := fgClient.SubmitFrameGridsBatch(ctx, ModelHydrogen4, []BatchFrameGridRequest{
+			{
+				Images:          [][]byte{img},
+				MIMEType:        "image/jpeg",
+				Prompt:          "req override",
+				ThinkingLevel:   "LOW",
+				ResponseSchema:  reqSchema,
+				MaxOutputTokens: 8192,
+			},
+			{
+				Images:        [][]byte{img},
+				MIMEType:      "image/jpeg",
+				Prompt:        "ctx fallback",
+				ThinkingLevel: "LOW",
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(submitted.JobName).To(Equal("batches/schema-job-1"))
+		Expect(submitted.Done).To(BeFalse())
+
+		reqs := captured.Batch.InputConfig.Requests.Requests
+		Expect(reqs).To(HaveLen(2))
+		Expect(reqs[0].Request.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+		Expect(reqs[0].Request.GenerationConfig.MaxOutputTokens).To(Equal(int32(8192)))
+		Expect(reqs[0].Request.GenerationConfig.ResponseSchema.Required).To(Equal([]string{"req_field"}))
+		Expect(reqs[0].Request.GenerationConfig.ResponseSchema.Properties).To(HaveKey("req_field"))
+
+		Expect(reqs[1].Request.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+		Expect(reqs[1].Request.GenerationConfig.MaxOutputTokens).To(Equal(int32(4096)))
+		Expect(reqs[1].Request.GenerationConfig.ResponseSchema.Required).To(Equal([]string{"ctx_field"}))
+		Expect(reqs[1].Request.GenerationConfig.ResponseSchema.Properties).To(HaveKey("ctx_field"))
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/schema-job-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/schema-job-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "MAX_TOKENS",
+												"content":      map[string]any{"parts": []any{map[string]any{"text": `{"req_field":true`}}},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     210,
+											"candidatesTokenCount": 8192,
+											"totalTokenCount":      8402,
+										},
+									},
+								},
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content":      map[string]any{"parts": []any{map[string]any{"text": `{"ctx_field":"ok"}`}}},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     180,
+											"candidatesTokenCount": 12,
+											"totalTokenCount":      192,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		polled, err := fgClient.PollBatchJob(context.Background(), ModelHydrogen4, "batches/schema-job-1", 2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(polled.Done).To(BeTrue())
+		Expect(polled.Err).NotTo(HaveOccurred())
+		Expect(polled.Results).To(HaveLen(2))
+		Expect(polled.Results[0].Err).To(HaveOccurred())
+		Expect(polled.Results[0].Err.Error()).To(ContainSubstring("MAX_TOKENS"))
+		Expect(polled.Results[0].Usage).NotTo(BeNil())
+		Expect(polled.Results[0].Usage.PromptTokens).To(Equal(int32(210)))
+		Expect(polled.Results[1].Err).NotTo(HaveOccurred())
+		Expect(polled.Results[1].Analysis).To(Equal(`{"ctx_field":"ok"}`))
+		Expect(transport.Verify()).To(Succeed())
+	})
 })

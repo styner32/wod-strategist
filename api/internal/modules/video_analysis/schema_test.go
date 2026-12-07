@@ -227,4 +227,38 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 
 		Expect(schemaKeys).To(ConsistOf(structKeys))
 	})
+
+	It("builds standalone movement_observations schema for activity review and defaults non-positive maxTimestampSecs", func() {
+		reviewSchema := BuildMovementObservationsSchema(ActivityReviewMaxTimestampSecs)
+		Expect(reviewSchema).NotTo(BeNil())
+		Expect(reviewSchema.Type).To(Equal(genai.TypeObject))
+		Expect(reviewSchema.Required).To(ConsistOf("target_state", "activity_state", "events", "unassessed"))
+		Expect(reviewSchema.PropertyOrdering).To(Equal([]string{"target_state", "activity_state", "events", "unassessed"}))
+		Expect(reviewSchema.Properties).NotTo(HaveKey("version"))
+
+		// Verify independent Required/PropertyOrdering slices.
+		reviewSchema.Required[0] = "mutated"
+		Expect(reviewSchema.PropertyOrdering[0]).To(Equal("target_state"))
+		reviewSchema.Required[0] = "target_state"
+
+		events := reviewSchema.Properties["events"].Items
+		Expect(events).NotTo(BeNil())
+		Expect(*events.Properties["start_secs"].Minimum).To(Equal(0.0))
+		Expect(*events.Properties["start_secs"].Maximum).To(Equal(ActivityReviewMaxTimestampSecs))
+		Expect(*events.Properties["end_secs"].Minimum).To(Equal(0.0))
+		Expect(*events.Properties["end_secs"].Maximum).To(Equal(ActivityReviewMaxTimestampSecs))
+
+		unassessed := reviewSchema.Properties["unassessed"].Items
+		Expect(unassessed).NotTo(BeNil())
+		Expect(*unassessed.Properties["start_secs"].Minimum).To(Equal(0.0))
+		Expect(*unassessed.Properties["start_secs"].Maximum).To(Equal(ActivityReviewMaxTimestampSecs))
+		Expect(*unassessed.Properties["end_secs"].Minimum).To(Equal(0.0))
+		Expect(*unassessed.Properties["end_secs"].Maximum).To(Equal(ActivityReviewMaxTimestampSecs))
+		Expect(unassessed.Properties["movement"].Nullable).NotTo(BeNil())
+		Expect(*unassessed.Properties["movement"].Nullable).To(BeTrue())
+
+		defaultSchema := BuildMovementObservationsSchema(0)
+		Expect(*defaultSchema.Properties["events"].Items.Properties["start_secs"].Maximum).To(Equal(ChunkMaxTimestampSecs))
+		Expect(*defaultSchema.Properties["unassessed"].Items.Properties["end_secs"].Maximum).To(Equal(ChunkMaxTimestampSecs))
+	})
 })

@@ -58,7 +58,7 @@ variable "gemini_thinking_activity_review" {
 }
 
 variable "gemini_chunk_fps" {
-  description = "Optional FPS override for short chunk video analysis (empty string uses worker default 2.0; valid range 1..24)"
+  description = "Optional FPS override for short chunk video analysis (empty string uses worker default 2.0; 0 omits explicit FPS metadata; otherwise 1..24)"
   type        = string
   default     = ""
 }

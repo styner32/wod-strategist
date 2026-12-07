@@ -79,17 +79,23 @@ var _ = Describe("Movement evidence and accumulation", func() {
 		Expect(summary.Available).To(BeFalse())
 		Expect(summary.Movements).To(BeEmpty())
 	})
-	DescribeTable("rejects unsafe evidence", func(raw string) {
+	DescribeTable("rejects unsafe evidence", func(raw string, expectedErrSubstr string) {
 		doc, err := Decode([]byte(raw), 0, 10)
 		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(expectedErrSubstr))
 		Expect(doc.Events).To(BeEmpty())
 	},
-		Entry("malformed", "not json"),
-		Entry("missing arrays", `{"version":1,"target_state":"identified","activity_state":"exercise"}`),
-		Entry("explicit version 0", `{"version":0,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`),
-		Entry("explicit wrong version", `{"version":2,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`),
-		Entry("negative interval", `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":-1,"end_secs":2,"complete":true,"evidence":"squat"}],"unassessed":[]}`),
+		Entry("malformed", "not json", "malformed json"),
+		Entry("missing arrays", `{"version":1,"target_state":"identified","activity_state":"exercise"}`, "missing required arrays (events_nil=true, unassessed_nil=true)"),
+		Entry("explicit version 0", `{"version":0,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`, "unsupported version 0"),
+		Entry("explicit wrong version", `{"version":2,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`, "unsupported version 2"),
+		Entry("negative interval", `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":-1,"end_secs":2,"complete":true,"evidence":"squat"}],"unassessed":[]}`, "invalid or overlapping event"),
 	)
+	It("reports invalid Decode interval bounds", func() {
+		doc, err := Decode([]byte(`{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`), 10, 10)
+		Expect(err).To(MatchError(ContainSubstring("invalid interval")))
+		Expect(doc.Unassessed).To(HaveLen(1))
+	})
 	It("defaults omitted version to activity.Version", func() {
 		doc, err := Decode([]byte(`{"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"squat"}],"unassessed":[]}`), 0, 10)
 		Expect(err).NotTo(HaveOccurred())

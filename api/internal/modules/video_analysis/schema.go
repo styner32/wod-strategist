@@ -10,6 +10,17 @@ import (
 // to prevent unconstrained numeric repetition loops when response_schema is attached.
 const ChunkMaxOutputTokens int32 = 4096
 
+// ChunkMaxTimestampSecs bounds timestamps encoded in chunk-local structured outputs.
+const ChunkMaxTimestampSecs = 600.0
+
+// ActivityReviewMaxTimestampSecs bounds absolute media timestamps in post-recording
+// activity:review outputs across multi-minute workout videos (up to 90m+ sessions).
+const ActivityReviewMaxTimestampSecs = 86400.0
+
+// ActivityReviewMaxOutputTokens bounds per-window activity:review Gemini generation
+// (thinking + candidate tokens) while leaving headroom for dense 50s review windows.
+const ActivityReviewMaxOutputTokens int32 = 8192
+
 type structuredChunkResponse struct {
 	HasExercise          *bool           `json:"has_exercise"`
 	ExerciseType         string          `json:"exercise_type"`
@@ -128,51 +139,61 @@ func BuildChunkResponseSchema(opts ChunkAnalysisOptions) *genai.Schema {
 	}
 
 	if opts.ActivityCountingEnabled {
-		moKeys := []string{"target_state", "activity_state", "events", "unassessed"}
-		eventKeys := []string{"movement", "unit", "start_secs", "end_secs", "complete", "evidence"}
-		unassessedKeys := []string{"start_secs", "end_secs", "reason", "movement"}
-		schema.Properties["movement_observations"] = &genai.Schema{
-			Type:             genai.TypeObject,
-			PropertyOrdering: cloneSchemaKeys(moKeys),
-			Required:         cloneSchemaKeys(moKeys),
-			Properties: map[string]*genai.Schema{
-				"target_state":   {Type: genai.TypeString, Enum: []string{"identified", "ambiguous", "not_visible", "unknown"}},
-				"activity_state": {Type: genai.TypeString, Enum: []string{"exercise", "rest", "unknown"}},
-				"events": {
-					Type: genai.TypeArray,
-					Items: &genai.Schema{
-						Type:             genai.TypeObject,
-						PropertyOrdering: cloneSchemaKeys(eventKeys),
-						Required:         cloneSchemaKeys(eventKeys),
-						Properties: map[string]*genai.Schema{
-							"movement":   {Type: genai.TypeString},
-							"unit":       {Type: genai.TypeString, Enum: []string{"reps", "seconds"}},
-							"start_secs": {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(600.0)},
-							"end_secs":   {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(600.0)},
-							"complete":   {Type: genai.TypeBoolean},
-							"evidence":   {Type: genai.TypeString},
-						},
-					},
-				},
-				"unassessed": {
-					Type: genai.TypeArray,
-					Items: &genai.Schema{
-						Type:             genai.TypeObject,
-						PropertyOrdering: cloneSchemaKeys(unassessedKeys),
-						Required:         cloneSchemaKeys(unassessedKeys),
-						Properties: map[string]*genai.Schema{
-							"start_secs": {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(600.0)},
-							"end_secs":   {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(600.0)},
-							"reason":     {Type: genai.TypeString},
-							"movement":   {Type: genai.TypeString, Nullable: genai.Ptr(true)},
-						},
-					},
-				},
-			},
-		}
+		schema.Properties["movement_observations"] = BuildMovementObservationsSchema(ChunkMaxTimestampSecs)
 		schema.Required = append(schema.Required, "movement_observations")
 		schema.PropertyOrdering = append(schema.PropertyOrdering, "movement_observations")
 	}
 
 	return schema
+}
+
+// BuildMovementObservationsSchema builds the Gemini response_schema for an
+// activity.Observations payload (omitting constant version, which activity.Decode
+// defaults to 1). Non-positive maxTimestampSecs defaults to ChunkMaxTimestampSecs.
+func BuildMovementObservationsSchema(maxTimestampSecs float64) *genai.Schema {
+	if maxTimestampSecs <= 0 {
+		maxTimestampSecs = ChunkMaxTimestampSecs
+	}
+	moKeys := []string{"target_state", "activity_state", "events", "unassessed"}
+	eventKeys := []string{"movement", "unit", "start_secs", "end_secs", "complete", "evidence"}
+	unassessedKeys := []string{"start_secs", "end_secs", "reason", "movement"}
+	return &genai.Schema{
+		Type:             genai.TypeObject,
+		PropertyOrdering: cloneSchemaKeys(moKeys),
+		Required:         cloneSchemaKeys(moKeys),
+		Properties: map[string]*genai.Schema{
+			"target_state":   {Type: genai.TypeString, Enum: []string{"identified", "ambiguous", "not_visible", "unknown"}},
+			"activity_state": {Type: genai.TypeString, Enum: []string{"exercise", "rest", "unknown"}},
+			"events": {
+				Type: genai.TypeArray,
+				Items: &genai.Schema{
+					Type:             genai.TypeObject,
+					PropertyOrdering: cloneSchemaKeys(eventKeys),
+					Required:         cloneSchemaKeys(eventKeys),
+					Properties: map[string]*genai.Schema{
+						"movement":   {Type: genai.TypeString},
+						"unit":       {Type: genai.TypeString, Enum: []string{"reps", "seconds"}},
+						"start_secs": {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(maxTimestampSecs)},
+						"end_secs":   {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(maxTimestampSecs)},
+						"complete":   {Type: genai.TypeBoolean},
+						"evidence":   {Type: genai.TypeString},
+					},
+				},
+			},
+			"unassessed": {
+				Type: genai.TypeArray,
+				Items: &genai.Schema{
+					Type:             genai.TypeObject,
+					PropertyOrdering: cloneSchemaKeys(unassessedKeys),
+					Required:         cloneSchemaKeys(unassessedKeys),
+					Properties: map[string]*genai.Schema{
+						"start_secs": {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(maxTimestampSecs)},
+						"end_secs":   {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(maxTimestampSecs)},
+						"reason":     {Type: genai.TypeString},
+						"movement":   {Type: genai.TypeString, Nullable: genai.Ptr(true)},
+					},
+				},
+			},
+		},
+	}
 }

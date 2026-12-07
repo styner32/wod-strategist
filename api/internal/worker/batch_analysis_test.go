@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -2700,6 +2702,234 @@ var _ = Describe("Batch API integration", func() {
 			Expect(json.Unmarshal(done.ActivityReviewAttempts, &doneLedger)).To(Succeed())
 			Expect(doneLedger.PendingCancelJobs).To(BeEmpty())
 			Expect(doneLedger.BatchJobs).To(BeEmpty())
+		})
+
+		It("attaches structured schema and maxOutputTokens on activity review batches and recovers from attempt 1 parse failure via one synchronous retry", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg not found in PATH")
+			}
+			const sessionID = "WOD-20261208-01JACTBATCHPARSERETRY0"
+			rows, mergedObject, refURI := seedActivityReviewSession(sessionID)
+			w.activityReviewBatchPollDelay = func(int) time.Duration { return time.Minute }
+
+			mp4Bytes := createRealTestMP4Bytes(GinkgoT(), 16)
+			refBytes := createTinyTestJPEGBytes()
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
+
+			var batchCreateBody []byte
+			submitBase := testhelpers.NewMockTransport()
+			submitBase.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains("(0.000000, 15.000000]").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/act-parse-retry-1",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_RUNNING",
+					},
+				})
+			attachGeminiClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, ":batchGenerateContent") && req.Body != nil {
+					raw, readErr := io.ReadAll(req.Body)
+					Expect(readErr).NotTo(HaveOccurred())
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					batchCreateBody = raw
+				}
+				return submitBase.RoundTrip(req)
+			}))
+
+			payload, err := json.Marshal(activityReviewPayload{
+				SessionID:     sessionID,
+				ProfileID:     profile.ID,
+				SourceVersion: activity.SourceVersion(rows),
+				Object:        mergedObject,
+				Generation:    1,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(submitBase.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+
+			var batchCreateReq struct {
+				Batch struct {
+					InputConfig struct {
+						Requests struct {
+							Requests []struct {
+								Request struct {
+									GenerationConfig struct {
+										ResponseMIMEType string `json:"responseMimeType"`
+										MaxOutputTokens  int32  `json:"maxOutputTokens"`
+										ResponseSchema   struct {
+											Required   []string `json:"required"`
+											Properties map[string]struct {
+												Items *struct {
+													Properties map[string]struct {
+														Maximum *float64 `json:"maximum"`
+													} `json:"properties"`
+												} `json:"items"`
+											} `json:"properties"`
+										} `json:"responseSchema"`
+									} `json:"generationConfig"`
+								} `json:"request"`
+							} `json:"requests"`
+						} `json:"requests"`
+					} `json:"inputConfig"`
+				} `json:"batch"`
+			}
+			Expect(json.Unmarshal(batchCreateBody, &batchCreateReq)).To(Succeed())
+			reqs := batchCreateReq.Batch.InputConfig.Requests.Requests
+			Expect(reqs).To(HaveLen(1))
+			genCfg := reqs[0].Request.GenerationConfig
+			Expect(genCfg.ResponseMIMEType).To(Equal("application/json"))
+			Expect(genCfg.MaxOutputTokens).To(Equal(video_analysis.ActivityReviewMaxOutputTokens))
+			Expect(genCfg.ResponseSchema.Required).To(Equal([]string{"target_state", "activity_state", "events", "unassessed"}))
+			Expect(genCfg.ResponseSchema.Properties).NotTo(HaveKey("version"))
+			Expect(genCfg.ResponseSchema.Properties["events"].Items.Properties["start_secs"].Maximum).To(HaveValue(Equal(video_analysis.ActivityReviewMaxTimestampSecs)))
+
+			// Poll turn: batch attempt 1 returns off-schema JSON; worker triggers one synchronous attempt 2 retry and completes.
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
+
+			var syncRetryBody []byte
+			pollBase := testhelpers.NewMockTransport()
+			pollBase.New(geminiBaseURL).
+				Get("/v1beta/batches/act-parse-retry-1").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/act-parse-retry-1",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_SUCCEEDED",
+						"output": map[string]any{
+							"inlinedResponses": map[string]any{
+								"inlinedResponses": []any{
+									map[string]any{
+										"response": map[string]any{
+											"candidates": []any{map[string]any{
+												"finishReason": "STOP",
+												"content":      map[string]any{"parts": []any{map[string]any{"text": `{"activities":[{"type":"Air Squat"}]}`}}},
+											}},
+											"usageMetadata": map[string]any{"promptTokenCount": 700, "candidatesTokenCount": 40, "totalTokenCount": 740},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			pollBase.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains("(0.000000, 15.000000]").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []any{map[string]any{
+						"finishReason": "STOP",
+						"content":      map[string]any{"parts": []any{map[string]any{"text": `{"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":2.0,"end_secs":4.5,"complete":true,"evidence":"sync recovery rep"}],"unassessed":[]}`}}},
+					}},
+					"usageMetadata": map[string]any{"promptTokenCount": 650, "candidatesTokenCount": 60, "totalTokenCount": 710},
+				})
+			attachGeminiClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, ":generateContent") && req.Body != nil {
+					raw, readErr := io.ReadAll(req.Body)
+					Expect(readErr).NotTo(HaveOccurred())
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					syncRetryBody = raw
+				}
+				return pollBase.RoundTrip(req)
+			}))
+
+			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(pollBase.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+			Expect(string(syncRetryBody)).To(ContainSubstring(`"responseMimeType":"application/json"`))
+			Expect(string(syncRetryBody)).To(ContainSubstring(`"maxOutputTokens":8192`))
+
+			var done db.Session
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&done).Error).To(Succeed())
+			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"review_state": "completed"`))
+			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"count": 1`))
+
+			var ledger activityReviewWindowLedger
+			Expect(json.Unmarshal(done.ActivityReviewAttempts, &ledger)).To(Succeed())
+			Expect(ledger.BatchJobs).To(BeEmpty())
+			Expect(ledger.Windows).To(HaveLen(1))
+			Expect(ledger.Windows[0].State).To(Equal("completed"))
+			Expect(ledger.Windows[0].ReservedAttempts).To(Equal(2))
+		})
+
+		It("marks an activity review batch window failed as partial after attempt 1 batch and attempt 2 sync parse failures without a third attempt", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg not found in PATH")
+			}
+			const sessionID = "WOD-20261208-01JACTBATCHPARSEFAIL20"
+			rows, mergedObject, refURI := seedActivityReviewSession(sessionID)
+			w.QueueClient = nil // exercise blocking batch path too
+
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, createRealTestMP4Bytes(GinkgoT(), 16))
+			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
+
+			transport := testhelpers.NewMockTransport()
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains("(0.000000, 15.000000]").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/act-parse-fail-1",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_SUCCEEDED",
+						"output": map[string]any{
+							"inlinedResponses": map[string]any{
+								"inlinedResponses": []any{
+									map[string]any{
+										"response": map[string]any{
+											"candidates": []any{map[string]any{
+												"finishReason": "STOP",
+												"content":      map[string]any{"parts": []any{map[string]any{"text": "not json"}}},
+											}},
+											"usageMetadata": map[string]any{"promptTokenCount": 700, "candidatesTokenCount": 15, "totalTokenCount": 715},
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains("(0.000000, 15.000000]").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []any{map[string]any{
+						"finishReason": "STOP",
+						"content":      map[string]any{"parts": []any{map[string]any{"text": `{"wrong":"shape"}`}}},
+					}},
+					"usageMetadata": map[string]any{"promptTokenCount": 650, "candidatesTokenCount": 18, "totalTokenCount": 668},
+				})
+			attachGeminiClient(transport)
+
+			payload, err := json.Marshal(activityReviewPayload{
+				SessionID:     sessionID,
+				ProfileID:     profile.ID,
+				SourceVersion: activity.SourceVersion(rows),
+				Object:        mergedObject,
+				Generation:    1,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+
+			var done db.Session
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&done).Error).To(Succeed())
+			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"review_state": "partial"`))
+
+			var ledger activityReviewWindowLedger
+			Expect(json.Unmarshal(done.ActivityReviewAttempts, &ledger)).To(Succeed())
+			Expect(ledger.Windows).To(HaveLen(1))
+			Expect(ledger.Windows[0].State).To(Equal("failed"))
+			Expect(ledger.Windows[0].ReservedAttempts).To(Equal(2))
+			Expect(ledger.Windows[0].LastStage).To(Equal("parse"))
+			Expect(ledger.Windows[0].LastError).To(ContainSubstring("missing required arrays"))
 		})
 	})
 })

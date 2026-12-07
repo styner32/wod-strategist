@@ -5,6 +5,7 @@ package activity
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -159,17 +160,22 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 	var versionField struct {
 		Version *int `json:"version"`
 	}
-	if !ValidInterval(start, end) ||
-		json.Unmarshal(raw, &doc) != nil ||
-		json.Unmarshal(raw, &versionField) != nil ||
-		doc.Events == nil ||
-		doc.Unassessed == nil {
-		return Unknown(start, end, "invalid_observations"), errors.New("invalid movement observations")
+	if !ValidInterval(start, end) {
+		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: invalid interval [%.3f, %.3f]", start, end)
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: malformed json: %w", err)
+	}
+	if err := json.Unmarshal(raw, &versionField); err != nil {
+		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: invalid version field: %w", err)
+	}
+	if doc.Events == nil || doc.Unassessed == nil {
+		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: missing required arrays (events_nil=%t, unassessed_nil=%t)", doc.Events == nil, doc.Unassessed == nil)
 	}
 	if versionField.Version == nil {
 		doc.Version = Version
 	} else if *versionField.Version != Version {
-		return Unknown(start, end, "invalid_observations"), errors.New("invalid movement observations")
+		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: unsupported version %d", *versionField.Version)
 	}
 
 	doc.DurationSecs = end - start

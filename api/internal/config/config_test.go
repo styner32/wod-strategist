@@ -554,7 +554,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
 		})
 
-		It("defaults GEMINI_CHUNK_FPS to 2.0 and accepts configured values within [1, 24]", func() {
+		It("defaults GEMINI_CHUNK_FPS to 2.0, accepts [1, 24], and treats 0 as omit-FPS", func() {
 			setEnv("GEMINI_CHUNK_FPS", "")
 			cfgDefault, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
@@ -564,15 +564,19 @@ var _ = Describe("InitWorker", func() {
 			cfgCustom, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgCustom.GeminiChunkFPS).To(Equal(3.5))
+
+			setEnv("GEMINI_CHUNK_FPS", "0")
+			cfgOmit, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgOmit.GeminiChunkFPS).To(Equal(0.0))
 		})
 
 		DescribeTable("rejects invalid GEMINI_CHUNK_FPS values at startup",
 			func(value string) {
 				setEnv("GEMINI_CHUNK_FPS", value)
 				_, err := config.InitWorker()
-				Expect(err).To(MatchError(ContainSubstring("GEMINI_CHUNK_FPS must be between 1 and 24")))
+				Expect(err).To(MatchError(ContainSubstring("GEMINI_CHUNK_FPS must be 0 or between 1 and 24")))
 			},
-			Entry("zero", "0"),
 			Entry("negative", "-1"),
 			Entry("below 1", "0.5"),
 			Entry("above 24", "25"),
