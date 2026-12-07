@@ -1,6 +1,8 @@
 package video_analysis
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"google.golang.org/genai"
@@ -70,7 +72,9 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 
 		Expect(tp.Properties).To(HaveKey("frame_region"))
 		Expect(tp.Properties["frame_region"].Type).To(Equal(genai.TypeString))
-		Expect(tp.Properties["frame_region"].Enum).To(ContainElements("left", "center", "right", ""))
+		Expect(tp.Properties["frame_region"].Nullable).NotTo(BeNil())
+		Expect(*tp.Properties["frame_region"].Nullable).To(BeTrue())
+		Expect(tp.Properties["frame_region"].Enum).To(ConsistOf("left", "center", "right"))
 
 		Expect(tp.Properties).To(HaveKey("station"))
 		Expect(tp.Properties["station"].Type).To(Equal(genai.TypeString))
@@ -87,7 +91,9 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		Expect(ca.Properties["state"]).NotTo(BeNil())
 		Expect(ca.Properties["state"].Enum).To(ConsistOf("good", "needs_adjustment", "unknown"))
 		Expect(ca.Properties["issue"]).NotTo(BeNil())
-		Expect(ca.Properties["issue"].Enum).To(ConsistOf("", "tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"))
+		Expect(ca.Properties["issue"].Nullable).NotTo(BeNil())
+		Expect(*ca.Properties["issue"].Nullable).To(BeTrue())
+		Expect(ca.Properties["issue"].Enum).To(ConsistOf("tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"))
 		Expect(ca.Properties["evidence"]).NotTo(BeNil())
 		Expect(ca.Properties["evidence"].Type).To(Equal(genai.TypeString))
 
@@ -134,5 +140,36 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		Expect(unassessed.Items.Properties).To(HaveKey("end_secs"))
 		Expect(unassessed.Items.Properties).To(HaveKey("reason"))
 		Expect(unassessed.Items.Properties).To(HaveKey("movement"))
+	})
+
+	It("never emits empty string enum values under any feature flag combination", func() {
+		var assertNoEmptyEnums func(path string, s *genai.Schema)
+		assertNoEmptyEnums = func(path string, s *genai.Schema) {
+			if s == nil {
+				return
+			}
+			for i, v := range s.Enum {
+				Expect(v).NotTo(BeEmpty(), "empty enum at %s[%d]", path, i)
+			}
+			for k, child := range s.Properties {
+				assertNoEmptyEnums(path+"."+k, child)
+			}
+			assertNoEmptyEnums(path+"[]", s.Items)
+			for i, sub := range s.AnyOf {
+				assertNoEmptyEnums(fmt.Sprintf("%s.anyOf[%d]", path, i), sub)
+			}
+		}
+
+		for _, opts := range []ChunkAnalysisOptions{
+			{},
+			{
+				TrackingContinuityEnabled: true,
+				CaptureFeedbackEnabled:    true,
+				ActivityCountingEnabled:   true,
+				ContextualCoachingEnabled: true,
+			},
+		} {
+			assertNoEmptyEnums("root", BuildChunkResponseSchema(opts))
+		}
 	})
 })

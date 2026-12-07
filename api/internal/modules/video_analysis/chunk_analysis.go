@@ -198,14 +198,14 @@ func BuildChunkResponseSchema(opts ChunkAnalysisOptions) *genai.Schema {
 			"t":      {Type: genai.TypeNumber},
 			"box_2d": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeNumber}},
 		}}}
-		schema.Properties["target_person"].Properties["frame_region"] = &genai.Schema{Type: genai.TypeString, Enum: []string{"left", "center", "right", ""}}
+		schema.Properties["target_person"].Properties["frame_region"] = &genai.Schema{Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"left", "center", "right"}}
 		schema.Properties["target_person"].Properties["station"] = &genai.Schema{Type: genai.TypeString}
 	}
 
 	if opts.CaptureFeedbackEnabled {
 		schema.Properties["capture_assessment"] = &genai.Schema{Type: genai.TypeObject, Nullable: genai.Ptr(true), Properties: map[string]*genai.Schema{
 			"state":    {Type: genai.TypeString, Enum: []string{"good", "needs_adjustment", "unknown"}},
-			"issue":    {Type: genai.TypeString, Enum: []string{"", "tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"}},
+			"issue":    {Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"}},
 			"evidence": {Type: genai.TypeString},
 			"advice": {Type: genai.TypeObject, Properties: map[string]*genai.Schema{
 				"ko": {Type: genai.TypeString},

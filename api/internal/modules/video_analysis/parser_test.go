@@ -631,6 +631,56 @@ var _ = Describe("ParseChunkResponse", func() {
 			Expect(parsed.CaptureAssessment).To(BeNil())
 			Expect(parsed.MovementObservations).To(BeNil())
 		})
+
+		It("decodes nullable enum fields (frame_region and capture_assessment.issue) cleanly when null", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Back Squat",
+				"coaching_feedback": "무릎 정렬이 좋습니다.",
+				"target_person": {
+					"matched_cues": [],
+					"ambiguous": false,
+					"confidence": 0.9,
+					"frame_region": null,
+					"station": ""
+				},
+				"capture_assessment": {
+					"state": "good",
+					"issue": null,
+					"evidence": "",
+					"advice": {"ko": "", "en": ""}
+				}
+			}`
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{
+				CaptureFeedbackEnabled: true,
+			})
+
+			var tp TargetPersonOutput
+			Expect(json.Unmarshal([]byte(parsed.TargetCues), &tp)).To(Succeed())
+			Expect(tp.FrameRegion).To(BeEmpty())
+
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "good"}))
+
+			needsAdjNullIssue := `{
+				"has_exercise": true,
+				"exercise_type": "Back Squat",
+				"coaching_feedback": "유지하세요.",
+				"capture_assessment": {
+					"state": "needs_adjustment",
+					"issue": null,
+					"evidence": "dark",
+					"advice": {"ko": "조명", "en": "Lighting"}
+				}
+			}`
+			parsedNeedsAdj := ParseChunkResponse(needsAdjNullIssue, ParseChunkOptions{
+				CaptureFeedbackEnabled: true,
+			})
+			Expect(json.Unmarshal(parsedNeedsAdj.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
+		})
 	})
 })
 
