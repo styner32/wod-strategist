@@ -13,6 +13,7 @@ import (
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
+	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
 
@@ -24,17 +25,20 @@ type fakeChunkGemini struct {
 	plainCalls  int
 	imageCalls  int
 	lastImages  [][]byte
+	lastSchema  *genai.Schema
 	deletedFile []string
 }
 
-func (f *fakeChunkGemini) AnalyzeChunkVideo(_ context.Context, _, _, _ string) (string, string, *gemini.TokenUsage, error) {
+func (f *fakeChunkGemini) AnalyzeChunkVideo(ctx context.Context, _, _, _ string) (string, string, *gemini.TokenUsage, error) {
 	f.plainCalls++
+	f.lastSchema = gemini.ResponseSchemaFromContext(ctx)
 	return f.analysis, f.geminiFile, f.usage, f.err
 }
 
-func (f *fakeChunkGemini) AnalyzeChunkVideoWithImages(_ context.Context, _, _, _ string, images [][]byte) (string, string, *gemini.TokenUsage, error) {
+func (f *fakeChunkGemini) AnalyzeChunkVideoWithImages(ctx context.Context, _, _, _ string, images [][]byte) (string, string, *gemini.TokenUsage, error) {
 	f.imageCalls++
 	f.lastImages = images
+	f.lastSchema = gemini.ResponseSchemaFromContext(ctx)
 	return f.analysis, f.geminiFile, f.usage, f.err
 }
 
@@ -185,8 +189,8 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		chunkURI := "gs://test-bucket/videos/chunk_010.mp4"
 		storage := &fakeChunkStorage{
 			files: map[string][]byte{
-				chunkURI:                          []byte("not-a-real-mp4"),
-				"gs://test-bucket/" + refObj:      []byte("jpeg-ref-bytes"),
+				chunkURI:                     []byte("not-a-real-mp4"),
+				"gs://test-bucket/" + refObj: []byte("jpeg-ref-bytes"),
 			},
 		}
 		gem := &fakeChunkGemini{
@@ -204,6 +208,77 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		Expect(gem.plainCalls).To(Equal(0))
 		Expect(gem.lastImages).To(Equal([][]byte{[]byte("jpeg-ref-bytes")}))
 		Expect(gem.deletedFile).To(Equal([]string{"files/gemini-chunk-010"}))
+	})
+
+	It("attaches the default structured response schema to the Gemini context", func() {
+		gcsURI := "gs://test-bucket/videos/chunk_schema_default.mp4"
+		storage := &fakeChunkStorage{files: map[string][]byte{gcsURI: []byte("not-a-real-mp4")}}
+		gem := &fakeChunkGemini{
+			analysis:   `{"has_exercise":true,"exercise_type":"Air Squat","coaching_feedback":"좋습니다."}`,
+			geminiFile: "files/gemini-chunk-schema",
+		}
+		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_schema.mp4")
+
+		_, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, gcsURI, 1, 0, 0, ChunkAnalysisOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gem.plainCalls).To(Equal(1))
+		Expect(gem.lastSchema).NotTo(BeNil())
+		Expect(gem.lastSchema.Properties).To(HaveKey("has_exercise"))
+		Expect(gem.lastSchema.Properties).To(HaveKey("observed_signals"))
+		Expect(gem.lastSchema.Properties).To(HaveKey("target_person"))
+		Expect(gem.lastSchema.Properties).NotTo(HaveKey("capture_assessment"))
+		Expect(gem.lastSchema.Properties).NotTo(HaveKey("movement_observations"))
+		Expect(gem.lastSchema.Properties["target_person"].Properties).NotTo(HaveKey("boxes"))
+	})
+
+	It("attaches feature-gated response schema sections to AnalyzeChunkVideoWithImages when options are enabled", func() {
+		refObj := "videos/1/s/tracking/ref_schema_0.jpg"
+		cuesRaw, err := json.Marshal(TargetPersonOutput{
+			MatchedCues:    []string{"black hoodie"},
+			Confidence:     0.94,
+			FrameRegion:    "center",
+			Station:        "barbell",
+			ReferenceImage: refObj,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		start0, end0 := 0.0, 10.0
+		testhelpers.CreateChunkAnalysisResult(database, &db.ChunkAnalysisResult{
+			SessionID:        sess.SessionID,
+			ProfileID:        profile.ID,
+			FilePath:         "gs://test-bucket/videos/chunk_000.mp4",
+			Status:           "COMPLETED",
+			ExerciseType:     "Deadlift",
+			StartSecs:        &start0,
+			EndSecs:          &end0,
+			TargetConfidence: 0.94,
+			TargetCues:       string(cuesRaw),
+		})
+
+		chunkURI := "gs://test-bucket/videos/chunk_010_schema.mp4"
+		storage := &fakeChunkStorage{
+			files: map[string][]byte{
+				chunkURI:                     []byte("not-a-real-mp4"),
+				"gs://test-bucket/" + refObj: []byte("jpeg-ref-bytes"),
+			},
+		}
+		gem := &fakeChunkGemini{
+			analysis:   `{"has_exercise":true,"exercise_type":"Deadlift","coaching_feedback":"좋습니다."}`,
+			geminiFile: "files/gemini-chunk-010-schema",
+		}
+		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_010_schema.mp4")
+
+		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
+			TrackingContinuityEnabled: true,
+			CaptureFeedbackEnabled:    true,
+			ActivityCountingEnabled:   true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gem.imageCalls).To(Equal(1))
+		Expect(gem.lastSchema).NotTo(BeNil())
+		Expect(gem.lastSchema.Properties).To(HaveKey("capture_assessment"))
+		Expect(gem.lastSchema.Properties).To(HaveKey("movement_observations"))
+		Expect(gem.lastSchema.Properties["target_person"].Properties).To(HaveKey("boxes"))
 	})
 })
 

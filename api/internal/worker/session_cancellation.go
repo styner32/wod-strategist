@@ -559,29 +559,32 @@ func (w *Worker) HandleChunkDebugReanalysisTask(ctx context.Context, t *asynq.Ta
 	var payload struct {
 		RunID uint `json:"run_id"`
 	}
+
 	if t == nil || json.Unmarshal(t.Payload(), &payload) != nil || payload.RunID == 0 {
 		return asynq.SkipRetry
 	}
-	if w.DB == nil {
-		return w.handleChunkDebugReanalysisTask(ctx, t)
-	}
+
 	var run db.ChunkReanalysisRun
 	if err := w.DB.WithContext(ctx).First(&run, payload.RunID).Error; err != nil {
 		return err
 	}
+
 	if run.Status == "CANCELLED" {
 		return nil
 	}
+
 	current := func(probe context.Context) (bool, error) {
 		var status string
 		err := w.DB.WithContext(probe).Model(&db.ChunkReanalysisRun{}).Select("status").Where("id = ?", payload.RunID).Scan(&status).Error
 		return status != "" && status != "CANCELLED", err
 	}
+
 	workCtx, done, err := w.withSessionWorkContext(ctx, run.SessionID, run.ProfileID, true, current)
 	if err != nil {
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
+
 	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkDebugReanalysisTask(workCtx, t))
 }
 

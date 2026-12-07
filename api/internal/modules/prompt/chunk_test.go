@@ -114,6 +114,36 @@ var _ = Describe("BuildChunkAnalysis", func() {
 		Expect(captureIdx).To(BeNumerically("<", obsIdx))
 		Expect(obsIdx).To(BeNumerically("<", trackIdx))
 	})
+
+	Describe("structured JSON output instructions", func() {
+		It("describes unified JSON fields instead of legacy bracket tags and markdown code fences", func() {
+			out := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
+				WorkoutType:               "wod",
+				TrackingContinuityEnabled: false,
+				CaptureFeedbackEnabled:    true,
+				ActivityCountingEnabled:   true,
+			})
+
+			Expect(out).To(ContainSubstring("has_exercise"))
+			Expect(out).To(ContainSubstring("exercise_type"))
+			Expect(out).To(ContainSubstring("coaching_feedback"))
+			Expect(out).To(ContainSubstring("observed_signals"))
+			Expect(out).To(ContainSubstring("target_person"))
+			Expect(out).To(ContainSubstring("capture_assessment"))
+			Expect(out).To(ContainSubstring("movement_observations"))
+
+			Expect(out).NotTo(ContainSubstring("[EXERCISE:"))
+			Expect(out).NotTo(ContainSubstring("[NO_EXERCISE]"))
+			Expect(out).NotTo(ContainSubstring("```observed_signals"))
+			Expect(out).NotTo(ContainSubstring("```target_person"))
+			Expect(out).NotTo(ContainSubstring("```capture_assessment"))
+			Expect(out).NotTo(ContainSubstring("```movement_observations"))
+
+			Expect(out).To(ContainSubstring("존댓말"))
+			Expect(out).To(ContainSubstring("Standard English"))
+			Expect(out).To(ContainSubstring("관찰"))
+		})
+	})
 })
 
 var _ = Describe("BuildWODContext", func() {

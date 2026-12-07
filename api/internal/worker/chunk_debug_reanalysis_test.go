@@ -117,6 +117,32 @@ var _ = Describe("chunk debug re-analysis helpers", func() {
 			Expect(candidate.ExerciseType).To(BeEmpty())
 			Expect(candidate.Output).To(BeEmpty())
 		})
+
+		It("parses a unified structured JSON candidate response", func() {
+			candidate := parseChunkDebugCandidate(`{
+				"has_exercise": true,
+				"exercise_type": "Pull-up",
+				"coaching_feedback": "어깨를 내리고 당기세요.",
+				"observed_signals": {"movement": "Pull-up", "activity_state": "exercise", "rep_count": 4}
+			}`)
+
+			Expect(candidate.ExerciseType).To(Equal("Pull-up"))
+			Expect(candidate.Output).To(Equal("어깨를 내리고 당기세요."))
+			Expect(candidate.ObservedSignals).To(HaveKeyWithValue("movement", "Pull-up"))
+			Expect(candidate.ObservedSignals).To(HaveKeyWithValue("rep_count", float64(4)))
+		})
+
+		It("clears exercise and coaching when structured JSON has_exercise is false", func() {
+			candidate := parseChunkDebugCandidate(`{
+				"has_exercise": false,
+				"exercise_type": "Walking",
+				"coaching_feedback": "쉬고 있습니다.",
+				"observed_signals": {"movement": "Walking", "activity_state": "walking"}
+			}`)
+
+			Expect(candidate.ExerciseType).To(BeEmpty())
+			Expect(candidate.Output).To(BeEmpty())
+		})
 	})
 
 	Describe("buildChunkDebugReanalysisPrompt", func() {
@@ -777,6 +803,85 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 		Expect(completed.Status).To(Equal(db.ChunkReanalysisStatusCompleted))
 		Expect(string(completed.StructuredCandidate)).To(ContainSubstring("Thruster"))
 		Expect(completed.TotalTokens).To(Equal(int32(235)))
+	})
+
+	It("requests structured JSON response schema from Gemini and persists the parsed candidate", func() {
+		start, end := 5.0, 15.0
+		chunk, run := seedRun("structured-json-schema", "gs://test-bucket/videos/1/chunk_001.mp4", &start, &end)
+		expires := time.Now().UTC().Add(time.Hour)
+		sourceURI := "gs://test-bucket/videos/1/" + session.SessionID + "/merged.mp4"
+		testhelpers.CreateChunkReanalysisRun(dbConn, &db.ChunkReanalysisRun{
+			SessionID:             session.SessionID,
+			ProfileID:             profile.ID,
+			ChunkAnalysisResultID: chunk.ID,
+			ClientRequestID:       "prior-exact-source-json-cache",
+			Status:                db.ChunkReanalysisStatusCompleted,
+			SourceKind:            db.ChunkReanalysisSourceSessionVideo,
+			SourceGCSURI:          sourceURI,
+			GeminiFileURI:         geminiBaseURL + "/files/cached-session-json",
+			GeminiFileName:        "files/cached-session-json",
+			GeminiMIMEType:        "video/mp4",
+			GeminiFileExpiresAt:   &expires,
+		})
+
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/1/"+session.SessionID+"/", []string{
+			"videos/1/" + session.SessionID + "/merged.mp4",
+		})
+		geminiTransport.New(geminiBaseURL).
+			Get("/v1beta/files/cached-session-json").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{"name": "files/cached-session-json", "state": "ACTIVE"})
+		geminiTransport.New(geminiBaseURL).
+			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"fileUri":"` + geminiBaseURL + `/files/cached-session-json"`).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": `{"has_exercise":true,"exercise_type":"Pull-up","coaching_feedback":"어깨를 내리고 당기세요.","observed_signals":{"movement":"Pull-up","activity_state":"exercise","rep_count":4}}`}},
+					},
+				}},
+			})
+
+		task, err := NewChunkDebugReanalysisTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		var analyzeBody struct {
+			GenerationConfig struct {
+				ResponseMIMEType string `json:"responseMimeType"`
+				ResponseSchema   *struct {
+					Type       string         `json:"type"`
+					Properties map[string]any `json:"properties"`
+				} `json:"responseSchema"`
+			} `json:"generationConfig"`
+		}
+		for _, request := range geminiTransport.Requests() {
+			if strings.Contains(request.URL, gemini.ModelCarbon4+":generateContent") {
+				Expect(json.Unmarshal(request.Body, &analyzeBody)).To(Succeed())
+			}
+		}
+		Expect(analyzeBody.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema).NotTo(BeNil())
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Type).To(Equal("OBJECT"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("has_exercise"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("exercise_type"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("coaching_feedback"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("observed_signals"))
+
+		var completed db.ChunkReanalysisRun
+		Expect(dbConn.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.Status).To(Equal(db.ChunkReanalysisStatusCompleted))
+		var candidate chunkDebugCandidate
+		Expect(json.Unmarshal([]byte(completed.StructuredCandidate), &candidate)).To(Succeed())
+		Expect(candidate.ExerciseType).To(Equal("Pull-up"))
+		Expect(candidate.Output).To(Equal("어깨를 내리고 당기세요."))
+		Expect(candidate.ObservedSignals).To(HaveKeyWithValue("movement", "Pull-up"))
+		Expect(candidate.ObservedSignals).To(HaveKeyWithValue("rep_count", float64(4)))
 	})
 })
 

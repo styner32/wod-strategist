@@ -48,8 +48,81 @@ type scannedChunkBlocks struct {
 	cleanText            string
 }
 
+type structuredChunkResponse struct {
+	HasExercise          *bool           `json:"has_exercise"`
+	ExerciseType         string          `json:"exercise_type"`
+	CoachingFeedback     string          `json:"coaching_feedback"`
+	ObservedSignals      json.RawMessage `json:"observed_signals"`
+	TargetPerson         json.RawMessage `json:"target_person"`
+	CaptureAssessment    json.RawMessage `json:"capture_assessment"`
+	MovementObservations json.RawMessage `json:"movement_observations"`
+}
+
+func parseStructuredChunkResponse(raw string, opts ParseChunkOptions) (ParsedChunkAnalysis, bool) {
+	candidate := unwrapJSONFence(raw)
+	if !strings.HasPrefix(candidate, "{") {
+		return ParsedChunkAnalysis{}, false
+	}
+
+	var doc structuredChunkResponse
+	if err := json.Unmarshal([]byte(candidate), &doc); err != nil || doc.HasExercise == nil {
+		return ParsedChunkAnalysis{}, false
+	}
+
+	exerciseType := ""
+	output := ""
+	observedSignals := "{}"
+	if *doc.HasExercise {
+		exerciseType = strings.TrimSpace(doc.ExerciseType)
+		output = strings.TrimSpace(doc.CoachingFeedback)
+		if blocks := rawJSONBlocks(doc.ObservedSignals); len(blocks) > 0 {
+			observedSignals = SanitizeObservedSignals(blocks[0])
+		}
+	}
+
+	targetCues, targetConfidence := parseTargetPersonBlocks(rawJSONBlocks(doc.TargetPerson))
+
+	parsed := ParsedChunkAnalysis{
+		ExerciseType:     exerciseType,
+		Output:           output,
+		ObservedSignals:  observedSignals,
+		TargetCues:       targetCues,
+		TargetConfidence: targetConfidence,
+	}
+	if opts.CaptureFeedbackEnabled {
+		parsed.CaptureAssessment = parseCaptureAssessmentBlocks(rawJSONBlocks(doc.CaptureAssessment))
+	}
+	if opts.ActivityCountingEnabled {
+		parsed.MovementObservations = parseMovementObservationBlocks(rawJSONBlocks(doc.MovementObservations), opts.DurationSecs, exerciseType)
+	}
+	return parsed, true
+}
+
+func unwrapJSONFence(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "```") && strings.HasSuffix(trimmed, "```") {
+		if nl := strings.IndexByte(trimmed, '\n'); nl != -1 && nl < len(trimmed)-3 {
+			return strings.TrimSpace(trimmed[nl+1 : len(trimmed)-3])
+		}
+	}
+	return trimmed
+}
+
+func rawJSONBlocks(raw json.RawMessage) []string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	return []string{trimmed}
+}
+
 // ParseChunkResponse parses a raw Gemini chunk analysis response in a single pass.
 func ParseChunkResponse(raw string, opts ParseChunkOptions) ParsedChunkAnalysis {
+	// new structured response parser that combine all tokenized blocks into a single parsed response
+	if parsed, ok := parseStructuredChunkResponse(raw, opts); ok {
+		return parsed
+	}
+
 	blocks := scanFencedBlocks(raw)
 	exerciseType, cleanOutput := extractExerciseTag(blocks.cleanText)
 

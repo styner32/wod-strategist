@@ -28,7 +28,7 @@ import (
 const (
 	TypeChunkDebugReanalysis = "chunk:debug-reanalysis"
 
-	chunkDebugPromptVersion = "chunk-debug-observations-v2"
+	chunkDebugPromptVersion = "chunk-debug-observations-v3"
 	chunkDebugSchemaVersion = "chunk-reanalysis-candidate-v1"
 	chunkDebugMaxRetries    = 2
 	geminiFileCacheTTL      = 47 * time.Hour
@@ -153,12 +153,10 @@ func NewChunkDebugReanalysisTask(runID uint) (*asynq.Task, error) {
 // debug candidate without touching production chunk or final-analysis rows.
 func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq.Task) error {
 	started := time.Now()
+
 	var payload ChunkDebugReanalysisPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.RunID == 0 {
 		return fmt.Errorf("invalid chunk debug re-analysis payload: %w", asynq.SkipRetry)
-	}
-	if w.DB == nil {
-		return fmt.Errorf("chunk debug re-analysis database is not configured: %w", asynq.SkipRetry)
 	}
 
 	retryCount, _ := asynq.GetRetryCount(ctx)
@@ -169,6 +167,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 		}
 		return fmt.Errorf("load chunk debug re-analysis run: %w", err)
 	}
+
 	if isChunkReanalysisTerminal(run.Status) {
 		return nil
 	}
@@ -181,9 +180,11 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 			"started_at": now,
 			"safe_error": "",
 		})
+
 	if claim.Error != nil {
 		return fmt.Errorf("claim chunk debug re-analysis run: %w", claim.Error)
 	}
+
 	if claim.RowsAffected == 0 {
 		return nil
 	}
@@ -353,26 +354,36 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 		usage    = (*gemini.TokenUsage)(nil)
 	)
 	usedMode := plannedMode
+
+	schemaCtx := gemini.WithResponseSchema(
+		ctx,
+		video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{}),
+	)
+
 	if plannedMode == debugAnalysisModeFrameGrid {
 		gridOpts := FrameGridOptions{}
 		if media.Kind == db.ChunkReanalysisSourceChunk && target.MediaStartSecs != nil && *target.MediaStartSecs >= 0 {
 			offset := secondsDuration(*target.MediaStartSecs)
 			gridOpts.TimestampOffset = &offset
 		}
+
 		analysis, sheets, usage, err = w.AnalyzeVideoIntervalWithFrameGrids(
-			ctx, file.LocalPath, media.Start, media.End, prompt, selectedModel, gridOpts,
+			schemaCtx, file.LocalPath, media.Start, media.End, prompt, selectedModel, gridOpts,
 		)
 	}
+
 	if plannedMode == debugAnalysisModeVideo || (err != nil && len(sheets) == 0) {
 		if err != nil {
 			w.logger.Warn("frame grid extraction failed for chunk debug run; falling back to video segment analysis",
 				zap.Uint("run_id", run.ID), zap.Error(err))
 		}
+
 		usedMode = debugAnalysisModeVideo
 		analysis, usage, err = w.GeminiClient.AnalyzeSegmentWithModel(
-			ctx, file.URI, chunkDebugMIMEType(file.MIMEType), media.Start, media.End, prompt, selectedModel,
+			schemaCtx, file.URI, chunkDebugMIMEType(file.MIMEType), media.Start, media.End, prompt, selectedModel,
 		)
 	}
+
 	w.saveTokenUsage(target.SessionID, target.ProfileID, "chunk:reanalysis", usage)
 	if err != nil || strings.TrimSpace(analysis) == "" {
 		if err == nil {
@@ -807,9 +818,10 @@ func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) strin
 - 기존 분석 결과와 사용자의 교정 내용은 제공되지 않습니다. 현재 영상 근거만 독립적으로 판정하세요.
 - 입력된 WOD 설명은 불완전하고 비배타적인 참고 정보입니다. 영상에서 명확히 보이는 다른 종목도 그대로 식별하세요.
 - 대상 인물이 기구에 직접 접촉하고 해당 동작 패턴을 수행하는지 확인하세요. 주변 기구나 배경 인물은 종목 근거가 아닙니다.
-- 걷기, 휴식, 준비, 장비 세팅은 [NO_EXERCISE]로 판정하고 피로 동작으로 분류하지 마세요.
-- 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 [EXERCISE: Unknown]을 사용하세요.
-- 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 [NO_EXERCISE]를 사용하세요.`
+- 걷기, 휴식, 준비, 장비 세팅은 has_exercise를 false로 판정하고 피로 동작으로 분류하지 마세요.
+- 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 has_exercise를 true, exercise_type을 "Unknown"으로 기록하세요.
+- 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 has_exercise를 false로 기록하세요.
+`
 	prompt += promptpkg.ObservedSignalsPrompt
 	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 	return prompt

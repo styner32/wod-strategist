@@ -2,7 +2,9 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
@@ -131,5 +134,118 @@ var _ = Describe("server-split media mapping", func() {
 		Expect(splitRows).To(HaveLen(1))
 		Expect(splitRows[0].Status).To(Equal("COMPLETED"))
 		Expect(splitRows[0].Output).To(Equal("steady pace"))
+	})
+})
+
+var _ = Describe("analyzeChunkInline", func() {
+	It("attaches structured JSON response schema to Gemini and persists the parsed chunk result", func() {
+		const (
+			baseURL = "https://example.test"
+			apiKey  = "test-api-key"
+		)
+
+		database, err := testhelpers.InitDB()
+		Expect(err).NotTo(HaveOccurred())
+		testhelpers.CleanupDB(database)
+
+		profile := testhelpers.CreateProfile(database, &db.Profile{Name: "Split Athlete"})
+		session := testhelpers.CreateSession(database, &db.Session{
+			SessionID:   "WOD-20261203-01SPLITINLINEJSON00000001",
+			ProfileID:   profile.ID,
+			WorkoutType: "wod",
+		})
+
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/upload/v1beta/files").
+			MatchHeader("X-Goog-Api-Key", apiKey).
+			Reply(http.StatusOK).
+			Header("X-Goog-Upload-Url", baseURL+"/upload-session").
+			JSON(map[string]any{})
+		transport.New(baseURL).
+			Post("/upload-session").
+			MatchHeader("X-Goog-Api-Key", apiKey).
+			Reply(http.StatusOK).
+			Header("X-Goog-Upload-Status", "final").
+			JSON(map[string]any{
+				"file": map[string]any{
+					"name":     "files/mock-split",
+					"uri":      baseURL + "/files/mock-split",
+					"mimeType": "video/mp4",
+				},
+			})
+		transport.New(baseURL).
+			Get("/v1beta/files/mock-split").
+			MatchHeader("X-Goog-Api-Key", apiKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name":  "files/mock-split",
+				"state": "ACTIVE",
+			})
+		transport.New(baseURL).
+			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", apiKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": `{"has_exercise":true,"exercise_type":"Pull-up","coaching_feedback":"팔꿈치를 끝까지 펴 주세요.","observed_signals":{"movement":"Pull-up","activity_state":"exercise","rep_count":4}}`}},
+					},
+				}},
+			})
+		transport.New(baseURL).
+			Delete("/v1beta/files/mock-split").
+			MatchHeader("X-Goog-Api-Key", apiKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+
+		gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:       apiKey,
+			BaseURL:      baseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		w := NewWorker(database, nil, "test-bucket", gemClient, nil, zap.NewNop())
+		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
+		Expect(os.WriteFile(localPath, []byte("fake-mp4"), 0o644)).To(Succeed())
+
+		gcsURI := "gs://test-bucket/videos/1/" + session.SessionID + "/split_chunk_000.mp4"
+		err = w.analyzeChunkInline(context.Background(), localPath, gcsURI, VideoAnalysisPayload{
+			SessionID: session.SessionID,
+			ProfileID: profile.ID,
+		}, 0, 10, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(transport.Verify()).To(Succeed())
+
+		var reqBody struct {
+			GenerationConfig struct {
+				ResponseMIMEType string `json:"responseMimeType"`
+				ResponseSchema   *struct {
+					Type       string         `json:"type"`
+					Properties map[string]any `json:"properties"`
+				} `json:"responseSchema"`
+			} `json:"generationConfig"`
+		}
+		Expect(json.Unmarshal(transport.Requests()[3].Body, &reqBody)).To(Succeed())
+		Expect(reqBody.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+		Expect(reqBody.GenerationConfig.ResponseSchema).NotTo(BeNil())
+		Expect(reqBody.GenerationConfig.ResponseSchema.Type).To(Equal("OBJECT"))
+		Expect(reqBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("has_exercise"))
+		Expect(reqBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("exercise_type"))
+		Expect(reqBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("coaching_feedback"))
+		Expect(reqBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("observed_signals"))
+		Expect(reqBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("target_person"))
+
+		var saved db.ChunkAnalysisResult
+		Expect(database.Where("session_id = ? AND file_path = ?", session.SessionID, gcsURI).First(&saved).Error).To(Succeed())
+		Expect(saved.ExerciseType).To(Equal("Pull-up"))
+		Expect(saved.Output).To(Equal("팔꿈치를 끝까지 펴 주세요."))
+		var signals map[string]any
+		Expect(json.Unmarshal([]byte(saved.ObservedSignals), &signals)).To(Succeed())
+		Expect(signals).To(HaveKeyWithValue("movement", "Pull-up"))
+		Expect(signals).To(HaveKeyWithValue("rep_count", float64(4)))
 	})
 })

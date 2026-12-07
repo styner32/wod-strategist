@@ -185,3 +185,14 @@ Batch Job은 수 분 이상 소요될 수 있으므로 Cloud Run WorkerPool 고�
    - **(B)** Pass 1 청크 + 심박수만으로 영상 호출 없이(`$0`) 확정 (앞쪽 연습 동작 오인 위험 존재)
 3. **Phase 3 (Batch API) 허용 지연 SLA**: `activity:review` / `WARMUP Pass 2` 비동기 완료 허용 시간(예: 10~20분) 및 `WOD Pass 2` 포함 여부
 4. **병행 항목 포함 여부**: Phase 1 배포 시 `GEMINI_THINKING_CHUNK=LOW` 및 `activity:review` `LOW` 하향을 함께 포함할지 여부
+
+---
+
+## 7. 후속 검토 TODO
+
+- [ ] **Gemini Decisions API (`gemini-decision-1`) 하이브리드 프리필터 검토**
+  - **배경**: `gemini-decision-1` (`POST /v1beta/decisions`, Beta)은 비디오 입력을 지원하며 입력 $0.10 / 1M 토큰 · 출력 토큰 0($0)으로 닫힌 선택지(`noul` / `choice` / `score`)를 단일 prefill pass로 판별 가능.
+  - **적용 범위 (청크 전체 대체 불가, 앞단 게이트/일부 분류 전용)**:
+    - 실시간 청크 앞단에서 `has_exercise` / `activity_state` / `target_visible`을 저비용·저지연으로 먼저 판별해 명확한 휴식·걷기·이탈 청크의 `gemini-4-hydrogen` 호출 생략 검토.
+    - `capture_assessment` (`good` / `needs_adjustment` + 6개 `issue` enum) 등 닫힌 선택지 판정 분리 검토.
+  - **제약 사항**: `Structured outputs` · `Text generation` · `Batch API` · `Context Caching` · `Thinking` 미지원, 현재 `google.golang.org/genai` Go SDK 래퍼 미제공(`net/http`로 `/v1beta/decisions` 직접 호출 필요).
