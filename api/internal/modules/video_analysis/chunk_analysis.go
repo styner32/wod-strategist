@@ -12,8 +12,8 @@ import (
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
-	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
 
@@ -22,22 +22,6 @@ var ErrProfileNotFound = errors.New("profile not found")
 var ErrSessionNotFound = errors.New("session not found")
 var ErrInvalidSessionProfile = errors.New("session belongs to another profile")
 var ErrChunkAnalysisEmpty = errors.New("chunk analysis is empty")
-
-// TODO: Remove ChunkStorageClient and ChunkGeminiClient and accept concrete
-// *storage.Client and *gemini.Client directly once worker session cancellation
-// fencing (sessionWorkStorage / sessionWorkGemini) moves to an HTTP RoundTripper.
-type ChunkStorageClient interface {
-	DownloadFile(ctx context.Context, gcsURI, destPath string) error
-	DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error
-	UploadFromFile(ctx context.Context, localPath, objectName string) (string, error)
-	BucketName() string
-}
-
-type ChunkGeminiClient interface {
-	AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
-	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
-	DeleteFile(ctx context.Context, name string) error
-}
 
 func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string, filePath string) (*db.Profile, *db.Session, error) {
 	if !strings.HasPrefix(filePath, "gs://") {
@@ -89,8 +73,8 @@ func AnalyzeChunkVideo(
 	ctx context.Context,
 	dbConn *gorm.DB,
 	mediaRunner *media.Runner,
-	storageClient ChunkStorageClient,
-	geminiClient ChunkGeminiClient,
+	storageClient *storage.Client,
+	geminiClient *gemini.Client,
 	profile *db.Profile,
 	session *db.Session,
 	localFilePath string,
@@ -123,26 +107,13 @@ func AnalyzeChunkVideo(
 		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, opts, trackingPrompt),
 	)
 
-	var analysis string
-	var geminiFile string
-	var usage *gemini.TokenUsage
-
-	if len(trackingImages) > 0 {
-		analysis, geminiFile, usage, err = geminiClient.AnalyzeChunkVideoWithImages(
-			gemini.WithResponseSchema(ctx, BuildChunkResponseSchema(opts)),
-			localFilePath,
-			chunkPrompt,
-			gemini.ModelHydrogen4,
-			trackingImages,
-		)
-	} else {
-		analysis, geminiFile, usage, err = geminiClient.AnalyzeChunkVideo(
-			gemini.WithResponseSchema(ctx, BuildChunkResponseSchema(opts)),
-			localFilePath,
-			chunkPrompt,
-			gemini.ModelHydrogen4,
-		)
-	}
+	analysis, geminiFile, usage, err := geminiClient.AnalyzeChunkVideo(
+		gemini.WithResponseSchema(ctx, BuildChunkResponseSchema(opts)),
+		localFilePath,
+		chunkPrompt,
+		gemini.ModelHydrogen4,
+		trackingImages,
+	)
 
 	if geminiFile != "" {
 		defer func() {
@@ -163,80 +134,6 @@ func AnalyzeChunkVideo(
 	}
 
 	return analysis, motionScore, usage, nil
-}
-
-func BuildChunkResponseSchema(opts ChunkAnalysisOptions) *genai.Schema {
-	schema := &genai.Schema{
-		Type:     genai.TypeObject,
-		Required: []string{"has_exercise", "exercise_type", "coaching_feedback"},
-		Properties: map[string]*genai.Schema{
-			"has_exercise":      {Type: genai.TypeBoolean},
-			"exercise_type":     {Type: genai.TypeString},
-			"coaching_feedback": {Type: genai.TypeString},
-			"observed_signals": {Type: genai.TypeObject, Nullable: genai.Ptr(true), Properties: map[string]*genai.Schema{
-				"movement":                     {Type: genai.TypeString},
-				"activity_state":               {Type: genai.TypeString, Enum: []string{"exercise", "walking", "rest_setup", "unknown"}},
-				"set_duration_s":               {Type: genai.TypeNumber},
-				"rep_count":                    {Type: genai.TypeInteger},
-				"avg_cadence_s":                {Type: genai.TypeNumber},
-				"exertion_estimate":            {Type: genai.TypeString},
-				"form_issues_seen":             {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}},
-				"fatigue_visually_established": {Type: genai.TypeBoolean},
-				"fatigue_evidence_types":       {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}},
-				"fatigue_evidence":             {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}},
-			}},
-			"target_person": {Type: genai.TypeObject, Nullable: genai.Ptr(true), Properties: map[string]*genai.Schema{
-				"matched_cues": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}},
-				"ambiguous":    {Type: genai.TypeBoolean},
-				"confidence":   {Type: genai.TypeNumber},
-			}},
-		},
-	}
-
-	if opts.TrackingContinuityEnabled {
-		schema.Properties["target_person"].Properties["boxes"] = &genai.Schema{Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{
-			"t":      {Type: genai.TypeNumber},
-			"box_2d": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeNumber}},
-		}}}
-		schema.Properties["target_person"].Properties["frame_region"] = &genai.Schema{Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"left", "center", "right"}}
-		schema.Properties["target_person"].Properties["station"] = &genai.Schema{Type: genai.TypeString}
-	}
-
-	if opts.CaptureFeedbackEnabled {
-		schema.Properties["capture_assessment"] = &genai.Schema{Type: genai.TypeObject, Nullable: genai.Ptr(true), Properties: map[string]*genai.Schema{
-			"state":    {Type: genai.TypeString, Enum: []string{"good", "needs_adjustment", "unknown"}},
-			"issue":    {Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"}},
-			"evidence": {Type: genai.TypeString},
-			"advice": {Type: genai.TypeObject, Properties: map[string]*genai.Schema{
-				"ko": {Type: genai.TypeString},
-				"en": {Type: genai.TypeString},
-			}},
-		}}
-	}
-
-	if opts.ActivityCountingEnabled {
-		schema.Properties["movement_observations"] = &genai.Schema{Type: genai.TypeObject, Nullable: genai.Ptr(true), Properties: map[string]*genai.Schema{
-			"version":        {Type: genai.TypeInteger},
-			"target_state":   {Type: genai.TypeString, Enum: []string{"identified", "ambiguous", "not_visible", "unknown"}},
-			"activity_state": {Type: genai.TypeString, Enum: []string{"exercise", "rest", "unknown"}},
-			"events": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{
-				"movement":   {Type: genai.TypeString},
-				"unit":       {Type: genai.TypeString, Enum: []string{"reps", "seconds"}},
-				"start_secs": {Type: genai.TypeNumber},
-				"end_secs":   {Type: genai.TypeNumber},
-				"complete":   {Type: genai.TypeBoolean},
-				"evidence":   {Type: genai.TypeString},
-			}}},
-			"unassessed": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{
-				"start_secs": {Type: genai.TypeNumber},
-				"end_secs":   {Type: genai.TypeNumber},
-				"reason":     {Type: genai.TypeString},
-				"movement":   {Type: genai.TypeString},
-			}}},
-		}}
-	}
-
-	return schema
 }
 
 func startMotionProbe(ctx context.Context, runner *media.Runner, path string) func() *float64 {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wod-strategist/api/internal/workfence"
 	"go.uber.org/zap"
 	"google.golang.org/genai"
 )
@@ -77,7 +78,7 @@ type Options struct {
 	Model              string  // e.g. "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen"
 	ThinkingLevel      string  // e.g. "HIGH", "MEDIUM", "LOW", "MINIMAL" (default / full video analysis)
 	ThinkingLevelChunk string  // e.g. "LOW", "MEDIUM" (for short chunk analysis)
-	ChunkFPS           float64 // Optional explicit FPS for AnalyzeChunkVideo*; 0 uses Gemini default
+	ChunkFPS           float64 // Optional explicit FPS for AnalyzeChunkVideo; 0 uses Gemini default
 	ThinkingBudget     *int32  // Optional token budget for thinking
 	IncludeThoughts    bool    // Optional: request Gemini thought summaries in responses
 	PollInterval       time.Duration
@@ -391,7 +392,17 @@ func NewClientWithOptions(ctx context.Context, logger *zap.Logger, options Optio
 	if baseTransport == nil {
 		baseTransport = http.DefaultTransport
 	}
-	wrappedHTTPClient.Transport = exactSegmentOffsetsTransport{base: streamComparisonTransport{base: comparisonTransport{base: retryAfterCaptureTransport{base: baseTransport}}}}
+	wrappedHTTPClient.Transport = workfence.WrapTransport(
+		exactSegmentOffsetsTransport{
+			base: streamComparisonTransport{
+				base: comparisonTransport{
+					base: retryAfterCaptureTransport{
+						base: baseTransport,
+					},
+				},
+			},
+		},
+	)
 
 	config := &genai.ClientConfig{
 		APIKey:     apiKey,
@@ -582,20 +593,9 @@ func (c *Client) AnalyzeVideo(ctx context.Context, filePath string, prompt strin
 }
 
 // AnalyzeChunkVideo analyzes a short video chunk using the configured chunk thinking level (c.thinkingLevelChunk).
-func (c *Client) AnalyzeChunkVideo(ctx context.Context, filePath string, prompt string, model string) (string, string, *TokenUsage, error) {
-	level := ""
-	fps := 0.0
-	if c != nil {
-		level = c.thinkingLevelChunk
-		fps = c.chunkFPS
-	}
-	return c.analyzeVideoWithParts(ctx, filePath, prompt, model, level, nil, fps)
-}
-
-// AnalyzeChunkVideoWithImages is AnalyzeChunkVideo with reference images
-// (e.g. the tracked person marked in a previous frame) placed after the
-// video so temporal video tokens lead attention. The prompt must explain what each image is.
-func (c *Client) AnalyzeChunkVideoWithImages(ctx context.Context, filePath string, prompt string, model string, images [][]byte) (string, string, *TokenUsage, error) {
+// Optional reference images (e.g. the tracked person marked in a previous frame) are placed after the video
+// so temporal video tokens lead attention. When images are provided, the prompt must explain what each image is.
+func (c *Client) AnalyzeChunkVideo(ctx context.Context, filePath string, prompt string, model string, images [][]byte) (string, string, *TokenUsage, error) {
 	level := ""
 	fps := 0.0
 	if c != nil {
@@ -689,7 +689,13 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 }
 
 func (c *Client) DeleteFile(ctx context.Context, name string) error {
-	resp, err := c.client.Files.Delete(ctx, name, nil)
+	cleanupCtx := workfence.AllowCleanup(ctx)
+	if workfence.HasGuard(ctx) {
+		var cancel context.CancelFunc
+		cleanupCtx, cancel = context.WithTimeout(context.WithoutCancel(cleanupCtx), time.Minute)
+		defer cancel()
+	}
+	resp, err := c.client.Files.Delete(cleanupCtx, name, nil)
 	if err != nil {
 		return fmt.Errorf("failed to delete file: %w", err)
 	}

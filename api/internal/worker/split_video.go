@@ -285,7 +285,7 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
 	})
 
-	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{})), localPath, prompt, gemini.ModelHydrogen4)
+	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{})), localPath, prompt, gemini.ModelHydrogen4, nil)
 
 	// Clean up Gemini file if uploaded
 	if geminiFile != "" {

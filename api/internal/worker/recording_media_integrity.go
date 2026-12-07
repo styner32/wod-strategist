@@ -20,20 +20,10 @@ import (
 
 type limitedMediaThreadsKey struct{}
 
-// Implemented by the real storage client and its session-fenced wrapper.
-type mediaObjectPublisher interface {
-	CopyObjectGeneration(context.Context, string, int64, string, int64, map[string]string) (*gcs.ObjectAttrs, error)
-}
-
-type mediaObjectCleaner interface {
-	DeleteObject(context.Context, string) error
-}
-
 // An ambiguous commit is resolved by reading the durable pointer first. Never
 // delete a published artifact or guess when the database cannot be reached.
 func (w *Worker) cleanupRecordingAttemptObject(ctx context.Context, object, table string, id uint, column string) {
-	cleaner, ok := w.StorageClient.(mediaObjectCleaner)
-	if !ok {
+	if w.StorageClient == nil {
 		return
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -48,7 +38,7 @@ func (w *Worker) cleanupRecordingAttemptObject(ctx context.Context, object, tabl
 	}
 	// The object name includes this attempt's unpredictable token and is never
 	// reused by another attempt. Source files never pass through this helper.
-	_ = cleaner.DeleteObject(cleanup, object)
+	_ = w.StorageClient.DeleteObject(cleanup, object)
 }
 
 func withLimitedMediaThreads(ctx context.Context) context.Context {
@@ -162,8 +152,7 @@ func (w *Worker) downloadAnalysisInput(ctx context.Context, p VideoAnalysisPaylo
 // Only the short generation-conditional publication holds the session fence;
 // encoding and uploading the immutable staging object happen before this call.
 func (w *Worker) publishRecordingMerged(ctx context.Context, run db.RecordingMediaRun, stagingObject string, stagingGeneration int64) (*gcs.ObjectAttrs, error) {
-	publisher, ok := w.StorageClient.(mediaObjectPublisher)
-	if !ok {
+	if w.StorageClient == nil {
 		return nil, errors.New("storage does not support generation-conditional publication")
 	}
 	if stagingGeneration <= 0 || run.LeaseToken == "" {
@@ -194,7 +183,7 @@ func (w *Worker) publishRecordingMerged(ctx context.Context, run db.RecordingMed
 		}
 		publishCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		attrs, err = publisher.CopyObjectGeneration(publishCtx, stagingObject, stagingGeneration, object, expected, metadata)
+		attrs, err = w.StorageClient.CopyObjectGeneration(publishCtx, stagingObject, stagingGeneration, object, expected, metadata)
 		return err
 	})
 	return attrs, err

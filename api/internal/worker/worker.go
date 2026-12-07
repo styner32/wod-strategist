@@ -14,14 +14,14 @@ import (
 	"strings"
 	"time"
 
-	gcs "cloud.google.com/go/storage"
-
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/openai"
+	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -172,74 +172,9 @@ type HighlightSegment struct {
 	Observations []HighlightObservation `json:"observations,omitempty"`
 }
 
-// StorageClient is the minimal interface over storage.Client used by handlers.
-type StorageClient interface {
-	DownloadFile(ctx context.Context, gcsURI, destPath string) error
-	DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error
-	UploadFromFile(ctx context.Context, localPath, objectName string) (string, error)
-	ListObjects(ctx context.Context, prefix string) ([]string, error)
-	ObjectAttrs(ctx context.Context, objectName string) (*gcs.ObjectAttrs, error)
-	NewReaderWithGeneration(ctx context.Context, objectName string, gen int64) (io.ReadCloser, error)
-	BucketName() string
-}
-
-// GeminiClient is the minimal interface over gemini.Client used by handlers.
-type GeminiClient interface {
-	// File-upload based analysis (used by chunk analysis, legacy path)
-	AnalyzeVideo(ctx context.Context, filePath, prompt string) (string, string, *gemini.TokenUsage, error)
-	AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
-	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
-	DeleteFile(ctx context.Context, name string) error
-	FileExists(ctx context.Context, name string) (bool, error)
-	FileVideoDuration(ctx context.Context, name string) (time.Duration, bool, error)
-	GenerateWorkoutMusic(ctx context.Context, model, prompt, outputPath string) (*gemini.TokenUsage, error)
-
-	// Two-pass analysis: upload → index (Flash) → per-segment analysis (Pro)
-	UploadVideo(ctx context.Context, filePath string) (*gemini.UploadResult, error)
-	UploadVideoWithObserver(ctx context.Context, filePath string, onUploaded func(*gemini.UploadResult) error) (*gemini.UploadResult, error)
-	IndexVideo(ctx context.Context, fileURI, mimeType, prompt string) (string, *gemini.TokenUsage, error)
-	AnalyzeSegment(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt string) (string, *gemini.TokenUsage, error)
-	AnalyzeSegmentWithModel(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt, model string) (string, *gemini.TokenUsage, error)
-	AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt, model string, images [][]byte) (string, *gemini.TokenUsage, error)
-	AnalyzeFrameGridsWithModel(ctx context.Context, images [][]byte, mimeType, prompt, model string) (string, *gemini.TokenUsage, error)
-
-	AnalyzeHighlightAgentic(ctx context.Context, fileURI, mimeType, prompt string) gemini.StreamComparisonResult
-
-	// Lightweight Flash model query (e.g. verification)
-	QueryVideoFlash(ctx context.Context, fileURI, mimeType, prompt string) (string, *gemini.TokenUsage, error)
-
-	// Text parsing
-	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
-
-	// TTS: generate speech audio from text using gemini-3.1-flash-tts-preview.
-	// Writes a WAV file (24kHz, 16-bit mono) to outputPath.
-	GenerateSpeech(ctx context.Context, text, voiceName, outputPath string) (*gemini.TokenUsage, error)
-}
-
-type segmentBatchGeminiClient interface {
-	AnalyzeSegmentsBatch(ctx context.Context, model string, requests []gemini.BatchSegmentRequest) ([]gemini.BatchSegmentResult, error)
-}
-
-type frameGridBatchGeminiClient interface {
-	AnalyzeFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) ([]gemini.BatchSegmentResult, error)
-}
-
-type frameGridAsyncBatchGeminiClient interface {
-	SubmitFrameGridsBatch(ctx context.Context, model string, requests []gemini.BatchFrameGridRequest) (*gemini.BatchJobStatus, error)
-	PollBatchJob(ctx context.Context, model, jobName string, expectedCount int) (*gemini.BatchJobStatus, error)
-	CancelBatchJob(ctx context.Context, jobName string) error
-}
-
 // QueueClient is the minimal interface over asynq.Client used by handlers.
 type QueueClient interface {
 	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
-}
-
-// OpenAIClient handles synchronous text-only generation for lightweight (Luna)
-// and heavy-reasoning (Astra) tasks, preserving token usage accounting.
-type OpenAIClient interface {
-	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
-	ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
 }
 
 type PipelineMode string
@@ -266,10 +201,10 @@ type Worker struct {
 	MediaCPUSlotsEnabled             *bool
 
 	DB                     *gorm.DB
-	StorageClient          StorageClient
+	StorageClient          *storage.Client
 	BucketName             string
-	GeminiClient           GeminiClient
-	OpenAIClient           OpenAIClient
+	GeminiClient           *gemini.Client
+	OpenAIClient           *openai.Client
 	PreferredClient        string
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
@@ -345,65 +280,37 @@ func (w *Worker) geminiBatchEnabledForTask(task string) bool {
 	return w.GeminiBatchEnabledTasks[task]
 }
 
-func (w *Worker) segmentBatchClient() (segmentBatchGeminiClient, bool) {
+func (w *Worker) segmentBatchClient() (*gemini.Client, bool) {
 	if !w.geminiBatchEnabledForTask(GeminiBatchTaskVideoSegment) || w.GeminiClient == nil {
 		return nil, false
 	}
-	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
-		if _, innerOK := sw.GeminiClient.(segmentBatchGeminiClient); !innerOK {
-			return nil, false
-		}
-		return sw, true
-	}
-	bc, ok := w.GeminiClient.(segmentBatchGeminiClient)
-	return bc, ok
+	return w.GeminiClient, true
 }
 
-func (w *Worker) frameGridBatchClient() (frameGridBatchGeminiClient, bool) {
+func (w *Worker) frameGridBatchClient() (*gemini.Client, bool) {
 	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
 		return nil, false
 	}
-	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
-		if _, innerOK := sw.GeminiClient.(frameGridBatchGeminiClient); !innerOK {
-			return nil, false
-		}
-		return sw, true
-	}
-	bc, ok := w.GeminiClient.(frameGridBatchGeminiClient)
-	return bc, ok
+	return w.GeminiClient, true
 }
 
-func (w *Worker) frameGridAsyncBatchClient() (frameGridAsyncBatchGeminiClient, bool) {
+func (w *Worker) frameGridAsyncBatchClient() (*gemini.Client, bool) {
 	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
 		return nil, false
 	}
-	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
-		if _, innerOK := sw.GeminiClient.(frameGridAsyncBatchGeminiClient); !innerOK {
-			return nil, false
-		}
-		return sw, true
-	}
-	bc, ok := w.GeminiClient.(frameGridAsyncBatchGeminiClient)
-	return bc, ok
+	return w.GeminiClient, true
 }
 
 // activityReviewBatchPoller intentionally ignores GeminiBatchEnabled / GeminiBatchEnabledTasks
 // so already-submitted in-flight batch jobs drain cleanly if the flag is disabled mid-flight.
-func (w *Worker) activityReviewBatchPoller() (frameGridAsyncBatchGeminiClient, bool) {
+func (w *Worker) activityReviewBatchPoller() (*gemini.Client, bool) {
 	if w == nil || w.GeminiClient == nil {
 		return nil, false
 	}
-	if sw, ok := w.GeminiClient.(*sessionWorkGemini); ok {
-		if _, innerOK := sw.GeminiClient.(frameGridAsyncBatchGeminiClient); !innerOK {
-			return nil, false
-		}
-		return sw, true
-	}
-	bc, ok := w.GeminiClient.(frameGridAsyncBatchGeminiClient)
-	return bc, ok
+	return w.GeminiClient, true
 }
 
-func NewWorker(db *gorm.DB, storageClient StorageClient, bucketName string, geminiClient GeminiClient, queueClient QueueClient, log *zap.Logger) *Worker {
+func NewWorker(db *gorm.DB, storageClient *storage.Client, bucketName string, geminiClient *gemini.Client, queueClient QueueClient, log *zap.Logger) *Worker {
 	if log == nil {
 		log = zap.NewNop()
 	}

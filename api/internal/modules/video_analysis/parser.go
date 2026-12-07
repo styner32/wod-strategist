@@ -48,16 +48,6 @@ type scannedChunkBlocks struct {
 	cleanText            string
 }
 
-type structuredChunkResponse struct {
-	HasExercise          *bool           `json:"has_exercise"`
-	ExerciseType         string          `json:"exercise_type"`
-	CoachingFeedback     string          `json:"coaching_feedback"`
-	ObservedSignals      json.RawMessage `json:"observed_signals"`
-	TargetPerson         json.RawMessage `json:"target_person"`
-	CaptureAssessment    json.RawMessage `json:"capture_assessment"`
-	MovementObservations json.RawMessage `json:"movement_observations"`
-}
-
 func parseStructuredChunkResponse(raw string, opts ParseChunkOptions) (ParsedChunkAnalysis, bool) {
 	candidate := unwrapJSONFence(raw)
 	if !strings.HasPrefix(candidate, "{") {

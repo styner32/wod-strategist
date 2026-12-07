@@ -8,42 +8,15 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"os"
+	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/testhelpers"
 )
-
-type fakeChunkStorage struct {
-	files       map[string][]byte
-	downloaded  []string
-	generations []int64
-}
-
-func (f *fakeChunkStorage) DownloadFile(_ context.Context, gcsURI, destPath string) error {
-	f.downloaded = append(f.downloaded, gcsURI)
-	data, ok := f.files[gcsURI]
-	if !ok {
-		return fmt.Errorf("missing test object %s", gcsURI)
-	}
-	return os.WriteFile(destPath, data, 0o600)
-}
-
-func (f *fakeChunkStorage) DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error {
-	f.generations = append(f.generations, generation)
-	return f.DownloadFile(ctx, gcsURI, destPath)
-}
-
-func (f *fakeChunkStorage) UploadFromFile(_ context.Context, _, objectName string) (string, error) {
-	return "gs://test-bucket/" + objectName, nil
-}
-
-func (f *fakeChunkStorage) BucketName() string {
-	return "test-bucket"
-}
 
 func floatPtr(v float64) *float64 {
 	return &v
@@ -252,12 +225,10 @@ var _ = Describe("BuildTrackingInputs", func() {
 		var jpegBuf bytes.Buffer
 		Expect(jpeg.Encode(&jpegBuf, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil)).To(Succeed())
 
-		store := &fakeChunkStorage{
-			files: map[string][]byte{
-				"gs://test-bucket/" + activeObj: jpegBuf.Bytes(),
-				"gs://test-bucket/" + restObj:   jpegBuf.Bytes(),
-			},
-		}
+		transport := testhelpers.NewMockTransport()
+		store, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+activeObj, jpegBuf.Bytes())
 
 		activeRow := db.ChunkAnalysisResult{
 			ID: 1, StartSecs: floatPtr(0), EndSecs: floatPtr(10),
@@ -271,7 +242,7 @@ var _ = Describe("BuildTrackingInputs", func() {
 			Enabled: true, WorkoutType: "wod", CaptureStart: 10,
 		})
 		Expect(imgs).To(HaveLen(1))
-		Expect(store.downloaded).To(Equal([]string{"gs://test-bucket/" + activeObj}))
+		Expect(transport.Verify()).To(Succeed())
 		Expect(promptStr).To(ContainSubstring(`"movement_hint":"Row"`))
 		Expect(promptStr).To(ContainSubstring(`"station":"rower"`))
 		Expect(promptStr).NotTo(ContainSubstring("keep your back straight"))
@@ -286,12 +257,15 @@ var _ = Describe("BuildTrackingInputs", func() {
 			TargetConfidence:     0.85,
 			TargetCues:           fmt.Sprintf(`{"matched_cues":["shorts"],"ambiguous":false,"confidence":0.85,"station":"floor","reference_image":%q}`, restObj),
 		}
-		store.downloaded = nil
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+activeObj, jpegBuf.Bytes())
 		withRestPrompt, withRestImgs := BuildTrackingInputs(context.Background(), store, []db.ChunkAnalysisResult{activeRow, restRow}, TrackingInputParams{
 			Enabled: true, WorkoutType: "wod", CaptureStart: 20,
 		})
 		Expect(withRestImgs).To(HaveLen(1))
-		Expect(store.downloaded).To(Equal([]string{"gs://test-bucket/" + activeObj}))
+		Expect(transport.Verify()).To(Succeed())
+		for _, r := range transport.Requests() {
+			Expect(r.URL).NotTo(ContainSubstring(restObj))
+		}
 		Expect(withRestPrompt).NotTo(ContainSubstring(`"activity_state":"rest"`))
 	})
 
@@ -446,18 +420,24 @@ var _ = Describe("IsExplicitNonExerciseActivity", func() {
 })
 
 var _ = Describe("DownloadTrackingReference", func() {
-	It("falls back to storageClient.BucketName, supports explicit bucket override, and returns nil safely", func() {
-		storage := &fakeChunkStorage{
-			files: map[string][]byte{
-				"gs://test-bucket/videos/1/s/ref.jpg":   []byte("default-bucket"),
-				"gs://custom-bucket/videos/1/s/ref.jpg": []byte("custom-bucket"),
-			},
-		}
+	It("falls back to storageClient.BucketName, validates bucket matches, and returns nil on missing objects", func() {
+		transport := testhelpers.NewMockTransport()
+		store, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/videos/1/s/ref.jpg", []byte("default-bucket"))
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/videos/1/s/explicit.jpg", []byte("explicit-bucket"))
+		transport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/videos/1/s/missing.jpg").
+			Reply(http.StatusNotFound).
+			BodyString("not found")
 
 		Expect(DownloadTrackingReference(context.Background(), nil, "b", "videos/1/s/ref.jpg")).To(BeNil())
-		Expect(DownloadTrackingReference(context.Background(), storage, "b", "")).To(BeNil())
-		Expect(DownloadTrackingReference(context.Background(), storage, "", "videos/1/s/ref.jpg")).To(Equal([]byte("default-bucket")))
-		Expect(DownloadTrackingReference(context.Background(), storage, "custom-bucket", "videos/1/s/ref.jpg")).To(Equal([]byte("custom-bucket")))
-		Expect(DownloadTrackingReference(context.Background(), storage, "", "videos/1/s/missing.jpg")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), store, "b", "")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), store, "", "videos/1/s/ref.jpg")).To(Equal([]byte("default-bucket")))
+		Expect(DownloadTrackingReference(context.Background(), store, "test-bucket", "videos/1/s/explicit.jpg")).To(Equal([]byte("explicit-bucket")))
+		Expect(DownloadTrackingReference(context.Background(), store, "other-bucket", "videos/1/s/ref.jpg")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), store, "", "videos/1/s/missing.jpg")).To(BeNil())
+		Expect(transport.Verify()).To(Succeed())
 	})
 })

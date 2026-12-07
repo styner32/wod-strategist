@@ -333,14 +333,14 @@ var _ = Describe("Gemini client", func() {
 					},
 				})
 
-			result, geminiFile, _, err := client.AnalyzeChunkVideo(context.Background(), videoPath, "analyze chunk", ModelHydrogen4)
+			result, geminiFile, _, err := client.AnalyzeChunkVideo(context.Background(), videoPath, "analyze chunk", ModelHydrogen4, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("chunk response"))
 			Expect(geminiFile).To(Equal("files/mock-chunk"))
 			Expect(transport.Requests()).To(HaveLen(4))
 		})
 
-		It("places video part before reference images and prompt in AnalyzeChunkVideoWithImages", func() {
+		It("places video part before reference images and prompt in AnalyzeChunkVideo", func() {
 			transport.New(baseURL).
 				Post("/upload/v1beta/files").
 				Reply(http.StatusOK).
@@ -379,7 +379,7 @@ var _ = Describe("Gemini client", func() {
 				})
 
 			ref := encodeJPEG(makeTestImage(32, 32))
-			result, geminiFile, _, err := client.AnalyzeChunkVideoWithImages(
+			result, geminiFile, _, err := client.AnalyzeChunkVideo(
 				context.Background(), videoPath, "analyze chunk with ref", ModelHydrogen4, [][]byte{ref},
 			)
 			Expect(err).NotTo(HaveOccurred())
@@ -444,13 +444,13 @@ var _ = Describe("Gemini client", func() {
 			}
 
 			mockUploadAndGenerate("fps-chunk", "[EXERCISE: Box Step-up]")
-			_, _, _, err = chunkClient.AnalyzeChunkVideo(context.Background(), videoPath, "chunk prompt", ModelHydrogen4)
+			_, _, _, err = chunkClient.AnalyzeChunkVideo(context.Background(), videoPath, "chunk prompt", ModelHydrogen4, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(transport.Requests()[3].Body)).To(ContainSubstring(`"videoMetadata":{"fps":2}`))
 
 			mockUploadAndGenerate("fps-chunk-img", "[EXERCISE: Power Snatch]")
 			ref := encodeJPEG(makeTestImage(16, 16))
-			_, _, _, err = chunkClient.AnalyzeChunkVideoWithImages(context.Background(), videoPath, "chunk img prompt", ModelHydrogen4, [][]byte{ref})
+			_, _, _, err = chunkClient.AnalyzeChunkVideo(context.Background(), videoPath, "chunk img prompt", ModelHydrogen4, [][]byte{ref})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(transport.Requests()[7].Body)).To(ContainSubstring(`"videoMetadata":{"fps":2}`))
 
@@ -1389,7 +1389,7 @@ var _ = Describe("Gemini client", func() {
 				Required: []string{"has_exercise", "exercise_type"},
 			}
 			ctx := WithResponseSchema(context.Background(), schema)
-			result, _, _, err := client.AnalyzeChunkVideo(ctx, videoPath, "analyze chunk", ModelHydrogen4)
+			result, _, _, err := client.AnalyzeChunkVideo(ctx, videoPath, "analyze chunk", ModelHydrogen4, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(ContainSubstring(`"exercise_type":"Deadlift"`))
 			Expect(transport.Verify()).To(Succeed())
@@ -1427,7 +1427,7 @@ var _ = Describe("Gemini client", func() {
 			Expect(*body.Contents[0].Parts[0].VideoMetadata.FPS).To(Equal(2.0))
 		})
 
-		It("applies WithResponseSchema to AnalyzeChunkVideoWithImages and AnalyzeSegmentWithModel, and omits it when unset", func() {
+		It("applies WithResponseSchema to AnalyzeChunkVideo with images and AnalyzeSegmentWithModel, and omits it when unset", func() {
 			transport := testhelpers.NewMockTransport()
 			videoPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 			Expect(os.WriteFile(videoPath, []byte("fake-mp4"), 0o644)).To(Succeed())
@@ -1505,7 +1505,7 @@ var _ = Describe("Gemini client", func() {
 			}
 			ctx := WithResponseSchema(context.Background(), schema)
 			ref := encodeJPEG(makeTestImage(16, 16))
-			_, _, _, err = client.AnalyzeChunkVideoWithImages(ctx, videoPath, "chunk img prompt", ModelHydrogen4, [][]byte{ref})
+			_, _, _, err = client.AnalyzeChunkVideo(ctx, videoPath, "chunk img prompt", ModelHydrogen4, [][]byte{ref})
 			Expect(err).NotTo(HaveOccurred())
 
 			_, _, err = client.AnalyzeSegmentWithModel(

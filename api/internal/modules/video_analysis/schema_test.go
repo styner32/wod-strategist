@@ -2,6 +2,8 @@ package video_analysis
 
 import (
 	"fmt"
+	"reflect"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -171,5 +173,30 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		} {
 			assertNoEmptyEnums("root", BuildChunkResponseSchema(opts))
 		}
+	})
+
+	It("keeps BuildChunkResponseSchema top-level keys aligned with structuredChunkResponse JSON tags", func() {
+		full := BuildChunkResponseSchema(ChunkAnalysisOptions{
+			TrackingContinuityEnabled: true,
+			CaptureFeedbackEnabled:    true,
+			ActivityCountingEnabled:   true,
+		})
+
+		schemaKeys := make([]string, 0, len(full.Properties))
+		for key := range full.Properties {
+			schemaKeys = append(schemaKeys, key)
+		}
+
+		rt := reflect.TypeOf(structuredChunkResponse{})
+		structKeys := make([]string, 0, rt.NumField())
+		for i := range rt.NumField() {
+			tag := strings.Split(rt.Field(i).Tag.Get("json"), ",")[0]
+			if tag == "" || tag == "-" {
+				continue
+			}
+			structKeys = append(structKeys, tag)
+		}
+
+		Expect(schemaKeys).To(ConsistOf(structKeys))
 	})
 })

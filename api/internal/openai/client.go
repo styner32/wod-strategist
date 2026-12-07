@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/workfence"
 	"go.uber.org/zap"
 )
 
@@ -79,6 +80,8 @@ func NewClient(logger *zap.Logger, opts Options) (*Client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultRequestTimeout}
 	}
+	wrappedHTTPClient := *httpClient
+	wrappedHTTPClient.Transport = workfence.WrapTransport(wrappedHTTPClient.Transport)
 
 	defaultModel := strings.TrimSpace(opts.DefaultModel)
 	if defaultModel == "" {
@@ -101,7 +104,7 @@ func NewClient(logger *zap.Logger, opts Options) (*Client, error) {
 	return &Client{
 		apiKey:          apiKey,
 		baseURL:         baseURL,
-		httpClient:      httpClient,
+		httpClient:      &wrappedHTTPClient,
 		logger:          logger,
 		defaultModel:    defaultModel,
 		reasoningModel:  reasoningModel,

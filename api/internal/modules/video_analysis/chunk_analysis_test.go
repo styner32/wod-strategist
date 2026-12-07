@@ -2,9 +2,13 @@ package video_analysis
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,38 +17,92 @@ import (
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
 
-type fakeChunkGemini struct {
-	analysis    string
-	geminiFile  string
-	usage       *gemini.TokenUsage
-	err         error
-	plainCalls  int
-	imageCalls  int
-	lastImages  [][]byte
-	lastSchema  *genai.Schema
-	deletedFile []string
+const (
+	chunkTestGeminiBaseURL = "https://generativelanguage.googleapis.com"
+	chunkTestGeminiAPIKey  = "test-api-key"
+)
+
+func newTestChunkGeminiClient(transport http.RoundTripper) *gemini.Client {
+	client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+		APIKey:       chunkTestGeminiAPIKey,
+		BaseURL:      chunkTestGeminiBaseURL,
+		HTTPClient:   &http.Client{Transport: transport},
+		PollInterval: time.Millisecond,
+		Sleep:        func(time.Duration) {},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	return client
 }
 
-func (f *fakeChunkGemini) AnalyzeChunkVideo(ctx context.Context, _, _, _ string) (string, string, *gemini.TokenUsage, error) {
-	f.plainCalls++
-	f.lastSchema = gemini.ResponseSchemaFromContext(ctx)
-	return f.analysis, f.geminiFile, f.usage, f.err
+func mockChunkGeminiFlow(transport *testhelpers.MockTransport, fileID, text string, totalTokens int) {
+	fileName := "files/" + fileID
+	transport.New(chunkTestGeminiBaseURL).
+		Post("/upload/v1beta/files").
+		MatchHeader("X-Goog-Api-Key", chunkTestGeminiAPIKey).
+		Reply(http.StatusOK).
+		Header("X-Goog-Upload-Url", chunkTestGeminiBaseURL+"/upload-session-"+fileID).
+		JSON(map[string]any{})
+
+	transport.New(chunkTestGeminiBaseURL).
+		Post("/upload-session-"+fileID).
+		MatchHeader("X-Goog-Api-Key", chunkTestGeminiAPIKey).
+		Reply(http.StatusOK).
+		Header("X-Goog-Upload-Status", "final").
+		JSON(map[string]any{
+			"file": map[string]any{
+				"name": fileName,
+				"uri":  chunkTestGeminiBaseURL + "/" + fileName,
+			},
+		})
+
+	transport.New(chunkTestGeminiBaseURL).
+		Get("/v1beta/"+fileName).
+		MatchHeader("X-Goog-Api-Key", chunkTestGeminiAPIKey).
+		Reply(http.StatusOK).
+		JSON(map[string]any{"name": fileName, "state": "ACTIVE"})
+
+	respPayload := map[string]any{
+		"candidates": []map[string]any{{
+			"content": map[string]any{
+				"parts": []map[string]any{{"text": text}},
+			},
+		}},
+	}
+	if totalTokens > 0 {
+		respPayload["usageMetadata"] = map[string]any{
+			"promptTokenCount":     totalTokens / 2,
+			"candidatesTokenCount": totalTokens - (totalTokens / 2),
+			"totalTokenCount":      totalTokens,
+		}
+	}
+
+	transport.New(chunkTestGeminiBaseURL).
+		Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+		MatchHeader("X-Goog-Api-Key", chunkTestGeminiAPIKey).
+		Reply(http.StatusOK).
+		JSON(respPayload)
+
+	transport.New(chunkTestGeminiBaseURL).
+		Delete("/v1beta/"+fileName).
+		MatchHeader("X-Goog-Api-Key", chunkTestGeminiAPIKey).
+		Reply(http.StatusOK).
+		JSON(map[string]any{})
 }
 
-func (f *fakeChunkGemini) AnalyzeChunkVideoWithImages(ctx context.Context, _, _, _ string, images [][]byte) (string, string, *gemini.TokenUsage, error) {
-	f.imageCalls++
-	f.lastImages = images
-	f.lastSchema = gemini.ResponseSchemaFromContext(ctx)
-	return f.analysis, f.geminiFile, f.usage, f.err
-}
-
-func (f *fakeChunkGemini) DeleteFile(_ context.Context, name string) error {
-	f.deletedFile = append(f.deletedFile, name)
-	return nil
+func decodeLastGenerateContentBody(transport *testhelpers.MockTransport) map[string]any {
+	var body []byte
+	for _, r := range transport.Requests() {
+		if strings.Contains(r.URL, ":generateContent") {
+			body = r.Body
+		}
+	}
+	Expect(body).NotTo(BeEmpty())
+	var payload map[string]any
+	Expect(json.Unmarshal(body, &payload)).To(Succeed())
+	return payload
 }
 
 var _ = Describe("ValidateChunkData", func() {
@@ -112,57 +170,77 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 	})
 
 	It("returns wrapped download errors without invoking Gemini", func() {
-		storage := &fakeChunkStorage{files: map[string][]byte{}}
-		gem := &fakeChunkGemini{analysis: "[EXERCISE: Deadlift]\n좋은 자세입니다."}
+		storageTransport := testhelpers.NewMockTransport()
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/missing.mp4?generation=42").
+			Reply(http.StatusNotFound).
+			BodyString("not found")
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-		_, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, "gs://test-bucket/missing.mp4", 42, 0, 0, ChunkAnalysisOptions{})
+		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, "gs://test-bucket/missing.mp4", 42, 0, 0, ChunkAnalysisOptions{})
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("failed to download chunk file from GCS"))
-		Expect(storage.generations).To(Equal([]int64{42}))
-		Expect(gem.plainCalls).To(Equal(0))
-		Expect(gem.imageCalls).To(Equal(0))
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Requests()).To(BeEmpty())
 	})
 
 	It("uses AnalyzeChunkVideo without prior refs, cleans up geminiFile, and tolerates motion probe failure on non-video bytes", func() {
 		gcsURI := "gs://test-bucket/videos/chunk_000.mp4"
-		storage := &fakeChunkStorage{files: map[string][]byte{gcsURI: []byte("not-a-real-mp4")}}
-		tokenUsage := &gemini.TokenUsage{TotalTokens: 120}
-		gem := &fakeChunkGemini{
-			analysis:   "[EXERCISE: Air Squat]\n무릎 정렬이 좋습니다.",
-			geminiFile: "files/gemini-chunk-000",
-			usage:      tokenUsage,
-		}
+		storageTransport := testhelpers.NewMockTransport()
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/videos/chunk_000.mp4?generation=7").
+			Reply(http.StatusOK).
+			BodyString("not-a-real-mp4")
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		mockChunkGeminiFlow(geminiTransport, "gemini-chunk-000", "[EXERCISE: Air Squat]\n무릎 정렬이 좋습니다.", 120)
+		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-		analysis, motionScore, usage, err := AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, gcsURI, 7, 0, 145, ChunkAnalysisOptions{})
+		analysis, motionScore, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 7, 0, 145, ChunkAnalysisOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(analysis).To(ContainSubstring("Air Squat"))
 		Expect(motionScore).To(BeNil())
-		Expect(usage).To(Equal(tokenUsage))
-		Expect(storage.generations).To(Equal([]int64{7}))
-		Expect(gem.plainCalls).To(Equal(1))
-		Expect(gem.imageCalls).To(Equal(0))
-		Expect(gem.deletedFile).To(Equal([]string{"files/gemini-chunk-000"}))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.TotalTokens).To(Equal(int32(120)))
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		reqBody := decodeLastGenerateContentBody(geminiTransport)
+		contents := reqBody["contents"].([]any)
+		parts := contents[0].(map[string]any)["parts"].([]any)
+		for _, rawPart := range parts {
+			Expect(rawPart.(map[string]any)).NotTo(HaveKey("inlineData"))
+		}
 	})
 
 	It("returns ErrChunkAnalysisEmpty and deletes geminiFile when Gemini returns empty output", func() {
 		gcsURI := "gs://test-bucket/videos/chunk_empty.mp4"
-		storage := &fakeChunkStorage{files: map[string][]byte{gcsURI: []byte("not-a-real-mp4")}}
-		gem := &fakeChunkGemini{
-			analysis:   "",
-			geminiFile: "files/gemini-empty",
-			usage:      &gemini.TokenUsage{TotalTokens: 10},
-		}
+		storageTransport := testhelpers.NewMockTransport()
+		testhelpers.MockGCSDownloadWithBody(storageTransport, gcsURI, []byte("not-a-real-mp4"))
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		mockChunkGeminiFlow(geminiTransport, "gemini-empty", "", 10)
+		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-		_, _, usage, err := AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, gcsURI, 0, 0, 0, ChunkAnalysisOptions{})
+		_, _, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 0, 0, 0, ChunkAnalysisOptions{})
 		Expect(errors.Is(err, ErrChunkAnalysisEmpty)).To(BeTrue())
 		Expect(usage).NotTo(BeNil())
-		Expect(gem.deletedFile).To(Equal([]string{"files/gemini-empty"}))
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
 	})
 
-	It("attaches prior tracking reference images and calls AnalyzeChunkVideoWithImages when continuity is enabled", func() {
+	It("attaches prior tracking reference images to AnalyzeChunkVideo when continuity is enabled", func() {
 		refObj := "videos/1/s/tracking/ref_0.jpg"
 		cuesRaw, err := json.Marshal(TargetPersonOutput{
 			MatchedCues:    []string{"black hoodie"},
@@ -187,51 +265,72 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		})
 
 		chunkURI := "gs://test-bucket/videos/chunk_010.mp4"
-		storage := &fakeChunkStorage{
-			files: map[string][]byte{
-				chunkURI:                     []byte("not-a-real-mp4"),
-				"gs://test-bucket/" + refObj: []byte("jpeg-ref-bytes"),
-			},
-		}
-		gem := &fakeChunkGemini{
-			analysis:   "[EXERCISE: Deadlift]\n좋은 유지입니다.",
-			geminiFile: "files/gemini-chunk-010",
-		}
+		storageTransport := testhelpers.NewMockTransport()
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/videos/chunk_010.mp4?generation=11").
+			Reply(http.StatusOK).
+			BodyString("not-a-real-mp4")
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+refObj, []byte("jpeg-ref-bytes"))
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		mockChunkGeminiFlow(geminiTransport, "gemini-chunk-010", "[EXERCISE: Deadlift]\n좋은 유지입니다.", 80)
+		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_010.mp4")
 
-		analysis, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
+		analysis, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
 			TrackingContinuityEnabled: true,
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(analysis).To(ContainSubstring("Deadlift"))
-		Expect(gem.imageCalls).To(Equal(1))
-		Expect(gem.plainCalls).To(Equal(0))
-		Expect(gem.lastImages).To(Equal([][]byte{[]byte("jpeg-ref-bytes")}))
-		Expect(gem.deletedFile).To(Equal([]string{"files/gemini-chunk-010"}))
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		reqBody := decodeLastGenerateContentBody(geminiTransport)
+		contents := reqBody["contents"].([]any)
+		parts := contents[0].(map[string]any)["parts"].([]any)
+		Expect(parts).To(HaveLen(3))
+		Expect(parts[0].(map[string]any)).To(HaveKey("fileData"))
+		inline := parts[1].(map[string]any)["inlineData"].(map[string]any)
+		Expect(inline["data"]).To(Equal(base64.StdEncoding.EncodeToString([]byte("jpeg-ref-bytes"))))
 	})
 
 	It("attaches the default structured response schema to the Gemini context", func() {
 		gcsURI := "gs://test-bucket/videos/chunk_schema_default.mp4"
-		storage := &fakeChunkStorage{files: map[string][]byte{gcsURI: []byte("not-a-real-mp4")}}
-		gem := &fakeChunkGemini{
-			analysis:   `{"has_exercise":true,"exercise_type":"Air Squat","coaching_feedback":"좋습니다."}`,
-			geminiFile: "files/gemini-chunk-schema",
-		}
+		storageTransport := testhelpers.NewMockTransport()
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/videos/chunk_schema_default.mp4?generation=1").
+			Reply(http.StatusOK).
+			BodyString("not-a-real-mp4")
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		mockChunkGeminiFlow(geminiTransport, "gemini-chunk-schema", `{"has_exercise":true,"exercise_type":"Air Squat","coaching_feedback":"좋습니다."}`, 50)
+		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_schema.mp4")
 
-		_, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, gcsURI, 1, 0, 0, ChunkAnalysisOptions{})
+		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 1, 0, 0, ChunkAnalysisOptions{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(gem.plainCalls).To(Equal(1))
-		Expect(gem.lastSchema).NotTo(BeNil())
-		Expect(gem.lastSchema.Properties).To(HaveKey("has_exercise"))
-		Expect(gem.lastSchema.Properties).To(HaveKey("observed_signals"))
-		Expect(gem.lastSchema.Properties).To(HaveKey("target_person"))
-		Expect(gem.lastSchema.Properties).NotTo(HaveKey("capture_assessment"))
-		Expect(gem.lastSchema.Properties).NotTo(HaveKey("movement_observations"))
-		Expect(gem.lastSchema.Properties["target_person"].Properties).NotTo(HaveKey("boxes"))
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		reqBody := decodeLastGenerateContentBody(geminiTransport)
+		genCfg := reqBody["generationConfig"].(map[string]any)
+		Expect(genCfg["responseMimeType"]).To(Equal("application/json"))
+		schema := genCfg["responseSchema"].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		Expect(props).To(HaveKey("has_exercise"))
+		Expect(props).To(HaveKey("observed_signals"))
+		Expect(props).To(HaveKey("target_person"))
+		Expect(props).NotTo(HaveKey("capture_assessment"))
+		Expect(props).NotTo(HaveKey("movement_observations"))
+		targetProps := props["target_person"].(map[string]any)["properties"].(map[string]any)
+		Expect(targetProps).NotTo(HaveKey("boxes"))
 	})
 
-	It("attaches feature-gated response schema sections to AnalyzeChunkVideoWithImages when options are enabled", func() {
+	It("attaches feature-gated response schema sections and reference images to AnalyzeChunkVideo when options are enabled", func() {
 		refObj := "videos/1/s/tracking/ref_schema_0.jpg"
 		cuesRaw, err := json.Marshal(TargetPersonOutput{
 			MatchedCues:    []string{"black hoodie"},
@@ -256,29 +355,43 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		})
 
 		chunkURI := "gs://test-bucket/videos/chunk_010_schema.mp4"
-		storage := &fakeChunkStorage{
-			files: map[string][]byte{
-				chunkURI:                     []byte("not-a-real-mp4"),
-				"gs://test-bucket/" + refObj: []byte("jpeg-ref-bytes"),
-			},
-		}
-		gem := &fakeChunkGemini{
-			analysis:   `{"has_exercise":true,"exercise_type":"Deadlift","coaching_feedback":"좋습니다."}`,
-			geminiFile: "files/gemini-chunk-010-schema",
-		}
+		storageTransport := testhelpers.NewMockTransport()
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/videos/chunk_010_schema.mp4?generation=11").
+			Reply(http.StatusOK).
+			BodyString("not-a-real-mp4")
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+refObj, []byte("jpeg-ref-bytes"))
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		mockChunkGeminiFlow(geminiTransport, "gemini-chunk-010-schema", `{"has_exercise":true,"exercise_type":"Deadlift","coaching_feedback":"좋습니다."}`, 90)
+		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_010_schema.mp4")
 
-		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storage, gem, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
+		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
 			TrackingContinuityEnabled: true,
 			CaptureFeedbackEnabled:    true,
 			ActivityCountingEnabled:   true,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(gem.imageCalls).To(Equal(1))
-		Expect(gem.lastSchema).NotTo(BeNil())
-		Expect(gem.lastSchema.Properties).To(HaveKey("capture_assessment"))
-		Expect(gem.lastSchema.Properties).To(HaveKey("movement_observations"))
-		Expect(gem.lastSchema.Properties["target_person"].Properties).To(HaveKey("boxes"))
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		reqBody := decodeLastGenerateContentBody(geminiTransport)
+		contents := reqBody["contents"].([]any)
+		parts := contents[0].(map[string]any)["parts"].([]any)
+		Expect(parts).To(HaveLen(3))
+		inline := parts[1].(map[string]any)["inlineData"].(map[string]any)
+		Expect(inline["data"]).To(Equal(base64.StdEncoding.EncodeToString([]byte("jpeg-ref-bytes"))))
+
+		genCfg := reqBody["generationConfig"].(map[string]any)
+		schema := genCfg["responseSchema"].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		Expect(props).To(HaveKey("capture_assessment"))
+		Expect(props).To(HaveKey("movement_observations"))
+		targetProps := props["target_person"].(map[string]any)["properties"].(map[string]any)
+		Expect(targetProps).To(HaveKey("boxes"))
 	})
 })
 

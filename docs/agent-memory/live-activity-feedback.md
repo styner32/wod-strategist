@@ -33,7 +33,7 @@
   `target_person` instruction (`trackingOutputPrompt`, omitting legacy
   `TargetPersonPrompt` so duplicate blocks are never requested), attaches up to
   two marked reference JPEGs (`trackingReferenceMaxWidth = 512`, placed **after**
-  the video `FileData` part in `AnalyzeChunkVideoWithImages` and
+  the video `FileData` part in `AnalyzeChunkVideo` and
   `AnalyzeSegmentWithModelAndImages` so static snapshots never bias dynamic motion
   judgment; prefers `chunkActive` references over `[NO_EXERCISE]` rest chunks for
   both the latest reference within 60 s of the chunk start and the session anchor)

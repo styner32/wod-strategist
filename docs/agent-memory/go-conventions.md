@@ -12,6 +12,14 @@
   that depends on a concrete type, pass the real type with nil or stub
   dependencies. See [backend-testing.md](backend-testing.md) for the
   real-client testing strategy.
+- **Outbound HTTP work fencing lives at the `RoundTripper` layer.**
+  `internal/workfence` (`WrapTransport` installed in `storage.NewClient`,
+  `gemini.NewClientWithOptions`, and `openai.NewClient`, with
+  `workfence.AllowCleanup` on `DeleteFile`, `CancelBatchJob`, and
+  `DeleteObject`) enforces session cancellation via `context.Context`. Because
+  cross-cutting fencing does not require wrapper structs, `worker` and
+  `modules/video_analysis` take concrete `*storage.Client`, `*gemini.Client`,
+  and `*openai.Client` directly instead of single-implementation interfaces.
 - **Example of what NOT to do:**
   ```go
   // ❌ Bad — interface mirrors a single struct 1:1, exists only for mock-seam

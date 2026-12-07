@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +18,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"gorm.io/gorm"
 )
@@ -101,6 +104,98 @@ var _ = Describe("Session cancellation context", func() {
 		err = checkSessionWork(ctx)
 		Expect(err).To(MatchError(outage))
 		Expect(sessionWorkResult(ctx, err)).To(MatchError(outage))
+	})
+
+	It("fences concrete storage, openai, and gemini clients while allowing cleanup operations", func() {
+		storageTransport := testhelpers.NewMockTransport()
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/videos/ok.mp4", []byte("ok-video"))
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Delete("/storage/v1/b/test-bucket/o/videos/temp.mp4").
+			Reply(http.StatusNoContent)
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		geminiTransport := testhelpers.NewMockTransport()
+		geminiTransport.New("https://generativelanguage.googleapis.com").
+			Delete("/v1beta/files/mock-file").
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+		geminiTransport.New("https://generativelanguage.googleapis.com").
+			Post("/v1beta/batches/mock-batch:cancel").
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+		geminiClient, err := gemini.NewClientWithOptions(context.Background(), nil, gemini.Options{
+			APIKey:     "test-key",
+			BaseURL:    "https://generativelanguage.googleapis.com",
+			HTTPClient: &http.Client{Transport: geminiTransport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		openaiTransport := testhelpers.NewMockTransport()
+		openaiTransport.New("https://api.openai.com/v1").
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       openai.ModelGPT6Luna,
+				"status":      "completed",
+				"output_text": "openai-ok",
+			})
+		openaiClient, err := openai.NewClient(nil, openai.Options{
+			APIKey:     "sk-test",
+			HTTPClient: &http.Client{Transport: openaiTransport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		var active atomic.Bool
+		active.Store(true)
+		w := NewWorker(nil, storageClient, "test-bucket", geminiClient, nil, nil)
+		w.OpenAIClient = openaiClient
+		ctx, done, err := w.withSessionWorkContext(context.Background(), "sess-concrete-fence", 1, true, func(context.Context) (bool, error) {
+			return active.Load(), nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+		defer done()
+		scoped := w.scopedSessionWorker(ctx)
+
+		tmpDir := GinkgoT().TempDir()
+		Expect(scoped.StorageClient.DownloadFile(ctx, "gs://test-bucket/videos/ok.mp4", filepath.Join(tmpDir, "ok.mp4"))).To(Succeed())
+		oaOut, _, err := scoped.OpenAIClient.ParseText(ctx, "first prompt")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(oaOut).To(Equal("openai-ok"))
+		storageBeforeBlock := len(storageTransport.Requests())
+		openaiBeforeBlock := len(openaiTransport.Requests())
+
+		// Disallow session work: both ctx and WithoutCancel(ctx) must fail with ErrSessionWorkCancelled.
+		active.Store(false)
+
+		dlErr := scoped.StorageClient.DownloadFile(ctx, "gs://test-bucket/videos/blocked.mp4", filepath.Join(tmpDir, "blocked.mp4"))
+		Expect(errors.Is(dlErr, db.ErrSessionWorkCancelled)).To(BeTrue())
+		dlErrDetached := scoped.StorageClient.DownloadFile(context.WithoutCancel(ctx), "gs://test-bucket/videos/blocked.mp4", filepath.Join(tmpDir, "blocked.mp4"))
+		Expect(errors.Is(dlErrDetached, db.ErrSessionWorkCancelled)).To(BeTrue())
+
+		uploadSrc := filepath.Join(tmpDir, "up.mp4")
+		Expect(os.WriteFile(uploadSrc, []byte("up"), 0o600)).To(Succeed())
+		_, upErr := scoped.StorageClient.UploadFromFile(ctx, uploadSrc, "videos/blocked-up.mp4")
+		Expect(errors.Is(upErr, db.ErrSessionWorkCancelled)).To(BeTrue())
+		_, upErrDetached := scoped.StorageClient.UploadFromFile(context.WithoutCancel(ctx), uploadSrc, "videos/blocked-up.mp4")
+		Expect(errors.Is(upErrDetached, db.ErrSessionWorkCancelled)).To(BeTrue())
+
+		_, _, oaErr := scoped.OpenAIClient.ParseText(ctx, "blocked prompt")
+		Expect(errors.Is(oaErr, db.ErrSessionWorkCancelled)).To(BeTrue())
+		_, _, oaErrDetached := scoped.OpenAIClient.ParseText(context.WithoutCancel(ctx), "blocked prompt")
+		Expect(errors.Is(oaErrDetached, db.ErrSessionWorkCancelled)).To(BeTrue())
+		Expect(storageTransport.Requests()).To(HaveLen(storageBeforeBlock))
+		Expect(openaiTransport.Requests()).To(HaveLen(openaiBeforeBlock))
+
+		// Cleanup operations still succeed after both session cancellation and context cancellation.
+		done()
+		Expect(scoped.StorageClient.DeleteObject(context.WithoutCancel(ctx), "videos/temp.mp4")).To(Succeed())
+		Expect(scoped.GeminiClient.DeleteFile(ctx, "files/mock-file")).To(Succeed())
+		Expect(scoped.GeminiClient.CancelBatchJob(ctx, "batches/mock-batch")).To(Succeed())
+
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+		Expect(openaiTransport.Verify()).To(Succeed())
 	})
 })
 

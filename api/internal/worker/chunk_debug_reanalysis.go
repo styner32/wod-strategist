@@ -226,10 +226,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	// Before the source is prepared either mode is possible; reuse accepts a
 	// candidate of either mode and keeps that candidate's own prompt_hash.
 	reusableHashes := []string{chunkDebugPromptHash(prompt, debugAnalysisModeFrameGrid), chunkDebugPromptHash(prompt, debugAnalysisModeVideo)}
-	defaultClientModel := ""
-	if provider, ok := w.GeminiClient.(interface{ Model() string }); ok {
-		defaultClientModel = provider.Model()
-	}
+	defaultClientModel := w.GeminiClient.Model()
 	selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
 
 	buildSnapshot := func(m chunkDebugMedia) []byte {

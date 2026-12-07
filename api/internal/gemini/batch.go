@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wod-strategist/api/internal/workfence"
 	"google.golang.org/genai"
 )
 
@@ -246,7 +247,13 @@ func (c *Client) CancelBatchJob(ctx context.Context, jobName string) error {
 	if c == nil || c.client == nil || strings.TrimSpace(jobName) == "" {
 		return nil
 	}
-	return c.client.Batches.Cancel(ctx, jobName, nil)
+	cleanupCtx := workfence.AllowCleanup(ctx)
+	if workfence.HasGuard(ctx) {
+		var cancel context.CancelFunc
+		cleanupCtx, cancel = context.WithTimeout(context.WithoutCancel(cleanupCtx), 10*time.Second)
+		defer cancel()
+	}
+	return c.client.Batches.Cancel(cleanupCtx, jobName, nil)
 }
 
 func (c *Client) buildFrameGridInlinedRequests(ctx context.Context, model string, requests []BatchFrameGridRequest) (string, []*genai.InlinedRequest, error) {
@@ -457,7 +464,7 @@ func (c *Client) cancelBatchJobBestEffort(ctx context.Context, jobName string) {
 	if c == nil || c.client == nil || strings.TrimSpace(jobName) == "" {
 		return
 	}
-	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchCancelTimeout)
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(workfence.AllowCleanup(ctx)), batchCancelTimeout)
 	defer cancel()
 	_ = c.client.Batches.Cancel(cancelCtx, jobName, nil)
 }

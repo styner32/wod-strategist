@@ -80,7 +80,7 @@ var _ = Describe("Batch API integration", func() {
 	})
 
 	Describe("Batch API task gating and timeout", func() {
-		It("gates segment and frame-grid batch clients per task and respects sessionWorkGemini", func() {
+		It("gates segment and frame-grid batch clients per task and preserves gating through scopedSessionWorker", func() {
 			client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
 				APIKey: "test-key",
 			})
@@ -106,23 +106,23 @@ var _ = Describe("Batch API integration", func() {
 			Expect(segOK).To(BeFalse())
 			Expect(fgOK).To(BeFalse())
 
-			// Only video:segment enabled.
-			segOnlyWorker := &Worker{
-				GeminiClient:            &sessionWorkGemini{GeminiClient: client},
+			// Only video:segment enabled (preserved across scopedSessionWorker).
+			segOnlyWorker := (&Worker{
+				GeminiClient:            client,
 				GeminiBatchEnabled:      true,
 				GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskVideoSegment: true},
-			}
+			}).scopedSessionWorker(context.Background())
 			_, segOK = segOnlyWorker.segmentBatchClient()
 			_, fgOK = segOnlyWorker.frameGridBatchClient()
 			Expect(segOK).To(BeTrue())
 			Expect(fgOK).To(BeFalse())
 
-			// Only activity:review enabled.
-			actOnlyWorker := &Worker{
-				GeminiClient:            &sessionWorkGemini{GeminiClient: client},
+			// Only activity:review enabled (preserved across scopedSessionWorker).
+			actOnlyWorker := (&Worker{
+				GeminiClient:            client,
 				GeminiBatchEnabled:      true,
 				GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskActivityReview: true},
-			}
+			}).scopedSessionWorker(context.Background())
 			_, segOK = actOnlyWorker.segmentBatchClient()
 			_, fgOK = actOnlyWorker.frameGridBatchClient()
 			Expect(segOK).To(BeFalse())

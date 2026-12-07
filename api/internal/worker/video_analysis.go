@@ -934,10 +934,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		}
 	}
 
-	defaultClientModel := ""
-	if provider, ok := w.GeminiClient.(interface{ Model() string }); ok {
-		defaultClientModel = strings.TrimSpace(provider.Model())
-	}
+	defaultClientModel := strings.TrimSpace(w.GeminiClient.Model())
 
 	runPass2Sync := func(items []preparedPass2Window) {
 		sem := make(chan struct{}, maxConcurrentSegmentAnalyses)

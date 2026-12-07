@@ -19,6 +19,7 @@ import (
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/movement"
+	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/inconsolata"
@@ -497,7 +498,7 @@ func drawTrackingBox(src image.Image, box []float64) *image.RGBA {
 	return canvas
 }
 
-func DownloadTrackingReference(ctx context.Context, storageClient ChunkStorageClient, bucketName, object string) []byte {
+func DownloadTrackingReference(ctx context.Context, storageClient *storage.Client, bucketName, object string) []byte {
 	if object == "" || storageClient == nil {
 		return nil
 	}
@@ -562,7 +563,7 @@ func renderTrackingReference(ctx context.Context, mediaRunner *media.Runner, vid
 
 // BuildTrackingInputs returns the tracking prompt and reference images for a chunk
 // starting at CaptureStart without waiting on slower prior chunks.
-func BuildTrackingInputs(ctx context.Context, storageClient ChunkStorageClient, priorChunks []db.ChunkAnalysisResult, in TrackingInputParams) (string, [][]byte) {
+func BuildTrackingInputs(ctx context.Context, storageClient *storage.Client, priorChunks []db.ChunkAnalysisResult, in TrackingInputParams) (string, [][]byte) {
 	if !in.Enabled {
 		return "", nil
 	}
@@ -588,7 +589,7 @@ func SaveTrackingReference(
 	ctx context.Context,
 	dbConn *gorm.DB,
 	mediaRunner *media.Runner,
-	storageClient ChunkStorageClient,
+	storageClient *storage.Client,
 	videoPath string,
 	chunk *db.ChunkAnalysisResult,
 ) {

@@ -270,10 +270,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	var wodEvidence []wodSegmentEvidence
 	var progressIntervals []workoutprogress.Interval
 	progressGaps := skippedNonExerciseGaps(skippedSegments, segments)
-	defaultClientModel := ""
-	if provider, ok := w.GeminiClient.(interface{ Model() string }); ok {
-		defaultClientModel = provider.Model()
-	}
+	defaultClientModel := w.GeminiClient.Model()
 
 	type sessionDebugSegmentOutcome struct {
 		valid    bool
