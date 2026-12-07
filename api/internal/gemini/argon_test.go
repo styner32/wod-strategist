@@ -14,9 +14,9 @@ import (
 )
 
 // Observes the stdlib HTTP request while the real MockTransport handles it.
-type argonRequestObserver func(*http.Request) (*http.Response, error)
+type frontierRequestObserver func(*http.Request) (*http.Response, error)
 
-func (f argonRequestObserver) RoundTrip(req *http.Request) (*http.Response, error) {
+func (f frontierRequestObserver) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
@@ -26,11 +26,9 @@ var _ = Describe("Carbon and Gemini 4 generation", func() {
 	var client *Client
 	BeforeEach(func() {
 		transport = testhelpers.NewMockTransport()
-		budget := int32(4096)
 		var err error
 		client, err = NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 			APIKey: "test", BaseURL: baseURL, HTTPClient: &http.Client{Transport: transport},
-			ThinkingBudget: &budget,
 		})
 		Expect(err).NotTo(HaveOccurred())
 	})
@@ -76,7 +74,7 @@ var _ = Describe("Carbon and Gemini 4 generation", func() {
 			ctx, cancel := context.WithTimeout(context.Background(), duration)
 			defer cancel()
 			callerDeadline, _ := ctx.Deadline()
-			client.client.ClientConfig().HTTPClient.Transport = argonRequestObserver(func(req *http.Request) (*http.Response, error) {
+			client.client.ClientConfig().HTTPClient.Transport = frontierRequestObserver(func(req *http.Request) (*http.Response, error) {
 				deadline, ok := req.Context().Deadline()
 				Expect(ok).To(BeTrue())
 				remaining := time.Until(deadline)
@@ -126,23 +124,18 @@ var _ = Describe("Carbon and Gemini 4 generation", func() {
 		}
 	})
 
-	It("retains explicit legacy Argon and Pro requests for comparison and rollback", func() {
-		transport.New(baseURL).Post("/v1beta/models/" + ModelArgon4 + ":generateContent").Reply(200).
-			BodyString(`{"candidates":[{"content":{"parts":[{"text":"argon answer"}]}}]}`)
-		text, usage, err := client.AnalyzeSegmentWithModel(context.Background(), baseURL+"/files/video", "video/mp4", 0, time.Second, "analyze", ModelArgon4)
+	It("uses HIGH thinking and 32768 max output tokens when analyzing segments with Neon 4", func() {
+		transport.New(baseURL).Post("/v1beta/models/" + ModelNeon4 + ":generateContent").Reply(200).
+			BodyString(`{"candidates":[{"content":{"parts":[{"text":"neon segment answer"}]}}]}`)
+		text, usage, err := client.AnalyzeSegmentWithModel(context.Background(), baseURL+"/files/video", "video/mp4", 45*time.Second, 50*time.Second, "analyze neon", ModelNeon4)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(text).To(Equal("argon answer"))
-		Expect(usage.Model).To(Equal(ModelArgon4))
-		Expect(string(transport.Requests()[0].Body)).To(ContainSubstring(`"maxOutputTokens":32768`))
-		Expect(string(transport.Requests()[0].Body)).NotTo(ContainSubstring("thinkingBudget"))
-
-		transport.New(baseURL).Post("/v1beta/models/" + ModelPro31Preview + ":generateContent").Reply(200).
-			BodyString(`{"candidates":[{"content":{"parts":[{"text":"legacy answer"}]}}]}`)
-		text, usage, err = client.AnalyzeSegmentWithModel(context.Background(), baseURL+"/files/video", "video/mp4", 0, time.Second, "analyze", ModelPro31Preview)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(text).To(Equal("legacy answer"))
-		Expect(usage.Model).To(Equal(ModelPro31Preview))
-		Expect(string(transport.Requests()[1].Body)).NotTo(ContainSubstring("maxOutputTokens"))
+		Expect(text).To(Equal("neon segment answer"))
+		Expect(usage.Model).To(Equal(ModelNeon4))
+		body := string(transport.Requests()[0].Body)
+		Expect(body).To(ContainSubstring(`"thinkingLevel":"HIGH"`))
+		Expect(body).NotTo(ContainSubstring("thinkingBudget"))
+		Expect(body).To(ContainSubstring(`"maxOutputTokens":32768`))
+		Expect(body).To(ContainSubstring(`"mediaResolution":"MEDIA_RESOLUTION_MEDIUM"`))
 	})
 
 	It("uses HIGH thinking when analyzing segments with Hydrogen 4", func() {

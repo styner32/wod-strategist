@@ -102,18 +102,10 @@ func resolveReanalysisModelWithDefault(raw string, defaultModel string) string {
 		return fallback
 	case "carbon", "carbon4", "gemini-4-carbon":
 		return gemini.ModelCarbon4
-	case "argon", "argon4", "gemini-4-argon":
-		return gemini.ModelArgon4
+	case "neon", "neon4", "gemini-4-neon":
+		return gemini.ModelNeon4
 	case "hydrogen", "hydrogen4", "gemini-4-hydrogen":
 		return gemini.ModelHydrogen4
-	case "pro", "gemini-pro", "pro31", "gemini-3.1-pro-preview":
-		return gemini.ModelPro31Preview
-	case "flash", "flash38", "flash36", "flash35", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.8-flash":
-		return gemini.ModelFlash38
-	case "flash37", "gemini-3.7-flash":
-		return gemini.ModelFlash37
-	case "flash35-lite", "gemini-3.5-flash-lite":
-		return gemini.ModelFlash35Lite
 	default:
 		return fallback
 	}

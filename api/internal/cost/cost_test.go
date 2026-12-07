@@ -8,57 +8,61 @@ import (
 	"time"
 )
 
-var _ = Describe("Argon dated pricing", func() {
-	DescribeTable("prices by the recorded UTC date, not the query date", func(at time.Time, inputRate, outputRate float64) {
+var _ = Describe("Historical Argon pricing", func() {
+	sampleDate := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+
+	DescribeTable("prices historical gemini-4-argon consistently across recorded dates", func(at time.Time, inputRate, outputRate float64) {
 		rate := cost.GetModelRateAt(" GEMINI-4-ARGON ", at)
 		Expect(rate.PromptPerMillion).To(Equal(inputRate))
 		Expect(rate.CandidatePerMillion).To(Equal(outputRate))
 	},
-		Entry("last promotional instant", cost.ArgonStandardPricingStartsAt.Add(-time.Nanosecond), 2.0, 10.0),
-		Entry("first standard instant", cost.ArgonStandardPricingStartsAt, 4.0, 20.0),
-		Entry("KST representation of the same boundary", time.Date(2026, 12, 1, 9, 0, 0, 0, time.FixedZone("KST", 9*60*60)), 4.0, 20.0),
-		Entry("missing date uses standard rate", time.Time{}, 4.0, 20.0),
+		Entry("before Dec 1", sampleDate.Add(-time.Nanosecond), 4.0, 20.0),
+		Entry("on Dec 1", sampleDate, 4.0, 20.0),
+		Entry("KST timestamp", time.Date(2026, 12, 1, 9, 0, 0, 0, time.FixedZone("KST", 9*60*60)), 4.0, 20.0),
+		Entry("missing date", time.Time{}, 4.0, 20.0),
 	)
 
-	It("combines both periods and counts thinking and tool tokens once", func() {
-		intro := cost.ArgonStandardPricingStartsAt.Add(-time.Second)
-		standard := cost.ArgonStandardPricingStartsAt
+	It("combines historical Argon and Pro rows and counts thinking and tool tokens once", func() {
+		t1 := sampleDate.Add(-time.Second)
+		t2 := sampleDate
 		rows := []db.TokenUsage{
-			{Model: "gemini-4-argon", TaskType: "video:segment", CreatedAt: intro, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000,
+			{Model: "gemini-4-argon", TaskType: "video:segment", CreatedAt: t1, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000,
 				UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"toolUsePromptTokenCount":250000,"cachedContentTokenCount":100000,"totalTokenCount":2250000}`)},
-			{Model: "gemini-4-argon", TaskType: "video:segment", CreatedAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
-			{Model: "gemini-3.1-pro-preview", TaskType: "video:segment", CreatedAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-4-argon", TaskType: "video:segment", CreatedAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-3.1-pro-preview", TaskType: "video:segment", CreatedAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
 		}
-		// Argon intro: 1.25M input + 1M output = $12.50; standard $24;
-		// the unchanged historical Pro rate contributes $6.25.
+		// Argon row 1: 1.25M input ($5) + 1M output ($20) = $25.00; row 2: $24.00; subtotal = $49.00.
+		// Historical Pro rate contributes $6.25. Total = $55.25.
 		session := cost.CalculateSessionCost("session", rows)
-		Expect(session.CostUSD).To(Equal(42.75))
+		Expect(session.CostUSD).To(Equal(55.25))
 		Expect(session.ByModel).To(HaveLen(2))
-		Expect(session.ByModel[0].CostUSD).To(Equal(36.5))
+		Expect(session.ByModel[0].CostUSD).To(Equal(49.0))
 		Expect(session.ThinkingTokens).To(Equal(int64(500000)))
 		Expect(session.ToolUseTokens).To(Equal(int64(250000)))
 		Expect(session.CachedTokens).To(Equal(int64(100000)))
 		total := cost.CalculateTotalCost(rows)
 		Expect(total.CostUSD).To(Equal(session.CostUSD))
 		aggregate := cost.CalculateTotalCostFromAggregates([]cost.ModelTokenAggregate{
-			{Model: "gemini-4-argon", PricingAt: intro, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000, ThinkingTokens: 500000, ToolUseTokens: 250000, CachedTokens: 100000},
-			{Model: "gemini-4-argon", PricingAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
-			{Model: "gemini-3.1-pro-preview", PricingAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-4-argon", PricingAt: t1, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000, ThinkingTokens: 500000, ToolUseTokens: 250000, CachedTokens: 100000},
+			{Model: "gemini-4-argon", PricingAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-3.1-pro-preview", PricingAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
 		})
 		Expect(aggregate).To(Equal(total))
 	})
 })
 
-var _ = Describe("Carbon and Hydrogen pricing", func() {
-	DescribeTable("prices gemini-4-carbon by the recorded UTC date, not the query date", func(at time.Time, inputRate, outputRate float64) {
+var _ = Describe("Gemini 4 Carbon, Neon, and Hydrogen pricing", func() {
+	sampleDate := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+
+	DescribeTable("prices gemini-4-carbon consistently across recorded dates", func(at time.Time, inputRate, outputRate float64) {
 		rate := cost.GetModelRateAt(" GEMINI-4-CARBON ", at)
 		Expect(rate.PromptPerMillion).To(Equal(inputRate))
 		Expect(rate.CandidatePerMillion).To(Equal(outputRate))
 	},
-		Entry("last promotional instant", cost.ArgonStandardPricingStartsAt.Add(-time.Nanosecond), 2.0, 10.0),
-		Entry("first standard instant", cost.ArgonStandardPricingStartsAt, 4.0, 20.0),
-		Entry("KST representation of the same boundary", time.Date(2026, 12, 1, 9, 0, 0, 0, time.FixedZone("KST", 9*60*60)), 4.0, 20.0),
-		Entry("missing date uses standard rate", time.Time{}, 4.0, 20.0),
+		Entry("before Dec 1", sampleDate.Add(-time.Nanosecond), 4.0, 20.0),
+		Entry("on Dec 1", sampleDate, 4.0, 20.0),
+		Entry("KST timestamp", time.Date(2026, 12, 1, 9, 0, 0, 0, time.FixedZone("KST", 9*60*60)), 4.0, 20.0),
+		Entry("missing date", time.Time{}, 4.0, 20.0),
 	)
 
 	It("returns $1.50/$7.50 for gemini-4-hydrogen", func() {
@@ -71,37 +75,74 @@ var _ = Describe("Carbon and Hydrogen pricing", func() {
 		Expect(krw).To(Equal(9.00 * cost.KRWPerUSD))
 	})
 
-	It("combines Carbon dated periods, Batch 50% discount, and Hydrogen rows", func() {
-		intro := cost.ArgonStandardPricingStartsAt.Add(-time.Second)
-		standard := cost.ArgonStandardPricingStartsAt
+	It("returns $3.00/$15.00 for gemini-4-neon without an introductory tier and halves for batch", func() {
+		for _, at := range []time.Time{
+			sampleDate.Add(-time.Second),
+			sampleDate,
+			{},
+		} {
+			rate := cost.GetModelRateAt(" GEMINI-4-NEON ", at)
+			Expect(rate.PromptPerMillion).To(Equal(3.00))
+			Expect(rate.CandidatePerMillion).To(Equal(15.00))
+		}
+
 		rows := []db.TokenUsage{
-			{Model: "gemini-4-carbon", TaskType: "video:segment", CreatedAt: intro, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000,
+			{
+				Model:           "gemini-4-neon",
+				TaskType:        "video:segment",
+				CreatedAt:       sampleDate.Add(-time.Second),
+				PromptTokens:    1000000,
+				CandidateTokens: 1000000,
+				TotalTokens:     2000000,
+			},
+			{
+				Model:           "gemini-4-neon",
+				TaskType:        "video:segment:batch",
+				CreatedAt:       sampleDate,
+				PromptTokens:    1000000,
+				CandidateTokens: 1000000,
+				TotalTokens:     2000000,
+			},
+		}
+		// Standard: $3 + $15 = $18.00; Batch (50%): $9.00; Total = $27.00.
+		session := cost.CalculateSessionCost("neon-pricing", rows)
+		Expect(session.CostUSD).To(Equal(27.00))
+		Expect(session.ByModel).To(HaveLen(1))
+		Expect(session.ByModel[0].Key).To(Equal("gemini-4-neon"))
+		Expect(session.ByModel[0].CostUSD).To(Equal(27.00))
+	})
+
+	It("combines Carbon, Batch 50% discount, and Hydrogen rows", func() {
+		t1 := sampleDate.Add(-time.Second)
+		t2 := sampleDate
+		rows := []db.TokenUsage{
+			{Model: "gemini-4-carbon", TaskType: "video:segment", CreatedAt: t1, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000,
 				UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"toolUsePromptTokenCount":250000,"cachedContentTokenCount":100000,"totalTokenCount":2250000}`)},
-			{Model: "gemini-4-carbon", TaskType: "video:segment", CreatedAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
-			{Model: "gemini-4-carbon", TaskType: "video:segment:batch", CreatedAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
-			{Model: "gemini-4-hydrogen", TaskType: "video:index", CreatedAt: intro, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000,
+			{Model: "gemini-4-carbon", TaskType: "video:segment", CreatedAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-4-carbon", TaskType: "video:segment:batch", CreatedAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-4-hydrogen", TaskType: "video:index", CreatedAt: t1, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000,
 				UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"totalTokenCount":2000000}`)},
 		}
-		// Carbon intro: 1.25M*$2 + 1M*$10 = $12.50
-		// Carbon standard: $4 + $20 = $24.00
-		// Carbon standard batch: 50% of $24 = $12.00
+		// Carbon row 1: 1.25M*$4 + 1M*$20 = $25.00
+		// Carbon row 2: $4 + $20 = $24.00
+		// Carbon batch: 50% of $24 = $12.00 (Carbon subtotal = $61.00)
 		// Hydrogen: 1M*$1.50 + 1M*$7.50 = $9.00
-		// Total = $57.50
+		// Total = $70.00
 		session := cost.CalculateSessionCost("carbon-hydrogen", rows)
-		Expect(session.CostUSD).To(Equal(57.50))
+		Expect(session.CostUSD).To(Equal(70.00))
 		Expect(session.ByModel).To(HaveLen(2))
 		Expect(session.ByModel[0].Key).To(Equal("gemini-4-carbon"))
-		Expect(session.ByModel[0].CostUSD).To(Equal(48.50))
+		Expect(session.ByModel[0].CostUSD).To(Equal(61.00))
 		Expect(session.ByModel[1].Key).To(Equal("gemini-4-hydrogen"))
 		Expect(session.ByModel[1].CostUSD).To(Equal(9.00))
 
 		total := cost.CalculateTotalCost(rows)
-		Expect(total.CostUSD).To(Equal(57.50))
+		Expect(total.CostUSD).To(Equal(70.00))
 		aggregate := cost.CalculateTotalCostFromAggregates([]cost.ModelTokenAggregate{
-			{Model: "gemini-4-carbon", PricingAt: intro, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000, ThinkingTokens: 500000, ToolUseTokens: 250000, CachedTokens: 100000},
-			{Model: "gemini-4-carbon", PricingAt: standard, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
-			{Model: "gemini-4-carbon", PricingAt: standard, IsBatch: true, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
-			{Model: "gemini-4-hydrogen", PricingAt: intro, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000, ThinkingTokens: 500000},
+			{Model: "gemini-4-carbon", PricingAt: t1, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000, ThinkingTokens: 500000, ToolUseTokens: 250000, CachedTokens: 100000},
+			{Model: "gemini-4-carbon", PricingAt: t2, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-4-carbon", PricingAt: t2, IsBatch: true, PromptTokens: 1000000, CandidateTokens: 1000000, TotalTokens: 2000000},
+			{Model: "gemini-4-hydrogen", PricingAt: t1, PromptTokens: 1000000, CandidateTokens: 500000, TotalTokens: 2000000, ThinkingTokens: 500000},
 		})
 		Expect(aggregate).To(Equal(total))
 	})
@@ -331,7 +372,7 @@ var _ = Describe("OpenAI pricing", func() {
 			rate := cost.GetModelRate(model)
 			Expect(rate.PromptPerMillion).To(Equal(wantInput))
 			Expect(rate.CandidatePerMillion).To(Equal(wantOutput))
-			dated := cost.GetModelRateAt(model, cost.ArgonStandardPricingStartsAt)
+			dated := cost.GetModelRateAt(model, time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC))
 			Expect(dated).To(Equal(rate))
 		},
 		Entry("gpt-6-luna", "gpt-6-luna", 0.10, 0.50),

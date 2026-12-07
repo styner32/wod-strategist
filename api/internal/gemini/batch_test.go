@@ -25,13 +25,11 @@ var _ = Describe("Gemini Batch API", func() {
 
 	BeforeEach(func() {
 		transport = testhelpers.NewMockTransport()
-		budget := int32(4096)
 		var err error
 		client, err = NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 			APIKey:          "test-key",
 			Model:           ModelCarbon4,
 			BaseURL:         baseURL,
-			ThinkingBudget:  &budget,
 			IncludeThoughts: true,
 			HTTPClient:      &http.Client{Transport: transport},
 			PollInterval:    time.Millisecond,
@@ -43,7 +41,7 @@ var _ = Describe("Gemini Batch API", func() {
 	It("submits AnalyzeSegmentsBatch with exact fractional offsets, per-item FPS, tracking images, polling, usage, and MAX_TOKENS handling", func() {
 		var mu sync.Mutex
 		var createBodies []string
-		observerRT := argonRequestObserver(func(req *http.Request) (*http.Response, error) {
+		observerRT := frontierRequestObserver(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/v1beta/models/"+ModelCarbon4+":batchGenerateContent" && req.Body != nil {
 				raw, _ := io.ReadAll(req.Body)
 				req.Body = io.NopCloser(bytes.NewReader(raw))
@@ -53,12 +51,10 @@ var _ = Describe("Gemini Batch API", func() {
 			}
 			return transport.RoundTrip(req)
 		})
-		budget := int32(2048)
 		obsClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 			APIKey:          "test-key",
 			Model:           ModelCarbon4,
 			BaseURL:         baseURL,
-			ThinkingBudget:  &budget,
 			IncludeThoughts: true,
 			HTTPClient:      &http.Client{Transport: observerRT},
 			PollInterval:    time.Millisecond,
@@ -241,7 +237,7 @@ var _ = Describe("Gemini Batch API", func() {
 
 	It("submits AnalyzeFrameGridsBatch with high media resolution, per-item thinking levels, and inline images", func() {
 		var captured map[string]any
-		observerRT := argonRequestObserver(func(req *http.Request) (*http.Response, error) {
+		observerRT := frontierRequestObserver(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/v1beta/models/"+ModelHydrogen4+":batchGenerateContent" && req.Body != nil {
 				raw, _ := io.ReadAll(req.Body)
 				req.Body = io.NopCloser(bytes.NewReader(raw))

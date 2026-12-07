@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	argonMaxOutputTokens = int32(32768)
-	argonRequestTimeout  = 20 * time.Minute
+	frontier4MaxOutputTokens = int32(32768)
+	frontier4RequestTimeout  = 20 * time.Minute
 )
 
 // generateContent retains only usage metadata for accounting, including empty or
@@ -27,7 +27,7 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		if config != nil {
 			bounded = *config
 		}
-		bounded.MaxOutputTokens = argonMaxOutputTokens
+		bounded.MaxOutputTokens = frontier4MaxOutputTokens
 		if bounded.ThinkingConfig == nil {
 			bounded.ThinkingConfig = c.thinkingConfigForModel(model)
 		} else {
@@ -40,7 +40,7 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		}
 		config = &bounded
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, argonRequestTimeout)
+		ctx, cancel = context.WithTimeout(ctx, frontier4RequestTimeout)
 		defer cancel()
 	} else {
 		needStripBudget := gemini4 && config != nil && config.ThinkingConfig != nil && config.ThinkingConfig.ThinkingBudget != nil

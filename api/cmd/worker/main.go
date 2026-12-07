@@ -69,7 +69,6 @@ func main() {
 		ThinkingLevel:      cfg.GeminiThinkingLevel,
 		ThinkingLevelChunk: cfg.GeminiThinkingChunk,
 		ChunkFPS:           cfg.GeminiChunkFPS,
-		ThinkingBudget:     cfg.GeminiThinkingBudget,
 		IncludeThoughts:    cfg.GeminiIncludeThoughts,
 	})
 	if err != nil {

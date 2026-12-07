@@ -414,7 +414,6 @@ var _ = Describe("InitWorker", func() {
 			setEnv("GEMINI_MODEL", "")
 			setEnv("GEMINI_THINKING_LEVEL", "")
 			setEnv("GEMINI_THINKING_CHUNK", "")
-			setEnv("GEMINI_THINKING_BUDGET", "")
 			setEnv("GEMINI_INCLUDE_THOUGHTS", "")
 
 			cfg, err := config.InitWorker()
@@ -422,7 +421,6 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.GeminiModel).To(Equal(gemini.ModelCarbon4))
 			Expect(cfg.GeminiThinkingLevel).To(Equal("HIGH"))
 			Expect(cfg.GeminiThinkingChunk).To(Equal("LOW"))
-			Expect(cfg.GeminiThinkingBudget).To(BeNil())
 			Expect(cfg.GeminiIncludeThoughts).To(BeFalse())
 
 			setEnv("GEMINI_INCLUDE_THOUGHTS", "true")
@@ -502,19 +500,16 @@ var _ = Describe("InitWorker", func() {
 			}
 		})
 
-		It("accepts custom model, thinking level, chunk thinking level, and thinking budget", func() {
-			setEnv("GEMINI_MODEL", "gemini-3.1-pro-preview")
+		It("accepts custom model, thinking level, and chunk thinking level", func() {
+			setEnv("GEMINI_MODEL", "gemini-4-hydrogen")
 			setEnv("GEMINI_THINKING_LEVEL", "MEDIUM")
 			setEnv("GEMINI_THINKING_CHUNK", "MEDIUM")
-			setEnv("GEMINI_THINKING_BUDGET", "2048")
 
 			cfg, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.GeminiModel).To(Equal(gemini.ModelPro31Preview))
+			Expect(cfg.GeminiModel).To(Equal(gemini.ModelHydrogen4))
 			Expect(cfg.GeminiThinkingLevel).To(Equal("MEDIUM"))
 			Expect(cfg.GeminiThinkingChunk).To(Equal("MEDIUM"))
-			Expect(cfg.GeminiThinkingBudget).NotTo(BeNil())
-			Expect(*cfg.GeminiThinkingBudget).To(Equal(int32(2048)))
 		})
 
 		It("rejects unsupported MINIMAL thinking level", func() {
@@ -557,20 +552,6 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("GEMINI_THINKING_ACTIVITY_REVIEW"))
 			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
-		})
-
-		It("accepts thinking budget of 0 (disable thinking) and -1 (dynamic thinking)", func() {
-			setEnv("GEMINI_THINKING_BUDGET", "0")
-			cfg0, err0 := config.InitWorker()
-			Expect(err0).NotTo(HaveOccurred())
-			Expect(cfg0.GeminiThinkingBudget).NotTo(BeNil())
-			Expect(*cfg0.GeminiThinkingBudget).To(Equal(int32(0)))
-
-			setEnv("GEMINI_THINKING_BUDGET", "-1")
-			cfgDyn, errDyn := config.InitWorker()
-			Expect(errDyn).NotTo(HaveOccurred())
-			Expect(cfgDyn.GeminiThinkingBudget).NotTo(BeNil())
-			Expect(*cfgDyn.GeminiThinkingBudget).To(Equal(int32(-1)))
 		})
 
 		It("defaults GEMINI_CHUNK_FPS to 2.0 and accepts configured values within [1, 24]", func() {

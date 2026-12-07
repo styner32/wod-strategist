@@ -258,9 +258,9 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		Expect(completed.GeminiFileURI).To(Equal(baseURL + "/files/uploaded-session"))
 	})
 
-	It("keeps truncated Argon output out of candidates while recording billed usage", func() {
+	It("keeps truncated Neon output out of candidates while recording billed usage", func() {
 		_, run := seedChunkAndRun()
-		Expect(database.Model(&db.SessionReanalysisRun{}).Where("id = ?", run.ID).Update("model", "gemini-4-argon").Error).To(Succeed())
+		Expect(database.Model(&db.SessionReanalysisRun{}).Where("id = ?", run.ID).Update("model", "gemini-4-neon").Error).To(Succeed())
 		expires := time.Now().UTC().Add(time.Hour)
 		testhelpers.CreateSessionReanalysisRun(database, &db.SessionReanalysisRun{
 			SessionID: session.SessionID, ProfileID: profile.ID, Status: db.SessionReanalysisStatusCompleted,
@@ -277,7 +277,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 				"content": map[string]any{"parts": []map[string]any{{"text": `{"seconds":0,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"immediate start"}`}}},
 			}},
 		})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelArgon4 + ":generateContent").Reply(http.StatusOK).
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelNeon4 + ":generateContent").Reply(http.StatusOK).
 			BodyString(`{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partially generated observation"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":32748,"totalTokenCount":32868}}`)
 		task, err := NewSessionDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
@@ -291,7 +291,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		Expect(persisted.CompletedAt).To(BeNil())
 		var usage db.TokenUsage
 		Expect(database.Where("session_id = ? AND task_type = ?", session.SessionID, "session:reanalysis").First(&usage).Error).To(Succeed())
-		Expect(usage.Model).To(Equal(gemini.ModelArgon4))
+		Expect(usage.Model).To(Equal(gemini.ModelNeon4))
 		Expect(usage.TotalTokens).To(Equal(int64(32868)))
 		var metadata map[string]int64
 		Expect(json.Unmarshal(usage.UsageMetadata, &metadata)).To(Succeed())

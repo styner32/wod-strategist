@@ -99,8 +99,7 @@ type Worker struct {
 	GeminiThinkingChunk          string  // GEMINI_THINKING_CHUNK — default "LOW"
 	GeminiThinkingActivityReview string  // GEMINI_THINKING_ACTIVITY_REVIEW — default "LOW"
 	GeminiChunkFPS               float64 // GEMINI_CHUNK_FPS — default 2.0; valid range [1, 24]
-	GeminiWarmupPass2FPS float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
-	GeminiThinkingBudget    *int32        // GEMINI_THINKING_BUDGET — optional token count
+	GeminiWarmupPass2FPS         float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
 	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
 	GeminiBatchEnabledTasks []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
 	GeminiBatchTimeout      time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
@@ -238,14 +237,6 @@ func InitWorker() (Worker, error) {
 		thinkingActivityReview = "LOW"
 	}
 
-	var thinkingBudget *int32
-	if rawBudget := strings.TrimSpace(os.Getenv("GEMINI_THINKING_BUDGET")); rawBudget != "" {
-		if b, err := strconv.ParseInt(rawBudget, 10, 32); err == nil && (b >= 0 || b == -1) {
-			val := int32(b)
-			thinkingBudget = &val
-		}
-	}
-
 	chunkFPS, chunkFPSErr := parseFPS("GEMINI_CHUNK_FPS")
 	warmupPass2FPS, warmupPass2FPSErr := parseFPS("GEMINI_WARMUP_PASS2_FPS")
 	batchTasks, batchTasksErr := parseGeminiBatchEnabledTasks(os.Getenv("GEMINI_BATCH_ENABLED_TASKS"))
@@ -295,9 +286,8 @@ func InitWorker() (Worker, error) {
 		GeminiThinkingChunk:          thinkingChunk,
 		GeminiThinkingActivityReview: thinkingActivityReview,
 		GeminiChunkFPS:               chunkFPS,
-		GeminiThinkingBudget:    thinkingBudget,
-		GeminiWarmupPass2FPS:    warmupPass2FPS,
-		GeminiBatchEnabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
+		GeminiWarmupPass2FPS:         warmupPass2FPS,
+		GeminiBatchEnabled:           strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
 		GeminiBatchEnabledTasks: batchTasks,
 		GeminiBatchTimeout:      batchTimeout,
 		UseCache:                strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),

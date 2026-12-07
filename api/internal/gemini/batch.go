@@ -320,7 +320,7 @@ func (c *Client) batchGenerateConfig(model, thinkingLevel string, resolution gen
 		genConfig.ThinkingConfig = tc
 	}
 	if isGemini4FrontierModel(model) {
-		genConfig.MaxOutputTokens = argonMaxOutputTokens
+		genConfig.MaxOutputTokens = frontier4MaxOutputTokens
 		if genConfig.ThinkingConfig != nil {
 			thinking := *genConfig.ThinkingConfig
 			thinking.ThinkingBudget = nil

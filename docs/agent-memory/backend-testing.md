@@ -116,7 +116,7 @@ transport.New(geminiBaseURL).Post("/upload/v1beta/files"). ...
 // Match on the request body where the wire contract matters — e.g. the
 // generateContent call must reference the URI returned by the upload chain:
 transport.New(geminiBaseURL).
-    Post("/v1beta/models/"+gemini.ModelPro31Preview+":generateContent").
+    Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
     MatchBodyContains(`"fileUri":"`+geminiBaseURL+`/files/mock-file"`).
     Reply(http.StatusOK).JSON(...)
 

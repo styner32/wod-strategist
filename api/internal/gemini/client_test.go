@@ -35,36 +35,20 @@ var _ = Describe("Gemini client", func() {
 			Expect((*Client)(nil).Model()).To(BeEmpty())
 		})
 
-		It("configures thinking level and budget for supported models and strips budget for Gemini 4", func() {
-			budget := int32(4096)
+		It("configures thinking level for Gemini 4 models without thinkingBudget", func() {
 			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
-				APIKey:         "test-api-key",
-				Model:          ModelFlash38,
-				ThinkingLevel:  "HIGH",
-				ThinkingBudget: &budget,
+				APIKey:        "test-api-key",
+				Model:         ModelHydrogen4,
+				ThinkingLevel: "HIGH",
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			// Flash 3.8 supports thinking and thinkingBudget
-			tc := client.thinkingConfigForModel(ModelFlash38)
-			Expect(tc).NotTo(BeNil())
-			Expect(string(tc.ThinkingLevel)).To(Equal("HIGH"))
-			Expect(tc.ThinkingBudget).To(Equal(&budget))
-
-			// Gemini 4 Hydrogen & Carbon strip thinkingBudget
-			tcHydrogen := client.thinkingConfigForModel(ModelHydrogen4)
-			Expect(tcHydrogen).NotTo(BeNil())
-			Expect(string(tcHydrogen.ThinkingLevel)).To(Equal("HIGH"))
-			Expect(tcHydrogen.ThinkingBudget).To(BeNil())
-
-			tcCarbon := client.thinkingConfigForModel(ModelCarbon4)
-			Expect(tcCarbon).NotTo(BeNil())
-			Expect(string(tcCarbon.ThinkingLevel)).To(Equal("HIGH"))
-			Expect(tcCarbon.ThinkingBudget).To(BeNil())
-
-			// Pro 3.1 preview does not support thinking config
-			tcPro := client.thinkingConfigForModel(ModelPro31Preview)
-			Expect(tcPro).To(BeNil())
+			for _, model := range []string{ModelHydrogen4, ModelCarbon4, ModelNeon4} {
+				tc := client.thinkingConfigForModel(model)
+				Expect(tc).NotTo(BeNil())
+				Expect(string(tc.ThinkingLevel)).To(Equal("HIGH"))
+				Expect(tc.ThinkingBudget).To(BeNil())
+			}
 		})
 
 		It("configures distinct thinking level for chunk analysis and falls back when unset", func() {
@@ -920,11 +904,11 @@ var _ = Describe("Gemini client", func() {
 			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 				APIKey:     "test-key",
 				BaseURL:    "https://example.test",
-				Model:      ModelFlash35Lite,
+				Model:      ModelNeon4,
 				HTTPClient: &http.Client{Transport: transport},
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(client.model).To(Equal(ModelFlash35Lite))
+			Expect(client.model).To(Equal(ModelNeon4))
 		})
 	})
 
@@ -1710,7 +1694,7 @@ var _ = Describe("Gemini client", func() {
 			Expect(firstBody.GenerationConfig.MaxOutputTokens).To(Equal(int32(32768)))
 			Expect(secondBody.GenerationConfig.MaxOutputTokens).To(Equal(int32(16384)))
 			Expect(IsGemini4FrontierModel(ModelCarbon4)).To(BeTrue())
-			Expect(IsGemini4FrontierModel(ModelArgon4)).To(BeTrue())
+			Expect(IsGemini4FrontierModel(ModelNeon4)).To(BeTrue())
 			Expect(IsGemini4FrontierModel(ModelHydrogen4)).To(BeFalse())
 		})
 

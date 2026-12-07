@@ -188,7 +188,7 @@ type TokenUsage struct {
 	SessionID       string               `gorm:"index;not null" json:"session_id"`
 	ProfileID       uint                 `gorm:"index;not null" json:"profile_id"`
 	TaskType        string               `gorm:"not null" json:"task_type"` // chunk:analysis, video:index, video:segment, etc.
-	Model           string               `gorm:"not null" json:"model"`     // gemini-4-carbon, gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash, etc.
+	Model           string               `gorm:"not null" json:"model"`     // gemini-4-carbon, gemini-4-neon, gemini-4-hydrogen (plus historical gemini-4-argon, gemini-3.8-flash, etc.)
 	PromptTokens    int64                `gorm:"not null;default:0" json:"prompt_tokens"`
 	CandidateTokens int64                `gorm:"not null;default:0" json:"candidate_tokens"`
 	TotalTokens     int64                `gorm:"not null;default:0" json:"total_tokens"`

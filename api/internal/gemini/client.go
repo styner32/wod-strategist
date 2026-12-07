@@ -32,16 +32,9 @@ type TokenUsage struct {
 
 const (
 	ModelCarbon4           = "gemini-4-carbon"
-	ModelArgon4            = "gemini-4-argon"
-	ModelPro31Preview      = "gemini-3.1-pro-preview"
+	ModelNeon4             = "gemini-4-neon"
 	ModelHydrogen4         = "gemini-4-hydrogen"
-	ModelFlash35Lite       = "gemini-3.5-flash-lite"
-	ModelFlash37           = "gemini-3.7-flash"
-	ModelFlash38           = "gemini-3.8-flash"
 	ModelFlashTTS31Preview = "gemini-3.1-flash-tts-preview"
-
-	// Retained for backward compatibility
-	ModelFlash30Preview = ModelFlash35Lite
 )
 
 const defaultModel = ModelCarbon4
@@ -53,7 +46,6 @@ type Client struct {
 	thinkingLevel      string
 	thinkingLevelChunk string
 	chunkFPS           float64
-	thinkingBudget     *int32
 	includeThoughts    bool
 	pollInterval       time.Duration
 	batchPollInterval  time.Duration
@@ -75,11 +67,10 @@ type Options struct {
 	BaseURL            string
 	APIVersion         string
 	HTTPClient         *http.Client
-	Model              string  // e.g. "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen"
+	Model              string  // e.g. "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"
 	ThinkingLevel      string  // e.g. "HIGH", "MEDIUM", "LOW", "MINIMAL" (default / full video analysis)
 	ThinkingLevelChunk string  // e.g. "LOW", "MEDIUM" (for short chunk analysis)
 	ChunkFPS           float64 // Optional explicit FPS for AnalyzeChunkVideo; 0 uses Gemini default
-	ThinkingBudget     *int32  // Optional token budget for thinking
 	IncludeThoughts    bool    // Optional: request Gemini thought summaries in responses
 	PollInterval       time.Duration
 	BatchPollInterval  time.Duration
@@ -454,7 +445,6 @@ func NewClientWithOptions(ctx context.Context, logger *zap.Logger, options Optio
 		thinkingLevel:      thinkingLevel,
 		thinkingLevelChunk: thinkingLevelChunk,
 		chunkFPS:           options.ChunkFPS,
-		thinkingBudget:     options.ThinkingBudget,
 		includeThoughts:    options.IncludeThoughts,
 		pollInterval:       pollInterval,
 		batchPollInterval:  options.BatchPollInterval,
@@ -464,14 +454,14 @@ func NewClientWithOptions(ctx context.Context, logger *zap.Logger, options Optio
 	}, nil
 }
 
-// IsGemini4FrontierModel reports whether model is a Gemini 4 frontier model (Carbon/Argon).
+// IsGemini4FrontierModel reports whether model is a Gemini 4 frontier model (Carbon/Neon).
 func IsGemini4FrontierModel(model string) bool {
 	return isGemini4FrontierModel(model)
 }
 
 func isGemini4FrontierModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
-	return m == ModelCarbon4 || m == ModelArgon4
+	return m == ModelCarbon4 || m == ModelNeon4
 }
 
 func isGemini4Model(model string) bool {
@@ -481,7 +471,7 @@ func isGemini4Model(model string) bool {
 
 func supportsThinking(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
-	return isGemini4Model(m) || strings.Contains(m, "3.8") || strings.Contains(m, "3.7") || strings.Contains(m, "2.5")
+	return isGemini4Model(m)
 }
 
 func (c *Client) thinkingConfigForModel(model string) *genai.ThinkingConfig {
@@ -495,19 +485,14 @@ func (c *Client) thinkingConfigForModelAndLevel(model string, level string) *gen
 	if c == nil || !supportsThinking(model) {
 		return nil
 	}
-	gemini4 := isGemini4Model(model)
 	if isGemini4FrontierModel(model) && strings.TrimSpace(level) == "" {
 		level = "HIGH"
 	}
-	hasBudget := c.thinkingBudget != nil && !gemini4
-	if strings.TrimSpace(level) == "" && !hasBudget && !c.includeThoughts {
+	if strings.TrimSpace(level) == "" && !c.includeThoughts {
 		return nil
 	}
 	tc := &genai.ThinkingConfig{
 		IncludeThoughts: c.includeThoughts,
-	}
-	if hasBudget {
-		tc.ThinkingBudget = c.thinkingBudget
 	}
 	switch strings.ToUpper(strings.TrimSpace(level)) {
 	case "HIGH":
@@ -1014,7 +999,7 @@ func (c *Client) AnalyzeSegment(ctx context.Context, fileURI, mimeType string, s
 }
 
 // AnalyzeSegmentWithModel performs deep biomechanical analysis on a specific time range
-// of the video using a specified model (e.g. ModelCarbon4, ModelArgon4, or ModelPro31Preview).
+// of the video using a specified model (e.g. ModelCarbon4, ModelNeon4, or ModelHydrogen4).
 func (c *Client) AnalyzeSegmentWithModel(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt, model string) (string, *TokenUsage, error) {
 	return c.AnalyzeSegmentWithModelAndImages(ctx, fileURI, mimeType, start, end, prompt, model, nil)
 }
