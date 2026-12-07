@@ -464,6 +464,11 @@ func NewClientWithOptions(ctx context.Context, logger *zap.Logger, options Optio
 	}, nil
 }
 
+// IsGemini4FrontierModel reports whether model is a Gemini 4 frontier model (Carbon/Argon).
+func IsGemini4FrontierModel(model string) bool {
+	return isGemini4FrontierModel(model)
+}
+
 func isGemini4FrontierModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	return m == ModelCarbon4 || m == ModelArgon4

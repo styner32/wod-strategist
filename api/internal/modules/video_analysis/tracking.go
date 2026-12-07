@@ -55,10 +55,10 @@ target_person JSON 형식 예시: {"matched_cues":[],"ambiguous":false,"confiden
 - ambiguous: 대상 인물로 볼 수 있는 후보가 여러 명이거나 대상을 확신할 수 없으면 true.
 - confidence: 대상 인물이 한 명으로 명확히 특정되는 확신도(0.0~1.0). 별도 외형 특징이 없더라도 첨부된 TARGET 기준 프레임의 인물과 일치하거나 화면 전면/중앙에서 주요 활동을 하는 대상 인물이 1명으로 명확하면 0.85~0.95로 기록하세요. 대상을 특정할 수 없을 때만 0.5 이하로 두세요.
 - boxes: 클립 처음·가운데·끝 근처에서 대상 인물이 보이는 시점마다 최대 3개(최소 1개 이상). t는 이 클립 시작 기준 초(예: 0.5, 5.0, 9.0), box_2d는 대상 인물 전신을 감싸는 [ymin, xmin, ymax, xmax] 0~1000 정규화 좌표입니다.
-- frame_region: 대상 인물의 화면 위치 left, center, right 중 하나.
+- frame_region: 대상 인물의 화면 위치 left, center, right 중 하나. 화면에서 대상 인물이 보이지 않거나 위치를 특정할 수 없으면 null.
 - station: 대상 인물이 사용 중인 기구나 위치(예: rower, barbell, dumbbell, box, pull-up bar, floor). 모르면 빈 문자열.
 - 대상 인물이 벽에서 물구나무(Handstand Push-up 등)로 뒤집혀 있거나 바닥에 엎드린 동작(Burpee, Push-up 등) 중이어도 동일 대상 인물에 박스를 유지하고, 화면 가장자리에 앉거나 서서 쉬는 주변인에게 박스를 옮기지 마세요.
-- 대상 인물이 화면에 없거나 확신할 수 없으면 ambiguous를 true, confidence를 0.5 이하, boxes를 []로 두세요. 다른 사람에게 박스를 그리지 마세요.
+- 대상 인물이 화면에 없거나 확신할 수 없으면 ambiguous를 true, confidence를 0.5 이하, boxes를 [], frame_region을 null, station을 ""로 두세요. 다른 사람에게 박스를 그리지 마세요.
 `
 
 // TrackingBox is the target's box at chunk-local second T, in Gemini's

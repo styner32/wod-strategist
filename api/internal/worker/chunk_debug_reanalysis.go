@@ -28,10 +28,11 @@ import (
 const (
 	TypeChunkDebugReanalysis = "chunk:debug-reanalysis"
 
-	chunkDebugPromptVersion = "chunk-debug-observations-v3"
-	chunkDebugSchemaVersion = "chunk-reanalysis-candidate-v1"
-	chunkDebugMaxRetries    = 2
-	geminiFileCacheTTL      = 47 * time.Hour
+	chunkDebugPromptVersion   = "chunk-debug-observations-v4"
+	chunkDebugSchemaVersion   = "chunk-reanalysis-candidate-v1"
+	chunkDebugMaxRetries      = 2
+	chunkDebugMaxOutputTokens = int32(16384)
+	geminiFileCacheTTL        = 47 * time.Hour
 )
 
 type ChunkDebugReanalysisPayload struct {
@@ -356,6 +357,9 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 		ctx,
 		video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{}),
 	)
+	if !gemini.IsGemini4FrontierModel(selectedModel) {
+		schemaCtx = gemini.WithMaxOutputTokens(schemaCtx, chunkDebugMaxOutputTokens)
+	}
 
 	if plannedMode == debugAnalysisModeFrameGrid {
 		gridOpts := FrameGridOptions{}
@@ -390,7 +394,11 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 			db.ChunkReanalysisStatusFailed, "The analyzer could not produce a candidate.", err)
 	}
 
-	candidate := parseChunkDebugCandidate(analysis)
+	candidate, err := parseChunkDebugCandidate(analysis)
+	if err != nil {
+		return w.failChunkDebugRun(ctx, &run, retryCount, started,
+			db.ChunkReanalysisStatusFailed, "The analyzer returned a malformed candidate.", err)
+	}
 	candidateJSON, err := json.Marshal(candidate)
 	if err != nil {
 		return w.failChunkDebugRun(ctx, &run, retryCount, started,
@@ -818,21 +826,25 @@ func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) strin
 - 걷기, 휴식, 준비, 장비 세팅은 has_exercise를 false로 판정하고 피로 동작으로 분류하지 마세요.
 - 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 has_exercise를 true, exercise_type을 "Unknown"으로 기록하세요.
 - 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 has_exercise를 false로 기록하세요.
+- 응답 JSON의 target_person 필드는 이 디버그 재분석에서 사용하지 않으므로 null로 두세요.
 `
 	prompt += promptpkg.ObservedSignalsPrompt
 	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 	return prompt
 }
 
-func parseChunkDebugCandidate(analysis string) chunkDebugCandidate {
-	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
+func parseChunkDebugCandidate(analysis string) (chunkDebugCandidate, error) {
+	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{})
+	if err != nil {
+		return chunkDebugCandidate{}, err
+	}
 	observed := map[string]any{}
 	_ = json.Unmarshal([]byte(parsed.ObservedSignals), &observed)
 	return chunkDebugCandidate{
 		ExerciseType:    parsed.ExerciseType,
 		Output:          parsed.Output,
 		ObservedSignals: observed,
-	}
+	}, nil
 }
 
 func (w *Worker) failChunkDebugRun(ctx context.Context, run *db.ChunkReanalysisRun, retryCount int, started time.Time, terminalStatus, safeError string, cause error) error {

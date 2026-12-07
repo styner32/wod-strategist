@@ -127,11 +127,19 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		duration = w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
 	}
 
-	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{
+	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{
 		DurationSecs:            duration,
 		CaptureFeedbackEnabled:  w.CaptureFeedbackEnabled,
 		ActivityCountingEnabled: w.ActivityCountingEnabled,
 	})
+	if err != nil {
+		w.logger.Warn("Chunk analysis returned malformed structured response",
+			zap.Error(err),
+			zap.String("session_id", p.SessionID),
+			zap.String("file_path", p.FilePath),
+			zap.Int("retry_count", int(retryCount)))
+		return fmt.Errorf("failed to parse chunk analysis response: %w", err)
+	}
 
 	chunkResult := &db.ChunkAnalysisResult{
 		SessionID:            p.SessionID,

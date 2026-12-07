@@ -107,8 +107,13 @@ func AnalyzeChunkVideo(
 		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, opts, trackingPrompt),
 	)
 
-	analysis, geminiFile, usage, err := geminiClient.AnalyzeChunkVideo(
+	callCtx := gemini.WithMaxOutputTokens(
 		gemini.WithResponseSchema(ctx, BuildChunkResponseSchema(opts)),
+		ChunkMaxOutputTokens,
+	)
+
+	analysis, geminiFile, usage, err := geminiClient.AnalyzeChunkVideo(
+		callCtx,
 		localFilePath,
 		chunkPrompt,
 		gemini.ModelHydrogen4,
@@ -128,7 +133,7 @@ func AnalyzeChunkVideo(
 
 	motionScore := waitMotionScore()
 
-	if analysis == "" {
+	if strings.TrimSpace(analysis) == "" {
 		logger.Log.Warn("Chunk analysis returned empty output", zap.String("session_id", session.SessionID), zap.String("file_path", filePath))
 		return "", nil, usage, ErrChunkAnalysisEmpty
 	}

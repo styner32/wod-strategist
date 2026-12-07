@@ -15,7 +15,12 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{})
 		Expect(schema).NotTo(BeNil())
 		Expect(schema.Type).To(Equal(genai.TypeObject))
-		Expect(schema.Required).To(ContainElements("has_exercise", "exercise_type", "coaching_feedback"))
+		Expect(schema.Required).To(ConsistOf("has_exercise", "exercise_type", "coaching_feedback", "observed_signals", "target_person"))
+		Expect(schema.PropertyOrdering).To(Equal([]string{"has_exercise", "exercise_type", "coaching_feedback", "observed_signals", "target_person"}))
+
+		schema.Required[0] = "mutated"
+		Expect(schema.PropertyOrdering[0]).To(Equal("has_exercise"))
+		schema.Required[0] = "has_exercise"
 
 		Expect(schema.Properties).To(HaveKey("has_exercise"))
 		Expect(schema.Properties["has_exercise"].Type).To(Equal(genai.TypeBoolean))
@@ -84,11 +89,13 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 
 	It("includes capture_assessment schema only when CaptureFeedbackEnabled is true", func() {
 		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{CaptureFeedbackEnabled: true})
+		Expect(schema.Required).To(ContainElement("capture_assessment"))
 		ca := schema.Properties["capture_assessment"]
 		Expect(ca).NotTo(BeNil())
 		Expect(ca.Type).To(Equal(genai.TypeObject))
-		Expect(ca.Nullable).NotTo(BeNil())
-		Expect(*ca.Nullable).To(BeTrue())
+		Expect(ca.Nullable).To(BeNil())
+		Expect(ca.Required).To(ConsistOf("state", "issue", "evidence", "advice"))
+		Expect(ca.PropertyOrdering).To(Equal([]string{"state", "issue", "evidence", "advice"}))
 
 		Expect(ca.Properties["state"]).NotTo(BeNil())
 		Expect(ca.Properties["state"].Enum).To(ConsistOf("good", "needs_adjustment", "unknown"))
@@ -109,14 +116,15 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 
 	It("includes movement_observations schema only when ActivityCountingEnabled is true", func() {
 		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{ActivityCountingEnabled: true})
+		Expect(schema.Required).To(ContainElement("movement_observations"))
 		mo := schema.Properties["movement_observations"]
 		Expect(mo).NotTo(BeNil())
 		Expect(mo.Type).To(Equal(genai.TypeObject))
-		Expect(mo.Nullable).NotTo(BeNil())
-		Expect(*mo.Nullable).To(BeTrue())
+		Expect(mo.Nullable).To(BeNil())
+		Expect(mo.Required).To(ConsistOf("target_state", "activity_state", "events", "unassessed"))
+		Expect(mo.PropertyOrdering).To(Equal([]string{"target_state", "activity_state", "events", "unassessed"}))
 
-		Expect(mo.Properties["version"]).NotTo(BeNil())
-		Expect(mo.Properties["version"].Type).To(Equal(genai.TypeInteger))
+		Expect(mo.Properties).NotTo(HaveKey("version"))
 		Expect(mo.Properties["target_state"]).NotTo(BeNil())
 		Expect(mo.Properties["target_state"].Enum).To(ConsistOf("identified", "ambiguous", "not_visible", "unknown"))
 		Expect(mo.Properties["activity_state"]).NotTo(BeNil())
@@ -142,28 +150,48 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		Expect(unassessed.Items.Properties).To(HaveKey("end_secs"))
 		Expect(unassessed.Items.Properties).To(HaveKey("reason"))
 		Expect(unassessed.Items.Properties).To(HaveKey("movement"))
+		Expect(unassessed.Items.Properties["movement"].Nullable).NotTo(BeNil())
+		Expect(*unassessed.Items.Properties["movement"].Nullable).To(BeTrue())
 	})
 
-	It("never emits empty string enum values under any feature flag combination", func() {
-		var assertNoEmptyEnums func(path string, s *genai.Schema)
-		assertNoEmptyEnums = func(path string, s *genai.Schema) {
+	It("satisfies all Gemini response_schema invariants under every feature flag combination", func() {
+		var assertValidGeminiSchema func(path string, s *genai.Schema)
+		assertValidGeminiSchema = func(path string, s *genai.Schema) {
 			if s == nil {
 				return
 			}
 			for i, v := range s.Enum {
 				Expect(v).NotTo(BeEmpty(), "empty enum at %s[%d]", path, i)
 			}
-			for k, child := range s.Properties {
-				assertNoEmptyEnums(path+"."+k, child)
+			if s.Type == genai.TypeObject && len(s.Properties) > 0 {
+				expectedKeys := make([]string, 0, len(s.Properties))
+				for k := range s.Properties {
+					expectedKeys = append(expectedKeys, k)
+				}
+				Expect(s.Required).To(HaveLen(len(expectedKeys)), "required length mismatch at %s", path)
+				Expect(s.Required).To(ConsistOf(expectedKeys), "required keys mismatch at %s", path)
+				Expect(s.PropertyOrdering).To(HaveLen(len(expectedKeys)), "propertyOrdering length mismatch at %s", path)
+				Expect(s.PropertyOrdering).To(ConsistOf(expectedKeys), "propertyOrdering keys mismatch at %s", path)
 			}
-			assertNoEmptyEnums(path+"[]", s.Items)
+			if s.Type == genai.TypeInteger || s.Type == genai.TypeNumber {
+				Expect(s.Minimum).NotTo(BeNil(), "missing minimum at %s", path)
+				Expect(s.Maximum).NotTo(BeNil(), "missing maximum at %s", path)
+				Expect(*s.Minimum).To(BeNumerically("<=", *s.Maximum), "invalid bounds at %s", path)
+			}
+			for k, child := range s.Properties {
+				assertValidGeminiSchema(path+"."+k, child)
+			}
+			assertValidGeminiSchema(path+"[]", s.Items)
 			for i, sub := range s.AnyOf {
-				assertNoEmptyEnums(fmt.Sprintf("%s.anyOf[%d]", path, i), sub)
+				assertValidGeminiSchema(fmt.Sprintf("%s.anyOf[%d]", path, i), sub)
 			}
 		}
 
 		for _, opts := range []ChunkAnalysisOptions{
 			{},
+			{TrackingContinuityEnabled: true},
+			{CaptureFeedbackEnabled: true},
+			{ActivityCountingEnabled: true},
 			{
 				TrackingContinuityEnabled: true,
 				CaptureFeedbackEnabled:    true,
@@ -171,7 +199,7 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 				ContextualCoachingEnabled: true,
 			},
 		} {
-			assertNoEmptyEnums("root", BuildChunkResponseSchema(opts))
+			assertValidGeminiSchema("root", BuildChunkResponseSchema(opts))
 		}
 	})
 

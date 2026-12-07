@@ -68,13 +68,20 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 			config = &cfgCopy
 		}
 	}
-	if schema := ResponseSchemaFromContext(ctx); schema != nil {
+	schema := ResponseSchemaFromContext(ctx)
+	maxTokens := MaxOutputTokensFromContext(ctx)
+	if schema != nil || maxTokens > 0 {
 		cfgCopy := genai.GenerateContentConfig{}
 		if config != nil {
 			cfgCopy = *config
 		}
-		cfgCopy.ResponseMIMEType = "application/json"
-		cfgCopy.ResponseSchema = schema
+		if schema != nil {
+			cfgCopy.ResponseMIMEType = "application/json"
+			cfgCopy.ResponseSchema = schema
+		}
+		if maxTokens > 0 {
+			cfgCopy.MaxOutputTokens = maxTokens
+		}
 		config = &cfgCopy
 	}
 	captured := &VideoModeResult{}
@@ -110,11 +117,11 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		}
 	}
 	usage := UsageFromComparisonWithThoughts(envelope.Usage, model, thoughts.String())
-	if frontier4 && err == nil {
-		if envelope.ContinuationToken != "" {
+	if err == nil {
+		if frontier4 && envelope.ContinuationToken != "" {
 			return nil, usage, fmt.Errorf("%s output is incomplete: continuation is required", model)
 		}
-		if resp != nil {
+		if (frontier4 || schema != nil || maxTokens > 0) && resp != nil {
 			for _, candidate := range resp.Candidates {
 				if candidate != nil && candidate.FinishReason == genai.FinishReasonMaxTokens {
 					return nil, usage, fmt.Errorf("%s output is incomplete: MAX_TOKENS", model)

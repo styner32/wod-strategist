@@ -681,6 +681,67 @@ var _ = Describe("ParseChunkResponse", func() {
 			Expect(json.Unmarshal(parsedNeedsAdj.CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
 		})
+
+		It("defaults omitted version in movement_observations to activity.Version", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Deadlift",
+				"coaching_feedback": "바벨을 정강이에 붙이세요.",
+				"movement_observations": {
+					"target_state": "identified",
+					"activity_state": "exercise",
+					"events": [{
+						"movement": "Deadlift",
+						"unit": "reps",
+						"start_secs": 1.0,
+						"end_secs": 3.0,
+						"complete": true,
+						"evidence": "full lockout"
+					}],
+					"unassessed": []
+				}
+			}`
+
+			parsed, err := ParseChunkResponseStrict(raw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				ActivityCountingEnabled: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs.Version).To(Equal(activity.Version))
+			Expect(obs.Events).To(HaveLen(1))
+			Expect(obs.Events[0].Movement).To(Equal("Deadlift"))
+		})
+
+		It("rejects truncated or malformed structured JSON in ParseChunkResponseStrict while preserving legacy fenced fallback", func() {
+			for _, bad := range []string{
+				`{"has_exercise":true,"movement_observations":{"version":100000`,
+				"```json\n{\"has_exercise\":true,\"exercise_type\":\"Deadlift\"",
+				"```json{\"has_exercise\":true,\"exercise_type\":\"Deadlift\"",
+				`{"foo":"bar"}`,
+				"null",
+				"[]",
+				"```json\nnull\n```",
+			} {
+				_, err := ParseChunkResponseStrict(bad, ParseChunkOptions{ActivityCountingEnabled: true})
+				Expect(err).To(MatchError(ErrMalformedStructuredChunkResponse), "input: %s", bad)
+			}
+
+			valid, err := ParseChunkResponseStrict(`{"has_exercise":false,"exercise_type":"","coaching_feedback":""}`, ParseChunkOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(valid.ExerciseType).To(BeEmpty())
+
+			legacyTag, err := ParseChunkResponseStrict("[EXERCISE: Deadlift]\n좋은 궤적입니다.", ParseChunkOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(legacyTag.ExerciseType).To(Equal("Deadlift"))
+			Expect(legacyTag.Output).To(Equal("좋은 궤적입니다."))
+
+			legacyFence, err := ParseChunkResponseStrict("```observed_signals\n{invalid json\n```", ParseChunkOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(legacyFence.ObservedSignals).To(Equal("{}"))
+		})
 	})
 })
 

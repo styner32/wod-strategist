@@ -221,23 +221,25 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		}
 	})
 
-	It("returns ErrChunkAnalysisEmpty and deletes geminiFile when Gemini returns empty output", func() {
-		gcsURI := "gs://test-bucket/videos/chunk_empty.mp4"
-		storageTransport := testhelpers.NewMockTransport()
-		testhelpers.MockGCSDownloadWithBody(storageTransport, gcsURI, []byte("not-a-real-mp4"))
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
-		Expect(err).NotTo(HaveOccurred())
+	It("returns ErrChunkAnalysisEmpty and deletes geminiFile when Gemini returns empty or whitespace output", func() {
+		for _, emptyText := range []string{"", "  \n\t "} {
+			gcsURI := "gs://test-bucket/videos/chunk_empty.mp4"
+			storageTransport := testhelpers.NewMockTransport()
+			testhelpers.MockGCSDownloadWithBody(storageTransport, gcsURI, []byte("not-a-real-mp4"))
+			storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+			Expect(err).NotTo(HaveOccurred())
 
-		geminiTransport := testhelpers.NewMockTransport()
-		mockChunkGeminiFlow(geminiTransport, "gemini-empty", "", 10)
-		gemClient := newTestChunkGeminiClient(geminiTransport)
-		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
+			geminiTransport := testhelpers.NewMockTransport()
+			mockChunkGeminiFlow(geminiTransport, "gemini-empty", emptyText, 10)
+			gemClient := newTestChunkGeminiClient(geminiTransport)
+			localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-		_, _, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 0, 0, 0, ChunkAnalysisOptions{})
-		Expect(errors.Is(err, ErrChunkAnalysisEmpty)).To(BeTrue())
-		Expect(usage).NotTo(BeNil())
-		Expect(storageTransport.Verify()).To(Succeed())
-		Expect(geminiTransport.Verify()).To(Succeed())
+			_, _, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 0, 0, 0, ChunkAnalysisOptions{})
+			Expect(errors.Is(err, ErrChunkAnalysisEmpty)).To(BeTrue())
+			Expect(usage).NotTo(BeNil())
+			Expect(storageTransport.Verify()).To(Succeed())
+			Expect(geminiTransport.Verify()).To(Succeed())
+		}
 	})
 
 	It("attaches prior tracking reference images to AnalyzeChunkVideo when continuity is enabled", func() {
@@ -319,6 +321,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		reqBody := decodeLastGenerateContentBody(geminiTransport)
 		genCfg := reqBody["generationConfig"].(map[string]any)
 		Expect(genCfg["responseMimeType"]).To(Equal("application/json"))
+		Expect(genCfg["maxOutputTokens"]).To(BeNumerically("==", ChunkMaxOutputTokens))
 		schema := genCfg["responseSchema"].(map[string]any)
 		props := schema["properties"].(map[string]any)
 		Expect(props).To(HaveKey("has_exercise"))
@@ -386,6 +389,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		Expect(inline["data"]).To(Equal(base64.StdEncoding.EncodeToString([]byte("jpeg-ref-bytes"))))
 
 		genCfg := reqBody["generationConfig"].(map[string]any)
+		Expect(genCfg["maxOutputTokens"]).To(BeNumerically("==", ChunkMaxOutputTokens))
 		schema := genCfg["responseSchema"].(map[string]any)
 		props := schema["properties"].(map[string]any)
 		Expect(props).To(HaveKey("capture_assessment"))

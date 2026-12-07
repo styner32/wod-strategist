@@ -204,16 +204,16 @@ const CaptureAssessmentPrompt = `
 ## 촬영 환경 (capture_assessment — 운동 감지 여부와 별개로 항상 출력)
 has_exercise가 false여도 응답 JSON의 capture_assessment 필드는 반드시 출력하세요. 현재 영상만 관찰하세요.
 state는 good, needs_adjustment, unknown 중 하나입니다. 운동 자세가 아니라 촬영의 판독 가능성을 평가하세요.
-issue는 tilt, viewpoint, framing, occlusion, dark, backlight 중 가장 중요한 하나입니다.
+issue는 조정 필요(needs_adjustment)일 때만 tilt, viewpoint, framing, occlusion, dark, backlight 중 가장 중요한 하나를 기록하고, good 또는 unknown이면 null로 두세요.
 조정 필요일 때만 실제로 보이는 근거와 실행 가능한 조언 하나를 ko/en으로 작성하세요.
 영상으로 확인할 수 없는 각도 수치, 이동 거리, 조도는 만들지 마세요. 확신할 수 없으면 unknown입니다.
-capture_assessment JSON 형식 예시: {"state":"unknown","advice":{"ko":"","en":""}}
+capture_assessment JSON 형식 예시: {"state":"unknown","issue":null,"evidence":"","advice":{"ko":"","en":""}}
 `
 
 const MovementObservationPrompt = `
 ## 수행량 관찰 계약 (movement_observations — 운동이 없거나 보이지 않아도 반드시 출력)
 현재 영상에서 직접 관찰한 대상 인물의 동작만 기록하세요. WOD 목표 개수, 과거 개수, 심박수, 코칭으로 채우지 마세요.
-version: 1. target_state: identified|ambiguous|not_visible|unknown. activity_state: exercise|rest|unknown.
+target_state: identified|ambiguous|not_visible|unknown. activity_state: exercise|rest|unknown.
 events에는 한 사이클마다 시작/완료 시점과 구체적 시각 근거를 별도 기록하세요. 클립 내 종목 전환을 보존하세요.
 unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했을 때 true. 경계에서 일부만 보이면 false.
 종목별 완전한 동작 사이클을 1회로 세고 대회 유효 반복/no-rep를 판정하지 마세요.
@@ -237,5 +237,5 @@ unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했
 - 'Box Jump' / 'Box Jump Over' (두 발 동시 점프 도약) vs 'Box Step-up' / 'Box Step-over' (점프 없이 한 발을 먼저 박스에 딛고 올라섬; WOD 계획과 무관하게 실제 발 동작으로 구분)
 movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형을 만들지 마세요.
 모든 시각은 별도 지시가 없으면 이 클립 시작 기준 초입니다. events와 unassessed 배열은 반드시 포함하세요.
-movement_observations JSON 형식 예시: {"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}
+movement_observations JSON 형식 예시: {"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}
 `

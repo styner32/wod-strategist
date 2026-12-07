@@ -156,7 +156,19 @@ func UnitForMovement(name string) string {
 // Times are chunk-local during capture and absolute media seconds during review.
 func Decode(raw []byte, start, end float64) (Observations, error) {
 	var doc Observations
-	if !ValidInterval(start, end) || json.Unmarshal(raw, &doc) != nil || doc.Version != Version || doc.Events == nil || doc.Unassessed == nil {
+	var versionField struct {
+		Version *int `json:"version"`
+	}
+	if !ValidInterval(start, end) ||
+		json.Unmarshal(raw, &doc) != nil ||
+		json.Unmarshal(raw, &versionField) != nil ||
+		doc.Events == nil ||
+		doc.Unassessed == nil {
+		return Unknown(start, end, "invalid_observations"), errors.New("invalid movement observations")
+	}
+	if versionField.Version == nil {
+		doc.Version = Version
+	} else if *versionField.Version != Version {
 		return Unknown(start, end, "invalid_observations"), errors.New("invalid movement observations")
 	}
 

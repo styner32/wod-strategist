@@ -2,6 +2,7 @@ package video_analysis
 
 import (
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -88,14 +89,69 @@ func parseStructuredChunkResponse(raw string, opts ParseChunkOptions) (ParsedChu
 	return parsed, true
 }
 
+// ErrMalformedStructuredChunkResponse indicates the model emitted a structured JSON
+// envelope (often truncated, wrong root type, or missing required keys) rather than legacy plain-text output.
+var ErrMalformedStructuredChunkResponse = errors.New("malformed structured chunk JSON response")
+
 func unwrapJSONFence(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "```") && strings.HasSuffix(trimmed, "```") {
 		if nl := strings.IndexByte(trimmed, '\n'); nl != -1 && nl < len(trimmed)-3 {
-			return strings.TrimSpace(trimmed[nl+1 : len(trimmed)-3])
+			tag := strings.TrimSpace(trimmed[3:nl])
+			if tag == "" || strings.EqualFold(tag, "json") {
+				return strings.TrimSpace(trimmed[nl+1 : len(trimmed)-3])
+			}
 		}
 	}
 	return trimmed
+}
+
+func isStructuredJSONArrayPrefix(s string) bool {
+	if !strings.HasPrefix(s, "[") {
+		return false
+	}
+	rest := strings.TrimSpace(s[1:])
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ']', '{', '[', '"', '-':
+		return true
+	default:
+		if rest[0] >= '0' && rest[0] <= '9' {
+			return true
+		}
+		return strings.HasPrefix(rest, "true") || strings.HasPrefix(rest, "false") || strings.HasPrefix(rest, "null")
+	}
+}
+
+func isStructuredJSONBodyPrefix(body string) bool {
+	cleaned := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(body), "```"))
+	return strings.HasPrefix(cleaned, "{") || isStructuredJSONArrayPrefix(cleaned) || cleaned == "null"
+}
+
+func looksLikeStructuredJSON(raw string) bool {
+	candidate := unwrapJSONFence(raw)
+	if strings.HasPrefix(candidate, "{") || isStructuredJSONArrayPrefix(candidate) || candidate == "null" {
+		return true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "```") {
+		return false
+	}
+	if nl := strings.IndexByte(trimmed, '\n'); nl != -1 {
+		tag := strings.TrimSpace(trimmed[3:nl])
+		if tag == "" || strings.EqualFold(tag, "json") {
+			return isStructuredJSONBodyPrefix(trimmed[nl+1:])
+		}
+		return false
+	}
+	after := strings.TrimSpace(trimmed[3:])
+	if len(after) >= 4 && strings.EqualFold(after[:4], "json") &&
+		(len(after) == 4 || after[4] == ' ' || after[4] == '\t' || after[4] == '\r' || after[4] == '{' || after[4] == '[') {
+		after = strings.TrimSpace(after[4:])
+	}
+	return isStructuredJSONBodyPrefix(after)
 }
 
 func rawJSONBlocks(raw json.RawMessage) []string {
@@ -104,6 +160,18 @@ func rawJSONBlocks(raw json.RawMessage) []string {
 		return nil
 	}
 	return []string{trimmed}
+}
+
+// ParseChunkResponseStrict parses a Gemini chunk response and rejects malformed
+// or truncated structured JSON outputs instead of falling back to legacy plain-text output.
+func ParseChunkResponseStrict(raw string, opts ParseChunkOptions) (ParsedChunkAnalysis, error) {
+	if parsed, ok := parseStructuredChunkResponse(raw, opts); ok {
+		return parsed, nil
+	}
+	if looksLikeStructuredJSON(raw) {
+		return ParsedChunkAnalysis{}, ErrMalformedStructuredChunkResponse
+	}
+	return ParseChunkResponse(raw, opts), nil
 }
 
 // ParseChunkResponse parses a raw Gemini chunk analysis response in a single pass.

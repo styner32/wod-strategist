@@ -285,7 +285,11 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
 	})
 
-	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{})), localPath, prompt, gemini.ModelHydrogen4, nil)
+	chunkCtx := gemini.WithMaxOutputTokens(
+		gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{})),
+		video_analysis.ChunkMaxOutputTokens,
+	)
+	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(chunkCtx, localPath, prompt, gemini.ModelHydrogen4, nil)
 
 	// Clean up Gemini file if uploaded
 	if geminiFile != "" {
@@ -303,12 +307,15 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		return fmt.Errorf("gemini analysis failed: %w", err)
 	}
 
-	if analysis == "" {
+	if strings.TrimSpace(analysis) == "" {
 		return fmt.Errorf("gemini returned empty analysis")
 	}
 
 	// Extract exercise type and clean output (same as HandleChunkAnalysisWithSessionTask)
-	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
+	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to parse split chunk analysis response: %w", err)
+	}
 
 	w.saveChunkResultWithContext(ctx, p, gcsURI, startSecs, endSecs, "COMPLETED", parsed.ExerciseType, parsed.Output, parsed.ObservedSignals, motionScore, "")
 

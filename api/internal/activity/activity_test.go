@@ -86,8 +86,17 @@ var _ = Describe("Movement evidence and accumulation", func() {
 	},
 		Entry("malformed", "not json"),
 		Entry("missing arrays", `{"version":1,"target_state":"identified","activity_state":"exercise"}`),
+		Entry("explicit version 0", `{"version":0,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`),
+		Entry("explicit wrong version", `{"version":2,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`),
 		Entry("negative interval", `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":-1,"end_secs":2,"complete":true,"evidence":"squat"}],"unassessed":[]}`),
 	)
+	It("defaults omitted version to activity.Version", func() {
+		doc, err := Decode([]byte(`{"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"squat"}],"unassessed":[]}`), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Version).To(Equal(Version))
+		Expect(doc.Events).To(HaveLen(1))
+		Expect(doc.Events[0].Movement).To(Equal("Air Squat"))
+	})
 	It("does not count overlapping events, unknown movements or unobservable repetitions", func() {
 		_, err := Decode(observationJSON(cycle(1, 4), cycle(3, 6)), 0, 10)
 		Expect(err).To(HaveOccurred())

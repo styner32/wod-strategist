@@ -1588,4 +1588,175 @@ var _ = Describe("Gemini client", func() {
 			Expect(body.GenerationConfig.ResponseSchema.Type).To(Equal("ARRAY"))
 		})
 	})
+
+	Describe("WithMaxOutputTokens", func() {
+		const (
+			baseURL = "https://example.test"
+			apiKey  = "test-api-key"
+		)
+
+		It("round-trips positive token caps through context and ignores non-positive values", func() {
+			Expect(MaxOutputTokensFromContext(nil)).To(Equal(int32(0)))
+			Expect(MaxOutputTokensFromContext(context.Background())).To(Equal(int32(0)))
+			Expect(MaxOutputTokensFromContext(WithMaxOutputTokens(context.Background(), 0))).To(Equal(int32(0)))
+			Expect(MaxOutputTokensFromContext(WithMaxOutputTokens(context.Background(), -10))).To(Equal(int32(0)))
+
+			ctx := WithMaxOutputTokens(context.Background(), 4096)
+			Expect(MaxOutputTokensFromContext(ctx)).To(Equal(int32(4096)))
+			Expect(MaxOutputTokensFromContext(WithMaxOutputTokens(ctx, 0))).To(Equal(int32(4096)))
+		})
+
+		It("applies maxOutputTokens to AnalyzeChunkVideo on ModelHydrogen4", func() {
+			transport := testhelpers.NewMockTransport()
+			videoPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
+			Expect(os.WriteFile(videoPath, []byte("fake-mp4"), 0o644)).To(Succeed())
+
+			transport.New(baseURL).
+				Post("/upload/v1beta/files").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Url", baseURL+"/upload-session").
+				JSON(map[string]any{})
+			transport.New(baseURL).
+				Post("/upload-session").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Status", "final").
+				JSON(map[string]any{
+					"file": map[string]any{
+						"name":     "files/cap-chunk",
+						"uri":      "https://example.test/files/cap-chunk",
+						"mimeType": "video/mp4",
+					},
+				})
+			transport.New(baseURL).
+				Get("/v1beta/files/cap-chunk").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{"name": "files/cap-chunk", "state": "ACTIVE"})
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": `{"has_exercise":true}`}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:             apiKey,
+				BaseURL:            baseURL,
+				Model:              ModelHydrogen4,
+				ThinkingLevelChunk: "LOW",
+				HTTPClient:         &http.Client{Transport: transport},
+				PollInterval:       time.Millisecond,
+				Sleep:              func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx := WithMaxOutputTokens(context.Background(), 4096)
+			_, _, _, err = client.AnalyzeChunkVideo(ctx, videoPath, "analyze chunk", ModelHydrogen4, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(transport.Verify()).To(Succeed())
+
+			var body struct {
+				GenerationConfig struct {
+					MaxOutputTokens int32 `json:"maxOutputTokens"`
+				} `json:"generationConfig"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[3].Body, &body)).To(Succeed())
+			Expect(body.GenerationConfig.MaxOutputTokens).To(Equal(int32(4096)))
+		})
+
+		It("preserves 32768 on ModelCarbon4 when unset and overrides it when WithMaxOutputTokens is set", func() {
+			transport := testhelpers.NewMockTransport()
+			for range 2 {
+				transport.New(baseURL).
+					Post("/v1beta/models/"+ModelCarbon4+":generateContent").
+					MatchHeader("X-Goog-Api-Key", apiKey).
+					Reply(http.StatusOK).
+					JSON(map[string]any{
+						"candidates": []map[string]any{{
+							"content": map[string]any{
+								"parts": []map[string]any{{"text": "ok"}},
+							},
+						}},
+					})
+			}
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, _, err = client.AnalyzeSegmentWithModel(context.Background(), baseURL+"/files/v", "video/mp4", 0, time.Second, "analyze", ModelCarbon4)
+			Expect(err).NotTo(HaveOccurred())
+			_, _, err = client.AnalyzeSegmentWithModel(WithMaxOutputTokens(context.Background(), 16384), baseURL+"/files/v", "video/mp4", 0, time.Second, "analyze", ModelCarbon4)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(transport.Verify()).To(Succeed())
+
+			var firstBody, secondBody struct {
+				GenerationConfig struct {
+					MaxOutputTokens int32 `json:"maxOutputTokens"`
+				} `json:"generationConfig"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &firstBody)).To(Succeed())
+			Expect(json.Unmarshal(transport.Requests()[1].Body, &secondBody)).To(Succeed())
+			Expect(firstBody.GenerationConfig.MaxOutputTokens).To(Equal(int32(32768)))
+			Expect(secondBody.GenerationConfig.MaxOutputTokens).To(Equal(int32(16384)))
+			Expect(IsGemini4FrontierModel(ModelCarbon4)).To(BeTrue())
+			Expect(IsGemini4FrontierModel(ModelArgon4)).To(BeTrue())
+			Expect(IsGemini4FrontierModel(ModelHydrogen4)).To(BeFalse())
+		})
+
+		DescribeTable("rejects MAX_TOKENS responses when ResponseSchema or MaxOutputTokens is configured on ModelHydrogen4",
+			func(setupCtx func() context.Context) {
+				transport := testhelpers.NewMockTransport()
+				transport.New(baseURL).
+					Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+					MatchHeader("X-Goog-Api-Key", apiKey).
+					Reply(http.StatusOK).
+					JSON(map[string]any{
+						"candidates": []map[string]any{{
+							"finishReason": "MAX_TOKENS",
+							"content": map[string]any{
+								"parts": []map[string]any{{"text": `{"has_exercise":true`}},
+							},
+						}},
+						"usageMetadata": map[string]any{
+							"promptTokenCount":     120,
+							"candidatesTokenCount": 4096,
+							"totalTokenCount":      4216,
+						},
+					})
+
+				client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+					APIKey:     apiKey,
+					BaseURL:    baseURL,
+					HTTPClient: &http.Client{Transport: transport},
+				})
+				Expect(err).NotTo(HaveOccurred())
+
+				_, usage, err := client.generateContent(setupCtx(), ModelHydrogen4, genai.Text("analyze"), nil)
+				Expect(err).To(MatchError(ContainSubstring("MAX_TOKENS")))
+				Expect(usage).NotTo(BeNil())
+				Expect(usage.CandidateTokens).To(Equal(int32(4096)))
+			},
+			Entry("with WithResponseSchema", func() context.Context {
+				return WithResponseSchema(context.Background(), &genai.Schema{
+					Type:       genai.TypeObject,
+					Properties: map[string]*genai.Schema{"has_exercise": {Type: genai.TypeBoolean}},
+					Required:   []string{"has_exercise"},
+				})
+			}),
+			Entry("with WithMaxOutputTokens", func() context.Context {
+				return WithMaxOutputTokens(context.Background(), 4096)
+			}),
+		)
+	})
 })
