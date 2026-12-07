@@ -68,6 +68,15 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 			config = &cfgCopy
 		}
 	}
+	if schema := ResponseSchemaFromContext(ctx); schema != nil {
+		cfgCopy := genai.GenerateContentConfig{}
+		if config != nil {
+			cfgCopy = *config
+		}
+		cfgCopy.ResponseMIMEType = "application/json"
+		cfgCopy.ResponseSchema = schema
+		config = &cfgCopy
+	}
 	captured := &VideoModeResult{}
 	retryCapture := &retryAfterCapture{}
 	reqCtx := context.WithValue(context.WithValue(ctx, comparisonKey{}, captured), retryAfterContextKey{}, retryCapture)

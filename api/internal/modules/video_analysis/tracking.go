@@ -44,12 +44,12 @@ const (
 	trackingMinBoxArea           = 8000.0
 )
 
-// TrackingOutputPrompt asks the chunk observer to report who and where the target is in one unified target_person block.
+// TrackingOutputPrompt asks the chunk observer to report who and where the target is in the target_person field.
 const TrackingOutputPrompt = `
 
 ## 대상 인물 식별 및 위치 기록 (Target Person / 추적 연속성)
-운동 여부([EXERCISE: ...] 또는 [NO_EXERCISE])와 관계없이 영상에 대상 인물이 보이면 아래 형식의 target_person JSON 블록을 **반드시 1개** 출력하세요.
-` + "```target_person\n" + `{"matched_cues":[],"ambiguous":false,"confidence":0.9,"boxes":[{"t":0.5,"box_2d":[120,400,980,620]},{"t":5.0,"box_2d":[120,410,980,630]},{"t":9.0,"box_2d":[130,415,980,635]}],"frame_region":"center","station":"rower"}` + "\n```\n" + `
+운동 여부(has_exercise)와 관계없이 영상에 대상 인물이 보이면 응답 JSON의 target_person 필드를 아래 형식으로 반드시 채우세요.
+target_person JSON 형식 예시: {"matched_cues":[],"ambiguous":false,"confidence":0.9,"boxes":[{"t":0.5,"box_2d":[120,400,980,620]},{"t":5.0,"box_2d":[120,410,980,630]},{"t":9.0,"box_2d":[130,415,980,635]}],"frame_region":"center","station":"rower"}
 - matched_cues: 제공된 외형 특징 중 이 영상에서 실제로 눈으로 확인한 것만 나열하세요(별도 외형 특징이 없거나 확인된 항목이 없으면 []).
 - ambiguous: 대상 인물로 볼 수 있는 후보가 여러 명이거나 대상을 확신할 수 없으면 true.
 - confidence: 대상 인물이 한 명으로 명확히 특정되는 확신도(0.0~1.0). 별도 외형 특징이 없더라도 첨부된 TARGET 기준 프레임의 인물과 일치하거나 화면 전면/중앙에서 주요 활동을 하는 대상 인물이 1명으로 명확하면 0.85~0.95로 기록하세요. 대상을 특정할 수 없을 때만 0.5 이하로 두세요.

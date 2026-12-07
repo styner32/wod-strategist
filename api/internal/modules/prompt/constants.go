@@ -16,22 +16,23 @@ const ChunkAnalysisPrompt = `
 ## 대상 인물
 이 영상에는 대상 인물 외의 사람이 함께 찍힐 수 있습니다.
 아래 컨텍스트에 지정된 대상 인물의 동작만 분석하세요.
-대상 인물을 특정할 수 없으면 배경 인물의 동작을 대신 보고하지 말고 [NO_EXERCISE]를 출력하세요.
+대상 인물을 특정할 수 없으면 배경 인물의 동작을 대신 보고하지 말고 has_exercise를 false, exercise_type과 coaching_feedback을 빈 문자열("")로 출력하세요.
 
 ## 필수: 운동 종목 식별
+모든 응답은 제공된 JSON 스키마에 맞춰 단일 JSON 객체로만 출력하세요. 마크다운 코드 블록이나 대괄호 태그를 쓰지 마세요.
 먼저, 영상에서 수행 중인 운동 종목을 식별하세요.
-- 운동이 보이면 → 첫 줄에 반드시 [EXERCISE: 영어 운동 이름] 태그를 출력하세요.
-  (예: [EXERCISE: Hang Power Clean], [EXERCISE: Push Jerk], [EXERCISE: Deadlift], [EXERCISE: Power Snatch], [EXERCISE: Back Squat], [EXERCISE: Pull-up], [EXERCISE: Burpee])
-  * 클린과 스내치는 포괄적인 [EXERCISE: Hang Clean] 또는 [EXERCISE: Snatch]를 쓰지 말고, [EXERCISE: Hang Power Clean], [EXERCISE: Hang Squat Clean], [EXERCISE: Power Clean], [EXERCISE: Squat Clean], [EXERCISE: Hang Power Snatch], [EXERCISE: Hang Squat Snatch] 등으로 구체적인 표준 종목명을 쓰세요.
-  * 바벨/덤벨을 손으로 쥐고 세트를 이어가는 구간은 기구의 바닥 접촉 여부와 관계없이 운동 진행 중([EXERCISE: ...])입니다. 행(Hang) 위치에서의 유지뿐 아니라 바닥에 둔 기구의 그립을 유지한 채 반복 사이에 잠시 멈추는 구간도 포함하세요. 단순한 장비 세팅·정리나 휴식은 구분하세요. 손이 가려졌다는 이유로 기구를 놓았다고 추정하지 마세요.
-  * 로잉(Row), 바이크 에르그(Bike Erg), 에코 바이크(Echo Bike), 스키에르그(Skierg)에 앉거나 선 채로 핸들·핸들바·페달과 접촉해 팔·다리·상체 움직임이 이어지면 앉아 있어도 운동 진행 중([EXERCISE: ...])입니다. 속도가 느려진 것은 휴식이 아닙니다. 기구에서 손발을 떼고 내려왔을 때만 [NO_EXERCISE]를 출력하세요.
-  * 후방 촬영으로 대상 인물의 몸통이 바벨 봉을 가리더라도 양쪽 원판이 바닥에서 들리거나 고관절·어깨의 반복적인 굽힘·폄(Deadlift, Clean 등)이 이어지면 운동 진행 중([EXERCISE: ...])입니다. 벽 물구나무(Handstand Push-up)나 바닥 동작(Burpee, Push-up)도 머리·발끝의 상하 이동이 보이면 [NO_EXERCISE]로 단정하지 마세요.
-- 대상 인물이 운동 중인 것은 분명하지만 정확한 종목 근거가 부족하면 → 첫 줄에 [EXERCISE: Unknown] 태그를 출력하세요.
-- 운동이 보이지 않으면 (기구를 놓고 쉬는 구간, 운동과 무관한 걷기, 장비 세팅·정리, 촬영 범위 밖 등) → 첫 줄에 [NO_EXERCISE] 태그를 출력하세요.
+- 운동이 보이면 → has_exercise를 true로, exercise_type에 표준 영어 운동 종목명을 기록하세요.
+  (예: Hang Power Clean, Push Jerk, Deadlift, Power Snatch, Back Squat, Pull-up, Burpee)
+  * 클린과 스내치는 포괄적인 Hang Clean 또는 Snatch를 쓰지 말고, Hang Power Clean, Hang Squat Clean, Power Clean, Squat Clean, Hang Power Snatch, Hang Squat Snatch 등으로 구체적인 표준 종목명을 쓰세요.
+  * 바벨/덤벨을 손으로 쥐고 세트를 이어가는 구간은 기구의 바닥 접촉 여부와 관계없이 운동 진행 중(has_exercise: true)입니다. 행(Hang) 위치에서의 유지뿐 아니라 바닥에 둔 기구의 그립을 유지한 채 반복 사이에 잠시 멈추는 구간도 포함하세요. 단순한 장비 세팅·정리나 휴식은 구분하세요. 손이 가려졌다는 이유로 기구를 놓았다고 추정하지 마세요.
+  * 로잉(Row), 바이크 에르그(Bike Erg), 에코 바이크(Echo Bike), 스키에르그(Skierg)에 앉거나 선 채로 핸들·핸들바·페달과 접촉해 팔·다리·상체 움직임이 이어지면 앉아 있어도 운동 진행 중(has_exercise: true)입니다. 속도가 느려진 것은 휴식이 아닙니다. 기구에서 손발을 떼고 내려왔을 때만 has_exercise를 false로 기록하세요.
+  * 후방 촬영으로 대상 인물의 몸통이 바벨 봉을 가리더라도 양쪽 원판이 바닥에서 들리거나 고관절·어깨의 반복적인 굽힘·폄(Deadlift, Clean 등)이 이어지면 운동 진행 중(has_exercise: true)입니다. 벽 물구나무(Handstand Push-up)나 바닥 동작(Burpee, Push-up)도 머리·발끝의 상하 이동이 보이면 has_exercise를 false로 단정하지 마세요.
+- 대상 인물이 운동 중인 것은 분명하지만 정확한 종목 근거가 부족하면 → has_exercise를 true, exercise_type을 "Unknown"으로 기록하세요.
+- 운동이 보이지 않으면 (기구를 놓고 쉬는 구간, 운동과 무관한 걷기, 장비 세팅·정리, 촬영 범위 밖 등) → has_exercise를 false, exercise_type과 coaching_feedback을 빈 문자열(""), observed_signals를 null로 기록하세요.
 
-## 코칭 피드백 규칙
-- 운동이 감지된 경우: [EXERCISE: ...] 태그 다음 줄에 **반드시 1~2문장**으로만 코칭 피드백을 답하세요.
-- 운동이 감지되지 않은 경우: [NO_EXERCISE] 태그 뒤에 코칭 피드백 문장은 작성하지 마세요 (아래 요청된 JSON 블록만 각 규칙에 따라 출력하세요).
+## 코칭 피드백 규칙 (coaching_feedback)
+- has_exercise가 true인 경우: coaching_feedback 필드에 **반드시 1~2문장**으로만 존댓말 코칭 피드백을 작성하세요.
+- has_exercise가 false인 경우: coaching_feedback은 반드시 빈 문자열("")로 두고, 아래 요청된 JSON 필드(target_person, capture_assessment, movement_observations)만 각 규칙에 따라 채우세요.
 - 아래 컨텍스트를 참고하되, 컨텍스트 자체를 반복하지 마세요.
 - 부상 사항이 있으면 → 해당 부위에 위험한 움직임이 보일 때만 안전 경고를 우선하세요.`
 
@@ -68,11 +69,12 @@ const (
 	// for benchmarking. Appended to the chunk analysis prompt when exercise is expected.
 	ObservedSignalsPrompt = `
 
-## 관찰 신호 기록 (Observed Signals)
-운동이 감지된 경우, 코칭 피드백 아래에 아래 형식의 JSON 블록을 **반드시** 추가하세요.
+## 관찰 신호 기록 (observed_signals)
+has_exercise가 true인 경우, 응답 JSON의 observed_signals 객체에 아래 형식으로 관찰 추정치를 **반드시** 기록하세요.
 정확한 숫자가 아니어도 됩니다. 영상에서 관찰한 대략적인 추정치를 기록하세요.
 
-` + "```observed_signals\n" + `{
+observed_signals JSON 예시:
+{
   "movement": "운동명 (영어)",
   "activity_state": "exercise|walking|rest_setup|unknown",
   "set_duration_s": 10,
@@ -83,7 +85,7 @@ const (
   "fatigue_visually_established": false,
   "fatigue_evidence_types": [],
   "fatigue_evidence": []
-}` + "\n```" + `
+}
 
 - movement: 감지된 운동 종목 (영어)
 - activity_state: exercise, walking, rest_setup, unknown 중 하나
@@ -94,14 +96,14 @@ const (
 - form_issues_seen: 관찰된 자세 문제 목록 (없으면 빈 배열)
 - fatigue_visually_established: 기존 응답 형식을 유지하는 필드입니다. 새 관찰 응답에서는 false로 기록하세요. 이는 피로가 없다는 뜻이 아니라 관찰 단계에서 피로를 판정하지 않았다는 뜻입니다.
 - fatigue_evidence_types, fatigue_evidence: 새 관찰 응답에서는 빈 배열로 기록하세요. 보이는 정렬 문제는 form_issues_seen, 시간 정보는 set_duration_s/avg_cadence_s에 원인 해석 없이 남기세요.
-- 운동이 감지되지 않은 경우에는 이 블록을 출력하지 마세요.`
+- has_exercise가 false인 경우에는 observed_signals를 null로 두세요.`
 
 	TargetPersonPrompt = `
 
 ## 대상 인물 식별 근거 (Target Person)
-운동이 감지된 경우, 아래 형식의 JSON 블록을 반드시 추가하세요.
+운동 여부(has_exercise)와 관계없이 영상에 대상 인물이 보이면 응답 JSON의 target_person 객체에 아래 형식으로 반드시 기록하세요.
 
-` + "```target_person\n" + `{"matched_cues":["흰색 나이키","짧은 검은 머리"],"ambiguous":false,"confidence":0.9}` + "\n```\n" + `
+target_person JSON 예시: {"matched_cues":["흰색 나이키","짧은 검은 머리"],"ambiguous":false,"confidence":0.9}
 - matched_cues: 위 대상 인물 컨텍스트 항목 중 이 영상에서 **실제로 눈으로 확인한 것만** 나열하세요.
   컨텍스트에 있다는 이유로 나열하지 마세요. 별도 외형 컨텍스트가 없거나 확인한 항목이 없으면 빈 배열([])입니다.
 - ambiguous: 조건에 맞는 인물이 여러 명이거나 대상을 확신할 수 없으면 true.
@@ -181,10 +183,10 @@ const TravelingMovementPolicyPrompt = `
 const RecoveryChunkPolicyPrompt = `
 
 ## 웜업/쿨다운 코칭 정책 (Warmup & Cooldown Coaching Policy)
-- 이 구간은 웜업/쿨다운입니다. 기구 없이 수행하는 맨몸 동작, 관절 돌리기, 팔·몸통의 동적 가동성 동작과 자세 홀드도 실제 운동입니다. 기구를 들고 있지 않다는 이유로 [NO_EXERCISE]를 출력하지 마세요.
-- 대상 인물의 반복되는 궤적이나 유지 자세가 직접 보이면 시각 근거에 맞는 표준 영어 종목명으로 기록하세요. 운동은 보이지만 정확한 종목이 불명확하면 [EXERCISE: Unknown]을 사용하세요. 단순 서 있음·이동·준비와 직접 보이는 반복/홀드를 구분하고, 보이지 않는 동작을 만들어내지 마세요.
+- 이 구간은 웜업/쿨다운입니다. 기구 없이 수행하는 맨몸 동작, 관절 돌리기, 팔·몸통의 동적 가동성 동작과 자세 홀드도 실제 운동입니다. 기구를 들고 있지 않다는 이유로 has_exercise를 false로 출력하지 마세요.
+- 대상 인물의 반복되는 궤적이나 유지 자세가 직접 보이면 시각 근거에 맞는 표준 영어 종목명으로 기록하세요. 운동은 보이지만 정확한 종목이 불명확하면 has_exercise를 true, exercise_type을 "Unknown"으로 사용하세요. 단순 서 있음·이동·준비와 직접 보이는 반복/홀드를 구분하고, 보이지 않는 동작을 만들어내지 마세요.
 - 페이스나 수행 강도(Intensity)를 높이라는 조언은 엄격히 금지됩니다.
-- 정적 스트레칭 홀드 및 요가 자세는 유효한 active exercise 세그먼트입니다. ([EXERCISE: Pigeon Pose] 등으로 라벨링)
+- 정적 스트레칭 홀드 및 요가 자세는 유효한 active exercise 세그먼트입니다. (exercise_type: "Pigeon Pose" 등으로 라벨링)
 - 코칭 큐는 직접 보이는 신체 정렬, 가동 범위(ROM), 홀드 자세에 한정하세요.
 - 균형을 잃거나 정렬이 바뀌는 모습이 직접 보일 때만 동작을 완화하는 큐를 제시하세요. 통증이나 보상 원인을 추론하지 마세요.`
 
@@ -199,16 +201,17 @@ const IndependentSegmentPolicyPrompt = `
 `
 
 const CaptureAssessmentPrompt = `
-## 촬영 환경 (운동 감지 여부와 별개로 항상 출력)
-[NO_EXERCISE]여도 아래 블록은 출력하세요. 현재 영상만 관찰하세요.
+## 촬영 환경 (capture_assessment — 운동 감지 여부와 별개로 항상 출력)
+has_exercise가 false여도 응답 JSON의 capture_assessment 필드는 반드시 출력하세요. 현재 영상만 관찰하세요.
 state는 good, needs_adjustment, unknown 중 하나입니다. 운동 자세가 아니라 촬영의 판독 가능성을 평가하세요.
 issue는 tilt, viewpoint, framing, occlusion, dark, backlight 중 가장 중요한 하나입니다.
 조정 필요일 때만 실제로 보이는 근거와 실행 가능한 조언 하나를 ko/en으로 작성하세요.
 영상으로 확인할 수 없는 각도 수치, 이동 거리, 조도는 만들지 마세요. 확신할 수 없으면 unknown입니다.
-` + "```capture_assessment\n" + `{"state":"unknown","advice":{"ko":"","en":""}}` + "\n```\n"
+capture_assessment JSON 형식 예시: {"state":"unknown","advice":{"ko":"","en":""}}
+`
 
 const MovementObservationPrompt = `
-## 수행량 관찰 계약 (운동이 없거나 보이지 않아도 반드시 출력)
+## 수행량 관찰 계약 (movement_observations — 운동이 없거나 보이지 않아도 반드시 출력)
 현재 영상에서 직접 관찰한 대상 인물의 동작만 기록하세요. WOD 목표 개수, 과거 개수, 심박수, 코칭으로 채우지 마세요.
 version: 1. target_state: identified|ambiguous|not_visible|unknown. activity_state: exercise|rest|unknown.
 events에는 한 사이클마다 시작/완료 시점과 구체적 시각 근거를 별도 기록하세요. 클립 내 종목 전환을 보존하세요.
@@ -218,7 +221,7 @@ unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했
 정적 유지, 달리기, 로잉, 바이크, 스키에르그, 캐리, 핸드스탠드 워크는 seconds로 관찰 구간을 기록하세요.
 줄넘기(Double-under, Single-under)는 줄의 고속 회전수를 세려 하지 말고, 화면에 보이는 도약~착지 점프 1회를 1회 사이클(reps)로 세세요. 줄 궤적이 불명확해도 점프 사이클이 보이면 reps로 기록합니다.
 거리/칼로리처럼 화면에 보이지 않는 수치를 임의로 추정하지 마세요. 대상자 가림이나 화면 이탈로 동작 시작과 완료를 전혀 분간할 수 없을 때만 unassessed에 남기세요.
-판독 불가, 가림, 불명확한 대상, 중단된 사이클은 unassessed의 구간과 reason으로 남기세요. 클립 시작 직후(이전 청크에서 이어진 바벨 락아웃·하강·박스 착지 마무리)나 클립 종료 직전(바벨이 바닥에서 떨어지거나 박스로 올라서기 시작하다 클립이 종료됨)에 대상 인물의 운동 일부가 보이면 [NO_EXERCISE]나 rest로 버리지 말고 activity_state를 exercise로 두고 해당 구간을 unassessed(reason: incomplete_cycle)에 기록하세요.
+판독 불가, 가림, 불명확한 대상, 중단된 사이클은 unassessed의 구간과 reason으로 남기세요. 클립 시작 직후(이전 청크에서 이어진 바벨 락아웃·하강·박스 착지 마무리)나 클립 종료 직전(바벨이 바닥에서 떨어지거나 박스로 올라서기 시작하다 클립이 종료됨)에 대상 인물의 운동 일부가 보이면 휴식(rest)이나 미운동으로 버리지 말고 activity_state를 exercise로 두고 해당 구간을 unassessed(reason: incomplete_cycle)에 기록하세요.
 휴식이 명확하면 events와 unassessed는 빈 배열입니다. 운동이 불명확한 경우를 휴식으로 대체하지 마세요.
 바벨이나 덤벨을 손으로 쥐고 세트를 이어가는 구간은 기구의 바닥 접촉 여부와 관계없이 exercise입니다. 행(Hang) 위치(무릎 위/허벅지/골반)에서의 유지뿐 아니라 바닥에 둔 기구의 그립을 유지한 채 반복 사이에 잠시 멈추는 구간도 포함하세요. 잡고 멈춘 것만으로 새로운 반복 이벤트를 추가하지 마세요.
 장비 세팅·정리를 위한 단순 접촉이나 명확한 휴식은 세트 진행과 구분하세요. 바닥 접촉이나 순간적인 그립 해제만으로 rest로 판정하지 마세요. 손이 가려져 그립 여부를 확인할 수 없으면 기구를 놓았다고 추정하지 말고 현재 영상의 자세와 기구 움직임을 함께 확인하세요. 수행 여부가 불명확하면 rest가 아니라 unknown으로 기록하세요.
@@ -234,4 +237,5 @@ unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했
 - 'Box Jump' / 'Box Jump Over' (두 발 동시 점프 도약) vs 'Box Step-up' / 'Box Step-over' (점프 없이 한 발을 먼저 박스에 딛고 올라섬; WOD 계획과 무관하게 실제 발 동작으로 구분)
 movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형을 만들지 마세요.
 모든 시각은 별도 지시가 없으면 이 클립 시작 기준 초입니다. events와 unassessed 배열은 반드시 포함하세요.
-` + "```movement_observations\n" + `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}` + "\n```\n"
+movement_observations JSON 형식 예시: {"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}
+`

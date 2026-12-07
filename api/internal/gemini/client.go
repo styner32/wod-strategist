@@ -643,16 +643,11 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 	c.logger.Info("File uploaded", zap.Any("file", file), zap.String("mime_type", mimeType))
 
 	// Generate content — single multimodal turn with video first for better temporal grounding
-	genConfig := &genai.GenerateContentConfig{}
+	var genConfig *genai.GenerateContentConfig
 	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
-		genConfig.ThinkingConfig = tc
-	}
-
-	schema := ResponseSchemaFromContext(ctx)
-	if schema != nil {
-		genConfig.ResponseSchema = schema
-		genConfig.ResponseMIMEType = "application/json"
-		genConfig.ResponseSchema.Type = "OBJECT"
+		genConfig = &genai.GenerateContentConfig{
+			ThinkingConfig: tc,
+		}
 	}
 
 	parts := make([]*genai.Part, 0, len(images)+2)
@@ -1056,12 +1051,6 @@ func (c *Client) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, 
 
 	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
 		genConfig.ThinkingConfig = tc
-	}
-
-	if schema := ResponseSchemaFromContext(ctx); schema != nil {
-		genConfig.ResponseSchema = schema
-		genConfig.ResponseMIMEType = "application/json"
-		genConfig.ResponseSchema.Type = "OBJECT"
 	}
 
 	segmentParts := make([]*genai.Part, 0, len(images)+2)

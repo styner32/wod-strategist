@@ -306,13 +306,15 @@ var _ = Describe("BuildTrackingInputs", func() {
 		})
 		Expect(fullPrompt).To(ContainSubstring(`"boxes"`))
 		Expect(fullPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
-		Expect(bytes.Count([]byte(fullPrompt), []byte("```target_person"))).To(Equal(1))
+		Expect(bytes.Count([]byte(fullPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
+		Expect(fullPrompt).NotTo(ContainSubstring("```target_person"))
 
 		disabledPrompt := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
 			WorkoutType:               "wod",
 			TrackingContinuityEnabled: false,
 		})
-		Expect(bytes.Count([]byte(disabledPrompt), []byte("```target_person"))).To(Equal(1))
+		Expect(bytes.Count([]byte(disabledPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
+		Expect(disabledPrompt).NotTo(ContainSubstring("```target_person"))
 		Expect(disabledPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
 	})
 })

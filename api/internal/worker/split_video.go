@@ -283,7 +283,6 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		AppearanceCues:            video_analysis.LoadAppearanceCues(ctx, w.DB, p.ProfileID, p.SessionID),
 		HeartRateBPM:              p.HeartRateBPM,
 		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
-		TrackingContinuityEnabled: w.TrackingContinuityEnabled,
 	})
 
 	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{})), localPath, prompt, gemini.ModelHydrogen4)

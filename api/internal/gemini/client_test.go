@@ -1320,6 +1320,7 @@ var _ = Describe("Gemini client", func() {
 				Required: []string{"has_exercise"},
 			}
 			Expect(ResponseSchemaFromContext(WithResponseSchema(context.Background(), schema))).To(Equal(schema))
+			Expect(ResponseSchemaFromContext(WithResponseSchema(WithResponseSchema(context.Background(), schema), nil))).To(Equal(schema))
 		})
 
 		It("sets responseMimeType and responseSchema on AnalyzeChunkVideo while preserving ThinkingConfig and ChunkFPS", func() {
@@ -1538,6 +1539,53 @@ var _ = Describe("Gemini client", func() {
 			segPlainBody := string(transport.Requests()[5].Body)
 			Expect(segPlainBody).NotTo(ContainSubstring(`"responseMimeType"`))
 			Expect(segPlainBody).NotTo(ContainSubstring(`"responseSchema"`))
+		})
+
+		It("applies WithResponseSchema to AnalyzeFrameGridsWithModel without mutating the schema type", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": `["Squat"]`}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			arraySchema := &genai.Schema{
+				Type:  genai.TypeArray,
+				Items: &genai.Schema{Type: genai.TypeString},
+			}
+			ctx := WithResponseSchema(context.Background(), arraySchema)
+			gridImg := encodeJPEG(makeTestImage(16, 16))
+			result, _, err := client.AnalyzeFrameGridsWithModel(ctx, [][]byte{gridImg}, "image/jpeg", "list movements", ModelHydrogen4)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(`["Squat"]`))
+			Expect(transport.Verify()).To(Succeed())
+			Expect(arraySchema.Type).To(Equal(genai.TypeArray))
+
+			var body struct {
+				GenerationConfig struct {
+					ResponseMIMEType string `json:"responseMimeType"`
+					ResponseSchema   *struct {
+						Type string `json:"type"`
+					} `json:"responseSchema"`
+				} `json:"generationConfig"`
+			}
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &body)).To(Succeed())
+			Expect(body.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+			Expect(body.GenerationConfig.ResponseSchema).NotTo(BeNil())
+			Expect(body.GenerationConfig.ResponseSchema.Type).To(Equal("ARRAY"))
 		})
 	})
 })

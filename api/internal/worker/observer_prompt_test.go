@@ -119,8 +119,8 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWarmup})
 		checkBoundary(prompt)
 		Expect(prompt).To(ContainSubstring("기구 없이 수행하는 맨몸 동작"))
-		Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 [NO_EXERCISE]를 출력하지"))
-		Expect(prompt).To(ContainSubstring("운동은 보이지만 정확한 종목이 불명확하면 [EXERCISE: Unknown]"))
+		Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 has_exercise를 false로 출력하지"))
+		Expect(prompt).To(ContainSubstring(`운동은 보이지만 정확한 종목이 불명확하면 has_exercise를 true, exercise_type을 "Unknown"으로`))
 	})
 
 	It("enforces visual takeoff distinction for Box Jump vs Box Step-up and boundary incomplete_cycle rules", func() {

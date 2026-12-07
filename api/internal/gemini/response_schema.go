@@ -9,6 +9,9 @@ import (
 type responseSchemaContextKey struct{}
 
 func WithResponseSchema(ctx context.Context, schema *genai.Schema) context.Context {
+	if schema == nil {
+		return ctx
+	}
 	return context.WithValue(ctx, responseSchemaContextKey{}, schema)
 }
 
