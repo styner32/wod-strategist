@@ -88,33 +88,63 @@ func addCandidate(list []string, m string) []string {
 	return append(list, m)
 }
 
+// bridgeChunks bridges two consecutive non-active chunks between two continuous active chunks
+func bridgeChunks(out []timelineChunk, prev, next timelineChunk, from, to int) {
+	movement := "Unknown"
+	if video_analysis.IsConcreteMovement(prev.Movement) && sameMovementLabel(prev.Movement, next.Movement) {
+		movement = prev.Movement
+	}
+	candidates := addCandidate(addCandidate(nil, prev.Movement), next.Movement)
+	for k := from; k <= to; k++ {
+		out[k].Class = video_analysis.ChunkActive
+		out[k].Movement = movement
+		out[k].BridgedRest = true
+		out[k].Candidates = append([]string(nil), candidates...)
+	}
+}
+
 // smoothChunkSequence applies hysteresis: activity and movement change only
 // when the new state lasts two chunks. A single non-active chunk between two
-// continuous active chunks is bridged (two or more consecutive rest chunks are
-// real rest), and a single deviating label between identical neighbours is
-// treated as the neighbours' movement unless it shows its own complete cycles.
-// Saved user corrections are never overridden.
+// continuous active chunks, or two consecutive explicit rest chunks between
+// identical concrete movements, are bridged; two consecutive rest chunks between
+// different movements, three or more consecutive rest chunks (30s+), and two or
+// more unclassified chunks remain split. A single deviating label between
+// identical neighbours is treated as the neighbours' movement unless it shows
+// its own complete cycles. Saved user corrections are never overridden.
 func smoothChunkSequence(chunks []timelineChunk) []timelineChunk {
 	out := append([]timelineChunk(nil), chunks...)
-	for i := 1; i+1 < len(out); i++ {
-		prev, cur, next := out[i-1], out[i], out[i+1]
-		if cur.UserFixed || !timelineContinuous(prev, cur) || !timelineContinuous(cur, next) {
+	for i := 1; i+1 < len(chunks); i++ {
+		prev, cur, next := chunks[i-1], chunks[i], chunks[i+1]
+		if prev.Class != video_analysis.ChunkActive || cur.UserFixed || !timelineContinuous(prev, cur) {
 			continue
 		}
-		if prev.Class != video_analysis.ChunkActive || next.Class != video_analysis.ChunkActive {
+
+		// [Active, Rest/Unclassified, Active] -> [Active, Active (bridged), Active]
+		if cur.Class != video_analysis.ChunkActive && next.Class == video_analysis.ChunkActive && timelineContinuous(cur, next) {
+			bridgeChunks(out, prev, next, i, i)
 			continue
 		}
-		if cur.Class != video_analysis.ChunkActive {
-			movement := "Unknown"
-			if video_analysis.IsConcreteMovement(prev.Movement) && sameMovementLabel(prev.Movement, next.Movement) {
-				movement = prev.Movement
-			}
-			out[i].Class, out[i].Movement = video_analysis.ChunkActive, movement
-			out[i].BridgedRest = true
-			out[i].Candidates = addCandidate(addCandidate(nil, prev.Movement), next.Movement)
+
+		// [Active(X), ExplicitRest, ExplicitRest, Active(X)] -> [Active(X), Active (bridged), Active (bridged), Active(X)]
+		if i+2 < len(chunks) &&
+			!next.UserFixed &&
+			cur.Class == video_analysis.ChunkExplicitRest &&
+			next.Class == video_analysis.ChunkExplicitRest &&
+			chunks[i+2].Class == video_analysis.ChunkActive &&
+			video_analysis.IsConcreteMovement(prev.Movement) &&
+			sameMovementLabel(prev.Movement, chunks[i+2].Movement) &&
+			timelineContinuous(cur, next) && timelineContinuous(next, chunks[i+2]) {
+			bridgeChunks(out, prev, chunks[i+2], i, i+1)
+			i++ // skip next chunk since i+1 is already bridged
 			continue
 		}
-		if video_analysis.IsConcreteMovement(prev.Movement) && sameMovementLabel(prev.Movement, next.Movement) && !sameMovementLabel(cur.Movement, prev.Movement) {
+
+		// [Active(X), Active(Y, <2 reps), Active(X)] -> [Active(X), Active(X), Active(X)]
+		if cur.Class == video_analysis.ChunkActive && next.Class == video_analysis.ChunkActive &&
+			timelineContinuous(cur, next) &&
+			video_analysis.IsConcreteMovement(prev.Movement) &&
+			sameMovementLabel(prev.Movement, next.Movement) &&
+			!sameMovementLabel(cur.Movement, prev.Movement) {
 			own := 0
 			if video_analysis.IsConcreteMovement(cur.Movement) {
 				name := activity.CanonicalMovement(cur.Movement)

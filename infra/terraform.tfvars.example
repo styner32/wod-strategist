@@ -27,6 +27,7 @@ enable_tracking_continuity = true
 gemini_thinking_chunk           = "LOW"
 gemini_thinking_level           = "MEDIUM"
 gemini_thinking_activity_review = "LOW"
+gemini_chunk_fps        = ""    # Empty string uses default 2.0 FPS (0 omits explicit FPS metadata; otherwise 1..24)
 gemini_warmup_pass2_fps = ""    # Empty string uses default 2.0 FPS (valid: 1..24)
 gemini_include_thoughts = false # Apply migration 000059 before setting true
 enable_gemini_batch        = true  # 50% discount for Pass 2 & activity review (with sync fallback)

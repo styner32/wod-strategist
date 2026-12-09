@@ -444,4 +444,124 @@ var _ = Describe("Movement evidence and accumulation", func() {
 		_, err = Decode(outOfToleranceRaw, 138.70, winEnd)
 		Expect(err).To(HaveOccurred())
 	})
+
+	Describe("Phase 2: media-clock boundary repetition deduplication", func() {
+		makeReviewedDoc := func(events ...Observation) Observations {
+			return Observations{
+				Version:       Version,
+				DurationSecs:  10,
+				TargetState:   "identified",
+				ActivityState: "exercise",
+				Events:        events,
+				Unassessed:    []Interval{},
+			}
+		}
+
+		It("deduplicates overlapping media-clock reps of the same movement across adjacent reviewed chunks", func() {
+			row1 := source(1, 380, 390)
+			row2 := source(2, 390, 400)
+			row3 := source(3, 400, 410)
+			rows := []db.ChunkAnalysisResult{row1, row2, row3}
+
+			stored := Build(rows, nil)
+			stored.ReviewState = "completed"
+			stored.Reviews = []ReviewedChunk{
+				{
+					ChunkID: row1.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 389.0, End: 390.0, Complete: true, Evidence: "boundary rep in chunk 1"},
+					),
+				},
+				{
+					ChunkID: row2.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 389.0, End: 390.2, Complete: true, Evidence: "duplicate boundary rep seen in chunk 2"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 392.0, End: 394.0, Complete: true, Evidence: "distinct mid-chunk rep"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 398.5, End: 400.0, Complete: true, Evidence: "trailing boundary rep in chunk 2"},
+					),
+				},
+				{
+					ChunkID: row3.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 399.0, End: 400.5, Complete: true, Evidence: "duplicate trailing boundary rep in chunk 3"},
+					),
+				},
+			}
+
+			built := Build(rows, &stored)
+			Expect(built.Movements).To(HaveLen(1))
+			Expect(built.Movements[0].Movement).To(Equal("Deadlift"))
+			Expect(built.Movements[0].Count).To(Equal(3))
+		})
+
+		It("preserves touching or barely-overlapping distinct media-clock reps and never deduplicates chunk-local provisional events", func() {
+			// Subcase A: touching reps and minor <=10% boundary timestamp jitter stay distinct.
+			row1 := source(1, 380, 390)
+			row2 := source(2, 390, 400)
+			rows := []db.ChunkAnalysisResult{row1, row2}
+
+			stored := Build(rows, nil)
+			stored.ReviewState = "completed"
+			stored.Reviews = []ReviewedChunk{
+				{
+					ChunkID: row1.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 385.5, End: 387.5, Complete: true, Evidence: "rep 1"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 387.5, End: 389.8, Complete: true, Evidence: "touching rep 2"},
+					),
+				},
+				{
+					ChunkID: row2.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 389.6, End: 391.6, Complete: true, Evidence: "distinct rep 3 with minor boundary jitter"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 391.6, End: 393.6, Complete: true, Evidence: "touching rep 4"},
+					),
+				},
+			}
+
+			built := Build(rows, &stored)
+			Expect(built.Movements).To(HaveLen(1))
+			Expect(built.Movements[0].Movement).To(Equal("Deadlift"))
+			Expect(built.Movements[0].Count).To(Equal(4))
+
+			// Subcase B: provisional (clock == "chunk") events with identical chunk-local timestamps must never deduplicate.
+			provA := source(10, 0, 10)
+			provB := source(11, 10, 20)
+			provisional := Build([]db.ChunkAnalysisResult{provA, provB}, nil)
+			Expect(provisional.Movements).To(HaveLen(1))
+			Expect(provisional.Movements[0].Movement).To(Equal("Air Squat"))
+			Expect(provisional.Movements[0].Count).To(Equal(2))
+
+			// Subcase C: different movements overlapping in media clock are both preserved.
+			storedDiff := Build(rows, nil)
+			storedDiff.ReviewState = "completed"
+			storedDiff.Reviews = []ReviewedChunk{
+				{
+					ChunkID: row1.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 388.5, End: 390.0, Complete: true, Evidence: "last deadlift"},
+					),
+				},
+				{
+					ChunkID: row2.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Handstand Push-up", Unit: "reps", Start: 388.8, End: 390.2, Complete: true, Evidence: "quick transition HSPU"},
+					),
+				},
+			}
+
+			builtDiff := Build(rows, &storedDiff)
+			Expect(builtDiff.Movements).To(ConsistOf(
+				Total{Movement: "Deadlift", Unit: "reps", Count: 1},
+				Total{Movement: "Handstand Push-up", Unit: "reps", Count: 1},
+			))
+		})
+	})
 })

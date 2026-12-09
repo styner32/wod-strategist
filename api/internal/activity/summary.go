@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/wod-strategist/api/internal/db"
@@ -127,7 +128,17 @@ func abs(x float64) float64 {
 
 func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 	rows = CanonicalChunks(rows)
-	result := Summary{Version: Version, SourceVersion: SourceVersion(rows), ReviewVersion: Version, ReviewState: "provisional", CoverageScope: "recorded_chunks", Movements: []Total{}, Unassessed: []Gap{}, Reviews: []ReviewedChunk{}}
+	result := Summary{
+		Version:       Version,
+		SourceVersion: SourceVersion(rows),
+		ReviewVersion: Version,
+		ReviewState:   "provisional",
+		CoverageScope: "recorded_chunks",
+		Movements:     []Total{},
+		Unassessed:    []Gap{},
+		Reviews:       []ReviewedChunk{},
+	}
+
 	reviewed := map[uint]ReviewedChunk{}
 	if stored != nil && stored.SourceVersion == result.SourceVersion && stored.ReviewVersion == Version {
 		result.MediaGeneration = stored.MediaGeneration
@@ -137,30 +148,51 @@ func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 			reviewed[r.ChunkID] = r
 		}
 	}
+
 	totals := map[string]Total{}
 	previousEnd := 0.0
+	seenMediaReps := map[string][][2]float64{}
 	for i, row := range rows {
 		if len(row.MovementObservations) > 0 {
 			result.Available = true
 		}
+
 		gap := func(reason string) {
 			m := ""
 			if row.ExerciseType != "" && row.ExerciseType != "None" && row.ExerciseType != "NO_EXERCISE" {
 				m = row.ExerciseType
 			}
-			result.Unassessed = append(result.Unassessed, Gap{ChunkID: row.ID, Clock: "capture", Start: row.StartSecs, End: row.EndSecs, Reason: reason, Movement: m})
+
+			result.Unassessed = append(result.Unassessed, Gap{
+				ChunkID:  row.ID,
+				Clock:    "capture",
+				Start:    row.StartSecs,
+				End:      row.EndSecs,
+				Reason:   reason,
+				Movement: m,
+			})
 		}
+
 		if !Timed(row) {
 			gap("unknown_capture_interval")
 			continue
 		}
+
 		if *row.StartSecs > previousEnd+0.001 {
 			s, e := previousEnd, *row.StartSecs
-			result.Unassessed = append(result.Unassessed, Gap{Clock: "capture", Start: &s, End: &e, Reason: "capture_gap"})
+			result.Unassessed = append(result.Unassessed, Gap{
+				Clock:    "capture",
+				Start:    &s,
+				End:      &e,
+				Reason:   "capture_gap",
+				Movement: "",
+			})
 		}
+
 		if *row.EndSecs > previousEnd {
 			previousEnd = *row.EndSecs
 		}
+
 		overlap := false
 		for j, other := range rows {
 			if i != j && Timed(other) && *row.StartSecs < *other.EndSecs && *row.EndSecs > *other.StartSecs {
@@ -168,12 +200,15 @@ func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 				break
 			}
 		}
+
 		if overlap {
 			gap("overlapping_sources")
 			continue
 		}
+
 		var local Observations
 		_ = json.Unmarshal(row.MovementObservations, &local)
+
 		doc, err := Decode(row.MovementObservations, 0, local.DurationSecs)
 		clock, offset := "chunk", 0.0
 		if row.Status != "COMPLETED" {
@@ -181,6 +216,7 @@ func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 			clock, offset = "capture", *row.StartSecs
 			err = nil
 		}
+
 		if r, ok := reviewed[row.ID]; ok {
 			if r.State == "completed" && MediaTimed(row) {
 				doc = r.Observations
@@ -191,22 +227,46 @@ func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 				gap("review_failed")
 			}
 		}
+
 		if err != nil {
 			gap("missing_or_invalid_observations")
 			continue
 		}
+
 		for _, event := range doc.Events {
 			key := event.Movement + "/" + event.Unit
 			total := totals[key]
 			total.Movement = event.Movement
 			total.Unit = event.Unit
 			if event.Unit == "reps" {
+				if clock == "media" && ValidInterval(event.Start, event.End) {
+					movKey := CanonicalMovement(event.Movement)
+					found := false
+
+					for _, seenMediaRep := range seenMediaReps[movKey] {
+						s, e := seenMediaRep[0], seenMediaRep[1]
+						overlapDuration := math.Min(event.End, e) - math.Max(event.Start, s)
+						minDuration := math.Min(event.End-event.Start, e-s)
+						if overlapDuration > 0 && minDuration > 0 && overlapDuration/minDuration >= 0.5 {
+							found = true
+							break
+						}
+					}
+
+					if found {
+						continue
+					}
+
+					seenMediaReps[movKey] = append(seenMediaReps[movKey], [2]float64{event.Start, event.End})
+				}
+
 				total.Count++
 			} else {
 				total.Seconds += event.End - event.Start
 			}
 			totals[key] = total
 		}
+
 		for _, g := range doc.Unassessed {
 			s, e := g.Start+offset, g.End+offset
 			m := g.Movement
@@ -223,10 +283,15 @@ func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 			})
 		}
 	}
+
 	for _, total := range totals {
 		result.Movements = append(result.Movements, total)
 	}
-	sort.Slice(result.Movements, func(i, j int) bool { return result.Movements[i].Movement < result.Movements[j].Movement })
+
+	sort.Slice(result.Movements, func(i, j int) bool {
+		return result.Movements[i].Movement < result.Movements[j].Movement
+	})
+
 	if !result.Available {
 		result.ReviewState = "unavailable"
 		result.Unassessed = []Gap{}

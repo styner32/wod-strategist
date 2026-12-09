@@ -444,6 +444,57 @@ var _ = Describe("Gemini client", func() {
 			Expect(string(transport.Requests()[11].Body)).NotTo(ContainSubstring("videoMetadata"))
 		})
 
+		It("omits videoMetadata from AnalyzeChunkVideo when ChunkFPS is 0", func() {
+			zeroFPSClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:       apiKey,
+				BaseURL:      baseURL,
+				Model:        ModelHydrogen4,
+				HTTPClient:   &http.Client{Transport: transport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+				ChunkFPS:     0,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			transport.New(baseURL).
+				Post("/upload/v1beta/files").
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Url", baseURL+"/upload-session").
+				JSON(map[string]any{})
+			transport.New(baseURL).
+				Post("/upload-session").
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Status", "final").
+				JSON(map[string]any{
+					"file": map[string]any{
+						"name":     "files/zero-fps-chunk",
+						"uri":      "https://example.test/files/zero-fps-chunk",
+						"mimeType": mimeType,
+					},
+				})
+			transport.New(baseURL).
+				Get("/v1beta/files/zero-fps-chunk").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":  "files/zero-fps-chunk",
+					"state": "ACTIVE",
+				})
+			transport.New(baseURL).
+				Post("/v1beta/models/" + ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": "[EXERCISE: Dead Hang]"}},
+						},
+					}},
+				})
+
+			_, _, _, err = zeroFPSClient.AnalyzeChunkVideo(context.Background(), videoPath, "chunk prompt", ModelHydrogen4, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(transport.Requests()[3].Body)).NotTo(ContainSubstring("videoMetadata"))
+		})
+
 		It("returns an error when the local file does not exist", func() {
 			result, geminiFile, _, err := client.AnalyzeVideo(context.Background(), filepath.Join(GinkgoT().TempDir(), "missing.mp4"), "prompt")
 			Expect(err).To(HaveOccurred())

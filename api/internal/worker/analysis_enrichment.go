@@ -872,6 +872,8 @@ func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResu
 		switch {
 		case response.FinishReason == "TOO_MANY_TOOL_CALLS":
 			it.Error = "도구 호출 한도에 도달했습니다. 자동 재호출하지 않습니다."
+		case response.FinishReason == "MAX_TOKENS":
+			it.Error = "응답 토큰 한도에 도달했습니다. 자동 재호출하지 않습니다."
 		case strings.Contains(response.Error, "deadline exceeded") || errors.Is(ctx.Err(), context.DeadlineExceeded):
 			it.Error = "요청 시간 제한에 도달했습니다. 자동 재호출하지 않습니다."
 		case response.HTTPStatus >= 400:

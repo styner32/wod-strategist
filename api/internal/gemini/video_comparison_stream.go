@@ -36,6 +36,7 @@ type StreamComparisonOptions struct {
 	RawResponse     io.Writer // optional durable sink; never buffers before SDK consumption
 	OnEvent         func(StreamProgress)
 	MediaResolution genai.MediaResolution // empty preserves the comparison default (HIGH)
+	MaxOutputTokens int32                 // <= 0 falls back to MaxOutputTokensFromContext(ctx), or leaves unset
 }
 
 type streamComparisonKey struct{}
@@ -129,10 +130,17 @@ func (c *Client) compareVideoModeStream(ctx context.Context, fileURI, mimeType, 
 	if resolution == "" {
 		resolution = genai.MediaResolutionHigh
 	}
+	maxTokens := opts.MaxOutputTokens
+	if maxTokens <= 0 {
+		maxTokens = MaxOutputTokensFromContext(ctx)
+	}
 	config := &genai.GenerateContentConfig{
 		MediaResolution: resolution,
 		ThinkingConfig:  c.thinkingConfigForModel(ModelHydrogen4),
 		HTTPOptions:     &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr(int32(1))}},
+	}
+	if maxTokens > 0 {
+		config.MaxOutputTokens = maxTokens
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{
 		{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}, MediaProcessing: mode},

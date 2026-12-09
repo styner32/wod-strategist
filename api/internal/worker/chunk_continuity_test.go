@@ -61,12 +61,74 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 		Expect(skipped).To(BeEmpty())
 	})
 
-	It("treats two consecutive rest chunks as real rest", func() {
-		segments, skipped := build(rowing(0), falseRest(1), falseRest(2), rowing(3))
-		Expect(segments).To(HaveLen(2))
-		Expect(skipped).To(Equal([]Segment{{Start: "18:30.37", End: "18:50.37", Type: "Rest"}}))
-		Expect(segments[0].End).To(Equal("18:30.37"), "skipped rest stays skipped; bouts are not padded into it")
-		Expect(segments[1].Start).To(Equal("18:50.37"))
+	Describe("Phase 2: 20s false-rest bridging vs 30s+ real rest", func() {
+		It("bridges two consecutive explicit rest chunks (20s) between continuous active chunks", func() {
+			hspu := func(i int) db.ChunkAnalysisResult {
+				return chunkAt(i, "Handstand Push-up", `{"movement":"Handstand Push-up","activity_state":"exercise"}`, "")
+			}
+
+			segments, skipped := build(hspu(0), falseRest(1), falseRest(2), hspu(3))
+			Expect(segments).To(HaveLen(1))
+			Expect(segments[0].Start).To(Equal("18:20.37"))
+			Expect(segments[0].End).To(Equal("19:00.37"))
+			Expect(segments[0].Type).To(Equal("Handstand Push-up"))
+			Expect(skipped).To(BeEmpty())
+
+			smoothed := smoothChunkSequence([]timelineChunk{
+				newTimelineChunk(rowing(0), WorkoutTypeWOD),
+				newTimelineChunk(falseRest(1), WorkoutTypeWOD),
+				newTimelineChunk(falseRest(2), WorkoutTypeWOD),
+				newTimelineChunk(rowing(3), WorkoutTypeWOD),
+			})
+			Expect(smoothed).To(HaveLen(4))
+			Expect(smoothed[0].BridgedRest).To(BeFalse())
+			Expect(smoothed[1].Class).To(Equal(video_analysis.ChunkActive))
+			Expect(smoothed[1].BridgedRest).To(BeTrue())
+			Expect(smoothed[1].Movement).To(Equal("Row"))
+			Expect(smoothed[2].Class).To(Equal(video_analysis.ChunkActive))
+			Expect(smoothed[2].BridgedRest).To(BeTrue())
+			Expect(smoothed[2].Movement).To(Equal("Row"))
+			Expect(smoothed[3].BridgedRest).To(BeFalse())
+		})
+
+		It("treats three or more consecutive explicit rest chunks (30s+) as real rest without cascading", func() {
+			segments, skipped := build(rowing(0), falseRest(1), falseRest(2), falseRest(3), rowing(4))
+			Expect(segments).To(HaveLen(2))
+			Expect(skipped).To(Equal([]Segment{{Start: "18:30.37", End: "19:00.37", Type: "Rest"}}))
+			Expect(segments[0].End).To(Equal("18:30.37"), "skipped 30s+ rest stays skipped; bouts are not padded into it")
+			Expect(segments[1].Start).To(Equal("19:00.37"))
+		})
+
+		It("never bridges two consecutive explicit rest chunks across a recording pause, user correction, mixed unclassified chunk, or different movements", func() {
+			pausedRest := falseRest(2)
+			pausedRest.StartSecs, pausedRest.EndSecs = f(*pausedRest.StartSecs+30), f(*pausedRest.EndSecs+30)
+			segments, _ := build(rowing(0), falseRest(1), pausedRest, rowing(3))
+			Expect(segments).To(HaveLen(2))
+
+			for _, fixedIdx := range []int{1, 2} {
+				timeline := []timelineChunk{
+					newTimelineChunk(rowing(0), WorkoutTypeWOD),
+					newTimelineChunk(falseRest(1), WorkoutTypeWOD),
+					newTimelineChunk(falseRest(2), WorkoutTypeWOD),
+					newTimelineChunk(rowing(3), WorkoutTypeWOD),
+				}
+				timeline[fixedIdx].UserFixed = true
+				segs, skp := buildContinuousSegments(timeline)
+				Expect(segs).To(HaveLen(2))
+				Expect(skp).To(HaveLen(1))
+			}
+
+			notVisible := chunkAt(2, "", `{"movement":"","activity_state":"unknown","rep_count":0}`,
+				`{"version":1,"duration_secs":10,"target_state":"not_visible","activity_state":"unknown","events":[],"unassessed":[{"start_secs":0,"end_secs":10,"reason":"target_not_visible"}]}`)
+			mixedSegs, mixedSkipped := build(rowing(0), falseRest(1), notVisible, rowing(3))
+			Expect(mixedSegs).To(HaveLen(2))
+			Expect(mixedSkipped).To(Equal([]Segment{{Start: "18:30.37", End: "18:40.37", Type: "Rest"}}))
+
+			snatch := chunkAt(3, "Snatch", `{"movement":"Snatch","activity_state":"exercise"}`, "")
+			diffSegs, diffSkipped := build(rowing(0), falseRest(1), falseRest(2), snatch)
+			Expect(diffSegs).To(HaveLen(2))
+			Expect(diffSkipped).To(Equal([]Segment{{Start: "18:30.37", End: "18:50.37", Type: "Rest"}}))
+		})
 	})
 
 	It("never cuts a continuous bout at a label change or label jitter", func() {

@@ -442,7 +442,7 @@ func parseFPS(name string, allowZero bool) (float64, error) {
 	}
 	value, err := strconv.ParseFloat(raw, 64)
 	outOfRange := value < 1 || value > 24
-	if allowZero && value == 0 {
+	if allowZero && value == 0 && !math.Signbit(value) {
 		outOfRange = false
 	}
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || outOfRange {

@@ -578,9 +578,12 @@ var _ = Describe("InitWorker", func() {
 				Expect(err).To(MatchError(ContainSubstring("GEMINI_CHUNK_FPS must be 0 or between 1 and 24")))
 			},
 			Entry("negative", "-1"),
+			Entry("negative zero", "-0"),
 			Entry("below 1", "0.5"),
 			Entry("above 24", "25"),
 			Entry("non-numeric", "bad"),
+			Entry("NaN", "NaN"),
+			Entry("Inf", "Inf"),
 		)
 
 		It("defaults GEMINI_WARMUP_PASS2_FPS to 2.0 and accepts configured values within [1, 24]", func() {

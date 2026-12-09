@@ -542,28 +542,40 @@ func canSplitRestIntervalForChunkFallback(
 	return totalReps >= 2
 }
 
+type chunkFallbackMerger struct {
+	origIntervals       []workoutprogress.Interval
+	canonical           []db.ChunkAnalysisResult
+	restSplitCandidates []chunkRestSplitCandidate
+	outIntervals        []workoutprogress.Interval
+	outGaps             []workoutprogress.Gap
+	origGaps            []workoutprogress.Gap
+}
+
 // mergeChunkFallbackObservationsWithOptions restores verified chunk-level repetition events
 // (target_state == "identified", activity_state == "exercise", complete == true)
 // when Pass 2 segment observation omitted or rejected the chunk window.
-func mergeChunkFallbackObservationsWithOptions(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult, workoutType string, allowRestSplit bool) ([]workoutprogress.Interval, []workoutprogress.Gap) {
+func mergeChunkFallbackObservationsWithOptions(
+	intervals []workoutprogress.Interval,
+	gaps []workoutprogress.Gap,
+	chunks []db.ChunkAnalysisResult,
+	workoutType string,
+	allowRestSplit bool,
+) ([]workoutprogress.Interval, []workoutprogress.Gap) {
 	if len(chunks) == 0 {
 		return intervals, gaps
 	}
-	minOnset := 0.0
-	if strings.EqualFold(workoutType, WorkoutTypeWOD) && len(intervals) > 0 {
-		minOnset = math.Inf(1)
-		for _, in := range intervals {
-			minOnset = math.Min(minOnset, in.Start)
-		}
-		if math.IsInf(minOnset, 1) {
-			minOnset = 0.0
-		}
-	}
+
+	minOnset := wodMinOnset(intervals, workoutType)
 	canonical := activity.CanonicalChunks(chunks)
-	restSplitCandidates := buildChunkRestSplitCandidates(canonical)
-	outIntervals := append([]workoutprogress.Interval(nil), intervals...)
-	outGaps := append([]workoutprogress.Gap(nil), gaps...)
-	for chunkIdx, chunk := range canonical {
+	m := chunkFallbackMerger{
+		origIntervals:       intervals,
+		canonical:           canonical,
+		restSplitCandidates: buildChunkRestSplitCandidates(canonical),
+		outIntervals:        append([]workoutprogress.Interval(nil), intervals...),
+		outGaps:             append([]workoutprogress.Gap(nil), gaps...),
+		origGaps:            gaps,
+	}
+	for chunkIdx, chunk := range m.canonical {
 		mapped, ok := decodeVerifiedChunkCompleteEvents(chunk)
 		if !ok {
 			continue
@@ -572,195 +584,291 @@ func mergeChunkFallbackObservationsWithOptions(intervals []workoutprogress.Inter
 		if cEnd <= minOnset+1e-6 {
 			continue
 		}
-		missing := make([]activity.Observation, 0, len(mapped))
-		for _, ev := range mapped {
-			covered := false
-			for _, in := range outIntervals {
-				for _, existing := range in.RepEvents {
-					if existing.Complete && existing.Start < ev.End-1e-6 && existing.End > ev.Start+1e-6 {
-						covered = true
-						break
-					}
-				}
-				if covered {
-					break
-				}
-			}
-			if !covered {
-				missing = append(missing, ev)
-			}
-		}
+		missing := uncoveredChunkEvents(mapped, m.outIntervals)
 		if len(missing) == 0 {
 			continue
 		}
-		targetIdx := -1
-		hasPartialOverlap := false
-		for idx := range outIntervals {
-			in := outIntervals[idx]
-			if in.Start <= cStart+0.05 && in.End >= cEnd-0.05 {
-				targetIdx = idx
-				break
-			}
-			if in.Start <= missing[0].Start+0.05 && in.End >= missing[len(missing)-1].End-0.05 {
-				targetIdx = idx
-				break
-			}
-			if in.Start < cEnd-1e-6 && in.End > cStart+1e-6 {
-				hasPartialOverlap = true
-			}
-		}
+		targetIdx, hasPartialOverlap := locateChunkFallbackTarget(m.outIntervals, cStart, cEnd, missing)
 		ref := fmt.Sprintf("chunk-%d", chunk.ID)
-		if targetIdx >= 0 {
-			in := &outIntervals[targetIdx]
-			if in.Activity == "rest" {
-				if !allowRestSplit {
-					continue
-				}
-				mov, concreteMissing := primaryConcreteFallbackMovement(missing)
-				if mov == "" || len(concreteMissing) == 0 {
-					continue
-				}
-				// Find the original Pass 2 rest interval covering this sub-span so adjacent
-				// Pass 2 exercise context remains observable even after an earlier chunk split.
-				enclosingRest := *in
-				for _, orig := range intervals {
-					if orig.Activity == "rest" && orig.Start <= in.Start+1e-6 && orig.End >= in.End-1e-6 {
-						enclosingRest = orig
-						break
-					}
-				}
-				if !canSplitRestIntervalForChunkFallback(canonical, restSplitCandidates, chunkIdx, mov, intervals, enclosingRest) {
-					continue
-				}
-				restCopy := *in
-				spanStart := math.Max(restCopy.Start, concreteMissing[0].Start)
-				spanEnd := math.Min(restCopy.End, concreteMissing[len(concreteMissing)-1].End)
-				if spanEnd <= spanStart+1e-6 {
-					continue
-				}
-				// When an immediately preceding chunk of the same set already split the left
-				// side of this rest interval across a continuous chunk boundary, bridge intra-set
-				// inter-rep cadence (<= 3.0s) so a single continuous set is not broken in two.
-				if chunkIdx > 0 && chunksContinuousForRestSplit(canonical[chunkIdx-1], chunk) && targetIdx > 0 {
-					prevIn := outIntervals[targetIdx-1]
-					if prevIn.ID == fmt.Sprintf("chunk-%d", canonical[chunkIdx-1].ID) &&
-						prevIn.Activity == "exercise" &&
-						sameCanonicalMovement(prevIn.Movement, mov) &&
-						math.Abs(prevIn.End-restCopy.Start) <= 1e-6 &&
-						spanStart-prevIn.End <= 3.0 {
-						spanStart = restCopy.Start
-					}
-				}
-				if spanEnd-spanStart < workoutprogress.MinIntervalDurationSecs {
-					minBound := math.Max(restCopy.Start, cStart)
-					maxBound := math.Min(restCopy.End, cEnd)
-					mid := (spanStart + spanEnd) / 2.0
-					half := workoutprogress.MinIntervalDurationSecs / 2.0
-					candStart := math.Max(minBound, mid-half)
-					candEnd := math.Min(maxBound, candStart+workoutprogress.MinIntervalDurationSecs)
-					if candEnd-candStart < workoutprogress.MinIntervalDurationSecs {
-						candStart = math.Max(minBound, candEnd-workoutprogress.MinIntervalDurationSecs)
-					}
-					spanStart = math.Min(spanStart, candStart)
-					spanEnd = math.Max(spanEnd, candEnd)
-				}
-				for i := range concreteMissing {
-					if activity.UnitForMovement(concreteMissing[i].Movement) == activity.UnitForMovement(mov) {
-						concreteMissing[i].Movement = mov
-					}
-				}
-				refs := make([]string, 0, len(concreteMissing)+1)
-				refs = append(refs, ref)
-				for i := range concreteMissing {
-					refs = append(refs, fmt.Sprintf("%s:event-%d", ref, i))
-				}
-				replacements := make([]workoutprogress.Interval, 0, 3)
-				if spanStart-restCopy.Start > 1e-6 {
-					pre := restCopy
-					pre.End = spanStart
-					replacements = append(replacements, pre)
-				}
-				replacements = append(replacements, workoutprogress.Interval{
-					ID:               ref,
-					Start:            spanStart,
-					End:              spanEnd,
-					Activity:         "exercise",
-					Movement:         mov,
-					ObservationRefs:  refs,
-					RepEvents:        concreteMissing,
-					FormObservations: []workoutprogress.Observation{},
-					ROMObservations:  []workoutprogress.Observation{},
-					PaceObservations: []workoutprogress.Observation{},
-				})
-				if restCopy.End-spanEnd > 1e-6 {
-					post := restCopy
-					post.ID = restCopy.ID + ":post"
-					post.Start = spanEnd
-					replacements = append(replacements, post)
-				}
-				updated := make([]workoutprogress.Interval, 0, len(outIntervals)-1+len(replacements))
-				updated = append(updated, outIntervals[:targetIdx]...)
-				updated = append(updated, replacements...)
-				updated = append(updated, outIntervals[targetIdx+1:]...)
-				outIntervals = updated
-				outGaps = subtractMediaSpanFromGaps(outGaps, spanStart, spanEnd)
-				continue
+		switch {
+		case targetIdx >= 0 && m.outIntervals[targetIdx].Activity == "rest":
+			if allowRestSplit {
+				m.splitRestInterval(chunkIdx, targetIdx, missing, ref, cStart, cEnd)
 			}
-			if in.Activity == "unknown" || strings.TrimSpace(in.Movement) == "" || strings.EqualFold(in.Movement, "Unknown") {
-				in.Activity = "exercise"
-				in.Movement = missing[0].Movement
-			} else {
-				compatible := make([]activity.Observation, 0, len(missing))
-				for _, ev := range missing {
-					if sameCanonicalMovement(in.Movement, ev.Movement) || isCompositeMovementUpgrade(in.Movement, ev.Movement) {
-						compatible = append(compatible, ev)
-					}
-				}
-				if len(compatible) == 0 {
-					continue
-				}
-				missing = compatible
-				in.Movement = resolveIntervalMovementFromEvents(in.Movement, missing)
-			}
-			in.RepEvents = append([]activity.Observation(nil), in.RepEvents...)
-			for i, ev := range missing {
-				if activity.UnitForMovement(ev.Movement) == activity.UnitForMovement(in.Movement) {
-					ev.Movement = in.Movement
-				}
-				in.RepEvents = append(in.RepEvents, ev)
-				in.ObservationRefs = append(in.ObservationRefs, fmt.Sprintf("%s:event-%d", ref, i))
-				outGaps = subtractMediaSpanFromGaps(outGaps, ev.Start, ev.End)
-			}
-			sort.SliceStable(in.RepEvents, func(i, j int) bool { return in.RepEvents[i].Start < in.RepEvents[j].Start })
-			outGaps = subtractMediaSpanFromGaps(outGaps, cStart, cEnd)
-		} else if !hasPartialOverlap {
-			mov := missing[0].Movement
-			for i := range missing {
-				if activity.UnitForMovement(missing[i].Movement) == activity.UnitForMovement(mov) {
-					missing[i].Movement = mov
-				}
-			}
-			refs := []string{ref}
-			for i := range missing {
-				refs = append(refs, fmt.Sprintf("%s:event-%d", ref, i))
-			}
-			outIntervals = append(outIntervals, workoutprogress.Interval{
-				ID:               ref,
-				Start:            cStart,
-				End:              cEnd,
-				Activity:         "exercise",
-				Movement:         mov,
-				ObservationRefs:  refs,
-				RepEvents:        missing,
-				FormObservations: []workoutprogress.Observation{},
-				ROMObservations:  []workoutprogress.Observation{},
-				PaceObservations: []workoutprogress.Observation{},
-			})
-			outGaps = subtractMediaSpanFromGaps(outGaps, cStart, cEnd)
+		case targetIdx >= 0:
+			m.mergeIntoInterval(targetIdx, missing, ref, cStart, cEnd)
+		case !hasPartialOverlap:
+			m.appendStandalone(chunkIdx, missing, ref, cStart, cEnd)
 		}
 	}
-	sort.SliceStable(outIntervals, func(i, j int) bool { return outIntervals[i].Start < outIntervals[j].Start })
-	return outIntervals, outGaps
+	sort.SliceStable(m.outIntervals, func(i, j int) bool { return m.outIntervals[i].Start < m.outIntervals[j].Start })
+	return m.outIntervals, m.outGaps
+}
+
+func wodMinOnset(intervals []workoutprogress.Interval, workoutType string) float64 {
+	if !strings.EqualFold(workoutType, WorkoutTypeWOD) || len(intervals) == 0 {
+		return 0.0
+	}
+	minOnset := math.Inf(1)
+	for _, in := range intervals {
+		minOnset = math.Min(minOnset, in.Start)
+	}
+	if math.IsInf(minOnset, 1) {
+		return 0.0
+	}
+	return minOnset
+}
+
+func uncoveredChunkEvents(mapped []activity.Observation, intervals []workoutprogress.Interval) []activity.Observation {
+	missing := make([]activity.Observation, 0, len(mapped))
+	for _, ev := range mapped {
+		covered := false
+		for _, in := range intervals {
+			for _, existing := range in.RepEvents {
+				if existing.Complete && existing.Start < ev.End-1e-6 && existing.End > ev.Start+1e-6 {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				break
+			}
+		}
+		if !covered {
+			missing = append(missing, ev)
+		}
+	}
+	return missing
+}
+
+func locateChunkFallbackTarget(intervals []workoutprogress.Interval, cStart, cEnd float64, missing []activity.Observation) (int, bool) {
+	hasPartialOverlap := false
+	for idx, in := range intervals {
+		if in.Start <= cStart+0.05 && in.End >= cEnd-0.05 {
+			return idx, hasPartialOverlap
+		}
+		if in.Start <= missing[0].Start+0.05 && in.End >= missing[len(missing)-1].End-0.05 {
+			return idx, hasPartialOverlap
+		}
+		if in.Start < cEnd-1e-6 && in.End > cStart+1e-6 {
+			hasPartialOverlap = true
+		}
+	}
+	return -1, hasPartialOverlap
+}
+
+func expandSpanToMinDuration(spanStart, spanEnd, minBound, maxBound float64) (float64, float64) {
+	if spanEnd-spanStart >= workoutprogress.MinIntervalDurationSecs {
+		return spanStart, spanEnd
+	}
+	mid := (spanStart + spanEnd) / 2.0
+	half := workoutprogress.MinIntervalDurationSecs / 2.0
+	candStart := math.Max(minBound, mid-half)
+	candEnd := math.Min(maxBound, candStart+workoutprogress.MinIntervalDurationSecs)
+	if candEnd-candStart < workoutprogress.MinIntervalDurationSecs {
+		candStart = math.Max(minBound, candEnd-workoutprogress.MinIntervalDurationSecs)
+	}
+	return math.Min(spanStart, candStart), math.Max(spanEnd, candEnd)
+}
+
+func normalizeChunkFallbackEvents(ref, mov string, events []activity.Observation) ([]activity.Observation, []string) {
+	out := append([]activity.Observation(nil), events...)
+	refs := make([]string, 0, len(out)+1)
+	refs = append(refs, ref)
+	movUnit := activity.UnitForMovement(mov)
+	for i := range out {
+		if activity.UnitForMovement(out[i].Movement) == movUnit {
+			out[i].Movement = mov
+		}
+		refs = append(refs, fmt.Sprintf("%s:event-%d", ref, i))
+	}
+	return out, refs
+}
+
+func (m *chunkFallbackMerger) splitRestInterval(chunkIdx, targetIdx int, missing []activity.Observation, ref string, cStart, cEnd float64) {
+	in := &m.outIntervals[targetIdx]
+	mov, concreteMissing := primaryConcreteFallbackMovement(missing)
+	if mov == "" || len(concreteMissing) == 0 {
+		return
+	}
+	// Find the original Pass 2 rest interval covering this sub-span so adjacent
+	// Pass 2 exercise context remains observable even after an earlier chunk split.
+	enclosingRest := *in
+	for _, orig := range m.origIntervals {
+		if orig.Activity == "rest" && orig.Start <= in.Start+1e-6 && orig.End >= in.End-1e-6 {
+			enclosingRest = orig
+			break
+		}
+	}
+	chunk := m.canonical[chunkIdx]
+	if !canSplitRestIntervalForChunkFallback(m.canonical, m.restSplitCandidates, chunkIdx, mov, m.origIntervals, enclosingRest) {
+		return
+	}
+	restCopy := *in
+	spanStart := math.Max(restCopy.Start, concreteMissing[0].Start)
+	spanEnd := math.Min(restCopy.End, concreteMissing[len(concreteMissing)-1].End)
+	if spanEnd <= spanStart+1e-6 {
+		return
+	}
+	// When an immediately preceding chunk of the same set already split the left
+	// side of this rest interval across a continuous chunk boundary, bridge intra-set
+	// inter-rep cadence (<= 3.0s) so a single continuous set is not broken in two.
+	if chunkIdx > 0 && chunksContinuousForRestSplit(m.canonical[chunkIdx-1], chunk) && targetIdx > 0 {
+		prevIn := m.outIntervals[targetIdx-1]
+		if prevIn.ID == fmt.Sprintf("chunk-%d", m.canonical[chunkIdx-1].ID) &&
+			prevIn.Activity == "exercise" &&
+			sameCanonicalMovement(prevIn.Movement, mov) &&
+			math.Abs(prevIn.End-restCopy.Start) <= 1e-6 &&
+			spanStart-prevIn.End <= 3.0 {
+			spanStart = restCopy.Start
+		}
+	}
+	spanStart, spanEnd = expandSpanToMinDuration(spanStart, spanEnd, math.Max(restCopy.Start, cStart), math.Min(restCopy.End, cEnd))
+	events, refs := normalizeChunkFallbackEvents(ref, mov, concreteMissing)
+
+	replacements := make([]workoutprogress.Interval, 0, 3)
+	if spanStart-restCopy.Start > 1e-6 {
+		pre := restCopy
+		pre.End = spanStart
+		replacements = append(replacements, pre)
+	}
+	replacements = append(replacements, workoutprogress.Interval{
+		ID:               ref,
+		Start:            spanStart,
+		End:              spanEnd,
+		Activity:         "exercise",
+		Movement:         mov,
+		ObservationRefs:  refs,
+		RepEvents:        events,
+		FormObservations: []workoutprogress.Observation{},
+		ROMObservations:  []workoutprogress.Observation{},
+		PaceObservations: []workoutprogress.Observation{},
+	})
+	if restCopy.End-spanEnd > 1e-6 {
+		post := restCopy
+		post.ID = restCopy.ID + ":post"
+		post.Start = spanEnd
+		replacements = append(replacements, post)
+	}
+	updated := make([]workoutprogress.Interval, 0, len(m.outIntervals)-1+len(replacements))
+	updated = append(updated, m.outIntervals[:targetIdx]...)
+	updated = append(updated, replacements...)
+	updated = append(updated, m.outIntervals[targetIdx+1:]...)
+	m.outIntervals = updated
+	m.outGaps = subtractMediaSpanFromGaps(m.outGaps, spanStart, spanEnd)
+}
+
+func (m *chunkFallbackMerger) mergeIntoInterval(targetIdx int, missing []activity.Observation, ref string, cStart, cEnd float64) {
+	in := &m.outIntervals[targetIdx]
+	if in.Activity == "unknown" || strings.TrimSpace(in.Movement) == "" || strings.EqualFold(in.Movement, "Unknown") {
+		in.Activity = "exercise"
+		in.Movement = missing[0].Movement
+	} else {
+		compatible := make([]activity.Observation, 0, len(missing))
+		for _, ev := range missing {
+			if sameCanonicalMovement(in.Movement, ev.Movement) || isCompositeMovementUpgrade(in.Movement, ev.Movement) {
+				compatible = append(compatible, ev)
+			}
+		}
+		if len(compatible) == 0 {
+			return
+		}
+		missing = compatible
+		in.Movement = resolveIntervalMovementFromEvents(in.Movement, missing)
+	}
+	in.RepEvents = append([]activity.Observation(nil), in.RepEvents...)
+	inUnit := activity.UnitForMovement(in.Movement)
+	for i, ev := range missing {
+		if activity.UnitForMovement(ev.Movement) == inUnit {
+			ev.Movement = in.Movement
+		}
+		in.RepEvents = append(in.RepEvents, ev)
+		in.ObservationRefs = append(in.ObservationRefs, fmt.Sprintf("%s:event-%d", ref, i))
+		m.outGaps = subtractMediaSpanFromGaps(m.outGaps, ev.Start, ev.End)
+	}
+	sort.SliceStable(in.RepEvents, func(i, j int) bool { return in.RepEvents[i].Start < in.RepEvents[j].Start })
+	m.outGaps = subtractMediaSpanFromGaps(m.outGaps, cStart, cEnd)
+}
+
+func chunkReportsTargetOutOfFrame(chunk db.ChunkAnalysisResult) bool {
+	if len(chunk.MovementObservations) == 0 {
+		return false
+	}
+	var obs activity.Observations
+	if json.Unmarshal(chunk.MovementObservations, &obs) != nil {
+		return false
+	}
+	for _, ev := range obs.Events {
+		if ev.Complete {
+			return false
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(obs.TargetState), "not_visible") {
+		return true
+	}
+	for _, u := range obs.Unassessed {
+		reason := strings.ToLower(strings.TrimSpace(u.Reason))
+		if strings.Contains(reason, "not_visible") ||
+			strings.Contains(reason, "out_of_frame") ||
+			strings.Contains(reason, "out of frame") {
+			return true
+		}
+	}
+	return false
+}
+
+func canInsertStandaloneChunkFallback(
+	canonical []db.ChunkAnalysisResult,
+	chunkIdx int,
+	pass2Gaps []workoutprogress.Gap,
+	cStart, cEnd float64,
+) bool {
+	chunk := canonical[chunkIdx]
+	if !chunkPassingRestSplitTargetGuard(chunk) {
+		return false
+	}
+	for _, g := range pass2Gaps {
+		if g.Clock != "media" || g.Start >= cEnd-1e-6 || g.End <= cStart+1e-6 {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(g.Reason)) {
+		case "not_visible", "target_not_visible", skippedNonExerciseReason:
+			return false
+		}
+	}
+	if chunkIdx > 0 && chunksContinuousForRestSplit(canonical[chunkIdx-1], chunk) &&
+		chunkReportsTargetOutOfFrame(canonical[chunkIdx-1]) {
+		nextHasVerifiedReps := false
+		if chunkIdx+1 < len(canonical) && chunksContinuousForRestSplit(chunk, canonical[chunkIdx+1]) {
+			_, nextHasVerifiedReps = decodeVerifiedChunkCompleteEvents(canonical[chunkIdx+1])
+		}
+		if !nextHasVerifiedReps {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *chunkFallbackMerger) appendStandalone(chunkIdx int, missing []activity.Observation, ref string, cStart, cEnd float64) {
+	if !canInsertStandaloneChunkFallback(m.canonical, chunkIdx, m.origGaps, cStart, cEnd) {
+		return
+	}
+
+	mov := missing[0].Movement
+	events, refs := normalizeChunkFallbackEvents(ref, mov, missing)
+	m.outIntervals = append(m.outIntervals, workoutprogress.Interval{
+		ID:               ref,
+		Start:            cStart,
+		End:              cEnd,
+		Activity:         "exercise",
+		Movement:         mov,
+		ObservationRefs:  refs,
+		RepEvents:        events,
+		FormObservations: []workoutprogress.Observation{},
+		ROMObservations:  []workoutprogress.Observation{},
+		PaceObservations: []workoutprogress.Observation{},
+	})
+	m.outGaps = subtractMediaSpanFromGaps(m.outGaps, cStart, cEnd)
 }
 
 func subtractMediaSpanFromGaps(gaps []workoutprogress.Gap, spanStart, spanEnd float64) []workoutprogress.Gap {

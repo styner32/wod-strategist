@@ -180,4 +180,31 @@ var _ = Describe("Streaming video comparison", func() {
 		u := UsageFromComparisonWithThoughts(r.Usage, ModelHydrogen4, r.ThoughtSummary)
 		Expect(u.ThoughtSummary).To(Equal("private thought"))
 	})
+
+	It("AnalyzeHighlightAgentic forces MEDIUM thinking, LOW media resolution, and MaxOutputTokens cap", func() {
+		transport.New(base).Post(path).
+			MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
+			MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).
+			MatchBodyContains(`"mediaProcessing":"AGENTIC"`).
+			MatchBodyContains(`"maxOutputTokens":12288`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
+		r := newClient(transport).AnalyzeHighlightAgentic(context.Background(), base+"/files/f", "video/mp4", "observe highlight")
+		Expect(r.Outcome).To(Equal("completed"))
+		Expect(r.HTTPAttempts).To(Equal(1))
+	})
+
+	It("falls back to WithMaxOutputTokens in compareVideoModeStream and lets explicit opts override it", func() {
+		transport.New(base).Post(path).
+			MatchBodyContains(`"maxOutputTokens":4096`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
+		ctx := WithMaxOutputTokens(context.Background(), 4096)
+		r1 := newClient(transport).compareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{})
+		Expect(r1.Outcome).To(Equal("completed"))
+
+		transport.New(base).Post(path).
+			MatchBodyContains(`"maxOutputTokens":8192`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
+		r2 := newClient(transport).compareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{MaxOutputTokens: 8192})
+		Expect(r2.Outcome).To(Equal("completed"))
+	})
 })
