@@ -839,4 +839,165 @@ var _ = Describe("Gemini Batch API", func() {
 		Expect(polled.Results[1].Analysis).To(Equal(`{"ctx_field":"ok"}`))
 		Expect(transport.Verify()).To(Succeed())
 	})
+
+	It("serializes MEDIUM thinkingConfig with includeThoughts on ModelCarbon4 segment batches and preserves present vs omitted thoughtsTokenCount", func() {
+		var captured struct {
+			Batch struct {
+				InputConfig struct {
+					Requests struct {
+						Requests []struct {
+							Request struct {
+								GenerationConfig struct {
+									ThinkingConfig struct {
+										ThinkingLevel   string `json:"thinkingLevel"`
+										IncludeThoughts bool   `json:"includeThoughts"`
+										ThinkingBudget  *int32 `json:"thinkingBudget"`
+									} `json:"thinkingConfig"`
+								} `json:"generationConfig"`
+							} `json:"request"`
+						} `json:"requests"`
+					} `json:"requests"`
+				} `json:"inputConfig"`
+			} `json:"batch"`
+		}
+		observerRT := frontierRequestObserver(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v1beta/models/"+ModelCarbon4+":batchGenerateContent" && req.Body != nil {
+				raw, _ := io.ReadAll(req.Body)
+				req.Body = io.NopCloser(bytes.NewReader(raw))
+				Expect(json.Unmarshal(raw, &captured)).To(Succeed())
+			}
+			return transport.RoundTrip(req)
+		})
+		carbonClient, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+			APIKey:          "test-key",
+			Model:           ModelCarbon4,
+			ThinkingLevel:   "MEDIUM",
+			IncludeThoughts: true,
+			BaseURL:         baseURL,
+			HTTPClient:      &http.Client{Transport: observerRT},
+			PollInterval:    time.Millisecond,
+			Sleep:           func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		transport.New(baseURL).
+			Post("/v1beta/models/" + ModelCarbon4 + ":batchGenerateContent").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/carbon-thinking-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+
+		transport.New(baseURL).
+			Get("/v1beta/batches/carbon-thinking-1").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/carbon-thinking-1",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content": map[string]any{
+													"parts": []any{
+														map[string]any{"text": "step-by-step carbon reasoning", "thought": true},
+														map[string]any{"text": "Segment 1 clean reps"},
+													},
+												},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":     69809,
+											"candidatesTokenCount": 8854,
+											"thoughtsTokenCount":   6596,
+											"totalTokenCount":      85259,
+										},
+									},
+								},
+								map[string]any{
+									"response": map[string]any{
+										"candidates": []any{
+											map[string]any{
+												"finishReason": "STOP",
+												"content": map[string]any{
+													"parts": []any{
+														map[string]any{"text": "Segment 2 clean reps"},
+													},
+												},
+											},
+										},
+										"usageMetadata": map[string]any{
+											"promptTokenCount":        71910,
+											"candidatesTokenCount":    8442,
+											"cachedContentTokenCount": 17209,
+											"totalTokenCount":         80352,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		results, err := carbonClient.AnalyzeSegmentsBatch(context.Background(), ModelCarbon4, []BatchSegmentRequest{
+			{
+				FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+				MIMEType: "video/mp4",
+				Start:    0,
+				End:      30 * time.Second,
+				FPS:      5.0,
+				Prompt:   "Analyze segment 1",
+			},
+			{
+				FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+				MIMEType: "video/mp4",
+				Start:    30 * time.Second,
+				End:      60 * time.Second,
+				FPS:      5.0,
+				Prompt:   "Analyze segment 2",
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(results).To(HaveLen(2))
+
+		reqs := captured.Batch.InputConfig.Requests.Requests
+		Expect(reqs).To(HaveLen(2))
+		for _, r := range reqs {
+			tc := r.Request.GenerationConfig.ThinkingConfig
+			Expect(tc.ThinkingLevel).To(Equal("MEDIUM"))
+			Expect(tc.IncludeThoughts).To(BeTrue())
+			Expect(tc.ThinkingBudget).To(BeNil())
+		}
+
+		Expect(results[0].Err).NotTo(HaveOccurred())
+		Expect(results[0].Usage).NotTo(BeNil())
+		Expect(results[0].Usage.PromptTokens).To(Equal(int32(69809)))
+		Expect(results[0].Usage.CandidateTokens).To(Equal(int32(8854)))
+		Expect(results[0].Usage.TotalTokens).To(Equal(int32(85259)))
+		Expect(results[0].Usage.Details).NotTo(BeNil())
+		Expect(results[0].Usage.Details.Thinking).NotTo(BeNil())
+		Expect(*results[0].Usage.Details.Thinking).To(Equal(int64(6596)))
+		Expect(results[0].Usage.ThoughtSummary).To(Equal("step-by-step carbon reasoning"))
+
+		Expect(results[1].Err).NotTo(HaveOccurred())
+		Expect(results[1].Usage).NotTo(BeNil())
+		Expect(results[1].Usage.PromptTokens).To(Equal(int32(71910)))
+		Expect(results[1].Usage.CandidateTokens).To(Equal(int32(8442)))
+		Expect(results[1].Usage.TotalTokens).To(Equal(int32(80352)))
+		Expect(results[1].Usage.Details).NotTo(BeNil())
+		Expect(results[1].Usage.Details.Thinking).To(BeNil())
+		Expect(results[1].Usage.Details.Cached).NotTo(BeNil())
+		Expect(*results[1].Usage.Details.Cached).To(Equal(int64(17209)))
+		Expect(results[1].Usage.ThoughtSummary).To(BeEmpty())
+
+		Expect(transport.Verify()).To(Succeed())
+	})
 })

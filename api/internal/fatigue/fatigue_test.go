@@ -99,6 +99,53 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 			_, ok = fatigue.ComputeSessionMuscleLoads(`{"movements":{"Power Clean":{"form":80}}}`)
 			Expect(ok).To(BeTrue(), "legacy scores without an intensity key stay readable")
 		})
+
+		It("applies the 0.5 minimum intensity floor for explicit non-v1 intensity=0 instead of 1.0", func() {
+			warmupLoads, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":0,"movements":{"Front Squat":{"form":85}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(warmupLoads[fatigue.GroupQuadsSquat]).To(Equal(13.5))
+
+			wodLoads, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"Front Squat":{"form":85}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(wodLoads[fatigue.GroupQuadsSquat]).To(Equal(27.0))
+
+			legacyLoads, ok := fatigue.ComputeSessionMuscleLoads(`{"movements":{"Front Squat":{"form":85}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(legacyLoads[fatigue.GroupQuadsSquat]).To(Equal(27.0))
+		})
+
+		It("excludes stretching and mobility movements from muscle loads while preserving real lunges", func() {
+			for _, name := range []string{
+				"runner's lunge", "Runner’s Lunge", "World's Greatest Stretch", "Hamstring Stretch",
+				"Hip Mobility", "Yoga", "Pigeon Pose", "Child's Pose", "Downward Dog", "Cat-Cow",
+				"햄스트링 스트레칭",
+			} {
+				Expect(fatigue.IsNonLoadMovement(name)).To(BeTrue(), name)
+			}
+			for _, name := range []string{
+				"Lunge", "Walking Lunge", "DB Overhead Lunge", "Barbell Lunge",
+				"Back Squat", "Front Squat", "Air Squat", "Dead Hang",
+			} {
+				Expect(fatigue.IsNonLoadMovement(name)).To(BeFalse(), name)
+			}
+
+			Expect(fatigue.GetMovementWeights("Runner's Lunge")).To(Equal(fatigue.MovementMuscleWeights{}))
+			Expect(fatigue.GetMovementWeights("Hamstring Stretch")).To(Equal(fatigue.MovementMuscleWeights{}))
+
+			mobilityOnly, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":0,"movements":{"Runner's Lunge":{"form":80},"World's Greatest Stretch":{"form":80},"Yoga":{"form":80}}}`)
+			Expect(ok).To(BeFalse())
+			Expect(mobilityOnly).To(BeNil())
+
+			frontOnly, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"Front Squat":{"form":80}}}`)
+			Expect(ok).To(BeTrue())
+			withMobility, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"Front Squat":{"form":80},"Runner's Lunge":{"form":80}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(withMobility).To(Equal(frontOnly))
+
+			shortToken, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"box":{},"ring":{}}}`)
+			Expect(ok).To(BeFalse())
+			Expect(shortToken).To(BeNil())
+		})
 	})
 
 	Context("ComputeCurrentReadiness with decay and evidence status", func() {

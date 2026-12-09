@@ -187,10 +187,17 @@ func init() {
 
 // GetMovementWeights returns load weights for a given movement name.
 func GetMovementWeights(name string) MovementMuscleWeights {
+	rawKey := movement.NormalizeKey(name)
+	if IsNonLoadMovement(rawKey) {
+		return MovementMuscleWeights{}
+	}
 	if canonical := movement.Canonical(name); canonical != "" {
 		name = canonical
 	}
 	key := movement.NormalizeKey(name)
+	if IsNonLoadMovement(key) {
+		return MovementMuscleWeights{}
+	}
 	if w, ok := movementLoadCatalog[key]; ok {
 		return w
 	}
@@ -376,14 +383,52 @@ func ComputeLegacySessionMuscleLoadsWithSignals(
 // movements from sessionScore. Deterministic calculation without sensor bonus (v2).
 // Returns (loads, true) if valid movements exist, or (nil, false) if no valid movements exist.
 // IsNonLoadMovement reports whether a normalized movement key names no trained
-// movement (empty, unknown, walking, rest, setup). Such entries add no muscle
-// load and are not listed as recent workout movements.
+// strength/conditioning movement (empty, unknown, rest, warmup/cooldown, mobility,
+// stretching, yoga). Such entries add no muscle load and are not listed as recent
+// workout movements. Isometric holds (Dead Hang, Plank, Hollow Hold) remain loaded.
 func IsNonLoadMovement(norm string) bool {
-	switch strings.ToLower(norm) {
-	case "", "unknown", "walking", "rest", "setup":
+	s := strings.ReplaceAll(norm, "’", "'")
+	s = strings.ReplaceAll(s, "-", " ")
+	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	switch s {
+	case "", "unknown", "walking", "rest", "setup", "rest setup", "rest_setup",
+		"warmup", "warm up", "cooldown", "cool down",
+		"breathing", "cat cow", "downward dog", "cobra", "scorpion",
+		"pigeon", "thoracic rotation", "t spine rotation",
+		"arm circle", "arm circles", "leg swing", "leg swings", "neck roll":
 		return true
 	}
-	return false
+	for _, sub := range []string{"stretch", "mobility", "yoga", "foam roll", "runner's lunge", "runners lunge", "스트레칭", "모빌리티", "요가", "풀기"} {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return containsWholePhrase(s, "pose") || containsWholePhrase(s, "opener")
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func containsWholePhrase(haystack, needle string) bool {
+	if needle == "" || len(haystack) < len(needle) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !isASCIIWordByte(haystack[start-1])
+		rightOK := end == len(haystack) || !isASCIIWordByte(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
 }
 
 func ComputeSessionMuscleLoads(sessionScoreJSON string) (map[string]float64, bool) {
@@ -416,23 +461,27 @@ func ComputeSessionMuscleLoads(sessionScoreJSON string) (map[string]float64, boo
 		if IsNonLoadMovement(norm) {
 			continue
 		}
-		// Must be known in catalog
+		if canonical := movement.Canonical(rawMov); canonical != "" {
+			cnorm := movement.NormalizeKey(canonical)
+			if IsNonLoadMovement(cnorm) {
+				continue
+			}
+			if _, ok := movementLoadCatalog[cnorm]; ok {
+				validMovements[cnorm] = true
+				continue
+			}
+		}
 		if _, ok := movementLoadCatalog[norm]; ok {
 			validMovements[norm] = true
 			continue
 		}
-		// Partial match only if catalogKey contains norm or norm contains catalogKey (with min length 3)
-		matched := false
-		for _, catalogKey := range sortedCatalogKeys {
-			if len(norm) >= 3 && (strings.Contains(norm, catalogKey) || strings.Contains(catalogKey, norm)) {
-				validMovements[catalogKey] = true
-				matched = true
-				break
+		if !movement.IsAmbiguous(rawMov) && len(norm) >= 3 {
+			for _, catalogKey := range sortedCatalogKeys {
+				if containsWholePhrase(norm, catalogKey) {
+					validMovements[catalogKey] = true
+					break
+				}
 			}
-		}
-		if !matched {
-			// Do not allow unverified default fallback
-			continue
 		}
 	}
 
@@ -441,7 +490,7 @@ func ComputeSessionMuscleLoads(sessionScoreJSON string) (map[string]float64, boo
 	}
 
 	intensityFactor := 1.0
-	if score.Intensity > 0 || (evidence.Version == 1 && len(evidence.Intensity) > 0) {
+	if score.Intensity > 0 || len(evidence.Intensity) > 0 {
 		intensityFactor = math.Max(0.5, math.Min(1.5, float64(score.Intensity)/70.0))
 	}
 

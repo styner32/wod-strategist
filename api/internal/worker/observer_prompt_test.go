@@ -5,6 +5,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/db"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 )
@@ -198,5 +199,20 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		checkBoundary(bbjSegPrompt)
 		Expect(bbjSegPrompt).To(ContainSubstring("이동형 종목 관찰 규칙"))
 		Expect(bbjSegPrompt).To(ContainSubstring("Burpee Broad Jump"))
+	})
+
+	It("enforces per-rep two-foot takeoff for Box Jump vs Step-up and lockout plus foot-recovery completion for Split Jerk in Activity Review prompts", func() {
+		reviewPrompt := buildActivityReviewWindowPrompt(
+			db.Session{WorkoutType: WorkoutTypeWOD},
+			nil,
+			activityReviewWindowSlot{WinStart: 0, WinEnd: 30, CoreStart: 10, CoreEnd: 20},
+			"", "",
+		)
+		Expect(reviewPrompt).To(ContainSubstring(promptpkg.MovementObservationPrompt))
+		Expect(reviewPrompt).To(ContainSubstring("두 발이 바닥에서 동시에 떨어져 양발로 점프 도약하는 순간이 직접 보일 때만 분류"))
+		Expect(reviewPrompt).To(ContainSubstring("양발 동시 이륙 없이 한 발을 먼저 박스 위에 딛고 체중을 실어 올라서면"))
+		Expect(reviewPrompt).To(ContainSubstring("반드시 Box Step-up / Box Step-over로 분류"))
+		Expect(reviewPrompt).To(ContainSubstring("팔꿈치 완전 락아웃과 양발 회수·정렬까지 완료했을 때만 complete: true"))
+		Expect(reviewPrompt).To(ContainSubstring("발 회수 전에 바벨을 내리거나 떨어뜨리면 미완료이므로 complete: false로 unassessed(reason: incomplete_cycle) 기록"))
 	})
 })

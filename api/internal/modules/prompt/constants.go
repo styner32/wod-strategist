@@ -232,9 +232,9 @@ unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했
 - 'Power Clean' (바닥에서 시작, 평행 위 캐치) / 'Squat Clean' (바닥에서 시작, 평행 이하 풀 스쿼트 캐치)
 - 'Hang Power Snatch' (무릎 위에서 시작, 평행 위 캐치) / 'Hang Squat Snatch' (무릎 위에서 시작, 평행 이하 풀 스쿼트 캐치)
 - 'Power Snatch' (바닥에서 시작, 평행 위 캐치) / 'Squat Snatch' (바닥에서 시작, 평행 이하 풀 스쿼트 캐치)
-- 'Push Jerk' (딥-드라이브 후 2차 딥 무릎 굽힘으로 캐치) / 'Split Jerk' (앞뒤 발 벌림 캐치) / 'Push Press' (1회 딥-드라이브 반동으로 밀어 올림) / 'Strict Press' (하체 반동 없음)
+- 'Push Jerk' (딥-드라이브 후 2차 딥 무릎 굽힘으로 캐치) / 'Split Jerk' (딥-드라이브 후 앞뒤로 발을 벌려 머리 위로 밀어 올린 뒤 팔꿈치 완전 락아웃과 양발 회수·정렬까지 완료했을 때만 complete: true; 락아웃 미도달 또는 발 회수 전에 바벨을 내리거나 떨어뜨리면 미완료이므로 complete: false로 unassessed(reason: incomplete_cycle) 기록) / 'Push Press' (1회 딥-드라이브 반동으로 밀어 올림) / 'Strict Press' (하체 반동 없음)
 - 'Deadlift' (바닥에서 골반까지 끌어올려 무릎/골반 펴기. 터치앤고 반복 포함)
-- 'Box Jump' / 'Box Jump Over' (두 발 동시 점프 도약) vs 'Box Step-up' / 'Box Step-over' (점프 없이 한 발을 먼저 박스에 딛고 올라섬; WOD 계획과 무관하게 실제 발 동작으로 구분)
+- 'Box Jump' / 'Box Jump Over' (두 발이 바닥에서 동시에 떨어져 양발로 점프 도약하는 순간이 직접 보일 때만 분류) vs 'Box Step-up' / 'Box Step-over' (양발 동시 이륙 없이 한 발을 먼저 박스 위에 딛고 체중을 실어 올라서면 WOD 계획이나 앞뒤 반복·세트 종목과 무관하게 해당 반복을 반드시 Box Step-up / Box Step-over로 분류)
 movement는 위 기존 종목의 영어 표준 이름을 쓰며 임의의 변형을 만들지 마세요.
 모든 시각은 별도 지시가 없으면 이 클립 시작 기준 초입니다. events와 unassessed 배열은 반드시 포함하세요.
 movement_observations JSON 형식 예시: {"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns to standing"}],"unassessed":[]}
