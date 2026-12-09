@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/wod-strategist/api/internal/db"
 )
@@ -241,6 +242,10 @@ func Build(rows []db.ChunkAnalysisResult, stored *Summary) Summary {
 			if event.Unit == "reps" {
 				if clock == "media" && ValidInterval(event.Start, event.End) {
 					movKey := CanonicalMovement(event.Movement)
+					if movKey == "" {
+						movKey = strings.ToLower(strings.TrimSpace(event.Movement))
+					}
+
 					found := false
 
 					for _, seenMediaRep := range seenMediaReps[movKey] {

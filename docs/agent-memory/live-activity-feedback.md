@@ -121,7 +121,7 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
   when both capture and verified media clocks are continuous (1 ms rounding
   tolerance). Actual pauses/camera cooldown are hard evidence boundaries.
 - Own repetitions by completion in `(core_start, core_end]`; clip timed events
-  to the core. Reviewed evidence replaces that core's provisional evidence.
+  to the core. Reviewed evidence replaces that core's provisional evidence. When aggregating totals in `activity.Build`, reviewed `clock == "media"` `reps` events are deduplicated across chunk boundaries if they overlap a previously counted same-movement (`CanonicalMovement`) rep by `>= 50%` of the shorter event duration (while preserving touching/minor-jitter reps, `seconds` events, and chunk-local `clock == "chunk"` provisional events).
 - Persist each window and resume successful windows on retry. Asynq has two
   retries, a 20-minute task timeout, and 90-second window deadlines. Failed
   windows retain provisional evidence with explicit unassessed coverage.
