@@ -54,7 +54,9 @@ type AnalysisResult struct {
 	Highlights      *[]HighlightResult   `gorm:"-" json:"highlights,omitempty"`
 	ActivitySummary any                  `gorm:"-" json:"activity_summary,omitempty" swaggertype:"object"`
 
-	session *Session `gorm:"-" json:"-"`
+	session                *Session             `gorm:"-" json:"-"`
+	fatigueWorkoutProgress NullableJSONDocument `gorm:"-" json:"-"`
+	confirmedRecords       []PerformanceRecord  `gorm:"-" json:"-"`
 }
 
 func (a *AnalysisResult) Session() *Session {
@@ -71,6 +73,38 @@ func (a *AnalysisResult) SetSession(s *Session) {
 	}
 
 	a.session = s
+}
+
+func (a *AnalysisResult) FatigueWorkoutProgress() NullableJSONDocument {
+	if a == nil {
+		return nil
+	}
+
+	return a.fatigueWorkoutProgress
+}
+
+func (a *AnalysisResult) SetFatigueWorkoutProgress(raw NullableJSONDocument) {
+	if a == nil {
+		return
+	}
+
+	a.fatigueWorkoutProgress = raw
+}
+
+func (a *AnalysisResult) ConfirmedRecords() []PerformanceRecord {
+	if a == nil {
+		return nil
+	}
+
+	return a.confirmedRecords
+}
+
+func (a *AnalysisResult) SetConfirmedRecords(records []PerformanceRecord) {
+	if a == nil {
+		return
+	}
+
+	a.confirmedRecords = records
 }
 
 func (a *AnalysisResult) TrimmedSessionID() string {

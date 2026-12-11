@@ -605,3 +605,102 @@ var _ = Describe("Recent WOD effort reflection", func() {
 		Entry("an empty label", 7, "", 7, "RPE 7"),
 	)
 })
+
+var _ = Describe("ComputeCurrentReadiness with RawMuscleLoads (v3 observation decay)", func() {
+	It("produces identical readiness whether WARMUP and WOD are recorded as two separate sessions or one combined session", func() {
+		now := time.Now().UTC()
+		workoutAt := now.Add(-1 * time.Hour)
+
+		warmupRaw := map[string]float64{
+			fatigue.GroupShouldersPush:   6.0,
+			fatigue.GroupUpperPullGrip:   7.5,
+			fatigue.GroupPosteriorChain:  19.0,
+			fatigue.GroupQuadsSquat:      16.0,
+			fatigue.GroupCoreMidline:     14.0,
+			fatigue.GroupCardioMetabolic: 13.0,
+		}
+		wodRaw := map[string]float64{
+			fatigue.GroupShouldersPush:   18.0,
+			fatigue.GroupUpperPullGrip:   19.0,
+			fatigue.GroupPosteriorChain:  40.0,
+			fatigue.GroupQuadsSquat:      45.0,
+			fatigue.GroupCoreMidline:     36.0,
+			fatigue.GroupCardioMetabolic: 32.0,
+		}
+		combinedRaw := make(map[string]float64, len(fatigue.AllMuscleGroups))
+		for _, g := range fatigue.AllMuscleGroups {
+			combinedRaw[g] = warmupRaw[g] + wodRaw[g]
+		}
+
+		splitEvidence := fatigue.EvidenceCounts{TotalSessions: 2, ValidSessions: 2}
+		combinedEvidence := fatigue.EvidenceCounts{TotalSessions: 1, ValidSessions: 1}
+
+		splitReadiness := fatigue.ComputeCurrentReadiness([]fatigue.SessionLoadRecord{
+			{SessionID: "warmup-1", CreatedAt: workoutAt, RawMuscleLoads: warmupRaw},
+			{SessionID: "wod-1", CreatedAt: workoutAt, RawMuscleLoads: wodRaw},
+		}, splitEvidence, now)
+
+		combinedReadiness := fatigue.ComputeCurrentReadiness([]fatigue.SessionLoadRecord{
+			{SessionID: "combined-1", CreatedAt: workoutAt, RawMuscleLoads: combinedRaw},
+		}, combinedEvidence, now)
+
+		Expect(splitReadiness.OverallFatigueScore).NotTo(BeNil())
+		Expect(*splitReadiness.OverallFatigueScore).To(BeNumerically(">", 0))
+		Expect(splitReadiness.OverallFatigueScore).To(Equal(combinedReadiness.OverallFatigueScore))
+		Expect(splitReadiness.Muscles).To(Equal(combinedReadiness.Muscles))
+	})
+
+	It("saturates multi-day raw loads without pegging all muscles at 100 and decays smoothly over 22h and 46h", func() {
+		now := time.Now().UTC()
+		evidence := fatigue.EvidenceCounts{TotalSessions: 3, ValidSessions: 3}
+		records := []fatigue.SessionLoadRecord{
+			{
+				SessionID: "day-1",
+				CreatedAt: now.Add(-1 * time.Hour),
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupShouldersPush:   35.0,
+					fatigue.GroupUpperPullGrip:   20.0,
+					fatigue.GroupPosteriorChain:  70.0,
+					fatigue.GroupQuadsSquat:      65.0,
+					fatigue.GroupCoreMidline:     45.0,
+					fatigue.GroupCardioMetabolic: 50.0,
+				},
+			},
+			{
+				SessionID: "day-2",
+				CreatedAt: now.Add(-25 * time.Hour),
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupShouldersPush:   35.0,
+					fatigue.GroupUpperPullGrip:   20.0,
+					fatigue.GroupPosteriorChain:  70.0,
+					fatigue.GroupQuadsSquat:      65.0,
+					fatigue.GroupCoreMidline:     45.0,
+					fatigue.GroupCardioMetabolic: 50.0,
+				},
+			},
+			{
+				SessionID: "day-3",
+				CreatedAt: now.Add(-49 * time.Hour),
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupShouldersPush:   35.0,
+					fatigue.GroupUpperPullGrip:   20.0,
+					fatigue.GroupPosteriorChain:  70.0,
+					fatigue.GroupQuadsSquat:      65.0,
+					fatigue.GroupCoreMidline:     45.0,
+					fatigue.GroupCardioMetabolic: 50.0,
+				},
+			},
+		}
+
+		r0 := fatigue.ComputeCurrentReadiness(records, evidence, now)
+		r22 := fatigue.ComputeCurrentReadiness(records, evidence, now.Add(22*time.Hour))
+		r46 := fatigue.ComputeCurrentReadiness(records, evidence, now.Add(46*time.Hour))
+
+		Expect(r0.OverallFatigueScore).NotTo(BeNil())
+		Expect(r0.Muscles[fatigue.GroupPosteriorChain].FatigueScore).To(BeNumerically("<", 95))
+		Expect(r0.Muscles[fatigue.GroupPosteriorChain].FatigueScore).To(BeNumerically(">", r0.Muscles[fatigue.GroupUpperPullGrip].FatigueScore+20))
+
+		Expect(*r0.OverallFatigueScore).To(BeNumerically(">", *r22.OverallFatigueScore))
+		Expect(*r22.OverallFatigueScore).To(BeNumerically(">", *r46.OverallFatigueScore))
+	})
+})

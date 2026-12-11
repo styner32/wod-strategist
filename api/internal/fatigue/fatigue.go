@@ -61,24 +61,28 @@ type MovementMuscleWeights struct {
 // movementLoadCatalog maps normalized movement keys to their muscle group contribution weights.
 var movementLoadCatalog = map[string]MovementMuscleWeights{
 	// Barbell
-	"power snatch":      {ShouldersPush: 0.5, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.6},
-	"snatch":            {ShouldersPush: 0.6, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.7, CoreMidline: 0.7, CardioMetabolic: 0.6},
-	"hang power snatch": {ShouldersPush: 0.5, UpperPullGrip: 0.4, PosteriorChain: 0.8, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.6},
-	"squat snatch":      {ShouldersPush: 0.6, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
-	"clean":             {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
-	"power clean":       {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 0.6},
-	"hang power clean":  {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.5},
-	"clean & jerk":      {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.7},
-	"clean and jerk":    {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.7},
-	"deadlift":          {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 1.0, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.4},
-	"back squat":        {ShouldersPush: 0.1, UpperPullGrip: 0.0, PosteriorChain: 0.6, QuadsSquat: 1.0, CoreMidline: 0.5, CardioMetabolic: 0.4},
-	"front squat":       {ShouldersPush: 0.3, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.4},
-	"overhead squat":    {ShouldersPush: 0.8, UpperPullGrip: 0.3, PosteriorChain: 0.5, QuadsSquat: 0.8, CoreMidline: 0.9, CardioMetabolic: 0.5},
-	"thruster":          {ShouldersPush: 0.9, UpperPullGrip: 0.2, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.8},
-	"strict press":      {ShouldersPush: 1.0, UpperPullGrip: 0.1, PosteriorChain: 0.2, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.2},
-	"push press":        {ShouldersPush: 0.9, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.4, CoreMidline: 0.5, CardioMetabolic: 0.4},
-	"push jerk":         {ShouldersPush: 0.9, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 0.5},
-	"bench press":       {ShouldersPush: 0.9, UpperPullGrip: 0.2, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.3, CardioMetabolic: 0.2},
+	"power snatch":             {ShouldersPush: 0.5, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.6},
+	"snatch":                   {ShouldersPush: 0.6, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.7, CoreMidline: 0.7, CardioMetabolic: 0.6},
+	"hang power snatch":        {ShouldersPush: 0.5, UpperPullGrip: 0.4, PosteriorChain: 0.8, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.6},
+	"squat snatch":             {ShouldersPush: 0.6, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
+	"hang squat snatch":        {ShouldersPush: 0.6, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
+	"clean":                    {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
+	"power clean":              {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 0.6},
+	"squat clean":              {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.6, CardioMetabolic: 0.6},
+	"hang power clean":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.5},
+	"hang squat clean":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
+	"clean & jerk":             {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.7},
+	"clean and jerk":           {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.7},
+	"deadlift":                 {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 1.0, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.4},
+	"back squat":               {ShouldersPush: 0.1, UpperPullGrip: 0.0, PosteriorChain: 0.6, QuadsSquat: 1.0, CoreMidline: 0.5, CardioMetabolic: 0.4},
+	"front squat":              {ShouldersPush: 0.3, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.4},
+	"overhead squat":           {ShouldersPush: 0.8, UpperPullGrip: 0.3, PosteriorChain: 0.5, QuadsSquat: 0.8, CoreMidline: 0.9, CardioMetabolic: 0.5},
+	"thruster":                 {ShouldersPush: 0.9, UpperPullGrip: 0.2, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.8},
+	"strict press":             {ShouldersPush: 1.0, UpperPullGrip: 0.1, PosteriorChain: 0.2, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.2},
+	"push press":               {ShouldersPush: 0.9, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.4, CoreMidline: 0.5, CardioMetabolic: 0.4},
+	"push jerk":                {ShouldersPush: 0.9, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 0.5},
+	"split jerk":               {ShouldersPush: 0.9, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 0.5},
+	"bench press":              {ShouldersPush: 0.9, UpperPullGrip: 0.2, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.3, CardioMetabolic: 0.2},
 	"barbell lunge":            {ShouldersPush: 0.1, UpperPullGrip: 0.2, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.5},
 	"back rack lunge":          {ShouldersPush: 0.1, UpperPullGrip: 0.1, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.5},
 	"front rack lunge":         {ShouldersPush: 0.3, UpperPullGrip: 0.2, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.5},
@@ -89,10 +93,10 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"overhead walking lunge":   {ShouldersPush: 0.8, UpperPullGrip: 0.3, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.9, CardioMetabolic: 0.7},
 
 	// Dumbbell & Kettlebell
-	"db snatch":        {ShouldersPush: 0.6, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.7},
-	"dumbbell snatch":  {ShouldersPush: 0.6, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.7},
-	"db clean":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.5, CoreMidline: 0.5, CardioMetabolic: 0.6},
-	"db thruster":      {ShouldersPush: 0.9, UpperPullGrip: 0.2, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.8},
+	"db snatch":                   {ShouldersPush: 0.6, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"dumbbell snatch":             {ShouldersPush: 0.6, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"db clean":                    {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.5, CoreMidline: 0.5, CardioMetabolic: 0.6},
+	"db thruster":                 {ShouldersPush: 0.9, UpperPullGrip: 0.2, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.8},
 	"db lunge":                    {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.6},
 	"db reverse lunge":            {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.6},
 	"db front rack lunge":         {ShouldersPush: 0.3, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.6},
@@ -100,8 +104,8 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"db walking lunge":            {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.7},
 	"db front rack walking lunge": {ShouldersPush: 0.3, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.7},
 	"db overhead walking lunge":   {ShouldersPush: 0.8, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.9, CardioMetabolic: 0.8},
-	"kb swing":         {ShouldersPush: 0.3, UpperPullGrip: 0.6, PosteriorChain: 0.9, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.7},
-	"kettlebell swing": {ShouldersPush: 0.3, UpperPullGrip: 0.6, PosteriorChain: 0.9, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"kb swing":                    {ShouldersPush: 0.3, UpperPullGrip: 0.6, PosteriorChain: 0.9, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"kettlebell swing":            {ShouldersPush: 0.3, UpperPullGrip: 0.6, PosteriorChain: 0.9, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.7},
 	"kb lunge":                    {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.6},
 	"goblet lunge":                {ShouldersPush: 0.2, UpperPullGrip: 0.5, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.6},
 	"kb front rack lunge":         {ShouldersPush: 0.3, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.6},
@@ -110,11 +114,11 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"goblet walking lunge":        {ShouldersPush: 0.2, UpperPullGrip: 0.5, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.7},
 	"kb front rack walking lunge": {ShouldersPush: 0.3, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.7},
 	"kb overhead walking lunge":   {ShouldersPush: 0.8, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.9, CardioMetabolic: 0.8},
-	"devil press":          {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.5, CoreMidline: 0.7, CardioMetabolic: 0.9},
-	"db box step up":       {ShouldersPush: 0.2, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.7},
-	"db box step over":     {ShouldersPush: 0.2, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
-	"sandbag box step up":  {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.7, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.7},
-	"sandbag box step over": {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.7, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.8},
+	"devil press":                 {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.5, CoreMidline: 0.7, CardioMetabolic: 0.9},
+	"db box step up":              {ShouldersPush: 0.2, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"db box step over":            {ShouldersPush: 0.2, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
+	"sandbag box step up":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.7, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.7},
+	"sandbag box step over":       {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.7, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.8},
 
 	// Gymnastics
 	"pull up":           {ShouldersPush: 0.2, UpperPullGrip: 1.0, PosteriorChain: 0.2, QuadsSquat: 0.0, CoreMidline: 0.5, CardioMetabolic: 0.5},
@@ -133,15 +137,17 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"ghd sit up":        {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.3, QuadsSquat: 0.4, CoreMidline: 1.0, CardioMetabolic: 0.4},
 
 	// Bodyweight & Plyo
-	"burpee":            {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 1.0},
-	"bar facing burpee": {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 1.0},
-	"burpee over bar":   {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 1.0},
-	"push up":       {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.4},
-	"push-up":       {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.4},
-	"air squat":     {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.4, CardioMetabolic: 0.5},
-	"sit up":        {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.1, QuadsSquat: 0.2, CoreMidline: 0.9, CardioMetabolic: 0.3},
-	"sit-up":        {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.1, QuadsSquat: 0.2, CoreMidline: 0.9, CardioMetabolic: 0.3},
-	"lunge":         {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.5, CardioMetabolic: 0.5},
+	"burpee":                 {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.3, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 1.0},
+	"bar facing burpee":      {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 1.0},
+	"burpee over bar":        {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 1.0},
+	"push up":                {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.4},
+	"push-up":                {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.1, QuadsSquat: 0.0, CoreMidline: 0.6, CardioMetabolic: 0.4},
+	"air squat":              {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.4, CardioMetabolic: 0.5},
+	"pistol":                 {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.4, CardioMetabolic: 0.5},
+	"sit up":                 {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.1, QuadsSquat: 0.2, CoreMidline: 0.9, CardioMetabolic: 0.3},
+	"sit-up":                 {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.1, QuadsSquat: 0.2, CoreMidline: 0.9, CardioMetabolic: 0.3},
+	"abmat sit up":           {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.1, QuadsSquat: 0.2, CoreMidline: 0.9, CardioMetabolic: 0.3},
+	"lunge":                  {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.5, CardioMetabolic: 0.5},
 	"walking lunge":          {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.5, CardioMetabolic: 0.6},
 	"reverse lunge":          {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.5, CardioMetabolic: 0.5},
 	"jumping lunge":          {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.5, CardioMetabolic: 0.8},
@@ -149,6 +155,7 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"weighted walking lunge": {ShouldersPush: 0.2, UpperPullGrip: 0.2, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.7},
 	"sandbag lunge":          {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.7, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.6},
 	"sandbag walking lunge":  {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.7, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.7},
+	"broad jump":             {ShouldersPush: 0.1, UpperPullGrip: 0.0, PosteriorChain: 0.6, QuadsSquat: 0.8, CoreMidline: 0.4, CardioMetabolic: 0.7},
 	"burpee broad jump":      {ShouldersPush: 0.6, UpperPullGrip: 0.1, PosteriorChain: 0.6, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 1.0},
 	"box jump":               {ShouldersPush: 0.1, UpperPullGrip: 0.0, PosteriorChain: 0.6, QuadsSquat: 0.8, CoreMidline: 0.4, CardioMetabolic: 0.8},
 	"box step-up":            {ShouldersPush: 0.1, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.8, CoreMidline: 0.4, CardioMetabolic: 0.6},
@@ -156,8 +163,8 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"box step over":          {ShouldersPush: 0.1, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.8, CoreMidline: 0.4, CardioMetabolic: 0.7},
 	"weighted box step up":   {ShouldersPush: 0.2, UpperPullGrip: 0.2, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.7},
 	"weighted box step over": {ShouldersPush: 0.2, UpperPullGrip: 0.2, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
-	"wallball shot": {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
-	"wall ball":     {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
+	"wallball shot":          {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
+	"wall ball":              {ShouldersPush: 0.8, UpperPullGrip: 0.1, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.8},
 
 	// Cardio
 	"row":          {ShouldersPush: 0.1, UpperPullGrip: 0.8, PosteriorChain: 0.8, QuadsSquat: 0.7, CoreMidline: 0.6, CardioMetabolic: 0.9},
@@ -167,6 +174,9 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"run":          {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.4, CardioMetabolic: 0.9},
 	"double under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
 	"double-under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
+	"single under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
+	"single-under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
+	"crossover":    {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
 }
 
 var sortedCatalogKeys []string
@@ -226,9 +236,10 @@ func GetMovementWeights(name string) MovementMuscleWeights {
 
 // SessionLoadRecord represents one past completed session's loads.
 type SessionLoadRecord struct {
-	SessionID   string             `json:"session_id"`
-	CreatedAt   time.Time          `json:"created_at"`
-	MuscleLoads map[string]float64 `json:"muscle_loads"`
+	SessionID      string             `json:"session_id"`
+	CreatedAt      time.Time          `json:"created_at"`
+	MuscleLoads    map[string]float64 `json:"muscle_loads"`
+	RawMuscleLoads map[string]float64 `json:"raw_muscle_loads,omitempty"`
 }
 
 // MuscleReadinessStatus represents the current state of a single muscle group.
@@ -395,7 +406,7 @@ func IsNonLoadMovement(norm string) bool {
 		"warmup", "warm up", "cooldown", "cool down",
 		"breathing", "cat cow", "downward dog", "cobra", "scorpion",
 		"pigeon", "thoracic rotation", "t spine rotation",
-		"arm circle", "arm circles", "leg swing", "leg swings", "neck roll":
+		"arm circle", "arm circles", "leg swing", "leg swings", "neck roll", "quadruped hold":
 		return true
 	}
 	for _, sub := range []string{"stretch", "mobility", "yoga", "foam roll", "runner's lunge", "runners lunge", "스트레칭", "모빌리티", "요가", "풀기"} {
