@@ -68,9 +68,9 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"hang squat snatch":        {ShouldersPush: 0.6, UpperPullGrip: 0.4, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
 	"clean":                    {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
 	"power clean":              {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.5, CoreMidline: 0.6, CardioMetabolic: 0.6},
-	"squat clean":              {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.6, CardioMetabolic: 0.6},
+	"squat clean":              {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.6},
 	"hang power clean":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.5},
-	"hang squat clean":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.6},
+	"hang squat clean":         {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.6},
 	"clean & jerk":             {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.7},
 	"clean and jerk":           {ShouldersPush: 0.8, UpperPullGrip: 0.5, PosteriorChain: 0.9, QuadsSquat: 0.8, CoreMidline: 0.7, CardioMetabolic: 0.7},
 	"deadlift":                 {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 1.0, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.4},
@@ -562,6 +562,16 @@ func DetermineEvidenceStatus(evidence EvidenceCounts) string {
 
 // ComputeCurrentReadiness applies exponential decay to past session loads and computes current readiness.
 func ComputeCurrentReadiness(records []SessionLoadRecord, evidence EvidenceCounts, asOf time.Time) ProfileReadinessState {
+	useRawMode := false
+	for _, record := range records {
+		if !record.CreatedAt.After(asOf) && asOf.Sub(record.CreatedAt).Hours() <= 24*7 { // within 7 days
+			if len(record.RawMuscleLoads) > 0 {
+				useRawMode = true
+				break
+			}
+		}
+	}
+
 	evidenceStatus := DetermineEvidenceStatus(evidence)
 
 	if evidenceStatus == "no_history" {
@@ -622,6 +632,13 @@ func ComputeCurrentReadiness(records []SessionLoadRecord, evidence EvidenceCount
 				halfLife = 24.0
 			}
 			loadVal := rec.MuscleLoads[g]
+			if useRawMode {
+				if len(rec.RawMuscleLoads) > 0 {
+					loadVal = rec.RawMuscleLoads[g]
+				} else {
+					loadVal = estimateRawStrainFromLegacyScore(loadVal)
+				}
+			}
 			// Decay formula: Load * 2^(-hours / halfLife)
 			decayFactor := math.Pow(2.0, -hoursPassed/halfLife)
 			accumulatedFatigue[g] += loadVal * decayFactor
@@ -632,7 +649,12 @@ func ComputeCurrentReadiness(records []SessionLoadRecord, evidence EvidenceCount
 	var totalFatigue float64
 
 	for _, g := range AllMuscleGroups {
-		score := int(math.Round(math.Min(100.0, accumulatedFatigue[g])))
+		score := 0
+		if useRawMode {
+			score = int(math.Round(SaturateMuscleScore(accumulatedFatigue[g], ReadinessSaturationK)))
+		} else {
+			score = int(math.Round(math.Min(100.0, accumulatedFatigue[g])))
+		}
 		state, stateKO := StateFromFatigueScore(score)
 		muscles[g] = MuscleReadinessStatus{
 			Group:        g,
@@ -657,4 +679,12 @@ func ComputeCurrentReadiness(records []SessionLoadRecord, evidence EvidenceCount
 		Evidence:            evidence,
 		AsOf:                asOf,
 	}
+}
+
+func estimateRawStrainFromLegacyScore(score float64) float64 {
+	if !isFinitePositive(score) {
+		return 0.0
+	}
+	clamped := math.Min(99.0, score)
+	return -SessionSaturationK * math.Log(1.0-clamped/100.0)
 }

@@ -238,6 +238,7 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 	}
 
 	recordsBySession := make(map[string][]workoutprogress.Record, len(progressSessionIDs))
+	confirmedBySession := make(map[string][]db.PerformanceRecord, len(progressSessionIDs))
 	if len(progressSessionIDs) > 0 {
 		var recordRows []db.PerformanceRecord
 		if err := dbConn.WithContext(ctx).
@@ -250,6 +251,9 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 		for _, row := range recordRows {
 			sessionID := strings.TrimSpace(row.SessionID)
 			recordsBySession[sessionID] = append(recordsBySession[sessionID], PerformanceRecordResponse(row))
+			if row.IsConfirmed() {
+				confirmedBySession[sessionID] = append(confirmedBySession[sessionID], row)
+			}
 		}
 	}
 
@@ -277,6 +281,11 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 		if progress, ok := decodedProgress[i]; ok {
 			progCopy := progress
 			progPtr = &progCopy
+
+			results[i].SetFatigueWorkoutProgress(results[i].WorkoutProgress)
+			if confirmed := confirmedBySession[sessionID]; len(confirmed) > 0 {
+				results[i].SetConfirmedRecords(confirmed)
+			}
 		}
 		results[i].InputStatus = computeHistoryInputStatus(results[i], sessPtr, progPtr, recordsBySession[sessionID])
 		results[i].WorkoutProgress = nil

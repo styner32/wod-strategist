@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"sort"
@@ -124,13 +125,20 @@ func populateSessionFatigueWithSchema(res *db.AnalysisResult, schemaVersion int)
 	if res == nil || res.Status != "COMPLETED" {
 		return
 	}
+
 	scoreJSON := res.SessionScore
 	if scoreJSON == "" || scoreJSON == "{}" {
 		if res.Output != "" {
 			scoreJSON = worker.ParseSessionScore(res.Output)
 		}
 	}
-	if scoreJSON == "" || scoreJSON == "{}" {
+
+	progressJSON := res.FatigueWorkoutProgress()
+	if len(progressJSON) == 0 {
+		progressJSON = res.WorkoutProgress
+	}
+
+	if len(progressJSON) == 0 && (scoreJSON == "" || scoreJSON == "{}") {
 		if schemaVersion == 1 {
 			res.SessionFatigue = &db.SessionFatigue{
 				Status:                 "insufficient_evidence",
@@ -160,7 +168,13 @@ func populateSessionFatigueWithSchema(res *db.AnalysisResult, schemaVersion int)
 		sensorStatus = "failed"
 	}
 
-	loads, ok := fatigue.ComputeSessionMuscleLoads(scoreJSON)
+	loadRes, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+		WorkoutProgressJSON:   progressJSON,
+		ConfirmedRecords:      res.ConfirmedRecords(),
+		NormalizedWorkoutJSON: res.NormalizedWorkout,
+		SessionScoreJSON:      scoreJSON,
+	})
+
 	if !ok {
 		if schemaVersion == 1 {
 			res.SessionFatigue = &db.SessionFatigue{
@@ -172,6 +186,8 @@ func populateSessionFatigueWithSchema(res *db.AnalysisResult, schemaVersion int)
 		}
 		return
 	}
+
+	loads := loadRes.Loads
 
 	var total float64
 	muscles := make(map[string]int, len(fatigue.AllMuscleGroups))
@@ -255,7 +271,7 @@ func populateSessionFatigueWithSchema(res *db.AnalysisResult, schemaVersion int)
 	if schemaVersion == 1 {
 		res.SessionFatigue = &db.SessionFatigue{
 			Status:                 "available",
-			LoadCalculationVersion: 2,
+			LoadCalculationVersion: loadRes.CalculationVersion,
 			SensorStatus:           sensorStatus,
 			HeartRateAdjusted:      hrAdjusted,
 			OverallScore:           overallScore,
@@ -308,4 +324,22 @@ func hasRecognizedHighlightShape(raw string) bool {
 		}
 	}
 	return len(values) == 0
+}
+
+func (ctl *Controller) attachConfirmedPerformanceRecords(ctx context.Context, res *db.AnalysisResult) error {
+	if res == nil || !res.IsCompleted() || len(res.WorkoutProgress) == 0 {
+		return nil
+	}
+
+	sessionID := res.TrimmedSessionID()
+	var records []db.PerformanceRecord
+	err := ctl.db.WithContext(ctx).
+		Where("profile_id = ? AND session_id = ? AND status = ?", res.ProfileID, sessionID, "confirmed").
+		Order("start_secs ASC, id ASC").
+		Find(&records).Error
+	if err != nil {
+		return err
+	}
+	res.SetConfirmedRecords(records)
+	return nil
 }

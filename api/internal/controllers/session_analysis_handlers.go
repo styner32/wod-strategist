@@ -102,6 +102,7 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 			analysis.WODDescription = wodDescription
 		}
 		analysis.HighlightSegments = normalizeHighlightJSONForResponse(analysis.HighlightSegments)
+		ctl.attachConfirmedPerformanceRecords(ctx, &analysis)
 		populateSessionFatigueWithSchema(&analysis, workoutLoadSchemaVersion(c))
 		analysisResponse = &SessionAnalysisResultResponse{
 			AnalysisResult: analysis,

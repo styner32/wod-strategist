@@ -703,4 +703,34 @@ var _ = Describe("ComputeCurrentReadiness with RawMuscleLoads (v3 observation de
 		Expect(*r0.OverallFatigueScore).To(BeNumerically(">", *r22.OverallFatigueScore))
 		Expect(*r22.OverallFatigueScore).To(BeNumerically(">", *r46.OverallFatigueScore))
 	})
+
+	It("converts legacy v2 MuscleLoads via inverse saturation when mixed with v3 RawMuscleLoads and safely clamps 100-point legacy scores", func() {
+		now := time.Now().UTC()
+		evidence := fatigue.EvidenceCounts{TotalSessions: 2, ValidSessions: 2}
+		records := []fatigue.SessionLoadRecord{
+			{
+				SessionID: "v3-recent",
+				CreatedAt: now,
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupQuadsSquat: 40.0,
+				},
+			},
+			{
+				SessionID: "v2-legacy",
+				CreatedAt: now,
+				MuscleLoads: map[string]float64{
+					fatigue.GroupQuadsSquat:     85.0,
+					fatigue.GroupPosteriorChain: 100.0,
+					fatigue.GroupShouldersPush:  0.0,
+				},
+			},
+		}
+
+		res := fatigue.ComputeCurrentReadiness(records, evidence, now)
+
+		Expect(res.OverallFatigueScore).NotTo(BeNil())
+		Expect(res.Muscles[fatigue.GroupQuadsSquat].FatigueScore).To(BeNumerically("~", 78, 1))
+		Expect(res.Muscles[fatigue.GroupPosteriorChain].FatigueScore).To(BeNumerically("~", 94, 1))
+		Expect(res.Muscles[fatigue.GroupShouldersPush].FatigueScore).To(Equal(0))
+	})
 })

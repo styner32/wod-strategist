@@ -2,6 +2,7 @@ package fatigue
 
 import (
 	"encoding/json"
+	"math"
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/movement"
@@ -49,7 +50,7 @@ func ResolveNormalizedWorkoutLoads(raw string) map[string]float64 {
 		return map[string]float64{}
 	}
 
-	resolvedLoads := map[string]float64{}
+	totals := map[string][]float64{}
 	for _, workout := range normalizedWorkouts {
 		rawKey := movement.NormalizeKey(workout.Movement)
 		canonicalName := workout.Movement
@@ -67,7 +68,14 @@ func ResolveNormalizedWorkoutLoads(raw string) map[string]float64 {
 			continue
 		}
 
-		resolvedLoads[key] = *workout.WeightKG
+		entry := totals[key]
+		entry = append(entry, *workout.WeightKG)
+		totals[key] = entry
+	}
+
+	resolvedLoads := make(map[string]float64, len(totals))
+	for key, weights := range totals {
+		resolvedLoads[key] = averageFloats(weights)
 	}
 
 	return resolvedLoads
@@ -105,7 +113,11 @@ func IndexConfirmedRecords(records []db.PerformanceRecord, sourceVersion string)
 			continue
 		}
 
-		normalizedMovement := movement.NormalizeKey(record.Movement)
+		canonicalMov := record.Movement
+		if canonical := movement.Canonical(record.Movement); canonical != "" {
+			canonicalMov = canonical
+		}
+		normalizedMovement := movement.NormalizeKey(canonicalMov)
 		weights[normalizedMovement] = append(weights[normalizedMovement], *record.LoadKG)
 
 		result.ByMovementLoad[normalizedMovement] = ResolvedLoad{
@@ -113,14 +125,10 @@ func IndexConfirmedRecords(records []db.PerformanceRecord, sourceVersion string)
 		}
 	}
 
-	for movement, weights := range weights {
-		averageWeight := 0.0
-		for _, weight := range weights {
-			averageWeight += weight
-		}
-		averageWeight /= float64(len(weights))
-		if load, ok := result.ByMovementLoad[movement]; ok {
-			result.ByMovementLoad[movement] = ResolvedLoad{
+	for movKey, movWeights := range weights {
+		averageWeight := averageFloats(movWeights)
+		if load, ok := result.ByMovementLoad[movKey]; ok {
+			result.ByMovementLoad[movKey] = ResolvedLoad{
 				KG:    averageWeight,
 				Basis: load.Basis,
 			}
@@ -157,13 +165,17 @@ func ComputeIntervalRawStrain(
 		rawName = confirmedRecord.Movement
 	}
 
+	if rawName == "" {
+		return "", 0, false
+	}
+
 	canonicalName := rawName
 	if canonical := movement.Canonical(rawName); canonical != "" {
 		canonicalName = canonical
 	}
 
 	key := movement.NormalizeKey(canonicalName)
-	if IsNonLoadMovement(key) {
+	if IsNonLoadMovement(movement.NormalizeKey(rawName)) || IsNonLoadMovement(key) {
 		return "", 0, false
 	}
 
@@ -185,10 +197,21 @@ func computeIntervalBaseStrain(
 	profile MovementLoadProfile,
 	record *db.PerformanceRecord,
 ) (float64, bool) {
-	durSecs := interval.End - interval.Start
+	durSecs := 0.0
+	for _, event := range interval.RepEvents {
+		if event.Unit == "seconds" && event.End > event.Start {
+			durSecs += event.End - event.Start
+		}
+	}
+	if durSecs <= 0 {
+		durSecs = interval.End - interval.Start
+	}
 
 	// Row, Bike kind of movements
 	if profile.TimedOnly {
+		if durSecs <= 0 {
+			return 0, false
+		}
 		strain := (durSecs / 60.0) * profile.StrainPerMin
 		return strain, true
 	}
@@ -216,7 +239,10 @@ func computeIntervalBaseStrain(
 		return strain, true
 	}
 
-	return durSecs / 60.0 * profile.StrainPerMin, true
+	if durSecs <= 0 {
+		return 0, false
+	}
+	return (durSecs / 60.0) * profile.StrainPerMin, true
 }
 
 func loadIntervalLoad(
@@ -249,19 +275,66 @@ func loadIntervalLoad(
 	return 0, ""
 }
 
+func averageFloats(floats []float64) float64 {
+	if len(floats) == 0 {
+		return 0.0
+	}
+	sum := 0.0
+
+	for _, f := range floats {
+		sum += f
+	}
+	return sum / float64(len(floats))
+}
+
 // ComputeSessionMuscleLoadsFromInput computes session muscle loads from observed
 // workout progress, user-confirmed performance records, and normalized workout weights.
-//
-// TODO (Step 7): Decode WorkoutProgressJSON via workoutprogress.Decode (fallback to legacy v2 on empty/invalid/0 intervals),
-// call ResolveNormalizedWorkoutLoads and IndexConfirmedRecords, loop intervals calling ComputeIntervalRawStrain,
-// distribute raw strain via GetMovementWeights, saturate via SaturateMuscleScore(raw, SessionSaturationK), return version 3.
 func ComputeSessionMuscleLoadsFromInput(in SessionLoadInput) (SessionLoadResult, bool) {
-	loads, ok := ComputeSessionMuscleLoads(in.SessionScoreJSON)
-	if !ok {
+	progress, err := workoutprogress.Decode(in.WorkoutProgressJSON)
+	if err != nil || len(progress.Intervals) == 0 {
+		// fallback to legacy v2
+		loads, ok := ComputeSessionMuscleLoads(in.SessionScoreJSON)
+		if !ok {
+			return SessionLoadResult{}, false
+		}
+		return SessionLoadResult{Loads: loads, CalculationVersion: 2}, true
+	}
+
+	confirmed := IndexConfirmedRecords(in.ConfirmedRecords, progress.SourceVersion)
+	normalizedLoads := ResolveNormalizedWorkoutLoads(in.NormalizedWorkoutJSON)
+
+	rawLoads := make(map[string]float64, len(AllMuscleGroups))
+	loads := make(map[string]float64, len(AllMuscleGroups))
+	validAny := false
+
+	for _, interval := range progress.Intervals {
+		canonicalName, strain, ok := ComputeIntervalRawStrain(interval, confirmed, normalizedLoads, in.ProfileWeightKg)
+		if !ok {
+			continue
+		}
+
+		validAny = true
+		weights := GetMovementWeights(canonicalName)
+		rawLoads[GroupShouldersPush] += strain * weights.ShouldersPush
+		rawLoads[GroupUpperPullGrip] += strain * weights.UpperPullGrip
+		rawLoads[GroupPosteriorChain] += strain * weights.PosteriorChain
+		rawLoads[GroupQuadsSquat] += strain * weights.QuadsSquat
+		rawLoads[GroupCoreMidline] += strain * weights.CoreMidline
+		rawLoads[GroupCardioMetabolic] += strain * weights.CardioMetabolic
+	}
+
+	if !validAny {
 		return SessionLoadResult{}, false
 	}
+
+	for _, groupName := range AllMuscleGroups {
+		rawLoads[groupName] = math.Round(rawLoads[groupName]*100) / 100
+		loads[groupName] = SaturateMuscleScore(rawLoads[groupName], SessionSaturationK)
+	}
+
 	return SessionLoadResult{
 		Loads:              loads,
-		CalculationVersion: 2,
+		RawLoads:           rawLoads,
+		CalculationVersion: 3,
 	}, true
 }

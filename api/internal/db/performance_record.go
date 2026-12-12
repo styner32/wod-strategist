@@ -65,3 +65,11 @@ func (pr *PerformanceRecord) GetRepsIfExists() (int, bool) {
 
 	return *pr.Reps, true
 }
+
+func (pr *PerformanceRecord) IsConfirmed() bool {
+	if pr == nil || pr.Status != "confirmed" {
+		return false
+	}
+
+	return true
+}
