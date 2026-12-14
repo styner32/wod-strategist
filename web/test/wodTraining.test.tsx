@@ -6,6 +6,7 @@ import { createElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { WODTrainingPanel } from "../src/history/components/WODTrainingPanel";
 import { SessionReanalysisPanel } from "../src/history/components/SessionReanalysisPanel";
+import { DEFAULT_SESSION_REANALYSIS_MODEL } from "../src/history/sessionReanalysisModel";
 import { formatStartTimestamp, isWodWorkout, parseStartTimestamp, suggestWODEffort } from "../../shared/wodTraining";
 import { historyApi } from "../src/api/history";
 jest.mock("../src/api/history", () => ({
@@ -127,7 +128,7 @@ it("allows specifying start timestamp in SessionReanalysisPanel even when initia
     "WOD-20261020-01M5BDXZ9KGNFRHZVRRWPKG5H0",
     "wod-request",
     undefined,
-    undefined,
+    DEFAULT_SESSION_REANALYSIS_MODEL,
     undefined,
     135,
   );
@@ -139,7 +140,7 @@ it("allows specifying start timestamp in SessionReanalysisPanel even when initia
     "WOD-20261020-01M5BDXZ9KGNFRHZVRRWPKG5H0",
     "wod-request",
     undefined,
-    undefined,
+    DEFAULT_SESSION_REANALYSIS_MODEL,
     undefined,
     142.3,
   );

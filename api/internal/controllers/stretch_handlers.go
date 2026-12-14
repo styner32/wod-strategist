@@ -82,12 +82,17 @@ func (ctl *Controller) ListStretches(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
-// CreateStretch handles POST /stretches.
-func (ctl *Controller) CreateStretch(c *gin.Context) {
+type validatedStretchInput struct {
+	StretchInputRequest
+	nameKey   string
+	aliasKeys []string
+}
+
+func bindStretchInput(c *gin.Context) *validatedStretchInput {
 	var req StretchInputRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-		return
+		return nil
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
@@ -99,19 +104,19 @@ func (ctl *Controller) CreateStretch(c *gin.Context) {
 	nameRuneCount := utf8.RuneCountInString(req.Name)
 	if nameRuneCount < 1 || nameRuneCount > 120 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name must be between 1 and 120 characters"})
-		return
+		return nil
 	}
 	if utf8.RuneCountInString(req.Description) > 4000 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "description exceeds max length of 4000"})
-		return
+		return nil
 	}
 	if utf8.RuneCountInString(req.DurationHint) > 200 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "duration_hint exceeds max length of 200"})
-		return
+		return nil
 	}
 	if utf8.RuneCountInString(req.Caution) > 1000 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "caution exceeds max length of 1000"})
-		return
+		return nil
 	}
 
 	nameKey := db.NormalizeStretchKey(req.Name)
@@ -124,7 +129,7 @@ func (ctl *Controller) CreateStretch(c *gin.Context) {
 		aliasRuneCount := utf8.RuneCountInString(trimmedA)
 		if aliasRuneCount < 1 || aliasRuneCount > 120 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "alias must be between 1 and 120 characters"})
-			return
+			return nil
 		}
 		keyA := db.NormalizeStretchKey(trimmedA)
 		if keyA == "" || keyA == nameKey {
@@ -138,19 +143,58 @@ func (ctl *Controller) CreateStretch(c *gin.Context) {
 		cleanAliasKeys = append(cleanAliasKeys, keyA)
 	}
 
-	allKeys := append([]string{nameKey}, cleanAliasKeys...)
+	req.Aliases = cleanAliases
+	return &validatedStretchInput{
+		StretchInputRequest: req,
+		nameKey:             nameKey,
+		aliasKeys:           cleanAliasKeys,
+	}
+}
+
+func (ctl *Controller) stretchKeysAvailable(c *gin.Context, req *validatedStretchInput, excludeID uint64) bool {
+	keys := append([]string{req.nameKey}, req.aliasKeys...)
+	ctx := c.Request.Context()
+	stretches := ctl.db.WithContext(ctx).Model(&db.Stretch{}).Where("normalized_key IN ?", keys)
+	aliases := ctl.db.WithContext(ctx).Model(&db.StretchAlias{}).Where("normalized_key IN ?", keys)
+	if excludeID != 0 {
+		stretches = stretches.Where("id != ?", excludeID)
+		aliases = aliases.Where("stretch_id != ?", excludeID)
+	}
 
 	var stretchCount, aliasCount int64
-	if err := ctl.db.WithContext(c.Request.Context()).Model(&db.Stretch{}).Where("normalized_key IN ?", allKeys).Count(&stretchCount).Error; err != nil {
+	if err := stretches.Count(&stretchCount).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check stretch key collision"})
-		return
+		return false
 	}
-	if err := ctl.db.WithContext(c.Request.Context()).Model(&db.StretchAlias{}).Where("normalized_key IN ?", allKeys).Count(&aliasCount).Error; err != nil {
+	if err := aliases.Count(&aliasCount).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check alias key collision"})
-		return
+		return false
 	}
 	if stretchCount > 0 || aliasCount > 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "name or alias already in use"})
+		return false
+	}
+	return true
+}
+
+func (req *validatedStretchInput) createAliases(tx *gorm.DB, stretchID uint64) error {
+	for i, alias := range req.Aliases {
+		row := db.StretchAlias{
+			StretchID:     stretchID,
+			Alias:         alias,
+			NormalizedKey: req.aliasKeys[i],
+		}
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CreateStretch handles POST /stretches.
+func (ctl *Controller) CreateStretch(c *gin.Context) {
+	req := bindStretchInput(c)
+	if req == nil || !ctl.stretchKeysAvailable(c, req, 0) {
 		return
 	}
 
@@ -158,7 +202,7 @@ func (ctl *Controller) CreateStretch(c *gin.Context) {
 	err := ctl.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		createdStretch = db.Stretch{
 			Name:          req.Name,
-			NormalizedKey: nameKey,
+			NormalizedKey: req.nameKey,
 			TargetArea:    req.TargetArea,
 			Description:   req.Description,
 			DurationHint:  req.DurationHint,
@@ -169,24 +213,14 @@ func (ctl *Controller) CreateStretch(c *gin.Context) {
 		if err := tx.Create(&createdStretch).Error; err != nil {
 			return err
 		}
-		for i, aliasStr := range cleanAliases {
-			aliasRow := db.StretchAlias{
-				StretchID:     createdStretch.ID,
-				Alias:         aliasStr,
-				NormalizedKey: cleanAliasKeys[i],
-			}
-			if err := tx.Create(&aliasRow).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return req.createAliases(tx, createdStretch.ID)
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create stretch"})
 		return
 	}
 
-	c.JSON(http.StatusCreated, ctl.buildStretchResponse(createdStretch, cleanAliases))
+	c.JSON(http.StatusCreated, ctl.buildStretchResponse(createdStretch, req.Aliases))
 }
 
 // UpdateStretch handles PUT /stretches/:id.
@@ -208,79 +242,14 @@ func (ctl *Controller) UpdateStretch(c *gin.Context) {
 		return
 	}
 
-	var req StretchInputRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-		return
-	}
-
-	req.Name = strings.TrimSpace(req.Name)
-	req.TargetArea = strings.TrimSpace(req.TargetArea)
-	req.Description = strings.TrimSpace(req.Description)
-	req.DurationHint = strings.TrimSpace(req.DurationHint)
-	req.Caution = strings.TrimSpace(req.Caution)
-
-	nameRuneCount := utf8.RuneCountInString(req.Name)
-	if nameRuneCount < 1 || nameRuneCount > 120 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "name must be between 1 and 120 characters"})
-		return
-	}
-	if utf8.RuneCountInString(req.Description) > 4000 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "description exceeds max length of 4000"})
-		return
-	}
-	if utf8.RuneCountInString(req.DurationHint) > 200 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "duration_hint exceeds max length of 200"})
-		return
-	}
-	if utf8.RuneCountInString(req.Caution) > 1000 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "caution exceeds max length of 1000"})
-		return
-	}
-
-	nameKey := db.NormalizeStretchKey(req.Name)
-	seenAliasKeys := make(map[string]struct{})
-	cleanAliases := make([]string, 0)
-	cleanAliasKeys := make([]string, 0)
-
-	for _, a := range req.Aliases {
-		trimmedA := strings.TrimSpace(a)
-		aliasRuneCount := utf8.RuneCountInString(trimmedA)
-		if aliasRuneCount < 1 || aliasRuneCount > 120 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "alias must be between 1 and 120 characters"})
-			return
-		}
-		keyA := db.NormalizeStretchKey(trimmedA)
-		if keyA == "" || keyA == nameKey {
-			continue
-		}
-		if _, dup := seenAliasKeys[keyA]; dup {
-			continue
-		}
-		seenAliasKeys[keyA] = struct{}{}
-		cleanAliases = append(cleanAliases, trimmedA)
-		cleanAliasKeys = append(cleanAliasKeys, keyA)
-	}
-
-	allKeys := append([]string{nameKey}, cleanAliasKeys...)
-
-	var stretchCount, aliasCount int64
-	if err := ctl.db.WithContext(c.Request.Context()).Model(&db.Stretch{}).Where("normalized_key IN ? AND id != ?", allKeys, id).Count(&stretchCount).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check stretch key collision"})
-		return
-	}
-	if err := ctl.db.WithContext(c.Request.Context()).Model(&db.StretchAlias{}).Where("normalized_key IN ? AND stretch_id != ?", allKeys, id).Count(&aliasCount).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check alias key collision"})
-		return
-	}
-	if stretchCount > 0 || aliasCount > 0 {
-		c.JSON(http.StatusConflict, gin.H{"error": "name or alias already in use"})
+	req := bindStretchInput(c)
+	if req == nil || !ctl.stretchKeysAvailable(c, req, id) {
 		return
 	}
 
 	err = ctl.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		existing.Name = req.Name
-		existing.NormalizedKey = nameKey
+		existing.NormalizedKey = req.nameKey
 		existing.TargetArea = req.TargetArea
 		existing.Description = req.Description
 		existing.DurationHint = req.DurationHint
@@ -295,24 +264,14 @@ func (ctl *Controller) UpdateStretch(c *gin.Context) {
 			return err
 		}
 
-		for i, aliasStr := range cleanAliases {
-			aliasRow := db.StretchAlias{
-				StretchID:     id,
-				Alias:         aliasStr,
-				NormalizedKey: cleanAliasKeys[i],
-			}
-			if err := tx.Create(&aliasRow).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return req.createAliases(tx, id)
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update stretch"})
 		return
 	}
 
-	c.JSON(http.StatusOK, ctl.buildStretchResponse(existing, cleanAliases))
+	c.JSON(http.StatusOK, ctl.buildStretchResponse(existing, req.Aliases))
 }
 
 // DeleteStretch handles DELETE /stretches/:id.

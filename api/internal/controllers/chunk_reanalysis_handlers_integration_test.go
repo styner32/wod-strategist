@@ -244,3 +244,72 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 		Expect(pending).To(HaveLen(1))
 	})
 })
+
+var _ = Describe("POST /api/v1/sessions/:session_id/chunks/batch-reanalyses", Ordered, ContinueOnFailure, func() {
+	var router *gin.Engine
+
+	BeforeAll(func() {
+		ensureTestDB()
+		queue := testhelpers.NewQueueClient()
+		DeferCleanup(queue.Close)
+		router = newTestRouterWithAuthService(controllers.Config{
+			QueueClient:           queue,
+			EnableChunkReanalysis: true,
+		})
+	})
+
+	BeforeEach(func() {
+		testhelpers.CleanupDB(dbConn)
+		testhelpers.FlushRedis()
+	})
+
+	It("replays only matching per-chunk keys when another key belongs to a different chunk", func() {
+		profile := testhelpers.CreateProfile(dbConn, &db.Profile{})
+		var owner db.User
+		Expect(dbConn.First(&owner, profile.UserID).Error).To(Succeed())
+		session := testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID:   "WOD-20260715-01JREANALYSISBATCH00000",
+			ProfileID:   profile.ID,
+			WorkoutType: "wod",
+		})
+		createChunk := func() db.ChunkAnalysisResult {
+			return testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+				SessionID: session.SessionID,
+				ProfileID: profile.ID,
+				Status:    "COMPLETED",
+			})
+		}
+		conflict, valid := createChunk(), createChunk()
+		testhelpers.CreateChunkReanalysisRun(dbConn, &db.ChunkReanalysisRun{
+			SessionID:             session.SessionID,
+			ProfileID:             profile.ID,
+			ChunkAnalysisResultID: valid.ID,
+			ClientRequestID:       fmt.Sprintf("batch:%d", conflict.ID),
+			Status:                db.ChunkReanalysisStatusCompleted,
+		})
+
+		post := func() controllers.CreateBatchChunkReanalysisResponse {
+			path := fmt.Sprintf("/api/v1/sessions/%s/chunks/batch-reanalyses", session.SessionID)
+			body := fmt.Sprintf(`{"client_request_id":"batch","chunk_ids":[%d,%d]}`, conflict.ID, valid.ID)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, newAuthorizedJSONRequest(http.MethodPost, path, body, &owner))
+			Expect(response.Code).To(Equal(http.StatusAccepted), response.Body.String())
+			var result controllers.CreateBatchChunkReanalysisResponse
+			Expect(json.Unmarshal(response.Body.Bytes(), &result)).To(Succeed())
+			return result
+		}
+
+		first := post()
+		Expect(first.Failures).To(Equal([]controllers.BatchChunkReanalysisFailureItem{{
+			ChunkID: conflict.ID,
+			Error:   "a re-analysis is already active or the request was already submitted",
+		}}))
+		Expect(first.QueuedRuns).To(HaveLen(1))
+		Expect(first.QueuedRuns[0].ChunkID).To(Equal(valid.ID))
+		Expect(post()).To(Equal(first))
+		pending, err := inspector.ListPendingTasks("default")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pending).To(HaveLen(1))
+		Expect(pending[0].ID).To(Equal(first.QueuedRuns[0].TaskID))
+	})
+})

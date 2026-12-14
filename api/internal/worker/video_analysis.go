@@ -827,11 +827,11 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	}
 	newWOD := w.wodEvaluationVersion(ctx, p) == 1
 	wodStart := wodeval.Start{}
-	wodComplete := true
+	pass2 := pass2Results{wodComplete: true}
 	if newWOD {
 		wodStart = w.detectWODStart(ctx, p, upload, segments, nil, observeWODUsage)
 		segments = trimWODSegments(segments, wodStart)
-		wodComplete = w.wodCoverageComplete(ctx, p, wodStart)
+		pass2.wodComplete = w.wodCoverageComplete(ctx, p, wodStart)
 	}
 	indexedSegments := segments
 	maxSegs := maxSegmentsForDuration(upload.VideoDuration)
@@ -866,15 +866,10 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	// ── Pass 2: Observe each segment independently ──
 	wodContext := promptpkg.BuildWODContext(p.WODDescription)
 
-	var wodEvidence []wodSegmentEvidence
-	var progressIntervals []workoutprogress.Interval
-	var progressGaps []workoutprogress.Gap
 	for _, seg := range omittedSegments {
-		progressGaps = append(progressGaps, workoutprogress.Gap{Start: convertToSeconds(seg.Start).Seconds(), End: convertToSeconds(seg.End).Seconds(), Clock: "media", Reason: "segment_budget_omitted"})
+		pass2.gaps = append(pass2.gaps, workoutprogress.Gap{Start: convertToSeconds(seg.Start).Seconds(), End: convertToSeconds(seg.End).Seconds(), Clock: "media", Reason: "segment_budget_omitted"})
 	}
-	progressGaps = append(progressGaps, skippedNonExerciseGaps(skippedSegments, indexedSegments)...)
-	var allAnalysis strings.Builder
-	var highlightCandidates []highlightCandidate
+	pass2.gaps = append(pass2.gaps, skippedNonExerciseGaps(skippedSegments, indexedSegments)...)
 	type segmentAnalysisResult struct {
 		analysis string
 		err      error
@@ -888,7 +883,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	}
 	windows := splitPass2WindowsWithNaturalBoundaries(
 		segments,
-		progressGaps,
+		pass2.gaps,
 		w.sessionCaptureDiscontinuities(ctx, p.SessionID, p.ProfileID),
 		minClipStart,
 		w.loadSessionTimelineChunks(p.SessionID, p.WorkoutType),
@@ -909,8 +904,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	preparedWindows := make([]preparedPass2Window, len(windows))
 	for i, win := range windows {
 		seg := win.Seg
-		start := convertToSeconds(seg.Start)
-		end := convertToSeconds(seg.End)
+		start, end := win.ClipStart, win.ClipEnd
 
 		segPrompt := w.buildSegmentAnalysisPrompt(p, seg, wodContext)
 		trackingPrompt, trackingImages := w.pass2TrackingInputs(ctx, trackingRefs, start.Seconds(), end.Seconds())
@@ -1215,87 +1209,45 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	}
 
 	for i, win := range windows {
-		seg := win.Seg
-		start := convertToSeconds(seg.Start)
-		end := convertToSeconds(seg.End)
 		res := segResults[i]
 
 		apiCalls++
 		if res.err != nil {
-			wodComplete = false
+			pass2.wodComplete = false
 			_, failedGaps := parseWorkoutObservations("", win.core(), i)
-			progressGaps = append(progressGaps, failedGaps...)
+			pass2.gaps = append(pass2.gaps, failedGaps...)
 			w.logger.Error("Segment analysis failed, skipping",
 				zap.Int("segment", i+1),
-				zap.String("type", seg.Type),
+				zap.String("type", win.Seg.Type),
 				zap.Error(res.err))
 			continue
 		}
-		segAnalysis := res.analysis
-
-		observedIntervals, observedGaps := parseWorkoutObservations(segAnalysis, seg, i)
-		observedIntervals, observedGaps = ownWindowObservations(observedIntervals, observedGaps, win)
-		if newWOD && !isFullyObservedRestWindow(win.core(), observedIntervals, observedGaps) {
-			if evidence, ok := decodeWODEvidenceList(segAnalysis, seg); ok {
-				wodEvidence = append(wodEvidence, clipWODEvidence(evidence, win)...)
-			} else if !strings.Contains(segAnalysis, "```wod_evidence") {
-				if fallback, ok := wodEvidenceFromObservedIntervals(observedIntervals); ok {
-					wodEvidence = append(wodEvidence, fallback...)
-				} else {
-					wodComplete = false
-				}
-			} else {
-				wodComplete = false
-			}
-		}
-		progressIntervals = append(progressIntervals, observedIntervals...)
-		progressGaps = append(progressGaps, observedGaps...)
-		highlightCandidates = append(highlightCandidates, parseHighlightCandidates(segAnalysis, highlightSource{
-			Index:           i,
-			Start:           start.Seconds(),
-			End:             end.Seconds(),
-			Movement:        seg.Type,
-			HasBounds:       true,
-			HardGapBoundary: !win.Split,
-		})...)
-
-		headerSeg := seg
-		if !win.Split {
-			headerSeg = win.core()
-		}
-		allAnalysis.WriteString(fmt.Sprintf("\n\n---\n## 세그먼트 %d: %s (%s ~ %s)\n\n", i+1, headerSeg.Type, headerSeg.Start, headerSeg.End))
-		allAnalysis.WriteString(segAnalysis)
+		pass2.addWindow(i, win, res.analysis, newWOD)
 	}
-	sortWODEvidence(wodEvidence)
+	sortWODEvidence(pass2.wodEvidence)
 
-	analysis := allAnalysis.String()
+	analysis := pass2.output.String()
 	if analysis == "" {
 		return fmt.Errorf("all segment analyses failed")
 	}
 
-	normalizedHighlights := consolidateHighlightCandidates(highlightCandidates, HighlightNormalizeOptions{
-		VideoEndSeconds: upload.VideoDuration.Seconds(),
-	})
-	highlightSegments := ""
-	if len(normalizedHighlights) > 0 {
-		highlightSegments = MarshalHighlightSegments(normalizedHighlights)
-	}
+	highlightSegments, eventCount := pass2.highlightSegments(upload.VideoDuration.Seconds())
 	w.logger.Info("Highlight evidence consolidated",
 		zap.String("session_id", p.SessionID),
-		zap.Int("candidate_count", len(highlightCandidates)),
-		zap.Int("event_count", len(normalizedHighlights)))
+		zap.Int("candidate_count", len(pass2.highlights)),
+		zap.Int("event_count", eventCount))
 	normalizedWorkout := ""
 	if (p.WorkoutType == "" || p.WorkoutType == WorkoutTypeWOD) && strings.TrimSpace(p.WODDescription) != "" {
 		normalizedWorkout = w.normalizeWorkout(ctx, p.SessionID, p.ProfileID, p.WODDescription, p.Movements)
 	}
-	progress := w.buildWorkoutProgress(ctx, p, localFilePath, progressIntervals, progressGaps, upload.VideoDuration.Seconds(), normalizedWorkout)
+	progress := w.buildWorkoutProgress(ctx, p, localFilePath, pass2.intervals, pass2.gaps, upload.VideoDuration.Seconds(), normalizedWorkout)
 	progressJSON, err := json.Marshal(progress)
 	if err != nil {
 		return fmt.Errorf("encode workout progress: %w", err)
 	}
 	var sessionScore string
 	if newWOD {
-		sessionScore = w.synthesizeWODWithProgress(ctx, p, wodStart, wodEvidence, wodComplete, progress, "", observeWODUsage)
+		sessionScore = w.synthesizeWODWithProgress(ctx, p, wodStart, pass2.wodEvidence, pass2.wodComplete, progress, "", observeWODUsage)
 	} else {
 		sessionScore = w.assessWorkoutProgress(ctx, p, progress, "", observeWODUsage)
 	}
@@ -1622,21 +1574,26 @@ func (w *Worker) buildChunkSegments(sessionID string, workoutType string) ([]Seg
 }
 
 func formatSegmentTimestamp(seconds float64) string {
+	stamp, _ := segmentTimestamp(seconds)
+	return stamp
+}
+
+// A generated clip timestamp and its video request must use the same centisecond.
+func segmentTimestamp(seconds float64) (string, time.Duration) {
 	if seconds < 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
-		return "0:00"
+		return "0:00", 0
 	}
-	totalCentis := int64(math.Round(seconds * 100))
-	totalSeconds := totalCentis / 100
-	centis := totalCentis % 100
-	minutes := totalSeconds / 60
-	wholeSeconds := totalSeconds % 60
-	if centis == 0 {
-		return fmt.Sprintf("%d:%02d", minutes, wholeSeconds)
+	centis := int64(math.Round(seconds * 100))
+	duration := time.Duration(centis) * 10 * time.Millisecond
+	minutes, whole, fraction := centis/6000, centis/100%60, centis%100
+	switch {
+	case fraction == 0:
+		return fmt.Sprintf("%d:%02d", minutes, whole), duration
+	case fraction%10 == 0:
+		return fmt.Sprintf("%d:%02d.%d", minutes, whole, fraction/10), duration
+	default:
+		return fmt.Sprintf("%d:%02d.%02d", minutes, whole, fraction), duration
 	}
-	if centis%10 == 0 {
-		return fmt.Sprintf("%d:%02d.%d", minutes, wholeSeconds, centis/10)
-	}
-	return fmt.Sprintf("%d:%02d.%02d", minutes, wholeSeconds, centis)
 }
 
 // mergeSegmentsByMovement combines adjacent segments that have the same exercise
@@ -1805,61 +1762,77 @@ func parseTriagedSegments(output string, allSegments []Segment, maxSegs int) []S
 	return selected
 }
 
+type segmentBounds struct{ start, end time.Duration }
+
+// Keep the original timestamps for prompts and cache keys.
+func segmentTimes(segments []Segment) []segmentBounds {
+	times := make([]segmentBounds, len(segments))
+	for i, seg := range segments {
+		times[i] = segmentBounds{convertToSeconds(seg.Start), convertToSeconds(seg.End)}
+	}
+	return times
+}
+
 // convertToSeconds parses fractional or whole "MM:SS", "H:MM:SS", and plain
 // seconds formats to time.Duration.
 func convertToSeconds(input string) time.Duration {
-	duration, ok := parseSegmentTimestamp(input)
-	if !ok {
-		return 0
-	}
+	duration, _ := parseSegmentTimestamp(input)
 	return duration
 }
 
 func parseSegmentTimestamp(input string) (time.Duration, bool) {
 	input = strings.TrimSpace(input)
-	if strings.Contains(input, ":") {
-		parts := strings.Split(input, ":")
-		if len(parts) == 3 {
-			hours, hoursErr := strconv.Atoi(parts[0])
-			mins, minsErr := strconv.Atoi(parts[1])
-			secs, secsErr := strconv.ParseFloat(parts[2], 64)
-			if hoursErr != nil || minsErr != nil || secsErr != nil || hours < 0 || mins < 0 || secs < 0 {
-				return 0, false
-			}
-			return secondsDuration(float64(hours*3600+mins*60) + secs), true
-		}
-		if len(parts) == 2 {
-			mins, minsErr := strconv.Atoi(parts[0])
-			secs, secsErr := strconv.ParseFloat(parts[1], 64)
-			if minsErr != nil || secsErr != nil || mins < 0 || secs < 0 {
-				return 0, false
-			}
-			return secondsDuration(float64(mins*60) + secs), true
+	if !strings.Contains(input, ":") {
+		seconds, err := strconv.ParseFloat(strings.TrimSuffix(input, "s"), 64)
+		if err == nil && seconds >= 0 {
+			return secondsDuration(seconds), true
 		}
 		return 0, false
 	}
-	clean := strings.TrimSuffix(input, "s")
-	if seconds, err := strconv.ParseFloat(clean, 64); err == nil && seconds >= 0 {
-		return secondsDuration(seconds), true
+	parts := strings.Split(input, ":")
+	if len(parts) > 3 {
+		return 0, false
 	}
-	return 0, false
+	// Fold hours and minutes into whole seconds before adding fractional seconds.
+	whole := 0
+	for _, part := range parts[:len(parts)-1] {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		whole = (whole + n) * 60
+	}
+	seconds, err := strconv.ParseFloat(parts[len(parts)-1], 64)
+	if err != nil || seconds < 0 {
+		return 0, false
+	}
+	return secondsDuration(float64(whole) + seconds), true
 }
 
-// filterSegments returns valid media intervals in chronological order. The
-// model can emit sets out of order, and a malformed timestamp is not time zero.
+// filterSegments returns valid media intervals in chronological order.
 func filterSegments(segments []Segment, videoDuration time.Duration) []Segment {
+	valid, _ := filterSegmentsWithEnd(segments, videoDuration)
+	return valid
+}
+
+func filterSegmentsWithEnd(segments []Segment, videoDuration time.Duration) ([]Segment, float64) {
 	var valid []Segment
+	var lastEnd time.Duration
+	starts := make(map[string]time.Duration, len(segments))
 	for _, seg := range segments {
-		startDur, startOK := parseSegmentTimestamp(seg.Start)
-		endDur, endOK := parseSegmentTimestamp(seg.End)
-		if startOK && endOK && startDur >= 0 && startDur < videoDuration && endDur > startDur && endDur <= videoDuration+5*time.Second {
-			valid = append(valid, seg)
+		start, startOK := parseSegmentTimestamp(seg.Start)
+		end, endOK := parseSegmentTimestamp(seg.End)
+		if !startOK || !endOK || start < 0 || start >= videoDuration || end <= start || end > videoDuration+5*time.Second {
+			continue
 		}
+		starts[seg.Start] = start
+		valid = append(valid, seg)
+		lastEnd = max(lastEnd, end)
 	}
 	sort.SliceStable(valid, func(i, j int) bool {
-		return convertToSeconds(valid[i].Start) < convertToSeconds(valid[j].Start)
+		return starts[valid[i].Start] < starts[valid[j].Start]
 	})
-	return valid
+	return valid, lastEnd.Seconds()
 }
 
 // handleVideoAnalysisLegacy is the original file-upload based path.

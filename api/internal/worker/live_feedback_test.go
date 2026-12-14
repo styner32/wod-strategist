@@ -247,6 +247,43 @@ var _ = Describe("Live coaching evidence window", func() {
 	})
 })
 
+var _ = Describe("isPass1ExplicitRest", func() {
+	rest := activity.ConfirmedRest(10)
+	partial := activity.ConfirmedRest(10)
+	partial.Unassessed = []activity.Interval{{Start: 1, End: 3, Reason: "occluded"}}
+
+	DescribeTable("checks rest evidence independently of target tracking",
+		func(doc activity.Observations, signals string, want bool) {
+			row := liveTestRow(1, 0, 10)
+			row.ExerciseType = "rest"
+			row.ObservedSignals = signals
+			row.TargetCues = `{"reference_image":"target.jpg"}`
+			raw, err := json.Marshal(doc)
+			Expect(err).NotTo(HaveOccurred())
+			row.MovementObservations = raw
+
+			Expect(isPass1ExplicitRest([]db.ChunkAnalysisResult{row}, 0)).To(Equal(want))
+		},
+		Entry("accepts identified rest with confident tracking", rest, "{}", true),
+		Entry("requires a fully assessed rest interval", partial, "{}", false),
+		Entry("rejects a conflicting rep count", rest, `{"rep_count":1}`, false),
+	)
+})
+
+var _ = Describe("isPass1ExplicitNotVisible", func() {
+	It("rejects an ambiguous target with a stored reference image", func() {
+		row := liveTestRow(1, 0, 10)
+		row.ExerciseType = ""
+		row.TargetConfidence = 0
+		row.TargetCues = `{"ambiguous":true,"reference_image":"target.jpg"}`
+		raw, err := json.Marshal(activity.ConfirmedNotVisible(0, 10, false))
+		Expect(err).NotTo(HaveOccurred())
+		row.MovementObservations = raw
+
+		Expect(isPass1ExplicitNotVisible([]db.ChunkAnalysisResult{row}, 0)).To(BeFalse())
+	})
+})
+
 var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure, func() {
 	var conn *gorm.DB
 	var w *Worker

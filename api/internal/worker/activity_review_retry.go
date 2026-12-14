@@ -1131,12 +1131,9 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 		workItems = append(workItems, wi)
 	}
-	asyncClient, asyncOK := w.frameGridAsyncBatchClient()
-	syncBatchClient, syncBatchOK := w.frameGridBatchClient()
-	useAsyncBatch := asyncOK && w.QueueClient != nil && localProbed && len(workItems) > 0
-	useBlockingBatch := syncBatchOK && w.QueueClient == nil && localProbed && len(workItems) > 0
-
-	if useAsyncBatch || useBlockingBatch {
+	batchClient, batchEnabled := w.frameGridBatchClient()
+	if batchEnabled && localProbed && len(workItems) > 0 {
+		useAsyncBatch := w.QueueClient != nil
 		type batchPreparedItem struct {
 			wi            preparedWindowInputs
 			prompt        string
@@ -1206,7 +1203,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			}
 			reserved := make([]reservedBatchItem, 0, len(indices))
 			lease := activityReviewLeaseDuration
-			if useBlockingBatch {
+			if !useAsyncBatch {
 				lease += w.geminiBatchTimeout()
 			}
 			for _, idx := range indices {
@@ -1243,27 +1240,24 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				byKey[r.item.wi.slot.Key] = r.item.wi
 			}
 
+			var batchResults []gemini.BatchSegmentResult
+			var batchErr error
+			failureMessage := "activity review batch failed; falling back to synchronous window execution"
 			if useAsyncBatch {
 				submitCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
-				submitStatus, submitErr := asyncClient.SubmitFrameGridsBatch(submitCtx, gemini.ModelHydrogen4, reqs)
+				submitStatus, submitErr := batchClient.SubmitFrameGridsBatch(submitCtx, gemini.ModelHydrogen4, reqs)
 				cancel()
 				if submitErr != nil && (ctx.Err() != nil || errors.Is(submitErr, db.ErrSessionWorkCancelled)) {
 					return submitErr
 				}
-				if submitErr != nil || submitStatus == nil {
-					w.logger.Warn("activity review async batch submit failed; falling back to synchronous window execution",
-						zap.String("session_id", p.SessionID),
-						zap.Int("window_count", len(reserved)),
-						zap.Error(submitErr))
-					if syncErr := w.markActivityReviewWindowsSyncOnly(ctx, p, workerToken, winKeys); syncErr != nil && !errors.Is(syncErr, errActivitySourceSuperseded) {
-						return syncErr
-					}
-					for _, r := range reserved {
-						fallbackItems = append(fallbackItems, r.item.wi)
-					}
-					continue
-				}
-				if !submitStatus.Done {
+				switch {
+				case submitErr != nil || submitStatus == nil:
+					failureMessage = "activity review async batch submit failed; falling back to synchronous window execution"
+					batchErr = submitErr
+				case submitStatus.Done:
+					failureMessage = "activity review batch completed with error; falling back to synchronous window execution"
+					batchResults, batchErr = submitStatus.Results, submitStatus.Err
+				default:
 					submittedAt := time.Now().UTC()
 					nextPollAt := earlierActivityReviewPoll(poll.at, submittedAt.Add(w.nextActivityReviewBatchPollDelay(0, submittedAt)))
 					subErr := w.recordActivityReviewBatchSubmitted(ctx, p, workerToken, activityReviewBatchJob{
@@ -1275,7 +1269,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 					}, nextPollAt, &poll)
 					if subErr != nil {
 						cancelCtx, cancelCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-						cancelErr := asyncClient.CancelBatchJob(cancelCtx, submitStatus.JobName)
+						cancelErr := batchClient.CancelBatchJob(cancelCtx, submitStatus.JobName)
 						cancelCancel()
 						if cancelErr != nil && !isTerminalBatchCancelError(cancelErr) {
 							w.logger.Warn("failed to cancel unrecorded activity review batch job; retaining job ID for retry",
@@ -1292,46 +1286,20 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 					}
 					continue
 				}
-				if submitStatus.Err != nil || len(submitStatus.Results) != len(reserved) {
-					batchErr := submitStatus.Err
-					if batchErr == nil {
-						batchErr = fmt.Errorf("unexpected activity review batch result count: got %d, want %d", len(submitStatus.Results), len(reserved))
-					}
-					w.logger.Warn("activity review batch completed with error; falling back to synchronous window execution",
-						zap.String("session_id", p.SessionID),
-						zap.Int("window_count", len(reserved)),
-						zap.Error(batchErr))
-					if syncErr := w.markActivityReviewWindowsSyncOnly(ctx, p, workerToken, winKeys); syncErr != nil && !errors.Is(syncErr, errActivitySourceSuperseded) {
-						return syncErr
-					}
-					for _, r := range reserved {
-						fallbackItems = append(fallbackItems, r.item.wi)
-					}
-					continue
+			} else {
+				batchCtx, cancel := context.WithTimeout(ctx, w.geminiBatchTimeout())
+				batchResults, batchErr = batchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.ModelHydrogen4, reqs)
+				cancel()
+				if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
+					return batchErr
 				}
-				retryNextAt, applyErr := w.applyActivityReviewBatchResults(ctx, p, rows, slotsByKey, workerToken, "", winKeys, attemptNums, submitStatus.Results)
-				if applyErr != nil {
-					return applyErr
-				}
-				for wk, nextAt := range retryNextAt {
-					wi := byKey[wk]
-					wi.slot.NextAttemptAt = &nextAt
-					fallbackItems = append(fallbackItems, wi)
-				}
-				continue
 			}
 
-			batchCtx, cancel := context.WithTimeout(ctx, w.geminiBatchTimeout())
-			batchResults, batchErr := syncBatchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.ModelHydrogen4, reqs)
-			cancel()
-			if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
-				return batchErr
+			if batchErr == nil && len(batchResults) != len(reserved) {
+				batchErr = fmt.Errorf("unexpected activity review batch result count: got %d, want %d", len(batchResults), len(reserved))
 			}
-			if batchErr != nil || len(batchResults) != len(reserved) {
-				if batchErr == nil {
-					batchErr = fmt.Errorf("unexpected activity review batch result count: got %d, want %d", len(batchResults), len(reserved))
-				}
-				w.logger.Warn("activity review batch failed; falling back to synchronous window execution",
+			if batchErr != nil {
+				w.logger.Warn(failureMessage,
 					zap.String("session_id", p.SessionID),
 					zap.Int("window_count", len(reserved)),
 					zap.Error(batchErr))

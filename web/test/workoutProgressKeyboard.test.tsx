@@ -215,17 +215,27 @@ it("allows the next Enter confirmation while comparison refreshes remain pending
   let finishRefresh!: () => void;
   const refresh = new Promise<void>(resolve => { finishRefresh = resolve; });
   const invalidate = jest.spyOn(mounted.client, "invalidateQueries").mockReturnValue(refresh);
-  await open(mounted.tree, "first");
-  await enter(mounted.tree);
-  expect(invalidate).toHaveBeenCalledTimes(4);
-  expect(input(mounted.tree, "시작(초)").props.value).toBe("20");
-  expect(input(mounted.tree, "시작(초)").props.disabled).toBe(false);
-  await enter(mounted.tree);
-  expect(historyApi.confirmPerformanceRecords).toHaveBeenCalledTimes(2);
-  finishRefresh();
-  await flush();
-  invalidate.mockRestore();
-  await mounted.cleanup();
+  try {
+    await open(mounted.tree, "first");
+    await enter(mounted.tree);
+    for (const queryKey of [
+      ["performance-benchmarks", 1],
+      ["history-infinite"],
+      ["recognition-evaluation", "keyboard", 1],
+      ["recognition-reviews", "keyboard", 1],
+      ["recognition-review", "keyboard", 1],
+    ]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    }
+    expect(input(mounted.tree, "시작(초)").props.value).toBe("20");
+    expect(input(mounted.tree, "시작(초)").props.disabled).toBe(false);
+    await enter(mounted.tree);
+    expect(historyApi.confirmPerformanceRecords).toHaveBeenCalledTimes(2);
+  } finally {
+    finishRefresh();
+    invalidate.mockRestore();
+    await mounted.cleanup();
+  }
 });
 
 const ignoredKeyEvents: [string, Record<string, unknown>][] = [

@@ -294,13 +294,6 @@ func (w *Worker) frameGridBatchClient() (*gemini.Client, bool) {
 	return w.GeminiClient, true
 }
 
-func (w *Worker) frameGridAsyncBatchClient() (*gemini.Client, bool) {
-	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
-		return nil, false
-	}
-	return w.GeminiClient, true
-}
-
 // activityReviewBatchPoller intentionally ignores GeminiBatchEnabled / GeminiBatchEnabledTasks
 // so already-submitted in-flight batch jobs drain cleanly if the flag is disabled mid-flight.
 func (w *Worker) activityReviewBatchPoller() (*gemini.Client, bool) {

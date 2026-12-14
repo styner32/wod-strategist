@@ -671,13 +671,15 @@ func isExplicitRestExerciseType(value string) bool {
 	return video_analysis.IsExplicitNonExerciseActivity(trimmed)
 }
 
-func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
+// Both skip paths require valid clocks and no exercise evidence. A not_visible
+// observation normally carries an unassessed interval, so only rest rejects it.
+func pass1ReviewSkipObservations(rows []db.ChunkAnalysisResult, idx int) (activity.Observations, bool) {
 	if !rowClockValid(rows, idx) {
-		return false
+		return activity.Observations{}, false
 	}
 	row := rows[idx]
-	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) {
-		return false
+	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) || len(row.MovementObservations) == 0 {
+		return activity.Observations{}, false
 	}
 	if rawSig := strings.TrimSpace(row.ObservedSignals); rawSig != "" && rawSig != "{}" {
 		var sig struct {
@@ -686,26 +688,29 @@ func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
 			RepCount      int    `json:"rep_count"`
 		}
 		if json.Unmarshal([]byte(rawSig), &sig) != nil {
-			return false
+			return activity.Observations{}, false
 		}
 		if strings.EqualFold(strings.TrimSpace(sig.ActivityState), "exercise") || sig.RepCount > 0 || !isExplicitRestExerciseType(sig.Movement) {
-			return false
+			return activity.Observations{}, false
 		}
 	}
-	if len(row.MovementObservations) == 0 {
-		return false
+	var local struct {
+		DurationSecs float64 `json:"duration_secs"`
 	}
-	var local activity.Observations
-	_ = json.Unmarshal(row.MovementObservations, &local)
+	if json.Unmarshal(row.MovementObservations, &local) != nil {
+		return activity.Observations{}, false
+	}
 	dur := local.DurationSecs
 	if !activity.ValidInterval(0, dur) {
 		dur = *row.EndSecs - *row.StartSecs
 	}
 	doc, err := activity.Decode(row.MovementObservations, 0, dur)
-	if err != nil {
-		return false
-	}
-	return doc.TargetState == "identified" && doc.ActivityState == "rest" && len(doc.Events) == 0 && len(doc.Unassessed) == 0
+	return doc, err == nil && len(doc.Events) == 0
+}
+
+func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
+	doc, ok := pass1ReviewSkipObservations(rows, idx)
+	return ok && doc.TargetState == "identified" && doc.ActivityState == "rest" && len(doc.Unassessed) == 0
 }
 
 func isRestRunInterior(rows []db.ChunkAnalysisResult, idx int) bool {
@@ -718,46 +723,18 @@ func isRestRunInterior(rows []db.ChunkAnalysisResult, idx int) bool {
 }
 
 func isPass1ExplicitNotVisible(rows []db.ChunkAnalysisResult, idx int) bool {
-	if !rowClockValid(rows, idx) {
+	doc, ok := pass1ReviewSkipObservations(rows, idx)
+	if !ok || doc.TargetState != "not_visible" {
 		return false
 	}
 	row := rows[idx]
-	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) {
-		return false
-	}
 	if row.TargetConfidence >= video_analysis.TrackingMinConfidence {
 		return false
 	}
 	if tp, ok := video_analysis.ParseStoredTargetPerson(row.TargetCues); ok && ((!tp.Ambiguous && len(tp.Boxes) > 0) || tp.ReferenceImage != "") {
 		return false
 	}
-	if rawSig := strings.TrimSpace(row.ObservedSignals); rawSig != "" && rawSig != "{}" {
-		var sig struct {
-			Movement      string `json:"movement"`
-			ActivityState string `json:"activity_state"`
-			RepCount      int    `json:"rep_count"`
-		}
-		if json.Unmarshal([]byte(rawSig), &sig) != nil {
-			return false
-		}
-		if strings.EqualFold(strings.TrimSpace(sig.ActivityState), "exercise") || sig.RepCount > 0 || !isExplicitRestExerciseType(sig.Movement) {
-			return false
-		}
-	}
-	if len(row.MovementObservations) == 0 {
-		return false
-	}
-	var local activity.Observations
-	_ = json.Unmarshal(row.MovementObservations, &local)
-	dur := local.DurationSecs
-	if !activity.ValidInterval(0, dur) {
-		dur = *row.EndSecs - *row.StartSecs
-	}
-	doc, err := activity.Decode(row.MovementObservations, 0, dur)
-	if err != nil {
-		return false
-	}
-	return doc.TargetState == "not_visible" && len(doc.Events) == 0
+	return true
 }
 
 // isNotVisibleRunInterior returns true for interior chunks of a contiguous Pass-1

@@ -1,5 +1,6 @@
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
+import { authStyles as styles } from "@/features/auth/styles";
 import { useAuthStore } from "@/features/auth/useAuthStore";
 import { router } from "expo-router";
 import { StatusBar } from "expo-status-bar";
@@ -10,7 +11,6 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
@@ -158,126 +158,3 @@ export default function SignupScreen() {
     </SafeAreaView>
   );
 }
-
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: T.canvas },
-  content: {
-    flexGrow: 1,
-    justifyContent: "center",
-    padding: 22,
-  },
-  header: {
-    alignItems: "center",
-    marginBottom: 32,
-    gap: 4,
-  },
-  eyebrowRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  eyebrowDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: T.electricBlue,
-  },
-  eyebrowText: {
-    fontSize: 10,
-    fontWeight: "800",
-    letterSpacing: 1.2,
-    color: T.electricBlue,
-    textTransform: "uppercase",
-  },
-  brandRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  appName: {
-    fontSize: 30,
-    fontWeight: "900",
-    color: T.ink,
-    letterSpacing: -0.7,
-  },
-  voltDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: T.volt,
-    borderWidth: 1,
-    borderColor: T.voltBorder,
-  },
-  subtitle: {
-    fontSize: 15,
-    fontWeight: "600",
-    color: T.inkMuted,
-    marginTop: 2,
-  },
-  formCard: {
-    backgroundColor: T.surface,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: T.border,
-    padding: 20,
-    gap: 10,
-    shadowColor: "#0F172A",
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.06,
-    shadowRadius: 12,
-    elevation: 2,
-  },
-  label: {
-    color: T.electricBlue,
-    fontSize: 12,
-    fontWeight: "800",
-    textTransform: "uppercase",
-    letterSpacing: 0.7,
-    marginTop: 4,
-  },
-  input: {
-    backgroundColor: T.surfaceMuted,
-    color: T.ink,
-    fontSize: 17,
-    fontWeight: "700",
-    padding: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: T.borderStrong,
-  },
-  primaryBtn: {
-    backgroundColor: T.volt,
-    borderWidth: 1,
-    borderColor: T.voltBorder,
-    padding: 16,
-    borderRadius: 14,
-    alignItems: "center",
-    marginTop: 12,
-  },
-  btnDisabled: { opacity: 0.5 },
-  primaryBtnText: {
-    color: T.voltInk,
-    fontSize: 16,
-    fontWeight: "900",
-    letterSpacing: 0.5,
-    textTransform: "uppercase",
-  },
-  footer: {
-    flexDirection: "row",
-    justifyContent: "center",
-    alignItems: "center",
-    marginTop: 28,
-    gap: 6,
-    flexWrap: "wrap",
-  },
-  footerText: {
-    color: T.inkMuted,
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  footerLink: {
-    color: T.electricBlue,
-    fontSize: 14,
-    fontWeight: "800",
-  },
-});

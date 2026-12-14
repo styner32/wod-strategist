@@ -137,16 +137,18 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 		}
 	}
 
-	var existing db.ChunkReanalysisRun
-	err = ctl.db.WithContext(c.Request.Context()).
-		Where("profile_id = ? AND client_request_id = ?", target.ProfileID, req.ClientRequestID).
-		First(&existing).Error
-	if err == nil {
-		if existing.SessionID != sessionID || existing.ChunkAnalysisResultID != chunkID {
-			c.JSON(http.StatusConflict, gin.H{"error": "client_request_id was already used for another chunk"})
-			return
-		}
-		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), &existing); err != nil {
+	existing, err := findChunkReanalysisRun(ctl.db.WithContext(c.Request.Context()), target, req.ClientRequestID)
+	if errors.Is(err, errChunkReanalysisKeyConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": "client_request_id was already used for another chunk"})
+		return
+	}
+	if err != nil {
+		logger.Log.Error("failed to check re-analysis idempotency", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create re-analysis"})
+		return
+	}
+	if existing != nil {
+		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), existing); err != nil {
 			logger.Log.Error("failed to recover idempotent chunk re-analysis task", zap.Uint("run_id", existing.ID), zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue re-analysis"})
 			return
@@ -156,13 +158,44 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 		})
 		return
 	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		logger.Log.Error("failed to check re-analysis idempotency", zap.Error(err))
+
+	originalSnapshot, err := target.originalPredictionSnapshot()
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create re-analysis"})
 		return
 	}
 
-	originalSnapshot, err := json.Marshal(map[string]any{
+	run, idempotentExisting, createErr := ctl.createOrReuseChunkReanalysisRun(
+		c.Request.Context(), target, req.ClientRequestID, req.ReusePrevious, originalSnapshot,
+	)
+	if createErr != nil {
+		if writeSessionProcessingConflict(c, createErr) {
+			return
+		}
+		status, message := chunkReanalysisCreateError(createErr)
+		if status == http.StatusInternalServerError {
+			logger.Log.Error("failed to create re-analysis run", zap.Error(createErr))
+		}
+		c.JSON(status, gin.H{"error": message})
+		return
+	}
+
+	if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), run); err != nil {
+		if !idempotentExisting {
+			ctl.markReanalysisEnqueueFailed(c.Request.Context(), run.ID)
+		}
+		logger.Log.Error("failed to enqueue chunk re-analysis", zap.Uint("run_id", run.ID), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue re-analysis"})
+		return
+	}
+
+	c.JSON(http.StatusAccepted, CreateChunkReanalysisResponse{
+		RunID: run.ID, TaskID: run.TaskID, Status: run.Status,
+	})
+}
+
+func (target *chunkReanalysisTarget) originalPredictionSnapshot() ([]byte, error) {
+	return json.Marshal(map[string]any{
 		"chunk_id":           target.ID,
 		"status":             target.Status,
 		"exercise_type":      target.ExerciseType,
@@ -173,52 +206,70 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 		"motion_score":       target.MotionScore,
 		"skip_reason":        target.SkipReason,
 	})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create re-analysis"})
-		return
-	}
+}
 
-	run := db.ChunkReanalysisRun{
-		SessionID:                  sessionID,
+// A request ID is unique per profile. A match can only be reused for the same session and chunk.
+func findChunkReanalysisRun(tx *gorm.DB, target *chunkReanalysisTarget, clientRequestID string) (*db.ChunkReanalysisRun, error) {
+	var existing db.ChunkReanalysisRun
+	err := tx.Where("profile_id = ? AND client_request_id = ?", target.ProfileID, clientRequestID).
+		First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if existing.SessionID != target.SessionID || existing.ChunkAnalysisResultID != target.ID {
+		return nil, errChunkReanalysisKeyConflict
+	}
+	return &existing, nil
+}
+
+// Recheck the key under the profile lock before applying active-run and quota limits.
+// The caller may mark enqueue failure only for a newly created run.
+func (ctl *Controller) createOrReuseChunkReanalysisRun(
+	ctx context.Context,
+	target *chunkReanalysisTarget,
+	clientRequestID string,
+	reusePrevious bool,
+	originalSnapshot []byte,
+) (*db.ChunkReanalysisRun, bool, error) {
+	run := &db.ChunkReanalysisRun{
+		SessionID:                  target.SessionID,
 		ProfileID:                  target.ProfileID,
 		ChunkAnalysisResultID:      target.ID,
-		ClientRequestID:            req.ClientRequestID,
+		ClientRequestID:            clientRequestID,
 		TaskID:                     uuid.NewString(),
 		Status:                     db.ChunkReanalysisStatusQueued,
-		SourceContextSnapshot:      initialChunkReanalysisContextSnapshot(req.ReusePrevious),
+		SourceContextSnapshot:      initialChunkReanalysisContextSnapshot(reusePrevious),
 		OriginalPredictionSnapshot: db.JSONDocument(originalSnapshot),
 		StructuredCandidate:        db.JSONDocument(`{}`),
 	}
 	idempotentExisting := false
-	createErr := ctl.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+	createErr := ctl.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Serialize quota and cross-mode active-run checks with whole-session
 		// re-analysis creation for this profile.
 		var lockedProfile db.Profile
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&lockedProfile, target.ProfileID).Error; err != nil {
 			return err
 		}
-		if err := lockActiveSession(tx, sessionID, target.ProfileID); err != nil {
+		if err := lockActiveSession(tx, target.SessionID, target.ProfileID); err != nil {
 			return err
 		}
 
-		var concurrent db.ChunkReanalysisRun
-		err := tx.Where("profile_id = ? AND client_request_id = ?", target.ProfileID, req.ClientRequestID).
-			First(&concurrent).Error
-		if err == nil {
-			if concurrent.SessionID != sessionID || concurrent.ChunkAnalysisResultID != chunkID {
-				return errChunkReanalysisKeyConflict
-			}
-			run = concurrent
+		existing, err := findChunkReanalysisRun(tx, target, clientRequestID)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			run = existing
 			idempotentExisting = true
 			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
 		}
 
 		var count int64
 		if err := tx.Model(&db.SessionReanalysisRun{}).
-			Where("session_id = ? AND profile_id = ? AND status IN ?", sessionID, target.ProfileID,
+			Where("session_id = ? AND profile_id = ? AND status IN ?", target.SessionID, target.ProfileID,
 				[]string{db.SessionReanalysisStatusQueued, db.SessionReanalysisStatusRunning}).
 			Count(&count).Error; err != nil {
 			return err
@@ -227,7 +278,7 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 			return errChunkReanalysisSessionActive
 		}
 		if err := tx.Model(&db.ChunkReanalysisRun{}).
-			Where("chunk_analysis_result_id = ? AND status IN ?", chunkID,
+			Where("chunk_analysis_result_id = ? AND status IN ?", target.ID,
 				[]string{db.ChunkReanalysisStatusQueued, db.ChunkReanalysisStatusRunning}).
 			Count(&count).Error; err != nil {
 			return err
@@ -243,40 +294,24 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 		if count >= chunkReanalysisDailyQuota {
 			return errChunkReanalysisQuota
 		}
-		return tx.Create(&run).Error
+		return tx.Create(run).Error
 	})
-	if createErr != nil {
-		if writeSessionProcessingConflict(c, createErr) {
-			return
-		}
-		switch {
-		case errors.Is(createErr, errChunkReanalysisSessionActive):
-			c.JSON(http.StatusConflict, gin.H{"error": "whole-workout re-analysis is active for this session"})
-		case errors.Is(createErr, errChunkReanalysisActive):
-			c.JSON(http.StatusConflict, gin.H{"error": "a re-analysis is already active for this chunk"})
-		case errors.Is(createErr, errChunkReanalysisQuota):
-			c.JSON(http.StatusTooManyRequests, gin.H{"error": "daily re-analysis limit reached"})
-		case errors.Is(createErr, errChunkReanalysisKeyConflict), isChunkReanalysisUniqueConflict(createErr):
-			c.JSON(http.StatusConflict, gin.H{"error": "a re-analysis is already active or the request was already submitted"})
-		default:
-			logger.Log.Error("failed to create re-analysis run", zap.Error(createErr))
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create re-analysis"})
-		}
-		return
-	}
+	return run, idempotentExisting, createErr
+}
 
-	if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), &run); err != nil {
-		if !idempotentExisting {
-			ctl.markReanalysisEnqueueFailed(c.Request.Context(), run.ID)
-		}
-		logger.Log.Error("failed to enqueue chunk re-analysis", zap.Uint("run_id", run.ID), zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue re-analysis"})
-		return
+func chunkReanalysisCreateError(err error) (int, string) {
+	switch {
+	case errors.Is(err, errChunkReanalysisSessionActive):
+		return http.StatusConflict, "whole-workout re-analysis is active for this session"
+	case errors.Is(err, errChunkReanalysisActive):
+		return http.StatusConflict, "a re-analysis is already active for this chunk"
+	case errors.Is(err, errChunkReanalysisQuota):
+		return http.StatusTooManyRequests, "daily re-analysis limit reached"
+	case errors.Is(err, errChunkReanalysisKeyConflict), isChunkReanalysisUniqueConflict(err):
+		return http.StatusConflict, "a re-analysis is already active or the request was already submitted"
+	default:
+		return http.StatusInternalServerError, "failed to create re-analysis"
 	}
-
-	c.JSON(http.StatusAccepted, CreateChunkReanalysisResponse{
-		RunID: run.ID, TaskID: run.TaskID, Status: run.Status,
-	})
 }
 
 // CreateBatchChunkReanalysis queues multiple chunk debug re-analyses in a single HTTP request.
@@ -331,8 +366,9 @@ func (ctl *Controller) CreateBatchChunkReanalysis(c *gin.Context) {
 	appearanceSaved := false
 
 	for _, chunkID := range chunkIDs {
-		target, errMsg := ctl.loadOwnedChunkReanalysisTargetQuiet(c, sessionID, chunkID)
-		if target == nil {
+		target, err := ctl.findOwnedChunkReanalysisTarget(c, sessionID, chunkID)
+		if err != nil {
+			_, errMsg := chunkReanalysisLoadError(err)
 			failures = append(failures, BatchChunkReanalysisFailureItem{ChunkID: chunkID, Error: errMsg})
 			continue
 		}
@@ -346,103 +382,20 @@ func (ctl *Controller) CreateBatchChunkReanalysis(c *gin.Context) {
 		}
 
 		perChunkKey := fmt.Sprintf("%s:%d", req.ClientRequestID, chunkID)
-		originalSnapshot, _ := json.Marshal(map[string]any{
-			"chunk_id":           target.ID,
-			"status":             target.Status,
-			"exercise_type":      target.ExerciseType,
-			"output":             target.Output,
-			"observed_signals":   parseJSONObject(target.ObservedSignals),
-			"heart_rate_bpm":     target.HeartRateBPM,
-			"workout_confidence": target.WorkoutConfidence,
-			"motion_score":       target.MotionScore,
-			"skip_reason":        target.SkipReason,
-		})
-
-		run := db.ChunkReanalysisRun{
-			SessionID:                  sessionID,
-			ProfileID:                  target.ProfileID,
-			ChunkAnalysisResultID:      target.ID,
-			ClientRequestID:            perChunkKey,
-			TaskID:                     uuid.NewString(),
-			Status:                     db.ChunkReanalysisStatusQueued,
-			SourceContextSnapshot:      initialChunkReanalysisContextSnapshot(reusePrevious),
-			OriginalPredictionSnapshot: db.JSONDocument(originalSnapshot),
-			StructuredCandidate:        db.JSONDocument(`{}`),
-		}
-		idempotentExisting := false
-		createErr := ctl.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-			var lockedProfile db.Profile
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&lockedProfile, target.ProfileID).Error; err != nil {
-				return err
-			}
-			if err := lockActiveSession(tx, sessionID, target.ProfileID); err != nil {
-				return err
-			}
-
-			var concurrent db.ChunkReanalysisRun
-			err := tx.Where("profile_id = ? AND client_request_id = ?", target.ProfileID, perChunkKey).
-				First(&concurrent).Error
-			if err == nil {
-				if concurrent.SessionID != sessionID || concurrent.ChunkAnalysisResultID != chunkID {
-					return errChunkReanalysisKeyConflict
-				}
-				run = concurrent
-				idempotentExisting = true
-				return nil
-			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-
-			var count int64
-			if err := tx.Model(&db.SessionReanalysisRun{}).
-				Where("session_id = ? AND profile_id = ? AND status IN ?", sessionID, target.ProfileID,
-					[]string{db.SessionReanalysisStatusQueued, db.SessionReanalysisStatusRunning}).
-				Count(&count).Error; err != nil {
-				return err
-			}
-			if count > 0 {
-				return errChunkReanalysisSessionActive
-			}
-			if err := tx.Model(&db.ChunkReanalysisRun{}).
-				Where("chunk_analysis_result_id = ? AND status IN ?", chunkID,
-					[]string{db.ChunkReanalysisStatusQueued, db.ChunkReanalysisStatusRunning}).
-				Count(&count).Error; err != nil {
-				return err
-			}
-			if count > 0 {
-				return errChunkReanalysisActive
-			}
-			if err := tx.Model(&db.ChunkReanalysisRun{}).
-				Where("profile_id = ? AND created_at >= ?", target.ProfileID, time.Now().Add(-chunkReanalysisWindow)).
-				Count(&count).Error; err != nil {
-				return err
-			}
-			if count >= chunkReanalysisDailyQuota {
-				return errChunkReanalysisQuota
-			}
-			return tx.Create(&run).Error
-		})
+		originalSnapshot, _ := target.originalPredictionSnapshot()
+		run, idempotentExisting, createErr := ctl.createOrReuseChunkReanalysisRun(
+			c.Request.Context(), target, perChunkKey, reusePrevious, originalSnapshot,
+		)
 		if createErr != nil {
 			if writeSessionProcessingConflict(c, createErr) {
 				return
 			}
-			msg := "failed to create re-analysis"
-			switch {
-			case errors.Is(createErr, errChunkReanalysisSessionActive):
-				msg = "whole-workout re-analysis is active for this session"
-			case errors.Is(createErr, errChunkReanalysisActive):
-				msg = "a re-analysis is already active for this chunk"
-			case errors.Is(createErr, errChunkReanalysisQuota):
-				msg = "daily re-analysis limit reached"
-			case errors.Is(createErr, errChunkReanalysisKeyConflict), isChunkReanalysisUniqueConflict(createErr):
-				msg = "a re-analysis is already active or the request was already submitted"
-			}
+			_, msg := chunkReanalysisCreateError(createErr)
 			failures = append(failures, BatchChunkReanalysisFailureItem{ChunkID: chunkID, Error: msg})
 			continue
 		}
 
-		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), &run); err != nil {
+		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), run); err != nil {
 			if !idempotentExisting {
 				ctl.markReanalysisEnqueueFailed(c.Request.Context(), run.ID)
 			}
@@ -551,6 +504,23 @@ func parseChunkReanalysisPath(c *gin.Context) (string, uint, bool) {
 }
 
 func (ctl *Controller) loadOwnedChunkReanalysisTarget(c *gin.Context, sessionID string, chunkID uint) (*chunkReanalysisTarget, bool) {
+	target, err := ctl.findOwnedChunkReanalysisTarget(c, sessionID, chunkID)
+	if err != nil {
+		status, msg := chunkReanalysisLoadError(err)
+		c.JSON(status, gin.H{"error": msg})
+		return nil, false
+	}
+	return target, true
+}
+
+func chunkReanalysisLoadError(err error) (int, string) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return http.StatusNotFound, "chunk not found"
+	}
+	return http.StatusInternalServerError, "failed to load chunk"
+}
+
+func (ctl *Controller) findOwnedChunkReanalysisTarget(c *gin.Context, sessionID string, chunkID uint) (*chunkReanalysisTarget, error) {
 	query := ctl.db.WithContext(c.Request.Context()).Table("chunk_analysis_results AS chunks").
 		Select(`chunks.id, chunks.session_id, chunks.profile_id, chunks.file_path,
 			chunks.exercise_type, chunks.status, chunks.output, chunks.observed_signals,
@@ -565,13 +535,10 @@ func (ctl *Controller) loadOwnedChunkReanalysisTarget(c *gin.Context, sessionID 
 
 	var target chunkReanalysisTarget
 	if err := query.Take(&target).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "chunk not found"})
-			return nil, false
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			logger.Log.Error("failed to load owned chunk", zap.Error(err))
 		}
-		logger.Log.Error("failed to load owned chunk", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load chunk"})
-		return nil, false
+		return nil, err
 	}
 
 	// A Session row is optional for legacy recordings. If it exists, it must
@@ -581,15 +548,13 @@ func (ctl *Controller) loadOwnedChunkReanalysisTarget(c *gin.Context, sessionID 
 		Where("session_id = ?", sessionID).Pluck("profile_id", &sessionProfileID).Error
 	if err != nil {
 		logger.Log.Error("failed to verify session profile", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load chunk"})
-		return nil, false
+		return nil, err
 	}
 	if sessionProfileID != 0 && sessionProfileID != target.ProfileID {
-		c.JSON(http.StatusNotFound, gin.H{"error": "chunk not found"})
-		return nil, false
+		return nil, gorm.ErrRecordNotFound
 	}
 
-	return &target, true
+	return &target, nil
 }
 
 var (
@@ -839,40 +804,4 @@ func initialChunkReanalysisContextSnapshot(reusePrevious bool) db.JSONDocument {
 		return db.JSONDocument(`{"reuse_previous":true}`)
 	}
 	return db.JSONDocument(`{}`)
-}
-
-func (ctl *Controller) loadOwnedChunkReanalysisTargetQuiet(c *gin.Context, sessionID string, chunkID uint) (*chunkReanalysisTarget, string) {
-	query := ctl.db.WithContext(c.Request.Context()).Table("chunk_analysis_results AS chunks").
-		Select(`chunks.id, chunks.session_id, chunks.profile_id, chunks.file_path,
-			chunks.exercise_type, chunks.status, chunks.output, chunks.observed_signals,
-			chunks.heart_rate_bpm, chunks.start_secs, chunks.end_secs,
-			chunks.media_start_secs, chunks.media_end_secs, chunks.workout_confidence,
-			chunks.motion_score, chunks.skip_reason`).
-		Joins("JOIN profiles ON profiles.id = chunks.profile_id").
-		Where("chunks.id = ? AND chunks.session_id = ?", chunkID, sessionID)
-	if userID := UserIDFromContext(c); userID != 0 {
-		query = query.Where("profiles.user_id = ?", userID)
-	}
-
-	var target chunkReanalysisTarget
-	if err := query.Take(&target).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, "chunk not found"
-		}
-		logger.Log.Error("failed to load owned chunk", zap.Error(err))
-		return nil, "failed to load chunk"
-	}
-
-	var sessionProfileID uint
-	err := ctl.db.WithContext(c.Request.Context()).Model(&db.Session{}).
-		Where("session_id = ?", sessionID).Pluck("profile_id", &sessionProfileID).Error
-	if err != nil {
-		logger.Log.Error("failed to verify session profile", zap.Error(err))
-		return nil, "failed to load chunk"
-	}
-	if sessionProfileID != 0 && sessionProfileID != target.ProfileID {
-		return nil, "chunk not found"
-	}
-
-	return &target, ""
 }
