@@ -209,6 +209,26 @@ var _ = Describe("parseLeadingBlackTrimSecs", func() {
 			"frame=   11 fps=0.0 q=-0.0 Lsize=N/A time=00:00:00.35",
 			0.0,
 		),
+		Entry("Android 1-frame offset black flash (frame 1..3)",
+			"[blackdetect @ 0x1] black_start:0.0333333 black_end:0.133333 black_duration:0.1",
+			0.132333,
+		),
+		Entry("black flash starting at 0.04s 1-frame tolerance boundary",
+			"[blackdetect @ 0x1] black_start:0.04 black_end:0.14 black_duration:0.1",
+			0.139,
+		),
+		Entry("delayed black flash past 1-frame offset is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.05 black_end:0.15 black_duration:0.1",
+			0.0,
+		),
+		Entry("genuinely dark scene starting after frame 0 is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.0333333 black_end:0.35 black_duration:0.316667",
+			0.0,
+		),
+		Entry("sub-threshold black duration after frame 0 is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.0333333 black_end:0.04 black_duration:0.006667",
+			0.0,
+		),
 	)
 })
 
@@ -402,6 +422,73 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		Expect(intervals[1].End - intervals[1].Start).To(BeNumerically("~", 2.0, 0.05))
 
 		// Entire merged video must have zero black flashes across the seam.
+		bdOut, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "info",
+			"-i", mergedPath,
+			"-vf", "blackdetect=d=0.015:pix_th=0.05:pic_th=0.98",
+			"-an", "-f", "null", "-",
+		).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(bdOut))
+		Expect(string(bdOut)).NotTo(ContainSubstring("black_start:"))
+	})
+
+	It("strips an Android 1-frame-offset leading black flash (frame 1..3) across a chunk seam", func() {
+		if !hasFfmpeg() {
+			Skip("ffmpeg not installed, skipping")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		tmpDir := GinkgoT().TempDir()
+
+		chunk0 := filepath.Join(tmpDir, "chunk_000.mp4")
+		out0, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
+			"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=2.0",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:d=2.0",
+			"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+			"-video_track_timescale", "15360",
+			"-c:a", "aac", "-ar", "44100", "-ac", "2",
+			"-y", chunk0,
+		).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out0))
+
+		// Chunk 1 reproduces the Android artifact (Tick=1/15360):
+		// bright frame 0 followed by 3 black frames (0.0333s..0.1333s) and 2.0s bright video.
+		chunk1 := filepath.Join(tmpDir, "chunk_001.mp4")
+		out1, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
+			"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=0.033333",
+			"-f", "lavfi", "-i", "color=c=black:size=406x720:rate=30:d=0.10",
+			"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=2.0",
+			"-f", "lavfi", "-i", "sine=frequency=660:sample_rate=44100:d=2.133333",
+			"-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+			"-map", "[v]", "-map", "3:a",
+			"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+			"-video_track_timescale", "15360",
+			"-c:a", "aac", "-ar", "44100", "-ac", "2",
+			"-y", chunk1,
+		).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out1))
+
+		profile1, err := probeChunkStreamProfile(ctx, chunk1)
+		Expect(err).NotTo(HaveOccurred())
+		timeline1, err := probeVideoTimeline(ctx, chunk1)
+		Expect(err).NotTo(HaveOccurred())
+		trim1, err := probeLeadingBlackTrimSecs(ctx, chunk1, profile1, timeline1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(trim1).To(BeNumerically("~", 0.1323, 0.005))
+
+		mergedPath := filepath.Join(tmpDir, "merged.mp4")
+		intervals, _, mergeErr := prepareAndConcatChunksForTest(
+			ctx,
+			tmpDir,
+			[]string{"gs://b/videos/1/s/chunk_000.mp4", "gs://b/videos/1/s/chunk_001.mp4"},
+			[]string{chunk0, chunk1},
+			mergedPath,
+		)
+		Expect(mergeErr).NotTo(HaveOccurred())
+		Expect(intervals).To(HaveLen(2))
+		Expect(intervals[1].End - intervals[1].Start).To(BeNumerically("~", 2.0, 0.05))
+
 		bdOut, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "info",
 			"-i", mergedPath,
 			"-vf", "blackdetect=d=0.015:pix_th=0.05:pic_th=0.98",

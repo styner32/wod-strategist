@@ -23,6 +23,7 @@ const (
 	leadingBlackProbeWindowSecs   = 0.35
 	minLeadingBlackTrimSecs       = 0.015
 	maxLeadingBlackTrimSecs       = 0.20
+	maxLeadingBlackStartSecs      = 0.04
 	minChunkDurationForTrimSecs   = 1.0
 	canonicalConcatVideoTimescale = 30000
 )
@@ -377,9 +378,11 @@ func parseLeadingBlackTrimSecs(ffmpegOutput string) float64 {
 	if errStart != nil || errEnd != nil {
 		return 0
 	}
-	if blackStart > 0.005 || blackEnd < minLeadingBlackTrimSecs || blackEnd > maxLeadingBlackTrimSecs {
+
+	if blackStart > maxLeadingBlackStartSecs || blackEnd-blackStart < minLeadingBlackTrimSecs || blackEnd > maxLeadingBlackTrimSecs {
 		return 0
 	}
+
 	return math.Max(0.01, blackEnd-0.001)
 }
 

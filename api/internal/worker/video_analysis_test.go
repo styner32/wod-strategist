@@ -1182,10 +1182,11 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 		segments, _ := w.buildChunkSegments("sess-media-timeline-001", WorkoutTypeWOD)
 		Expect(segments).To(Equal([]Segment{{
-			Start:       "0:12.25",
-			End:         "0:22.75",
-			Type:        "Unknown",
-			Description: "movement requires deeper revalidation",
+			Start:              "0:12.25",
+			End:                "0:22.75",
+			Type:               "Unknown",
+			Description:        "movement requires deeper revalidation",
+			hasUnknownMovement: true,
 		}}))
 	})
 
