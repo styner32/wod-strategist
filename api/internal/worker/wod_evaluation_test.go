@@ -833,6 +833,42 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 				Expect(got.Status).To(Equal("confirmed"))
 				Expect(got.Seconds).To(HaveValue(BeNumerically("~", 296.2, 0.001)))
 			})
+
+			It("rejects a lead-clamped onset that lands at or past the inspected window end", func() {
+				// Attempt 0 inspects [30s, 75s); 74.5s clamps to segments[1].Start (75.20s), which is outside [30s, 75s).
+				got := queryReportedStart(
+					[]Segment{
+						{Start: "01:00", End: "01:10", Type: "Clean"},
+						{Start: "01:15.20", End: "02:00", Type: "Clean"},
+					},
+					74.5,
+				)
+				Expect(got.Status).To(Equal("unresolved"))
+				Expect(got.Seconds).To(BeNil())
+			})
+
+			It("rejects a lead-clamped onset moved from 0s to a positive timestamp without preceding rest_setup", func() {
+				mockGeminiTextSuccess(transport, `{
+					"seconds": 0,
+					"target_confirmed": true,
+					"preceding_activity": "unknown",
+					"evidence": "first rep initiation"
+				}`)
+
+				got := w.detectWODStart(
+					context.Background(),
+					VideoAnalysisPayload{WorkoutType: "wod"},
+					defaultWODUpload(25*time.Minute),
+					[]Segment{
+						{Start: "00:00.50", End: "00:30", Type: "Clean"},
+					},
+					nil,
+				)
+				Expect(got.Status).To(Equal("unresolved"))
+				Expect(got.Seconds).To(BeNil())
+				Expect(transport.Verify()).To(Succeed())
+				Expect(transport.Requests()).To(HaveLen(1))
+			})
 		})
 
 		Context("when earlier candidate segments return seconds null", func() {
@@ -899,6 +935,78 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 				Expect(got.Seconds).To(BeNil())
 				Expect(transport.Verify()).To(Succeed())
 				Expect(transport.Requests()).To(HaveLen(4))
+			})
+		})
+
+		Context("when segments[0] returns an ambiguous or malformed null-onset response", func() {
+			segments := []Segment{
+				{Start: "01:00", End: "01:30", Type: "Clean"},
+				{Start: "04:00", End: "04:30", Type: "Clean"},
+			}
+
+			expectUnresolvedWithoutAdvancing := func(firstReply string) {
+				mockGeminiTextSuccess(transport, firstReply)
+				transport.New(preferredTestGeminiBase).
+					Post(preferredTestGeminiPath).
+					SetOptional().
+					Reply(http.StatusOK).
+					JSON(map[string]any{
+						"candidates": []any{
+							map[string]any{
+								"content": map[string]any{
+									"parts": []any{
+										map[string]any{
+											"text": `{
+												"seconds": 243,
+												"target_confirmed": true,
+												"preceding_activity": "rest_setup",
+												"evidence": "starts second clean set at 243s"
+											}`,
+										},
+									},
+								},
+							},
+						},
+					})
+
+				got := w.detectWODStart(
+					context.Background(),
+					VideoAnalysisPayload{WorkoutType: "wod"},
+					defaultWODUpload(25*time.Minute),
+					segments,
+					nil,
+				)
+				Expect(got.Status).To(Equal("unresolved"))
+				Expect(got.Seconds).To(BeNil())
+				Expect(trimWODSegments(segments, got)).To(Equal(segments))
+				Expect(transport.Verify()).To(Succeed())
+				Expect(transport.Requests()).To(HaveLen(1))
+			}
+
+			It("stops as unresolved and preserves the first segment when target is already mid-set with seconds null", func() {
+				expectUnresolvedWithoutAdvancing(`{
+					"seconds": null,
+					"target_confirmed": true,
+					"preceding_activity": "exercise",
+					"evidence": "target mid-set, start obscured"
+				}`)
+			})
+
+			It("stops as unresolved and preserves the first segment on an empty JSON object response", func() {
+				expectUnresolvedWithoutAdvancing(`{}`)
+			})
+
+			It("stops as unresolved and preserves the first segment on a JSON null literal response", func() {
+				expectUnresolvedWithoutAdvancing(`null`)
+			})
+
+			It("stops as unresolved and preserves the first segment when seconds is null without evidence", func() {
+				expectUnresolvedWithoutAdvancing(`{
+					"seconds": null,
+					"target_confirmed": false,
+					"preceding_activity": "rest_setup",
+					"evidence": ""
+				}`)
 			})
 		})
 

@@ -345,37 +345,68 @@ func (w *Worker) probeWODStartCandidate(
 		return fallback, false
 	}
 
-	var result struct {
-		Seconds   *float64 `json:"seconds"`
-		Target    bool     `json:"target_confirmed"`
-		Preceding string   `json:"preceding_activity"`
-		Evidence  string   `json:"evidence"`
-	}
-	if json.Unmarshal([]byte(stripJSONFence(text)), &result) != nil {
+	maxEnd := min(end, upload.VideoDuration.Seconds())
+	return applyWODStartResponse(text, segments, winStart, winEnd, maxEnd, fallback)
+}
+
+type wodStartAIResponse struct {
+	Seconds   *float64 `json:"seconds"`
+	Target    *bool    `json:"target_confirmed"`
+	Preceding string   `json:"preceding_activity"`
+	Evidence  string   `json:"evidence"`
+}
+
+// isWellFormed rejects "{}", "null", or responses without visible evidence.
+func (r wodStartAIResponse) isWellFormed() bool {
+	return r.Target != nil && strings.TrimSpace(r.Evidence) != ""
+}
+
+// confirmsNoTargetInWindow is true only when the model explicitly observed
+// no target exercise in this window (e.g., background athlete only).
+func (r wodStartAIResponse) confirmsNoTargetInWindow() bool {
+	return r.Seconds == nil && !*r.Target && r.Preceding != "exercise"
+}
+
+func (r wodStartAIResponse) hasValidPreceding(ts float64) bool {
+	return ts == 0 || r.Preceding == "rest_setup"
+}
+
+func applyWODStartResponse(
+	text string,
+	segments []Segment,
+	winStart, winEnd time.Duration,
+	maxEnd float64,
+	fallback wodeval.Start,
+) (wodeval.Start, bool) {
+	var res wodStartAIResponse
+	if json.Unmarshal([]byte(stripJSONFence(text)), &res) != nil || !res.isWellFormed() {
 		return fallback, false
 	}
 
-	// if the target athlete's WOD start action is not in this window (background person, etc.) -> proceed to the next candidate segment
-	if result.Seconds == nil {
-		return fallback, true
-	}
-	if !result.Target || strings.TrimSpace(result.Evidence) == "" {
-		return fallback, false
+	// 1) No onset timestamp: advance only when visible evidence confirms the target isn't exercising here.
+	if res.Seconds == nil {
+		return fallback, res.confirmsNoTargetInWindow()
 	}
 
-	seconds := *result.Seconds
-	if math.IsNaN(seconds) || math.IsInf(seconds, 0) ||
-		seconds < 0 || seconds >= end || seconds >= upload.VideoDuration.Seconds() ||
-		seconds < winStart.Seconds() || seconds >= winEnd.Seconds() ||
-		(seconds > 0 && result.Preceding != "rest_setup") {
+	// 2) Candidate timestamp present: require confirmed target, inspected window bounds, and rest/setup.
+	if !*res.Target {
 		return fallback, false
 	}
+	upperBound := min(maxEnd, winEnd.Seconds())
+	inWindow := func(ts float64) bool {
+		return !math.IsNaN(ts) && !math.IsInf(ts, 0) &&
+			ts >= 0 && ts >= winStart.Seconds() && ts < upperBound &&
+			res.hasValidPreceding(ts)
+	}
 
-	// The onset must also be covered by an indexed exercise segment. Unknown gaps cannot become waiting.
-	if resolved, ok := resolveWODStartInSegments(seconds, segments); ok {
+	// 3) Validate both the raw AI timestamp and any segment-clamped onset against the same bounds.
+	if !inWindow(*res.Seconds) {
+		return fallback, false
+	}
+	if resolved, ok := resolveWODStartInSegments(*res.Seconds, segments); ok && inWindow(resolved) {
 		fallback.Seconds = &resolved
 		fallback.Status = "confirmed"
-		fallback.Evidence = result.Evidence
+		fallback.Evidence = res.Evidence
 	}
 	return fallback, false
 }
@@ -577,13 +608,6 @@ func (w *Worker) synthesizeWODWithProgress(ctx context.Context, p VideoAnalysisP
 
 // HR is optional, source-matched and mapped through verified capture/media pairs.
 // A missing/stale sensor never blocks or changes the video-only onset path.
-func (w *Worker) wodHRStartContext(ctx context.Context, p VideoAnalysisPayload, segments []Segment) string {
-	if len(segments) == 0 {
-		return ""
-	}
-	return w.wodHRStartContextForCandidate(ctx, p, convertToSeconds(segments[0].Start).Seconds())
-}
-
 func (w *Worker) wodHRStartContextForCandidate(ctx context.Context, p VideoAnalysisPayload, candidate float64) string {
 	if w.DB == nil {
 		return ""
