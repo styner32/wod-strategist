@@ -124,6 +124,42 @@ func failedActivityWindowReviews(chunkIDs []uint) []activity.ReviewedChunk {
 	return out
 }
 
+func buildActivityReviewWindowSlots(
+	p activityReviewPayload,
+	rows []db.ChunkAnalysisResult,
+	batches []activityReviewBatch,
+	inheritedAttempts int,
+) []activityReviewWindowSlot {
+	windows := make([]activityReviewWindowSlot, 0, len(batches))
+	for _, b := range batches {
+		chunkIDs := make([]uint, 0, len(b.Indices))
+		for _, idx := range b.Indices {
+			chunkIDs = append(chunkIDs, rows[idx].ID)
+		}
+		slot := activityReviewWindowSlot{
+			Key:              formatActivityReviewWindowKey(p, b, rows),
+			ChunkIDs:         chunkIDs,
+			Indices:          append([]int(nil), b.Indices...),
+			WinStart:         b.WinStart,
+			WinEnd:           b.WinEnd,
+			CoreStart:        b.CoreStart,
+			CoreEnd:          b.CoreEnd,
+			Valid:            b.Valid,
+			State:            "pending",
+			ReservedAttempts: inheritedAttempts,
+		}
+		if !b.Valid || inheritedAttempts >= activityReviewMaxWindowAttempts {
+			slot.State = "failed"
+			slot.ChunkReviews = failedActivityWindowReviews(chunkIDs)
+			if !b.Valid {
+				slot.LastStage = "invalid_clock"
+			}
+		}
+		windows = append(windows, slot)
+	}
+	return windows
+}
+
 func mergeActivityLedgerIntoSummary(
 	rows []db.ChunkAnalysisResult,
 	current *activity.Summary,
@@ -511,36 +547,8 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 					}
 				}
 				batches := buildActivityReviewBatches(rows, completedIDs)
-				rebuiltWindows := make([]activityReviewWindowSlot, 0, len(batches))
-				for _, b := range batches {
-					chunkIDs := make([]uint, 0, len(b.Indices))
-					for _, idx := range b.Indices {
-						chunkIDs = append(chunkIDs, rows[idx].ID)
-					}
-					slot := activityReviewWindowSlot{
-						Key:              formatActivityReviewWindowKey(p, b, rows),
-						ChunkIDs:         chunkIDs,
-						Indices:          append([]int(nil), b.Indices...),
-						WinStart:         b.WinStart,
-						WinEnd:           b.WinEnd,
-						CoreStart:        b.CoreStart,
-						CoreEnd:          b.CoreEnd,
-						Valid:            b.Valid,
-						State:            "pending",
-						ReservedAttempts: maxInheritedAttempts,
-					}
-					if !b.Valid {
-						slot.State = "failed"
-						slot.LastStage = "invalid_clock"
-						slot.ChunkReviews = failedActivityWindowReviews(chunkIDs)
-					} else if slot.ReservedAttempts >= activityReviewMaxWindowAttempts {
-						slot.State = "failed"
-						slot.ChunkReviews = failedActivityWindowReviews(chunkIDs)
-					}
-					rebuiltWindows = append(rebuiltWindows, slot)
-				}
 				ledger.AutoReviews = rebuiltAuto
-				ledger.Windows = rebuiltWindows
+				ledger.Windows = buildActivityReviewWindowSlots(p, rows, batches, maxInheritedAttempts)
 				if len(ledger.BatchJobs) > 0 {
 					ledger.PendingCancelJobs = appendUniqueStrings(ledger.PendingCancelJobs, batchJobNames(ledger.BatchJobs)...)
 					ledger.BatchJobs = nil
@@ -605,30 +613,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				zap.Bool("has_sensor_timeline", timeline != nil),
 			)
 
-			windows := make([]activityReviewWindowSlot, 0, len(batches))
-			for _, b := range batches {
-				chunkIDs := make([]uint, 0, len(b.Indices))
-				for _, idx := range b.Indices {
-					chunkIDs = append(chunkIDs, rows[idx].ID)
-				}
-				slot := activityReviewWindowSlot{
-					Key:       formatActivityReviewWindowKey(p, b, rows),
-					ChunkIDs:  chunkIDs,
-					Indices:   append([]int(nil), b.Indices...),
-					WinStart:  b.WinStart,
-					WinEnd:    b.WinEnd,
-					CoreStart: b.CoreStart,
-					CoreEnd:   b.CoreEnd,
-					Valid:     b.Valid,
-					State:     "pending",
-				}
-				if !b.Valid {
-					slot.State = "failed"
-					slot.LastStage = "invalid_clock"
-					slot.ChunkReviews = failedActivityWindowReviews(chunkIDs)
-				}
-				windows = append(windows, slot)
-			}
+			windows := buildActivityReviewWindowSlots(p, rows, batches, 0)
 			var (
 				carriedCancelJobs []string
 				preservedRunSeq   int
@@ -1007,10 +992,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 	}
 
-	if len(claimedIndices) == 0 {
-		if err := dispatchPoll(); err != nil {
-			return err
-		}
+	finalize := func() error {
 		if err := checkSessionWork(ctx); err != nil {
 			return err
 		}
@@ -1023,11 +1005,16 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 		releaseActiveLeasesOnAbort = false
 		if hasPendingCancelToRetry && poll.seq == 0 {
-			if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
-				return cleanupErr
-			}
+			return w.schedulePendingBatchCancelCleanup(ctx, p)
 		}
 		return nil
+	}
+
+	if len(claimedIndices) == 0 {
+		if err := dispatchPoll(); err != nil {
+			return err
+		}
+		return finalize()
 	}
 
 	// Download merged.mp4 once for all remaining windows in this task execution.
@@ -1115,9 +1102,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 
 		releaseActiveLeasesOnAbort = false
 		if hasPendingCancelToRetry && poll.seq == 0 {
-			if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
-				return cleanupErr
-			}
+			return w.schedulePendingBatchCancelCleanup(ctx, p)
 		}
 		return nil
 	}
@@ -1127,31 +1112,20 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	trackingCache := make(map[string][]byte, len(trackingRefs))
 
 	type preparedWindowInputs struct {
-		slotIdx        int
 		slot           activityReviewWindowSlot
 		trackingPrompt string
 		trackingImages [][]byte
 		preparedSheets []FrameGridSheet
 	}
-	buildPreparedInput := func(slotIdx int) preparedWindowInputs {
-		slot := ledger.Windows[slotIdx]
-		var trackingPrompt string
-		var trackingImages [][]byte
-		if slot.Valid && slot.WinEnd <= duration+0.001 {
-			trackingPrompt, trackingImages = w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
-		}
-		return preparedWindowInputs{
-			slotIdx:        slotIdx,
-			slot:           slot,
-			trackingPrompt: trackingPrompt,
-			trackingImages: trackingImages,
-		}
-	}
 	workItems := make([]preparedWindowInputs, 0, len(claimedIndices))
 	fallbackItems := make([]preparedWindowInputs, 0, len(claimedIndices))
 	for _, slotIdx := range claimedIndices {
-		wi := buildPreparedInput(slotIdx)
-		if wi.slot.SyncOnly {
+		slot := ledger.Windows[slotIdx]
+		wi := preparedWindowInputs{slot: slot}
+		if slot.Valid && slot.WinEnd <= duration+0.001 {
+			wi.trackingPrompt, wi.trackingImages = w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
+		}
+		if slot.SyncOnly {
 			fallbackItems = append(fallbackItems, wi)
 			continue
 		}
@@ -1160,7 +1134,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	asyncClient, asyncOK := w.frameGridAsyncBatchClient()
 	syncBatchClient, syncBatchOK := w.frameGridBatchClient()
 	useAsyncBatch := asyncOK && w.QueueClient != nil && localProbed && len(workItems) > 0
-	useBlockingBatch := !useAsyncBatch && syncBatchOK && w.QueueClient == nil && localProbed && len(workItems) > 0
+	useBlockingBatch := syncBatchOK && w.QueueClient == nil && localProbed && len(workItems) > 0
 
 	if useAsyncBatch || useBlockingBatch {
 		type batchPreparedItem struct {
@@ -1423,23 +1397,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	if fatalErr != nil {
 		return fatalErr
 	}
-	if err := checkSessionWork(ctx); err != nil {
-		return err
-	}
-	if err := w.finalizeActivityReviewLedger(ctx, p, workerToken); err != nil {
-		if errors.Is(err, errActivitySourceSuperseded) {
-			releaseActiveLeasesOnAbort = false
-			return nil
-		}
-		return err
-	}
-	releaseActiveLeasesOnAbort = false
-	if hasPendingCancelToRetry && poll.seq == 0 {
-		if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
-			return cleanupErr
-		}
-	}
-	return nil
+	return finalize()
 }
 
 func partitionActivityReviewBatchItems(n int, sizeFn func(int) int, maxRawBytes, maxItems int) [][]int {

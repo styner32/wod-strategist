@@ -56,8 +56,9 @@ func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayloa
 		var chunks []db.ChunkAnalysisResult
 		if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error == nil {
 			intervals, gaps = mergeChunkFallbackObservationsWithOptions(intervals, gaps, chunks, p.WorkoutType, w.pass2RestFallbackSplitEnabled())
-			intervals, gaps = mapProgressCaptureTimes(intervals, gaps, chunks)
-			hardBoundaries = captureDiscontinuityPoints(chunks)
+			timed := progressChunksByMediaTime(chunks)
+			hardBoundaries = captureDiscontinuityPoints(timed)
+			intervals, gaps = mapProgressCaptureTimes(intervals, gaps, timed)
 		}
 	}
 	intervals = append([]workoutprogress.Interval(nil), intervals...)
@@ -86,18 +87,23 @@ func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayloa
 	return workoutprogress.Build(intervals, gaps, source)
 }
 
-// captureDiscontinuityPoints returns merged-media seconds where the capture
-// clock advanced more than the media clock between adjacent verified chunks
-// (a recording pause). Continuity normalization never joins across them.
-func captureDiscontinuityPoints(chunks []db.ChunkAnalysisResult) []float64 {
+// progressChunksByMediaTime prepares the paired clocks shared by capture
+// mapping and pause detection. Only mapping narrows them to the observed span.
+func progressChunksByMediaTime(chunks []db.ChunkAnalysisResult) []db.ChunkAnalysisResult {
 	valid := make([]db.ChunkAnalysisResult, 0, len(chunks))
 	for _, chunk := range chunks {
-		if chunk.StartSecs != nil && chunk.EndSecs != nil && chunk.MediaStartSecs != nil && chunk.MediaEndSecs != nil &&
-			activity.ValidInterval(*chunk.StartSecs, *chunk.EndSecs) && activity.ValidInterval(*chunk.MediaStartSecs, *chunk.MediaEndSecs) {
+		if activity.Timed(chunk) && activity.MediaTimed(chunk) {
 			valid = append(valid, chunk)
 		}
 	}
 	sort.Slice(valid, func(i, j int) bool { return *valid[i].MediaStartSecs < *valid[j].MediaStartSecs })
+	return valid
+}
+
+// captureDiscontinuityPoints returns merged-media seconds where the capture
+// clock advanced more than the media clock between adjacent verified chunks
+// (a recording pause). Continuity normalization never joins across them.
+func captureDiscontinuityPoints(valid []db.ChunkAnalysisResult) []float64 {
 	points := []float64{}
 	for i := 1; i < len(valid); i++ {
 		prev, next := valid[i-1], valid[i]
@@ -116,7 +122,7 @@ func (w *Worker) sessionCaptureDiscontinuities(ctx context.Context, sessionID st
 	if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", sessionID, profileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error != nil {
 		return nil
 	}
-	return captureDiscontinuityPoints(chunks)
+	return captureDiscontinuityPoints(progressChunksByMediaTime(chunks))
 }
 
 // subtractSkippedNonExerciseByIntervals trims only skipped_non_exercise gaps by
@@ -200,14 +206,7 @@ func missingProgressCoverage(intervals []workoutprogress.Interval, gaps []workou
 
 // Capture endpoints are recorded only when the entire media span is backed by
 // non-overlapping verified chunk mapping. Capture gaps remain explicit gaps.
-func mapProgressCaptureTimes(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult) ([]workoutprogress.Interval, []workoutprogress.Gap) {
-	valid := make([]db.ChunkAnalysisResult, 0, len(chunks))
-	for _, chunk := range chunks {
-		if chunk.StartSecs != nil && chunk.EndSecs != nil && chunk.MediaStartSecs != nil && chunk.MediaEndSecs != nil && activity.ValidInterval(*chunk.StartSecs, *chunk.EndSecs) && activity.ValidInterval(*chunk.MediaStartSecs, *chunk.MediaEndSecs) {
-			valid = append(valid, chunk)
-		}
-	}
-	sort.Slice(valid, func(i, j int) bool { return *valid[i].MediaStartSecs < *valid[j].MediaStartSecs })
+func mapProgressCaptureTimes(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, timed []db.ChunkAnalysisResult) ([]workoutprogress.Interval, []workoutprogress.Gap) {
 	attemptedStart, attemptedEnd := math.Inf(1), math.Inf(-1)
 	for _, in := range intervals {
 		attemptedStart = math.Min(attemptedStart, in.Start)
@@ -219,13 +218,12 @@ func mapProgressCaptureTimes(intervals []workoutprogress.Interval, gaps []workou
 			attemptedEnd = math.Max(attemptedEnd, gap.End)
 		}
 	}
-	relevant := make([]db.ChunkAnalysisResult, 0, len(valid))
-	for _, chunk := range valid {
+	valid := make([]db.ChunkAnalysisResult, 0, len(timed))
+	for _, chunk := range timed {
 		if *chunk.MediaEndSecs > attemptedStart && *chunk.MediaStartSecs < attemptedEnd {
-			relevant = append(relevant, chunk)
+			valid = append(valid, chunk)
 		}
 	}
-	valid = relevant
 	for i := 1; i < len(valid); i++ {
 		prev, next := valid[i-1], valid[i]
 		if *next.MediaStartSecs < *prev.MediaEndSecs-0.01 || *next.StartSecs < *prev.EndSecs-0.01 {

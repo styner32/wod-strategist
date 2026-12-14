@@ -128,11 +128,12 @@ func buildWODStartProbes(segments []Segment, videoDuration time.Duration, maxAtt
 		if segEnd <= coveredUntil {
 			continue
 		}
-		winStart, winEnd := wodStartCandidateWindow(seg, videoDuration)
+		candidate := convertToSeconds(seg.Start)
+		winStart, winEnd := wodStartCandidateWindow(candidate, segEnd, videoDuration)
 		if winEnd > coveredUntil {
 			probes = append(probes, wodStartProbe{
 				seg:           seg,
-				candidateSecs: convertToSeconds(seg.Start).Seconds(),
+				candidateSecs: candidate.Seconds(),
 				winStart:      winStart,
 				winEnd:        winEnd,
 			})
@@ -153,33 +154,14 @@ func buildWODStartProbes(segments []Segment, videoDuration time.Duration, maxAtt
 	return probes
 }
 
-func wodStartCandidateWindow(seg Segment, videoDuration time.Duration) (time.Duration, time.Duration) {
-	candidate := convertToSeconds(seg.Start)
-	segEnd := convertToSeconds(seg.End)
-	winStart := candidate - wodStartWindowHalfWidth
-	if winStart < 0 {
-		winStart = 0
-	}
-	upper := candidate + wodStartWindowHalfWidth
-	if segEnd > 0 && segEnd < upper {
-		upper = segEnd
-	}
-	minUpper := candidate + wodStartMinPostCandidate
-	if upper < minUpper {
-		upper = minUpper
-	}
-	winEnd := upper
-	if winEnd > videoDuration {
-		winEnd = videoDuration
-	}
-	if winEnd <= winStart {
-		winStart = videoDuration - wodStartMinPostCandidate
-		if winStart < 0 {
-			winStart = 0
-		}
-		winEnd = videoDuration
-	}
-	return winStart, winEnd
+// filterSegments guarantees 0 <= start < videoDuration and end > start.
+func wodStartCandidateWindow(start, end, videoDuration time.Duration) (time.Duration, time.Duration) {
+	lookAhead := min(end-start, wodStartWindowHalfWidth)
+	lookAhead = max(lookAhead, wodStartMinPostCandidate)
+
+	from := max(0, start-wodStartWindowHalfWidth)
+	to := min(videoDuration, start+lookAhead)
+	return from, to
 }
 
 func (w *Worker) wodStartPass1Context(ctx context.Context, p VideoAnalysisPayload, probe wodStartProbe) string {
@@ -242,7 +224,7 @@ func (w *Worker) detectWODStart(
 
 	for _, probe := range buildWODStartProbes(segments, upload.VideoDuration, maxWODStartAttempts) {
 		start, tryNext := w.probeWODStartCandidate(ctx, p, upload, segments, probe, end, out, observe...)
-		if start.Status == "confirmed" || !tryNext {
+		if !tryNext {
 			return start
 		}
 	}
@@ -298,9 +280,7 @@ func (w *Worker) wodCoverageComplete(ctx context.Context, p VideoAnalysisPayload
 func maxSegmentEnd(segments []Segment) float64 {
 	end := 0.0
 	for _, seg := range segments {
-		if v := convertToSeconds(seg.End).Seconds(); v > end {
-			end = v
-		}
+		end = max(end, convertToSeconds(seg.End).Seconds())
 	}
 	return end
 }
@@ -375,16 +355,10 @@ Choose exactly one decision and give specific visible evidence:
 	prompt += promptpkg.BuildWODContext(p.WODDescription)
 	prompt += w.wodHRStartContextForCandidate(ctx, p, probe.candidateSecs)
 
-	queryCtx := gemini.WithThinkingLevel(
-		gemini.WithSegmentFPS(
-			gemini.WithMediaResolution(
-				gemini.WithVideoInterval(ctx, winStart, winEnd),
-				genai.MediaResolutionLow,
-			),
-			wodStartQueryFPS,
-		),
-		"LOW",
-	)
+	queryCtx := gemini.WithVideoInterval(ctx, winStart, winEnd)
+	queryCtx = gemini.WithMediaResolution(queryCtx, genai.MediaResolutionLow)
+	queryCtx = gemini.WithSegmentFPS(queryCtx, wodStartQueryFPS)
+	queryCtx = gemini.WithThinkingLevel(queryCtx, "LOW")
 	queryCtx = gemini.WithResponseSchema(queryCtx, wodStartResponseSchema(upload.VideoDuration.Seconds()))
 	queryCtx = gemini.WithMaxOutputTokens(queryCtx, video_analysis.ChunkMaxOutputTokens)
 	text, usage, err := w.GeminiClient.QueryVideoFlash(queryCtx, upload.FileURI, upload.MIMEType, prompt)
@@ -466,20 +440,14 @@ func applyWODStartResponse(
 }
 
 func resolveWODStartInSegments(seconds float64, segments []Segment) (float64, bool) {
-	// first pass: prioritize segments that exactly contain the target
-	for _, seg := range segments {
-		segStart := convertToSeconds(seg.Start).Seconds()
-		segEnd := convertToSeconds(seg.End).Seconds()
-		if seconds >= segStart && seconds < segEnd {
-			return seconds, true
-		}
+	if startCoveredBySegment(seconds, segments) {
+		return seconds, true
 	}
 
-	// second pass: only if no exact match, clamp to the nearest segment start within 1.0s
+	// Only AI onsets may snap forward to the next validated segment.
 	for _, seg := range segments {
 		segStart := convertToSeconds(seg.Start).Seconds()
-		segEnd := convertToSeconds(seg.End).Seconds()
-		if segStart < segEnd && seconds >= segStart-wodStartSegmentLeadTolerance && seconds < segStart {
+		if seconds >= segStart-wodStartSegmentLeadTolerance && seconds < segStart {
 			return segStart, true
 		}
 	}
