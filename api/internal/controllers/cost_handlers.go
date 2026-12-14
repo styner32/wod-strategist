@@ -1,16 +1,13 @@
 package controllers
 
 import (
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
 	"go.uber.org/zap"
 )
@@ -83,14 +80,8 @@ func (ctl *Controller) GetTotalCost(c *gin.Context) {
 		}
 	}
 
-	// Keep introductory and standard Carbon/Argon usage (plus batch 50% discount) in separate groups.
-	// Uses scalar columns synced at write/migration time instead of scanning usage_metadata JSONB.
-	groupExpr := fmt.Sprintf(
-		"model, (lower(trim(task_type)) LIKE '%%:batch'), CASE WHEN lower(trim(model)) IN ('%s', '%s') AND created_at < TIMESTAMPTZ '%s' THEN 1 ELSE 0 END",
-		gemini.ModelArgon4,
-		gemini.ModelCarbon4,
-		cost.ArgonStandardPricingStartsAt.Format(time.RFC3339),
-	)
+	// Group scalar aggregates by model and :batch discount using precomputed columns
+	// instead of scanning usage_metadata JSONB.
 	query := ctl.db.WithContext(c.Request.Context()).Model(&db.TokenUsage{}).
 		Select(`model,
    (lower(trim(task_type)) LIKE '%:batch') as is_batch,
@@ -103,7 +94,7 @@ func (ctl *Controller) GetTotalCost(c *gin.Context) {
    COALESCE(SUM(cached_tokens), 0) as cached_tokens,
    COALESCE(SUM(unmeasured_calls), 0) as unmeasured_calls,
    COUNT(*) FILTER (WHERE lower(trim(model)) LIKE 'lyria-%') as unpriced_calls`).
-		Group(groupExpr)
+		Group("model, (lower(trim(task_type)) LIKE '%:batch')")
 	if pidStr != "" {
 		query = query.Where("profile_id IN ?", profileIDs)
 	} else {

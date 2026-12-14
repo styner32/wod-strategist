@@ -4,6 +4,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 )
 
 var _ = Describe("Pass 1 chunk continuity", func() {
@@ -36,18 +37,18 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 	}
 
 	It("classifies explicit rest from movement observations instead of leaving it unanalyzed", func() {
-		class, _ := classifyChunkActivity(falseRest(0), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkExplicitRest))
-		class, _ = classifyChunkActivity(chunkAt(0, "", `{}`, ""), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkUnclassified), "an empty response is neither exercise nor rest")
+		class, _ := video_analysis.ClassifyChunkActivity(falseRest(0), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkExplicitRest))
+		class, _ = video_analysis.ClassifyChunkActivity(chunkAt(0, "", `{}`, ""), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkUnclassified), "an empty response is neither exercise nor rest")
 	})
 
 	It("observes an unlabelled chunk with visible activity as Unknown", func() {
-		class, movement := classifyChunkActivity(chunkAt(0, "", `{"activity_state":"exercise"}`, ""), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive))
+		class, movement := video_analysis.ClassifyChunkActivity(chunkAt(0, "", `{"activity_state":"exercise"}`, ""), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive))
 		Expect(movement).To(Equal("Unknown"))
-		class, movement = classifyChunkActivity(chunkAt(0, "", `{}`, `{"version":1,"target_state":"identified","activity_state":"rest","events":[{"movement":"Air Squat","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"stands"}],"unassessed":[]}`), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive), "visible cycles outrank a contradictory rest label")
+		class, movement = video_analysis.ClassifyChunkActivity(chunkAt(0, "", `{}`, `{"version":1,"target_state":"identified","activity_state":"rest","events":[{"movement":"Air Squat","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"stands"}],"unassessed":[]}`), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive), "visible cycles outrank a contradictory rest label")
 		Expect(movement).To(Equal("Air Squat"))
 	})
 
@@ -60,12 +61,112 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 		Expect(skipped).To(BeEmpty())
 	})
 
-	It("treats two consecutive rest chunks as real rest", func() {
-		segments, skipped := build(rowing(0), falseRest(1), falseRest(2), rowing(3))
-		Expect(segments).To(HaveLen(2))
-		Expect(skipped).To(Equal([]Segment{{Start: "18:30.37", End: "18:50.37", Type: "Rest"}}))
-		Expect(segments[0].End).To(Equal("18:30.37"), "skipped rest stays skipped; bouts are not padded into it")
-		Expect(segments[1].Start).To(Equal("18:50.37"))
+	DescribeTable("preserves unknown movement evidence when deciding Pass 2 FPS",
+		func(rows []db.ChunkAnalysisResult, wantFPS float64) {
+			segments, skipped := build(rows...)
+			Expect(skipped).To(BeEmpty())
+			Expect(segments).To(HaveLen(1))
+			Expect(segments[0].Type).To(Equal("Row"))
+			model, fps := (&Worker{}).resolvePass2SegmentOptions(WorkoutTypeWOD, segments[0])
+			Expect(model).To(BeEmpty())
+			Expect(fps).To(Equal(wantFPS))
+		},
+		Entry("trailing unknown keeps the full rate", []db.ChunkAnalysisResult{
+			rowing(0), chunkAt(1, "Unknown", `{}`, ""),
+		}, 0.0),
+		Entry("smoothing a lone unknown does not lower the rate", []db.ChunkAnalysisResult{
+			rowing(0), chunkAt(1, "", `{"activity_state":"exercise"}`, ""), rowing(2),
+		}, 0.0),
+		Entry("bridged explicit rest still permits the cyclic rate", []db.ChunkAnalysisResult{
+			rowing(0), falseRest(1), rowing(2),
+		}, wodCyclicPass2FPS),
+	)
+
+	It("keeps the full rate only in the split window containing an unknown movement", func() {
+		var timeline []timelineChunk
+		for i := 0; i < 20; i++ {
+			row := rowing(i)
+			if i == 14 {
+				row = chunkAt(i, "Unknown", `{}`, "")
+			}
+			timeline = append(timeline, newTimelineChunk(row, WorkoutTypeWOD))
+		}
+		segments, _ := buildContinuousSegments(timeline)
+		Expect(segments).To(HaveLen(1))
+		windows := splitPass2WindowsWithNaturalBoundaries(segments, nil, nil, 0, timeline)
+		Expect(windows).To(HaveLen(2))
+		Expect(adaptivePass2FPS(windows[0].Seg)).To(Equal(wodCyclicPass2FPS))
+		Expect(adaptivePass2FPS(windows[1].Seg)).To(BeZero())
+	})
+
+	Describe("Phase 2: 20s false-rest bridging vs 30s+ real rest", func() {
+		It("bridges two consecutive explicit rest chunks (20s) between continuous active chunks", func() {
+			hspu := func(i int) db.ChunkAnalysisResult {
+				return chunkAt(i, "Handstand Push-up", `{"movement":"Handstand Push-up","activity_state":"exercise"}`, "")
+			}
+
+			segments, skipped := build(hspu(0), falseRest(1), falseRest(2), hspu(3))
+			Expect(segments).To(HaveLen(1))
+			Expect(segments[0].Start).To(Equal("18:20.37"))
+			Expect(segments[0].End).To(Equal("19:00.37"))
+			Expect(segments[0].Type).To(Equal("Handstand Push-up"))
+			Expect(skipped).To(BeEmpty())
+
+			smoothed := smoothChunkSequence([]timelineChunk{
+				newTimelineChunk(rowing(0), WorkoutTypeWOD),
+				newTimelineChunk(falseRest(1), WorkoutTypeWOD),
+				newTimelineChunk(falseRest(2), WorkoutTypeWOD),
+				newTimelineChunk(rowing(3), WorkoutTypeWOD),
+			})
+			Expect(smoothed).To(HaveLen(4))
+			Expect(smoothed[0].BridgedRest).To(BeFalse())
+			Expect(smoothed[1].Class).To(Equal(video_analysis.ChunkActive))
+			Expect(smoothed[1].BridgedRest).To(BeTrue())
+			Expect(smoothed[1].Movement).To(Equal("Row"))
+			Expect(smoothed[2].Class).To(Equal(video_analysis.ChunkActive))
+			Expect(smoothed[2].BridgedRest).To(BeTrue())
+			Expect(smoothed[2].Movement).To(Equal("Row"))
+			Expect(smoothed[3].BridgedRest).To(BeFalse())
+		})
+
+		It("treats three or more consecutive explicit rest chunks (30s+) as real rest without cascading", func() {
+			segments, skipped := build(rowing(0), falseRest(1), falseRest(2), falseRest(3), rowing(4))
+			Expect(segments).To(HaveLen(2))
+			Expect(skipped).To(Equal([]Segment{{Start: "18:30.37", End: "19:00.37", Type: "Rest"}}))
+			Expect(segments[0].End).To(Equal("18:30.37"), "skipped 30s+ rest stays skipped; bouts are not padded into it")
+			Expect(segments[1].Start).To(Equal("19:00.37"))
+		})
+
+		It("never bridges two consecutive explicit rest chunks across a recording pause, user correction, mixed unclassified chunk, or different movements", func() {
+			pausedRest := falseRest(2)
+			pausedRest.StartSecs, pausedRest.EndSecs = f(*pausedRest.StartSecs+30), f(*pausedRest.EndSecs+30)
+			segments, _ := build(rowing(0), falseRest(1), pausedRest, rowing(3))
+			Expect(segments).To(HaveLen(2))
+
+			for _, fixedIdx := range []int{1, 2} {
+				timeline := []timelineChunk{
+					newTimelineChunk(rowing(0), WorkoutTypeWOD),
+					newTimelineChunk(falseRest(1), WorkoutTypeWOD),
+					newTimelineChunk(falseRest(2), WorkoutTypeWOD),
+					newTimelineChunk(rowing(3), WorkoutTypeWOD),
+				}
+				timeline[fixedIdx].UserFixed = true
+				segs, skp := buildContinuousSegments(timeline)
+				Expect(segs).To(HaveLen(2))
+				Expect(skp).To(HaveLen(1))
+			}
+
+			notVisible := chunkAt(2, "", `{"movement":"","activity_state":"unknown","rep_count":0}`,
+				`{"version":1,"duration_secs":10,"target_state":"not_visible","activity_state":"unknown","events":[],"unassessed":[{"start_secs":0,"end_secs":10,"reason":"target_not_visible"}]}`)
+			mixedSegs, mixedSkipped := build(rowing(0), falseRest(1), notVisible, rowing(3))
+			Expect(mixedSegs).To(HaveLen(2))
+			Expect(mixedSkipped).To(Equal([]Segment{{Start: "18:30.37", End: "18:40.37", Type: "Rest"}}))
+
+			snatch := chunkAt(3, "Snatch", `{"movement":"Snatch","activity_state":"exercise"}`, "")
+			diffSegs, diffSkipped := build(rowing(0), falseRest(1), falseRest(2), snatch)
+			Expect(diffSegs).To(HaveLen(2))
+			Expect(diffSkipped).To(Equal([]Segment{{Start: "18:30.37", End: "18:50.37", Type: "Rest"}}))
+		})
 	})
 
 	It("never cuts a continuous bout at a label change or label jitter", func() {
@@ -124,8 +225,8 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 			return chunkAt(i, "", `{"movement":"","activity_state":"unknown","rep_count":0}`,
 				`{"version":1,"duration_secs":10,"target_state":"not_visible","activity_state":"unknown","events":[],"unassessed":[{"start_secs":0,"end_secs":10,"reason":"target_not_visible"}]}`)
 		}
-		class, _ := classifyChunkActivity(notVisible(0), WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkUnclassified))
+		class, _ := video_analysis.ClassifyChunkActivity(notVisible(0), WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkUnclassified))
 
 		bridged, skipped := build(rowing(0), notVisible(1), rowing(2))
 		Expect(bridged).To(HaveLen(1), "an isolated 1-chunk occlusion between continuous active chunks is bridged")
@@ -143,14 +244,14 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 		// [NO_EXERCISE] + activity_state: rest, but unassessed records a barbell lockout drop.
 		lockoutDrop := chunkAt(2, "", `{}`,
 			`{"version":1,"duration_secs":10.033,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"start_secs":0,"end_secs":1,"reason":"clip begins at barbell lockout and barbell is immediately dropped to the floor"}]}`)
-		class, movement := classifyChunkActivity(lockoutDrop, WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive))
+		class, movement := video_analysis.ClassifyChunkActivity(lockoutDrop, WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive))
 		Expect(movement).To(Equal("Unknown"))
 
 		withNamedGap := chunkAt(2, "", `{}`,
 			`{"version":1,"duration_secs":10,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"start_secs":0,"end_secs":3,"reason":"partial_visibility","movement":"Deadlift"}]}`)
-		class, movement = classifyChunkActivity(withNamedGap, WorkoutTypeWOD)
-		Expect(class).To(Equal(chunkActive))
+		class, movement = video_analysis.ClassifyChunkActivity(withNamedGap, WorkoutTypeWOD)
+		Expect(class).To(Equal(video_analysis.ChunkActive))
 		Expect(movement).To(Equal("Deadlift"))
 
 		// When preceded by one genuine rest chunk and one false-rest chunk, rescuing chunk 2

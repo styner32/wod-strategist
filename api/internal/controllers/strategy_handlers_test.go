@@ -14,12 +14,14 @@ import (
 	"github.com/gin-gonic/gin"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/controllers"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/fatigue"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/wodeval"
+	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
 type mockTextParser struct {
@@ -536,5 +538,119 @@ var _ = Describe("GET /api/v1/strategies/readiness", func() {
 		Expect(resp.RecentWorkouts).To(HaveLen(1))
 		Expect(resp.RecentWorkouts[0].SessionID).To(Equal(sid))
 		Expect(resp.RecentWorkouts[0].Effort).To(HaveValue(Equal(8)))
+	})
+
+	It("includes partial-evidence WOD with confirmed performance_records and WARMUP via observation-based v3 loads", func() {
+		router = newTestRouterWithAuthService(controllers.Config{})
+
+		now := time.Now().UTC()
+		wodTime := now.Add(-2 * time.Hour)
+		warmupTime := now.Add(-3 * time.Hour)
+		source := "session_ulid"
+
+		wodSID := "WOD-20261209-01READINESSV3WOD01"
+		scEvents := make([]activity.Observation, 0, 15)
+		for i := 0; i < 15; i++ {
+			scEvents = append(scEvents, activity.Observation{
+				Movement: "Squat Clean", Unit: "reps", Start: float64(i * 3), End: float64(i*3 + 3),
+				Complete: true, Evidence: fmt.Sprintf("rep %d", i+1),
+			})
+		}
+		wodProg := workoutprogress.Build([]workoutprogress.Interval{
+			{ID: "interval-1", Start: 0, End: 60, Activity: "exercise", Movement: "Squat Clean", RepEvents: scEvents},
+		}, nil, "readiness-wod-src")
+		wodProgRaw, err := json.Marshal(wodProg)
+		Expect(err).NotTo(HaveOccurred())
+
+		testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID:            wodSID,
+			ProfileID:            profile.ID,
+			WorkoutType:          "wod",
+			WODEvaluationVersion: wodeval.Version,
+		})
+		wodAnalysis := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+			SessionID:       wodSID,
+			ProfileID:       profile.ID,
+			Status:          "COMPLETED",
+			AnalysisType:    db.AnalysisTypeWOD,
+			WorkoutProgress: db.NullableJSONDocument(wodProgRaw),
+			SessionScore:    `{"evaluation_version":1,"intensity":null,"movements":{"Squat Clean":{"form":82}}}`,
+			WorkoutAt:       &wodTime,
+			WorkoutAtSource: &source,
+			CreatedAt:       wodTime,
+		})
+		testhelpers.CreatePerformanceRecord(dbConn, &db.PerformanceRecord{
+			ProfileID:     profile.ID,
+			AnalysisID:    wodAnalysis.ID,
+			SessionID:     wodSID,
+			IntervalID:    "interval-1",
+			SourceVersion: wodProg.SourceVersion,
+			Status:        "confirmed",
+			Outcome:       "completed",
+			Movement:      "Squat Clean",
+			StartSecs:     0,
+			EndSecs:       60,
+			Reps:          workoutprogress.IntPtr(22),
+			LoadKG:        workoutprogress.Float64Ptr(61.2),
+			LoadValue:     workoutprogress.Float64Ptr(135),
+			LoadUnit:      workoutprogress.StringPtr("lb"),
+			LoadBasis:     workoutprogress.StringPtr("total"),
+		})
+
+		warmupSID := "WARMUP-20261209-01READINESSV3WM1"
+		pcEvents := make([]activity.Observation, 0, 8)
+		for i := 0; i < 8; i++ {
+			pcEvents = append(pcEvents, activity.Observation{
+				Movement: "Power Clean", Unit: "reps", Start: float64(i * 3), End: float64(i*3 + 3),
+				Complete: true, Evidence: fmt.Sprintf("rep %d", i+1),
+			})
+		}
+		warmupProg := workoutprogress.Build([]workoutprogress.Interval{
+			{ID: "interval-1", Start: 0, End: 30, Activity: "exercise", Movement: "Power Clean", RepEvents: pcEvents},
+			{ID: "interval-2", Start: 35, End: 52, Activity: "exercise", Movement: "Runner's Lunge", RepEvents: []activity.Observation{}},
+		}, nil, "readiness-warmup-src")
+		warmupProgRaw, err := json.Marshal(warmupProg)
+		Expect(err).NotTo(HaveOccurred())
+
+		testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID:   warmupSID,
+			ProfileID:   profile.ID,
+			WorkoutType: "warmup",
+		})
+		testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+			SessionID:       warmupSID,
+			ProfileID:       profile.ID,
+			Status:          "COMPLETED",
+			AnalysisType:    db.AnalysisTypeWOD,
+			WorkoutProgress: db.NullableJSONDocument(warmupProgRaw),
+			SessionScore:    `{"intensity":0,"movements":{"Power Clean":{"form":92},"Runner's Lunge":{"form":90}}}`,
+			WorkoutAt:       &warmupTime,
+			WorkoutAtSource: &source,
+			CreatedAt:       warmupTime,
+		})
+
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/strategies/readiness?profile_id=%d", profile.ID), nil)
+		req.Header.Set("Authorization", "Bearer "+generateValidToken(user))
+		w := httptest.NewRecorder()
+
+		router.ServeHTTP(w, req)
+		Expect(w.Code).To(Equal(http.StatusOK))
+
+		var resp controllers.ProfileReadinessResponse
+		Expect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())
+		Expect(resp.EvidenceStatus).To(Equal("complete"))
+		Expect(resp.Evidence.TotalSessions).To(Equal(2))
+		Expect(resp.Evidence.ValidSessions).To(Equal(2))
+		Expect(resp.Evidence.ExcludedSessions).To(Equal(0))
+		Expect(resp.OverallFatigueScore).NotTo(BeNil())
+		Expect(*resp.OverallFatigueScore).To(BeNumerically(">", 0))
+		Expect(resp.MuscleReadiness).To(HaveLen(len(fatigue.AllMuscleGroups)))
+
+		scores := make(map[string]int, len(resp.MuscleReadiness))
+		for _, m := range resp.MuscleReadiness {
+			scores[m.Group] = m.FatigueScore
+		}
+		Expect(scores[fatigue.GroupPosteriorChain]).To(BeNumerically(">", scores[fatigue.GroupUpperPullGrip]))
+		Expect(scores[fatigue.GroupQuadsSquat]).To(BeNumerically(">", scores[fatigue.GroupUpperPullGrip]))
 	})
 })

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 	// The alpine runtime image has no zoneinfo; wod-training-load accepts any IANA zone.
@@ -26,9 +27,12 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/logger"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/server"
 	"github.com/wod-strategist/api/internal/storage"
+	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
+	"google.golang.org/api/cloudtasks/v2"
 )
 
 var GitCommit = "dev"
@@ -69,16 +73,35 @@ func main() {
 	client := asynq.NewClient(redisOpt)
 	defer client.Close()
 
+	var queueClient controllers.QueueClient = client
+	if len(cfg.CloudTasksEnabledTypes) > 0 {
+		ctService, ctErr := cloudtasks.NewService(context.Background())
+		if ctErr != nil {
+			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
+		}
+		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
+			EnabledTypes:   cfg.CloudTasksEnabledTypes,
+			QueuePath:      cfg.CloudTasksQueuePath,
+			TargetURL:      cfg.CloudTasksTargetURL,
+			ServiceAccount: cfg.CloudTasksServiceAccount,
+			Logger:         logger.Log,
+		})
+		logger.Log.Info("Cloud Tasks routing configured for API",
+			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
+			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
+	}
+
 	// Initialize Storage Client
 	storageClient, err := storage.NewClient(context.Background(), cfg.GCSBucketName)
 	if err != nil {
 		logger.Log.Fatal("Failed to create storage client", zap.Error(err))
 	}
 
-	// Initialize optional Gemini client for image & text parsing (parse-workout-image, pre-wod-advice).
-	// If GEMINI_API_KEY is not set, endpoints fall back to deterministic handling or 503.
-	var imageParser controllers.ImageParser
-	var textParser controllers.TextParser
+	// Initialize optional OpenAI (primary) and Gemini (fallback) clients for image & text parsing.
+	// If neither key is set, endpoints fall back to deterministic handling or 503.
+	var geminiImageFallback openai.ImageParser
+	var geminiTextFallback openai.TextParser
 	if cfg.GeminiAPIKey != "" {
 		geminiClient, geminiErr := gemini.NewClientWithOptions(context.Background(), logger.Log, gemini.Options{
 			APIKey:          cfg.GeminiAPIKey,
@@ -88,11 +111,33 @@ func main() {
 		if geminiErr != nil {
 			logger.Log.Warn("Failed to create Gemini client for image/text parsing", zap.Error(geminiErr))
 		} else {
-			imageParser = geminiClient
-			textParser = geminiClient
+			geminiImageFallback = geminiClient
+			geminiTextFallback = geminiClient
 			logger.Log.Info("Gemini image/text parser initialized (" + gemini.ModelHydrogen4 + ")")
 		}
 	}
+
+	var openaiClient *openai.Client
+	if cfg.OpenAIAPIKey != "" {
+		oc, openaiErr := openai.NewClient(logger.Log, openai.Options{
+			APIKey:          cfg.OpenAIAPIKey,
+			DefaultModel:    cfg.OpenAIDefaultModel,
+			ReasoningModel:  cfg.OpenAIReasoningModel,
+			ReasoningEffort: cfg.OpenAIReasoningEffort,
+		})
+		if openaiErr != nil {
+			logger.Log.Warn("Failed to create OpenAI client for image/text parsing", zap.Error(openaiErr))
+		} else {
+			openaiClient = oc
+			logger.Log.Info("OpenAI image/text parser initialized",
+				zap.String("default_model", openaiClient.DefaultModel()),
+				zap.String("reasoning_model", openaiClient.ReasoningModel()))
+		}
+	}
+
+	preferOpenAI := strings.EqualFold(cfg.PreferredClient, config.PreferredClientOpenAI)
+	imageParser := openai.NewRoutedImageParser(openaiClient, geminiImageFallback, preferOpenAI, logger.Log)
+	textParser := openai.NewRoutedTextParser(openaiClient, true, geminiTextFallback, preferOpenAI, logger.Log)
 
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")
@@ -106,7 +151,7 @@ func main() {
 
 	handlers, err := controllers.New(controllers.Config{
 		DB:                         dbConn,
-		QueueClient:                client,
+		QueueClient:                queueClient,
 		AnalysisResults:            controllers.NewGormAnalysisResultRepository(dbConn),
 		Profiles:                   controllers.NewGormProfileRepository(dbConn),
 		HighlightResults:           controllers.NewGormHighlightResultRepository(dbConn),

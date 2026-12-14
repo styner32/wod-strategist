@@ -1,8 +1,9 @@
 import { memo } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { historyPollInterval, historyPollingStopped, resetHistoryPolling } from "../historyPolling";
+import { activityReviewResumeReasonLabel, shouldShowActivityReviewResume } from "../activityReviewResume";
 import { api } from "../../api/client";
-import { activityReviewPending, activitySummaryPath, type ActivitySummary } from "../../../../shared/activity";
+import { activityReviewPending, activityReviewResumePath, activitySummaryPath, type ActivitySummary } from "../../../../shared/activity";
 
 const labels: Record<ActivitySummary["review_state"], string> = {
   disabled: "Review disabled — provisional observations", unavailable: "Not evaluated", provisional: "Provisional observations", queued: "Review queued", running: "Review in progress",
@@ -45,13 +46,41 @@ export const ActivitySummaryPanel = memo(function ActivitySummaryPanel({
       return historyPollInterval(query, work, true, isActivelyProcessing ? 40 : 4);
     },
   });
+  const resumeMutation = useMutation({
+    mutationFn: () => api.post<ActivitySummary>(activityReviewResumePath(sessionId, profileId)),
+    onSuccess: (updated) => {
+      client.setQueryData(key, updated);
+      resetHistoryPolling(client, key);
+      void client.invalidateQueries({ queryKey: key });
+    },
+    onError: () => {
+      resetHistoryPolling(client, key);
+      void client.invalidateQueries({ queryKey: key });
+    },
+  });
   const data = query.data;
   const pollingStopped = historyPollingStopped(client, key, query.dataUpdatedAt);
+  const showResumeAction = shouldShowActivityReviewResume(data);
   if (!data?.available) return null;
   return <section className="rounded-xl border border-slate-700 bg-slate-900 p-4 text-slate-100">
     <h2 className="font-semibold">Observed workout activity</h2>
     <p className="text-sm text-sky-300">{labels[data.review_state]}</p>
-    {pollingStopped && <p role="status" className="text-sm text-amber-300">
+    {showResumeAction && <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2">
+      <p className="text-sm text-amber-200">{activityReviewResumeReasonLabel(data.resume_reason)}</p>
+      <button
+        type="button"
+        disabled={resumeMutation.isPending}
+        aria-busy={resumeMutation.isPending}
+        className="rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-60"
+        onClick={() => resumeMutation.mutate()}
+      >
+        {resumeMutation.isPending ? "Resuming..." : "Resume activity review"}
+      </button>
+    </div>}
+    {resumeMutation.isError && <p role="alert" className="mt-1 text-xs text-rose-300">
+      {resumeMutation.error instanceof Error ? resumeMutation.error.message : "Failed to resume activity review."}
+    </p>}
+    {pollingStopped && <p role="status" className="mt-2 text-sm text-amber-300">
       Automatic status updates are paused.{' '}
       <button type="button" className="underline" onClick={() => {
         resetHistoryPolling(client, key);

@@ -2,15 +2,16 @@ package controllers
 
 import (
 	"fmt"
-	"github.com/gin-gonic/gin"
-	"github.com/wod-strategist/api/internal/logger"
-	"github.com/wod-strategist/api/internal/subtitle"
-	"go.uber.org/zap"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/wod-strategist/api/internal/logger"
+	"github.com/wod-strategist/api/internal/subtitle"
+	"go.uber.org/zap"
 )
 
 func (ctl *Controller) Health(c *gin.Context) {
@@ -91,6 +92,10 @@ func (ctl *Controller) GetAnalysis(c *gin.Context) {
 		logger.Log.Error("failed to fetch results", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch results"})
 		return
+	}
+
+	for i := range results {
+		ctl.attachConfirmedPerformanceRecords(c.Request.Context(), &results[i])
 	}
 
 	c.JSON(http.StatusOK, normalizeHighlightResultsForResponseWithSchema(results, workoutLoadSchemaVersion(c)))

@@ -612,4 +612,55 @@ var _ = Describe("ListByDateRange", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(rawFiltered)).To(Equal("[]"))
 	})
+
+	It("clears JSON WorkoutProgress while attaching transient FatigueWorkoutProgress and ConfirmedRecords for v3 fatigue", func() {
+		ctx := context.Background()
+		histProfile := testhelpers.CreateProfile(dbConn, &db.Profile{Name: "History Fatigue Athlete"})
+
+		prog, rawProg := exerciseProgressJSON("history-fatigue-src")
+		testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID:            "WOD-20261209-HISTFATIGUE01",
+			ProfileID:            histProfile.ID,
+			WorkoutType:          "wod",
+			WODEvaluationVersion: wodeval.Version,
+		})
+		analysis := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+			SessionID:       "WOD-20261209-HISTFATIGUE01",
+			ProfileID:       histProfile.ID,
+			Status:          "COMPLETED",
+			WorkoutProgress: rawProg,
+		})
+		testhelpers.CreatePerformanceRecord(dbConn, &db.PerformanceRecord{
+			ProfileID:     histProfile.ID,
+			AnalysisID:    analysis.ID,
+			SessionID:     analysis.SessionID,
+			IntervalID:    "interval-1",
+			SourceVersion: prog.SourceVersion,
+			Status:        "confirmed",
+			Outcome:       "completed",
+			Movement:      "Burpee",
+			StartSecs:     0,
+			EndSecs:       10,
+			Reps:          workoutprogress.IntPtr(10),
+			LoadKG:        workoutprogress.Float64Ptr(61.2),
+			LoadValue:     workoutprogress.Float64Ptr(135),
+			LoadUnit:      workoutprogress.StringPtr("lb"),
+			LoadBasis:     workoutprogress.StringPtr("total"),
+		})
+
+		activeResults, err := List(ctx, dbConn, HistoryListQuery{
+			ProfileID: histProfile.ID,
+			Filter:    FilterActive,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(activeResults).To(HaveLen(1))
+		Expect(activeResults[0].WorkoutProgress).To(BeNil())
+		Expect(string(activeResults[0].FatigueWorkoutProgress())).To(MatchJSON(string(rawProg)))
+
+		confirmed := activeResults[0].ConfirmedRecords()
+		Expect(confirmed).To(HaveLen(1))
+		Expect(confirmed[0].IntervalID).To(Equal("interval-1"))
+		Expect(confirmed[0].Reps).To(HaveValue(Equal(10)))
+		Expect(confirmed[0].LoadKG).To(HaveValue(Equal(61.2)))
+	})
 })

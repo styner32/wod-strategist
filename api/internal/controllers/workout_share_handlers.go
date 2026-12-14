@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
+	historypkg "github.com/wod-strategist/api/internal/modules/history"
 	"github.com/wod-strategist/api/internal/timeline"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -156,7 +157,7 @@ func (ctl *Controller) GetWorkoutShareContext(c *gin.Context) {
 				stale = true
 				continue
 			}
-			record := performanceRecordResponse(row)
+			record := historypkg.PerformanceRecordResponse(row)
 			record.PerformedAt = out.Session.PerformedAt
 			record.PerformedAtSource = out.Session.PerformedAtSource
 			out.ConfirmedRecords = append(out.ConfirmedRecords, record)
@@ -188,7 +189,7 @@ func (ctl *Controller) GetWorkoutShareContext(c *gin.Context) {
 			}
 			history := make([]workoutprogress.Record, 0, len(historyRows))
 			for _, row := range historyRows {
-				history = append(history, performanceRecordResponse(row))
+				history = append(history, historypkg.PerformanceRecordResponse(row))
 			}
 			out.Comparisons, out.BaselineRecords = workoutShareComparisons(out.ConfirmedRecords, activeWorkoutShareHistory(history))
 		}

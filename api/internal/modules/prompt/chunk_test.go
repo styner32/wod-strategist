@@ -114,6 +114,36 @@ var _ = Describe("BuildChunkAnalysis", func() {
 		Expect(captureIdx).To(BeNumerically("<", obsIdx))
 		Expect(obsIdx).To(BeNumerically("<", trackIdx))
 	})
+
+	Describe("structured JSON output instructions", func() {
+		It("describes unified JSON fields instead of legacy bracket tags and markdown code fences", func() {
+			out := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
+				WorkoutType:               "wod",
+				TrackingContinuityEnabled: false,
+				CaptureFeedbackEnabled:    true,
+				ActivityCountingEnabled:   true,
+			})
+
+			Expect(out).To(ContainSubstring("has_exercise"))
+			Expect(out).To(ContainSubstring("exercise_type"))
+			Expect(out).To(ContainSubstring("coaching_feedback"))
+			Expect(out).To(ContainSubstring("observed_signals"))
+			Expect(out).To(ContainSubstring("target_person"))
+			Expect(out).To(ContainSubstring("capture_assessment"))
+			Expect(out).To(ContainSubstring("movement_observations"))
+
+			Expect(out).NotTo(ContainSubstring("[EXERCISE:"))
+			Expect(out).NotTo(ContainSubstring("[NO_EXERCISE]"))
+			Expect(out).NotTo(ContainSubstring("```observed_signals"))
+			Expect(out).NotTo(ContainSubstring("```target_person"))
+			Expect(out).NotTo(ContainSubstring("```capture_assessment"))
+			Expect(out).NotTo(ContainSubstring("```movement_observations"))
+
+			Expect(out).To(ContainSubstring("존댓말"))
+			Expect(out).To(ContainSubstring("Standard English"))
+			Expect(out).To(ContainSubstring("관찰"))
+		})
+	})
 })
 
 var _ = Describe("BuildWODContext", func() {
@@ -170,5 +200,47 @@ var _ = Describe("FormatProfileSummary", func() {
 
 		minimal := prompt.FormatProfileSummary(prompt.ProfileSummary{})
 		Expect(minimal).To(Equal("성별: 기타, 피트니스 레벨: 중급"))
+	})
+})
+
+var _ = Describe("FormatTargetPersonContext", func() {
+	It("formats appearance string into prompt context block and forbids substituting center bystanders when absent", func() {
+		res := prompt.FormatTargetPersonContext("검은 반팔, 회색 반바지, 빨간 나이키 신발")
+		Expect(res).To(ContainSubstring("검은 반팔, 회색 반바지, 빨간 나이키 신발"))
+		Expect(res).To(ContainSubstring("## 대상 인물 확정"))
+		Expect(res).To(ContainSubstring("지속적 외형 특징이 일치하는 인물이 화면에 한 명도 보이지 않으면"))
+		Expect(res).To(ContainSubstring("절대 대체하지 마세요"))
+		Expect(res).To(ContainSubstring("not_visible"))
+	})
+})
+
+var _ = Describe("NormalizeMovementHintsForWOD", func() {
+	It("promotes distance lunges without mutating input and leaves stationary WODs unchanged", func() {
+		input := []string{"DB Overhead Lunge", "Pull-up"}
+		promoted := prompt.NormalizeMovementHintsForWOD(input, "For Time: 100ft DB Overhead Lunge")
+		Expect(promoted).To(Equal([]string{"DB Overhead Walking Lunge", "Pull-up"}))
+		Expect(input).To(Equal([]string{"DB Overhead Lunge", "Pull-up"}))
+
+		stationary := prompt.NormalizeMovementHintsForWOD(input, "AMRAP 10: 12 DB Overhead Lunge")
+		Expect(stationary).To(Equal([]string{"DB Overhead Lunge", "Pull-up"}))
+	})
+})
+
+var _ = Describe("BuildMovementHintsContext", func() {
+	It("returns empty for nil/empty slices and formats non-exclusive candidates", func() {
+		Expect(prompt.BuildMovementHintsContext(nil)).To(BeEmpty())
+		ctx := prompt.BuildMovementHintsContext([]string{"Thruster", "Pull-up"})
+		Expect(ctx).To(ContainSubstring("## 운동 후보 힌트"))
+		Expect(ctx).To(ContainSubstring("Thruster, Pull-up"))
+	})
+})
+
+var _ = Describe("BuildHeartRateContext", func() {
+	It("omits zero/negative BPM and formats positive heart rate reference", func() {
+		Expect(prompt.BuildHeartRateContext(0)).To(BeEmpty())
+		Expect(prompt.BuildHeartRateContext(-10)).To(BeEmpty())
+		hr := prompt.BuildHeartRateContext(168)
+		Expect(hr).To(ContainSubstring("## 청크 심박수 참고값"))
+		Expect(hr).To(ContainSubstring("168 bpm"))
 	})
 })

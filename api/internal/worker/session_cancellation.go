@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"time"
 
-	gcs "cloud.google.com/go/storage"
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/workfence"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -58,13 +55,7 @@ func (g *sessionWorkGuard) allowed(ctx context.Context) error {
 // The guard is also retained by WithoutCancel contexts: cancellation may allow
 // accounting/cleanup, but cannot authorize a late result or a new paid request.
 func checkSessionWork(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if guard, ok := ctx.Value(sessionWorkContextKey{}).(*sessionWorkGuard); ok {
-		return guard.allowed(ctx)
-	}
-	return nil
+	return workfence.Check(ctx)
 }
 
 func (w *Worker) withSessionWorkContext(ctx context.Context, sessionID string, profileID uint, allowCancelledOriginal bool, current func(context.Context) (bool, error)) (context.Context, context.CancelFunc, error) {
@@ -87,7 +78,12 @@ func (w *Worker) withSessionWorkContext(ctx context.Context, sessionID string, p
 	} else if err := guard.allowed(ctx); err != nil {
 		return ctx, func() {}, err
 	}
-	workCtx, cancel := context.WithCancelCause(context.WithValue(withWorkerMediaRuntime(ctx, w), sessionWorkContextKey{}, guard))
+	workCtx, cancel := context.WithCancelCause(
+		workfence.WithGuard(
+			context.WithValue(withWorkerMediaRuntime(ctx, w), sessionWorkContextKey{}, guard),
+			guard.allowed,
+		),
+	)
 	return workCtx, func() { cancel(context.Canceled) }, nil
 }
 
@@ -108,12 +104,6 @@ func (w *Worker) scopedSessionWorker(ctx context.Context) *Worker {
 	}
 	if w.QueueClient != nil {
 		scoped.QueueClient = &sessionWorkQueue{w.QueueClient, w.DB, ctx}
-	}
-	if w.StorageClient != nil {
-		scoped.StorageClient = &sessionWorkStorage{w.StorageClient}
-	}
-	if w.GeminiClient != nil {
-		scoped.GeminiClient = &sessionWorkGemini{w.GeminiClient}
 	}
 	return &scoped
 }
@@ -141,208 +131,6 @@ func (q *sessionWorkQueue) Enqueue(task *asynq.Task, opts ...asynq.Option) (info
 		return info, err
 	}
 	return q.QueueClient.Enqueue(task, opts...)
-}
-
-type sessionWorkStorage struct{ StorageClient }
-
-func (s *sessionWorkStorage) DownloadFile(ctx context.Context, uri, path string) error {
-	if err := checkSessionWork(ctx); err != nil {
-		return err
-	}
-	return s.StorageClient.DownloadFile(ctx, uri, path)
-}
-func (s *sessionWorkStorage) DownloadFileWithGeneration(ctx context.Context, uri string, generation int64, path string) error {
-	if err := checkSessionWork(ctx); err != nil {
-		return err
-	}
-	return s.StorageClient.DownloadFileWithGeneration(ctx, uri, generation, path)
-}
-func (s *sessionWorkStorage) BucketName() string {
-	return s.StorageClient.BucketName()
-}
-func (s *sessionWorkStorage) UploadFromFile(ctx context.Context, path, object string) (string, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", err
-	}
-	return s.StorageClient.UploadFromFile(ctx, path, object)
-}
-func (s *sessionWorkStorage) ListObjects(ctx context.Context, prefix string) ([]string, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	return s.StorageClient.ListObjects(ctx, prefix)
-}
-func (s *sessionWorkStorage) ObjectAttrs(ctx context.Context, object string) (*gcs.ObjectAttrs, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	return s.StorageClient.ObjectAttrs(ctx, object)
-}
-func (s *sessionWorkStorage) NewReaderWithGeneration(ctx context.Context, object string, gen int64) (io.ReadCloser, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	reader, err := s.StorageClient.NewReaderWithGeneration(ctx, object, gen)
-	if err != nil {
-		return nil, err
-	}
-	return &sessionWorkReader{ReadCloser: reader, ctx: ctx}, nil
-}
-
-func (s *sessionWorkStorage) CopyObjectGeneration(ctx context.Context, source string, sourceGeneration int64, destination string, expectedGeneration int64, metadata map[string]string) (*gcs.ObjectAttrs, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	publisher, ok := s.StorageClient.(mediaObjectPublisher)
-	if !ok {
-		return nil, errors.New("storage does not support generation-conditional publication")
-	}
-	return publisher.CopyObjectGeneration(ctx, source, sourceGeneration, destination, expectedGeneration, metadata)
-}
-
-func (s *sessionWorkStorage) DeleteObject(ctx context.Context, object string) error {
-	cleaner, ok := s.StorageClient.(mediaObjectCleaner)
-	if !ok {
-		return errors.New("storage does not support artifact cleanup")
-	}
-	// Cleanup may finish after archive; it cannot publish or schedule work.
-	return cleaner.DeleteObject(ctx, object)
-}
-
-type sessionWorkReader struct {
-	io.ReadCloser
-	ctx context.Context
-}
-
-func (r *sessionWorkReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.ReadCloser.Read(p)
-}
-
-type sessionWorkGemini struct{ GeminiClient }
-
-func (g *sessionWorkGemini) Model() string {
-	if p, ok := g.GeminiClient.(interface{ Model() string }); ok {
-		return p.Model()
-	}
-	return ""
-}
-
-// Cleanup is allowed after archive and always gets its own bounded lifetime.
-func (g *sessionWorkGemini) DeleteFile(ctx context.Context, name string) error {
-	cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-	defer done()
-	return g.GeminiClient.DeleteFile(cleanup, name)
-}
-func (g *sessionWorkGemini) AnalyzeVideo(ctx context.Context, filePath, prompt string) (string, string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", "", nil, err
-	}
-	return g.GeminiClient.AnalyzeVideo(ctx, filePath, prompt)
-}
-func (g *sessionWorkGemini) AnalyzeVideoWithModel(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", "", nil, err
-	}
-	return g.GeminiClient.AnalyzeVideoWithModel(ctx, filePath, prompt, model)
-}
-func (g *sessionWorkGemini) AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", "", nil, err
-	}
-	return g.GeminiClient.AnalyzeChunkVideo(ctx, filePath, prompt, model)
-}
-func (g *sessionWorkGemini) AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", "", nil, err
-	}
-	return g.GeminiClient.AnalyzeChunkVideoWithImages(ctx, filePath, prompt, model, images)
-}
-func (g *sessionWorkGemini) FileExists(ctx context.Context, name string) (bool, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return false, err
-	}
-	return g.GeminiClient.FileExists(ctx, name)
-}
-func (g *sessionWorkGemini) FileVideoDuration(ctx context.Context, name string) (time.Duration, bool, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return 0, false, err
-	}
-	return g.GeminiClient.FileVideoDuration(ctx, name)
-}
-func (g *sessionWorkGemini) GenerateWorkoutMusic(ctx context.Context, model, prompt, outputPath string) (*gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	return g.GeminiClient.GenerateWorkoutMusic(ctx, model, prompt, outputPath)
-}
-func (g *sessionWorkGemini) UploadVideo(ctx context.Context, filePath string) (*gemini.UploadResult, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	return g.GeminiClient.UploadVideo(ctx, filePath)
-}
-func (g *sessionWorkGemini) UploadVideoWithObserver(ctx context.Context, filePath string, onUploaded func(*gemini.UploadResult) error) (*gemini.UploadResult, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	return g.GeminiClient.UploadVideoWithObserver(ctx, filePath, onUploaded)
-}
-func (g *sessionWorkGemini) IndexVideo(ctx context.Context, fileURI, mimeType, prompt string) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.IndexVideo(ctx, fileURI, mimeType, prompt)
-}
-func (g *sessionWorkGemini) AnalyzeSegment(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt string) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.AnalyzeSegment(ctx, fileURI, mimeType, start, end, prompt)
-}
-func (g *sessionWorkGemini) AnalyzeSegmentWithModel(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt, model string) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.AnalyzeSegmentWithModel(ctx, fileURI, mimeType, start, end, prompt, model)
-}
-func (g *sessionWorkGemini) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt, model string, images [][]byte) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.AnalyzeSegmentWithModelAndImages(ctx, fileURI, mimeType, start, end, prompt, model, images)
-}
-func (g *sessionWorkGemini) AnalyzeFrameGridsWithModel(ctx context.Context, images [][]byte, mimeType, prompt, model string) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.AnalyzeFrameGridsWithModel(ctx, images, mimeType, prompt, model)
-}
-func (g *sessionWorkGemini) QueryVideoFlash(ctx context.Context, fileURI, mimeType, prompt string) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.QueryVideoFlash(ctx, fileURI, mimeType, prompt)
-}
-func (g *sessionWorkGemini) ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return "", nil, err
-	}
-	return g.GeminiClient.ParseText(ctx, prompt)
-}
-func (g *sessionWorkGemini) GenerateSpeech(ctx context.Context, text, voiceName, outputPath string) (*gemini.TokenUsage, error) {
-	if err := checkSessionWork(ctx); err != nil {
-		return nil, err
-	}
-	return g.GeminiClient.GenerateSpeech(ctx, text, voiceName, outputPath)
-}
-func (g *sessionWorkGemini) AnalyzeHighlightAgentic(ctx context.Context, fileURI, mimeType, prompt string) gemini.StreamComparisonResult {
-	if err := checkSessionWork(ctx); err != nil {
-		return gemini.StreamComparisonResult{VideoModeResult: gemini.VideoModeResult{Error: err.Error()}}
-	}
-	return g.GeminiClient.AnalyzeHighlightAgentic(ctx, fileURI, mimeType, prompt)
 }
 
 func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) error {
@@ -384,10 +172,21 @@ func (w *Worker) HandleActivityReviewTask(ctx context.Context, t *asynq.Task) er
 
 	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
 	if err != nil {
+		if errors.Is(err, db.ErrSessionWorkCancelled) {
+			if cancelErr := w.cancelActivityReviewBatchJobs(ctx, p); cancelErr != nil {
+				return cancelErr
+			}
+		}
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleActivityReviewTask(workCtx, t))
+	runErr := w.scopedSessionWorker(workCtx).handleActivityReviewTask(workCtx, t)
+	if errors.Is(runErr, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(workCtx), db.ErrSessionWorkCancelled) {
+		if cancelErr := w.cancelActivityReviewBatchJobs(ctx, p); cancelErr != nil {
+			return cancelErr
+		}
+	}
+	return sessionWorkResult(workCtx, runErr)
 }
 
 func (w *Worker) HandleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) error {
@@ -486,29 +285,32 @@ func (w *Worker) HandleChunkDebugReanalysisTask(ctx context.Context, t *asynq.Ta
 	var payload struct {
 		RunID uint `json:"run_id"`
 	}
+
 	if t == nil || json.Unmarshal(t.Payload(), &payload) != nil || payload.RunID == 0 {
 		return asynq.SkipRetry
 	}
-	if w.DB == nil {
-		return w.handleChunkDebugReanalysisTask(ctx, t)
-	}
+
 	var run db.ChunkReanalysisRun
 	if err := w.DB.WithContext(ctx).First(&run, payload.RunID).Error; err != nil {
 		return err
 	}
+
 	if run.Status == "CANCELLED" {
 		return nil
 	}
+
 	current := func(probe context.Context) (bool, error) {
 		var status string
 		err := w.DB.WithContext(probe).Model(&db.ChunkReanalysisRun{}).Select("status").Where("id = ?", payload.RunID).Scan(&status).Error
 		return status != "" && status != "CANCELLED", err
 	}
+
 	workCtx, done, err := w.withSessionWorkContext(ctx, run.SessionID, run.ProfileID, true, current)
 	if err != nil {
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
+
 	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkDebugReanalysisTask(workCtx, t))
 }
 

@@ -7,6 +7,14 @@ resource "google_sql_database_instance" "postgres" {
 
   settings {
     tier = "db-f1-micro" # Use minimal tier for dev/cost savings
+
+    # Note: data_api_access = "ALLOW_DATA_API" is enabled out-of-band on dev;
+    # Terraform google provider v6.50.0 predates the data_api_access attribute (added in v7.21.0).
+    database_flags {
+      name  = "cloudsql.iam_authentication"
+      value = "on"
+    }
+
     ip_configuration {
       ipv4_enabled    = true
       private_network = google_compute_network.vpc.id

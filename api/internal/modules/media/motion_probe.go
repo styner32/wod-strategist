@@ -10,11 +10,6 @@ import (
 
 var sceneScoreRegex = regexp.MustCompile(`lavfi\.scene_score=([\d.]+)`)
 
-type ProbeResult struct {
-	Score float64
-	Err   error
-}
-
 // ProbeMotionScore returns the mean inter-frame scene-change score of a video clip.
 // Downscaled to 160px @ 2fps so the probe costs ~100ms CPU per 10s chunk.
 // Score ~0.0 = static frame, higher = more motion.

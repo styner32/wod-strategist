@@ -2,53 +2,12 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
-	"os"
 	"strings"
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
-	"go.uber.org/zap"
 )
-
-const trackingMinConfidence = 0.7
-
-func sanitizeTrackingLabel(s string) string {
-	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "`", ""))
-	if r := []rune(s); len(r) > 40 {
-		s = string(r[:40])
-	}
-	return s
-}
-
-func parseStoredTargetPerson(raw string) (video_analysis.TargetPersonOutput, bool) {
-	var tp video_analysis.TargetPersonOutput
-	if strings.TrimSpace(raw) == "" || json.Unmarshal([]byte(raw), &tp) != nil {
-		return tp, false
-	}
-	return tp, true
-}
-
-func (w *Worker) downloadTrackingReference(ctx context.Context, object string) []byte {
-	if object == "" || w.StorageClient == nil || w.BucketName == "" {
-		return nil
-	}
-	local, err := createTempFile("tracking-ref", ".jpg")
-	if err != nil {
-		return nil
-	}
-	defer os.Remove(local)
-	if err := w.StorageClient.DownloadFile(ctx, "gs://"+w.BucketName+"/"+object, local); err != nil {
-		w.logger.Warn("tracking reference unavailable; continuing without it", zap.String("object", object), zap.Error(err))
-		return nil
-	}
-	raw, err := os.ReadFile(local)
-	if err != nil || len(raw) == 0 {
-		return nil
-	}
-	return raw
-}
 
 type trackingReferenceRef struct {
 	Start, End   float64 // verified merged-media seconds of the source chunk
@@ -76,13 +35,13 @@ func (w *Worker) loadTrackingReferences(ctx context.Context, sessionID string, p
 		if !debugMediaIntervalValid(row.MediaStartSecs, row.MediaEndSecs) {
 			continue
 		}
-		if tp, ok := parseStoredTargetPerson(row.TargetCues); ok && tp.ReferenceImage != "" {
-			class, detectedMovement := classifyChunkActivity(row, WorkoutTypeWOD)
+		if tp, ok := video_analysis.ParseStoredTargetPerson(row.TargetCues); ok && tp.ReferenceImage != "" {
+			class, detectedMovement := video_analysis.ClassifyChunkActivity(row, WorkoutTypeWOD)
 			nonAmbiguous := !tp.Ambiguous &&
-				row.TargetConfidence >= trackingMinConfidence &&
-				(tp.Confidence == 0 || tp.Confidence >= trackingMinConfidence)
+				row.TargetConfidence >= video_analysis.TrackingMinConfidence &&
+				(tp.Confidence == 0 || tp.Confidence >= video_analysis.TrackingMinConfidence)
 			movKey := ""
-			if class == chunkActive && isConcreteMovement(detectedMovement) {
+			if class == video_analysis.ChunkActive && video_analysis.IsConcreteMovement(detectedMovement) {
 				movKey = strings.ToLower(activity.CanonicalMovement(detectedMovement))
 				if movKey == "" {
 					movKey = strings.ToLower(strings.TrimSpace(detectedMovement))
@@ -92,10 +51,10 @@ func (w *Worker) loadTrackingReferences(ctx context.Context, sessionID string, p
 				Start:        *row.MediaStartSecs,
 				End:          *row.MediaEndSecs,
 				Object:       tp.ReferenceImage,
-				Active:       class == chunkActive,
+				Active:       class == video_analysis.ChunkActive,
 				NonAmbiguous: nonAmbiguous,
-				FrameRegion:  strings.ToLower(sanitizeTrackingLabel(tp.FrameRegion)),
-				Station:      strings.ToLower(sanitizeTrackingLabel(tp.Station)),
+				FrameRegion:  strings.ToLower(video_analysis.SanitizeTrackingLabel(tp.FrameRegion)),
+				Station:      strings.ToLower(video_analysis.SanitizeTrackingLabel(tp.Station)),
 				MovementKey:  movKey,
 			})
 		}
@@ -208,7 +167,7 @@ func (w *Worker) pass2TrackingInputs(ctx context.Context, refs []trackingReferen
 	}
 	var images [][]byte
 	for _, obj := range objects {
-		if img := w.downloadTrackingReference(ctx, obj); img != nil {
+		if img := video_analysis.DownloadTrackingReference(ctx, w.StorageClient, w.BucketName, obj); img != nil {
 			images = append(images, img)
 		}
 	}

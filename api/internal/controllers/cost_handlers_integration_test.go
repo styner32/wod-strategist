@@ -93,8 +93,9 @@ var _ = Describe("GET /api/v1/sessions/:session_id/cost", func() {
 		Expect(body.ByModel[0].Key).To(Equal("gemini-3.8-flash"))
 	})
 
-	It("retains both Argon pricing periods in one session model breakdown", func() {
-		for _, date := range []time.Time{cost.ArgonStandardPricingStartsAt.Add(-time.Second), cost.ArgonStandardPricingStartsAt} {
+	It("aggregates historical Argon usage in one session model breakdown", func() {
+		sampleDate := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+		for _, date := range []time.Time{sampleDate.Add(-time.Second), sampleDate} {
 			testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{SessionID: session.SessionID, ProfileID: profile.ID,
 				TaskType: "video:segment", Model: "gemini-4-argon", CreatedAt: date, PromptTokens: 1000000, CandidateTokens: 500000,
 				UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"totalTokenCount":2000000}`)})
@@ -104,9 +105,9 @@ var _ = Describe("GET /api/v1/sessions/:session_id/cost", func() {
 		Expect(response.Code).To(Equal(http.StatusOK))
 		var body cost.SessionCostResponse
 		Expect(json.Unmarshal(response.Body.Bytes(), &body)).To(Succeed())
-		Expect(body.CostUSD).To(Equal(36.0))
+		Expect(body.CostUSD).To(Equal(48.0))
 		Expect(body.ByModel).To(HaveLen(1))
-		Expect(body.ByModel[0].CostUSD).To(Equal(36.0))
+		Expect(body.ByModel[0].CostUSD).To(Equal(48.0))
 	})
 
 	It("includes total and per-stage durations from pipeline_stage_metrics", func() {
@@ -194,23 +195,24 @@ var _ = Describe("GET /api/v1/analytics/cost", func() {
 		Expect(total.TotalTokens).To(BeZero())
 	})
 
-	It("separates Argon pricing dates while preserving account and profile ownership", func() {
-		for _, date := range []time.Time{cost.ArgonStandardPricingStartsAt.Add(-time.Second), cost.ArgonStandardPricingStartsAt} {
+	It("prices historical Argon usage while preserving account and profile ownership", func() {
+		sampleDate := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+		for _, date := range []time.Time{sampleDate.Add(-time.Second), sampleDate} {
 			testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{ProfileID: profile1.ID, SessionID: "priced-session", TaskType: "video:segment",
 				Model: "gemini-4-argon", CreatedAt: date, PromptTokens: 1000000, CandidateTokens: 500000,
 				UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"totalTokenCount":2000000}`)})
 		}
 		testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{UserID: &user.ID, TaskType: "image:workout", Model: "gemini-4-argon",
-			CreatedAt: cost.ArgonStandardPricingStartsAt.Add(-time.Second), PromptTokens: 1000000, CandidateTokens: 1000000})
+			CreatedAt: sampleDate.Add(-time.Second), PromptTokens: 1000000, CandidateTokens: 1000000})
 		other := testhelpers.CreateProfile(dbConn, &db.Profile{})
 		testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{ProfileID: other.ID, SessionID: "other", TaskType: "video:segment", Model: "gemini-4-argon",
-			CreatedAt: cost.ArgonStandardPricingStartsAt, PromptTokens: 1000000, CandidateTokens: 1000000})
+			CreatedAt: sampleDate, PromptTokens: 1000000, CandidateTokens: 1000000})
 		for _, test := range []struct {
 			url string
 			usd float64
 		}{
-			{"/api/v1/analytics/cost", 48.0},
-			{fmt.Sprintf("/api/v1/analytics/cost?profile_id=%d", profile1.ID), 36.0},
+			{"/api/v1/analytics/cost", 72.0},
+			{fmt.Sprintf("/api/v1/analytics/cost?profile_id=%d", profile1.ID), 48.0},
 			{fmt.Sprintf("/api/v1/analytics/cost?profile_id=%d", profile2.ID), 0.0},
 		} {
 			response := httptest.NewRecorder()
@@ -222,28 +224,29 @@ var _ = Describe("GET /api/v1/analytics/cost", func() {
 		}
 	})
 
-	It("separates Carbon pricing dates and prices Hydrogen usage accurately", func() {
-		for _, date := range []time.Time{cost.ArgonStandardPricingStartsAt.Add(-time.Second), cost.ArgonStandardPricingStartsAt} {
+	It("prices Carbon, batch, and Hydrogen usage accurately", func() {
+		sampleDate := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+		for _, date := range []time.Time{sampleDate.Add(-time.Second), sampleDate} {
 			testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{ProfileID: profile1.ID, SessionID: "carbon-session", TaskType: "video:segment",
 				Model: "gemini-4-carbon", CreatedAt: date, PromptTokens: 1000000, CandidateTokens: 500000,
 				UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"totalTokenCount":2000000}`)})
 		}
 		testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{ProfileID: profile1.ID, SessionID: "carbon-session", TaskType: "video:segment:batch",
-			Model: "gemini-4-carbon", CreatedAt: cost.ArgonStandardPricingStartsAt, PromptTokens: 1000000, CandidateTokens: 1000000})
+			Model: "gemini-4-carbon", CreatedAt: sampleDate, PromptTokens: 1000000, CandidateTokens: 1000000})
 		testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{ProfileID: profile1.ID, SessionID: "carbon-session", TaskType: "video:index",
-			Model: "gemini-4-hydrogen", CreatedAt: cost.ArgonStandardPricingStartsAt.Add(-time.Second), PromptTokens: 1000000, CandidateTokens: 500000,
+			Model: "gemini-4-hydrogen", CreatedAt: sampleDate.Add(-time.Second), PromptTokens: 1000000, CandidateTokens: 500000,
 			UsageMetadata: db.NullableJSONDocument(`{"promptTokenCount":1000000,"candidatesTokenCount":500000,"thoughtsTokenCount":500000,"totalTokenCount":2000000}`)})
 		testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{UserID: &user.ID, TaskType: "image:workout", Model: "gemini-4-carbon",
-			CreatedAt: cost.ArgonStandardPricingStartsAt.Add(-time.Second), PromptTokens: 1000000, CandidateTokens: 1000000})
+			CreatedAt: sampleDate.Add(-time.Second), PromptTokens: 1000000, CandidateTokens: 1000000})
 
-		// Profile 1: Carbon intro ($12) + Carbon standard ($24) + Carbon batch ($12) + Hydrogen ($9) = $57
-		// Account total: $57 + Carbon intro account-only ($12) = $69
+		// Profile 1: Carbon ($24) + Carbon ($24) + Carbon batch ($12) + Hydrogen ($9) = $69
+		// Account total: $69 + Carbon account-only ($24) = $93
 		for _, test := range []struct {
 			url string
 			usd float64
 		}{
-			{"/api/v1/analytics/cost", 69.0},
-			{fmt.Sprintf("/api/v1/analytics/cost?profile_id=%d", profile1.ID), 57.0},
+			{"/api/v1/analytics/cost", 93.0},
+			{fmt.Sprintf("/api/v1/analytics/cost?profile_id=%d", profile1.ID), 69.0},
 		} {
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, newAuthorizedJSONRequest(http.MethodGet, test.url, "", &user))

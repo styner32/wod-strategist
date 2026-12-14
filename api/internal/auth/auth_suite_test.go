@@ -1,12 +1,11 @@
 package auth_test
 
 import (
-	"log"
 	"testing"
 
-	"github.com/joho/godotenv"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
 func TestAuth(t *testing.T) {
@@ -15,7 +14,5 @@ func TestAuth(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
-	if err := godotenv.Load("../../.env.test"); err != nil {
-		log.Printf("Warning: could not load .env.test: %v", err)
-	}
+	testhelpers.LoadTestEnv()
 })

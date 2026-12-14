@@ -9,7 +9,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 )
 
-var _ = FDescribe("ParseChunkResponse", func() {
+var _ = Describe("ParseChunkResponse", func() {
 	Describe("exercise tag extraction and stripping", func() {
 		It("extracts [EXERCISE: ...] tags case-insensitively and strips them from Output", func() {
 			cases := []struct {
@@ -380,6 +380,367 @@ var _ = FDescribe("ParseChunkResponse", func() {
 			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
 			Expect(obs.Events).To(HaveLen(1))
 			Expect(obs.Events[0].Movement).To(Equal("Power Clean"))
+		})
+	})
+
+	Describe("structured JSON response", func() {
+		It("parses a full unified structured JSON response with all optional blocks enabled", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Power Clean",
+				"coaching_feedback": "바벨을 정강이 가까이 붙여서 2차 풀을 이어가세요.",
+				"observed_signals": {
+					"movement": "Power Clean",
+					"activity_state": "exercise",
+					"set_duration_s": 9,
+					"rep_count": 2,
+					"avg_cadence_s": 3.0,
+					"exertion_estimate": "unknown",
+					"form_issues_seen": ["early_arm_bend"],
+					"fatigue_visually_established": false,
+					"fatigue_evidence_types": [],
+					"fatigue_evidence": []
+				},
+				"target_person": {
+					"matched_cues": ["검은 반팔"],
+					"ambiguous": false,
+					"confidence": 0.95,
+					"boxes": [{"t": 1.0, "box_2d": [120, 350, 950, 650]}],
+					"frame_region": "center",
+					"station": "barbell"
+				},
+				"capture_assessment": {
+					"state": "good"
+				},
+				"movement_observations": {
+					"version": 1,
+					"target_state": "identified",
+					"activity_state": "exercise",
+					"events": [{
+						"movement": "Power Clean",
+						"unit": "reps",
+						"start_secs": 1.0,
+						"end_secs": 3.5,
+						"complete": true,
+						"evidence": "clean catch above parallel"
+					}],
+					"unassessed": []
+				}
+			}`
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				CaptureFeedbackEnabled:  true,
+				ActivityCountingEnabled: true,
+			})
+
+			Expect(parsed.ExerciseType).To(Equal("Power Clean"))
+			Expect(parsed.Output).To(Equal("바벨을 정강이 가까이 붙여서 2차 풀을 이어가세요."))
+			Expect(parsed.TargetConfidence).To(Equal(0.95))
+
+			var signals map[string]any
+			Expect(json.Unmarshal([]byte(parsed.ObservedSignals), &signals)).To(Succeed())
+			Expect(signals).To(HaveKeyWithValue("movement", "Power Clean"))
+			Expect(signals).To(HaveKeyWithValue("rep_count", float64(2)))
+
+			var tp TargetPersonOutput
+			Expect(json.Unmarshal([]byte(parsed.TargetCues), &tp)).To(Succeed())
+			Expect(tp.MatchedCues).To(Equal([]string{"검은 반팔"}))
+			Expect(tp.Boxes).To(HaveLen(1))
+			Expect(tp.FrameRegion).To(Equal("center"))
+			Expect(tp.Station).To(Equal("barbell"))
+
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "good"}))
+
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs.DurationSecs).To(Equal(10.0))
+			Expect(obs.Events).To(HaveLen(1))
+			Expect(obs.Events[0].Movement).To(Equal("Power Clean"))
+		})
+
+		It("also accepts a unified structured JSON object wrapped in a json code fence", func() {
+			raw := "```json\n" + `{"has_exercise":true,"exercise_type":"Back Squat","coaching_feedback":"무릎을 바깥으로 밀어주세요."}` + "\n```"
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{})
+			Expect(parsed.ExerciseType).To(Equal("Back Squat"))
+			Expect(parsed.Output).To(Equal("무릎을 바깥으로 밀어주세요."))
+		})
+
+		It("clears exercise_type, output, and observed_signals when has_exercise is false while preserving tracking and live blocks", func() {
+			raw := `{
+				"has_exercise": false,
+				"exercise_type": "Walking",
+				"coaching_feedback": "쉬고 있습니다.",
+				"observed_signals": {"movement": "Walking", "rep_count": 2},
+				"target_person": {
+					"matched_cues": ["검은 반팔"],
+					"ambiguous": false,
+					"confidence": 0.9,
+					"frame_region": "center",
+					"station": "floor"
+				},
+				"capture_assessment": {
+					"state": "needs_adjustment",
+					"issue": "dark",
+					"evidence": "silhouette indistinct",
+					"advice": {"ko": "조명을 밝혀주세요", "en": "Improve lighting"}
+				},
+				"movement_observations": {
+					"version": 1,
+					"target_state": "identified",
+					"activity_state": "rest",
+					"events": [],
+					"unassessed": []
+				}
+			}`
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				CaptureFeedbackEnabled:  true,
+				ActivityCountingEnabled: true,
+			})
+			Expect(parsed.ExerciseType).To(BeEmpty())
+			Expect(parsed.Output).To(BeEmpty())
+			Expect(parsed.ObservedSignals).To(Equal("{}"))
+			Expect(parsed.TargetConfidence).To(Equal(0.9))
+
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca.State).To(Equal("needs_adjustment"))
+			Expect(ca.Issue).To(Equal("dark"))
+
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs.ActivityState).To(Equal("rest"))
+
+			conflictingRaw := `{
+				"has_exercise": false,
+				"exercise_type": "",
+				"coaching_feedback": "",
+				"movement_observations": {
+					"version": 1,
+					"target_state": "identified",
+					"activity_state": "exercise",
+					"events": [{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"squat"}],
+					"unassessed": []
+				}
+			}`
+			conflicting := ParseChunkResponse(conflictingRaw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				ActivityCountingEnabled: true,
+			})
+			Expect(json.Unmarshal(conflicting.MovementObservations, &obs)).To(Succeed())
+			Expect(obs).To(Equal(activity.Unknown(0, 10.0, "conflicting_exercise_state")))
+		})
+
+		It("applies existing sanitizers and guardrails to structured JSON sub-objects", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Burpee",
+				"coaching_feedback": "리듬을 유지하세요.",
+				"observed_signals": {
+					"movement": "Burpee",
+					"activity_state": "exercise",
+					"fatigue_visually_established": true,
+					"fatigue_evidence_types": ["heart_rate"],
+					"fatigue_evidence": ["175 bpm"]
+				},
+				"target_person": {
+					"matched_cues": ["red shorts"],
+					"ambiguous": true,
+					"confidence": 0.92,
+					"reference_image": "gs://spoofed"
+				},
+				"capture_assessment": {
+					"state": "needs_adjustment",
+					"issue": "blur",
+					"evidence": "out of focus",
+					"advice": {"ko": "초점", "en": "Focus"}
+				},
+				"movement_observations": null
+			}`
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				CaptureFeedbackEnabled:  true,
+				ActivityCountingEnabled: true,
+			})
+
+			var signals map[string]any
+			Expect(json.Unmarshal([]byte(parsed.ObservedSignals), &signals)).To(Succeed())
+			Expect(signals["fatigue_visually_established"]).To(BeFalse())
+			Expect(signals["fatigue_evidence_types"]).To(BeEmpty())
+			Expect(signals["fatigue_evidence"]).To(BeEmpty())
+
+			Expect(parsed.TargetConfidence).To(Equal(0.5))
+			var tp TargetPersonOutput
+			Expect(json.Unmarshal([]byte(parsed.TargetCues), &tp)).To(Succeed())
+			Expect(tp.ReferenceImage).To(BeEmpty())
+
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
+
+			tooLongKO := `{
+				"has_exercise": true,
+				"exercise_type": "Burpee",
+				"coaching_feedback": "유지하세요.",
+				"capture_assessment": {
+					"state": "needs_adjustment",
+					"issue": "dark",
+					"evidence": "dark room",
+					"advice": {"ko": "` + strings.Repeat("가", 241) + `", "en": "Improve lighting"}
+				}
+			}`
+			Expect(json.Unmarshal(ParseChunkResponse(tooLongKO, ParseChunkOptions{CaptureFeedbackEnabled: true}).CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
+
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs).To(Equal(activity.Unknown(0, 10.0, "missing_observations")))
+		})
+
+		It("ignores capture_assessment and movement_observations when their feature flags are disabled and defaults missing target_person", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Deadlift",
+				"coaching_feedback": "등을 곧게 펴세요.",
+				"target_person": null,
+				"capture_assessment": {"state": "good"},
+				"movement_observations": {
+					"version": 1,
+					"target_state": "identified",
+					"activity_state": "exercise",
+					"events": [{"movement":"Deadlift","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"lockout"}],
+					"unassessed": []
+				}
+			}`
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				CaptureFeedbackEnabled:  false,
+				ActivityCountingEnabled: false,
+			})
+			Expect(parsed.ExerciseType).To(Equal("Deadlift"))
+			Expect(parsed.Output).To(Equal("등을 곧게 펴세요."))
+			Expect(parsed.TargetCues).To(Equal("{}"))
+			Expect(parsed.TargetConfidence).To(Equal(0.5))
+			Expect(parsed.CaptureAssessment).To(BeNil())
+			Expect(parsed.MovementObservations).To(BeNil())
+		})
+
+		It("decodes nullable enum fields (frame_region and capture_assessment.issue) cleanly when null", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Back Squat",
+				"coaching_feedback": "무릎 정렬이 좋습니다.",
+				"target_person": {
+					"matched_cues": [],
+					"ambiguous": false,
+					"confidence": 0.9,
+					"frame_region": null,
+					"station": ""
+				},
+				"capture_assessment": {
+					"state": "good",
+					"issue": null,
+					"evidence": "",
+					"advice": {"ko": "", "en": ""}
+				}
+			}`
+
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{
+				CaptureFeedbackEnabled: true,
+			})
+
+			var tp TargetPersonOutput
+			Expect(json.Unmarshal([]byte(parsed.TargetCues), &tp)).To(Succeed())
+			Expect(tp.FrameRegion).To(BeEmpty())
+
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "good"}))
+
+			needsAdjNullIssue := `{
+				"has_exercise": true,
+				"exercise_type": "Back Squat",
+				"coaching_feedback": "유지하세요.",
+				"capture_assessment": {
+					"state": "needs_adjustment",
+					"issue": null,
+					"evidence": "dark",
+					"advice": {"ko": "조명", "en": "Lighting"}
+				}
+			}`
+			parsedNeedsAdj := ParseChunkResponse(needsAdjNullIssue, ParseChunkOptions{
+				CaptureFeedbackEnabled: true,
+			})
+			Expect(json.Unmarshal(parsedNeedsAdj.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
+		})
+
+		It("defaults omitted version in movement_observations to activity.Version", func() {
+			raw := `{
+				"has_exercise": true,
+				"exercise_type": "Deadlift",
+				"coaching_feedback": "바벨을 정강이에 붙이세요.",
+				"movement_observations": {
+					"target_state": "identified",
+					"activity_state": "exercise",
+					"events": [{
+						"movement": "Deadlift",
+						"unit": "reps",
+						"start_secs": 1.0,
+						"end_secs": 3.0,
+						"complete": true,
+						"evidence": "full lockout"
+					}],
+					"unassessed": []
+				}
+			}`
+
+			parsed, err := ParseChunkResponseStrict(raw, ParseChunkOptions{
+				DurationSecs:            10.0,
+				ActivityCountingEnabled: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs.Version).To(Equal(activity.Version))
+			Expect(obs.Events).To(HaveLen(1))
+			Expect(obs.Events[0].Movement).To(Equal("Deadlift"))
+		})
+
+		It("rejects truncated or malformed structured JSON in ParseChunkResponseStrict while preserving legacy fenced fallback", func() {
+			for _, bad := range []string{
+				`{"has_exercise":true,"movement_observations":{"version":100000`,
+				"```json\n{\"has_exercise\":true,\"exercise_type\":\"Deadlift\"",
+				"```json{\"has_exercise\":true,\"exercise_type\":\"Deadlift\"",
+				`{"foo":"bar"}`,
+				"null",
+				"[]",
+				"```json\nnull\n```",
+			} {
+				_, err := ParseChunkResponseStrict(bad, ParseChunkOptions{ActivityCountingEnabled: true})
+				Expect(err).To(MatchError(ErrMalformedStructuredChunkResponse), "input: %s", bad)
+			}
+
+			valid, err := ParseChunkResponseStrict(`{"has_exercise":false,"exercise_type":"","coaching_feedback":""}`, ParseChunkOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(valid.ExerciseType).To(BeEmpty())
+
+			legacyTag, err := ParseChunkResponseStrict("[EXERCISE: Deadlift]\n좋은 궤적입니다.", ParseChunkOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(legacyTag.ExerciseType).To(Equal("Deadlift"))
+			Expect(legacyTag.Output).To(Equal("좋은 궤적입니다."))
+
+			legacyFence, err := ParseChunkResponseStrict("```observed_signals\n{invalid json\n```", ParseChunkOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(legacyFence.ObservedSignals).To(Equal("{}"))
 		})
 	})
 })

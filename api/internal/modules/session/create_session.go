@@ -126,10 +126,11 @@ func Create(ctx context.Context, dbConn *gorm.DB, input CreateSessionAttr) (*db.
 		}
 	}
 
+	requestedSessionID := input.SessionID
 	wodType := input.WorkoutType
 	if sessionID == "" {
 		wodType = normalizeWorkoutType(wodType)
-		sessionID = strings.ToUpper(string(wodType)) + "-" + time.Now().Format("20060102") + "-" + ulid.Make().String()
+		sessionID = strings.ToUpper(string(wodType)) + "-" + time.Now().UTC().Format("20060102") + "-" + ulid.Make().String()
 	} else {
 		wodType = strings.TrimSpace(strings.ToLower(wodType))
 		matchedWodType, err := ValidateCanonicalSessionID(sessionID, wodType)
@@ -184,18 +185,57 @@ func Create(ctx context.Context, dbConn *gorm.DB, input CreateSessionAttr) (*db.
 		return newSession, nil
 	}
 
-	existingSession := &db.Session{}
-	if idempotencyKey != "" {
-		err = dbConn.Where("idempotency_key = ? AND profile_id = ?", idempotencyKey, input.ProfileID).First(&existingSession).Error
-	} else if sessionID != "" {
-		err = dbConn.Where("session_id = ? AND profile_id = ?", sessionID, input.ProfileID).First(&existingSession).Error
-	}
-
-	if err != nil {
+	var existingByID db.Session
+	hasByID := false
+	if err := dbConn.WithContext(ctx).Where("session_id = ?", sessionID).First(&existingByID).Error; err == nil {
+		if existingByID.ProfileID != input.ProfileID {
+			return nil, ErrSessionProfileConflict
+		}
+		hasByID = true
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
 
-	return existingSession, nil
+	if idempotencyKey != "" {
+		var existingByKey db.Session
+		if err := dbConn.WithContext(ctx).Where("idempotency_key = ? AND profile_id = ?", idempotencyKey, input.ProfileID).First(&existingByKey).Error; err == nil {
+			if requestedSessionID != "" && existingByKey.SessionID != requestedSessionID {
+				return nil, ErrIdempotencyConflict
+			}
+			return &existingByKey, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+	}
+
+	if hasByID {
+		existingKey := strings.TrimSpace(strings.ToLower(existingByID.IdempotencyKey))
+		if idempotencyKey == existingKey {
+			return &existingByID, nil
+		}
+		if existingKey == "" && idempotencyKey != "" {
+			bindResult := dbConn.WithContext(ctx).Model(&db.Session{}).
+				Where("id = ? AND idempotency_key = ''", existingByID.ID).
+				Update("idempotency_key", idempotencyKey)
+			if bindResult.Error != nil {
+				return nil, bindResult.Error
+			}
+			if bindResult.RowsAffected > 0 {
+				existingByID.IdempotencyKey = idempotencyKey
+				return &existingByID, nil
+			}
+			var reloaded db.Session
+			if err := dbConn.WithContext(ctx).First(&reloaded, existingByID.ID).Error; err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(strings.ToLower(reloaded.IdempotencyKey)) == idempotencyKey {
+				return &reloaded, nil
+			}
+		}
+		return nil, ErrIdempotencyConflict
+	}
+
+	return nil, gorm.ErrRecordNotFound
 }
 
 func ValidateCanonicalSessionID(sessionID string, workoutType string) (string, error) {

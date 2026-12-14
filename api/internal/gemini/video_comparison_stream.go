@@ -36,6 +36,7 @@ type StreamComparisonOptions struct {
 	RawResponse     io.Writer // optional durable sink; never buffers before SDK consumption
 	OnEvent         func(StreamProgress)
 	MediaResolution genai.MediaResolution // empty preserves the comparison default (HIGH)
+	MaxOutputTokens int32                 // <= 0 falls back to MaxOutputTokensFromContext(ctx), or leaves unset
 }
 
 type streamComparisonKey struct{}
@@ -112,10 +113,10 @@ func (b *streamRecordingBody) Read(p []byte) (int, error) {
 
 func (b *streamRecordingBody) Close() error { b.end(); return b.ReadCloser.Close() }
 
-// CompareVideoModeStream uses the same model, thinking and retry policy as
+// compareVideoModeStream uses the same model, thinking and retry policy as
 // CompareVideoMode, with an optional media resolution override. Keep the partial
 // result on errors, and require final STOP plus body EOF before calling it complete.
-func (c *Client) CompareVideoModeStream(ctx context.Context, fileURI, mimeType, prompt string, mode genai.MediaProcessing, opts StreamComparisonOptions) StreamComparisonResult {
+func (c *Client) compareVideoModeStream(ctx context.Context, fileURI, mimeType, prompt string, mode genai.MediaProcessing, opts StreamComparisonOptions) StreamComparisonResult {
 	r := StreamComparisonResult{VideoModeResult: VideoModeResult{Mode: string(mode), Outcome: "failed"}}
 	if mode != genai.MediaProcessingStatic && mode != genai.MediaProcessingAgentic {
 		r.Error = "unsupported comparison mode"
@@ -129,10 +130,17 @@ func (c *Client) CompareVideoModeStream(ctx context.Context, fileURI, mimeType, 
 	if resolution == "" {
 		resolution = genai.MediaResolutionHigh
 	}
+	maxTokens := opts.MaxOutputTokens
+	if maxTokens <= 0 {
+		maxTokens = MaxOutputTokensFromContext(ctx)
+	}
 	config := &genai.GenerateContentConfig{
 		MediaResolution: resolution,
 		ThinkingConfig:  c.thinkingConfigForModel(ModelHydrogen4),
 		HTTPOptions:     &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr(int32(1))}},
+	}
+	if maxTokens > 0 {
+		config.MaxOutputTokens = maxTokens
 	}
 	contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{
 		{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}, MediaProcessing: mode},

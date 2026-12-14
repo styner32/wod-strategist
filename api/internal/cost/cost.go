@@ -8,12 +8,10 @@ import (
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/openai"
 )
 
 const KRWPerUSD = 1380.0
-
-// Pricing dates use UTC and the ledger's CreatedAt, not the time of the query.
-var ArgonStandardPricingStartsAt = time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
 
 type ModelRate struct {
 	PromptPerMillion    float64 `json:"prompt_per_million"`
@@ -25,13 +23,18 @@ var ModelPricing = map[string]ModelRate{
 		PromptPerMillion:    4.00,
 		CandidatePerMillion: 20.00,
 	},
-	gemini.ModelArgon4: {
-		PromptPerMillion:    4.00,
-		CandidatePerMillion: 20.00,
+	gemini.ModelNeon4: {
+		PromptPerMillion:    3.00,
+		CandidatePerMillion: 15.00,
 	},
 	gemini.ModelHydrogen4: {
 		PromptPerMillion:    1.50,
 		CandidatePerMillion: 7.50,
+	},
+	// Historical ledger rates retained for existing token_usages rows.
+	"gemini-4-argon": {
+		PromptPerMillion:    4.00,
+		CandidatePerMillion: 20.00,
 	},
 	"gemini-3.8-flash": {
 		PromptPerMillion:    1.50,
@@ -44,6 +47,22 @@ var ModelPricing = map[string]ModelRate{
 	"gemini-3.1-pro-preview": {
 		PromptPerMillion:    1.25,
 		CandidatePerMillion: 5.00,
+	},
+	openai.ModelGPT6Luna: {
+		PromptPerMillion:    0.10,
+		CandidatePerMillion: 0.50,
+	},
+	"gpt-6.2-luna": {
+		PromptPerMillion:    0.10,
+		CandidatePerMillion: 0.50,
+	},
+	openai.ModelGPT62Sol: {
+		PromptPerMillion:    2.00,
+		CandidatePerMillion: 10.00,
+	},
+	openai.ModelGPT62Astra: {
+		PromptPerMillion:    8.00,
+		CandidatePerMillion: 40.00,
 	},
 }
 
@@ -63,31 +82,29 @@ func GetModelRate(model string) ModelRate {
 		return ModelPricing[gemini.ModelHydrogen4]
 	case strings.Contains(normalized, "carbon"):
 		return ModelPricing[gemini.ModelCarbon4]
+	case strings.Contains(normalized, "neon"):
+		return ModelPricing[gemini.ModelNeon4]
 	case strings.Contains(normalized, "argon"):
-		return ModelPricing[gemini.ModelArgon4]
+		return ModelPricing["gemini-4-argon"]
 	case strings.Contains(normalized, "3.5-flash-lite"):
 		return ModelPricing["gemini-3.5-flash-lite"]
 	case strings.Contains(normalized, "flash"):
 		return ModelPricing["gemini-3.8-flash"]
 	case strings.Contains(normalized, "pro"):
 		return ModelPricing["gemini-3.1-pro-preview"]
+	case strings.Contains(normalized, "astra"):
+		return ModelPricing[openai.ModelGPT62Astra]
+	case strings.Contains(normalized, "luna"):
+		return ModelPricing[openai.ModelGPT6Luna]
+	case strings.Contains(normalized, "sol"):
+		return ModelPricing[openai.ModelGPT62Sol]
 	default:
 		return DefaultRate
 	}
 }
 
-func isIntroductoryFrontierModel(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	return m == gemini.ModelArgon4 || m == gemini.ModelCarbon4
-}
-
-// Missing dates use the standard Frontier rate rather than assuming eligibility
-// for introductory pricing. Existing model rates remain unchanged.
+// GetModelRateAt returns the configured rate for model.
 func GetModelRateAt(model string, createdAt time.Time) ModelRate {
-	if isIntroductoryFrontierModel(model) &&
-		!createdAt.IsZero() && createdAt.Before(ArgonStandardPricingStartsAt) {
-		return ModelRate{PromptPerMillion: 2.00, CandidatePerMillion: 10.00}
-	}
 	return GetModelRate(model)
 }
 

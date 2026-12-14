@@ -8,40 +8,15 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"os"
+	"net/http"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/testhelpers"
 )
-
-type fakeChunkStorage struct {
-	files      map[string][]byte
-	downloaded []string
-}
-
-func (f *fakeChunkStorage) DownloadFile(_ context.Context, gcsURI, destPath string) error {
-	f.downloaded = append(f.downloaded, gcsURI)
-	data, ok := f.files[gcsURI]
-	if !ok {
-		return fmt.Errorf("missing test object %s", gcsURI)
-	}
-	return os.WriteFile(destPath, data, 0o600)
-}
-
-func (f *fakeChunkStorage) DownloadFileWithGeneration(ctx context.Context, gcsURI string, _ int64, destPath string) error {
-	return f.DownloadFile(ctx, gcsURI, destPath)
-}
-
-func (f *fakeChunkStorage) UploadFromFile(_ context.Context, _, objectName string) (string, error) {
-	return "gs://test-bucket/" + objectName, nil
-}
-
-func (f *fakeChunkStorage) BucketName() string {
-	return "test-bucket"
-}
 
 func floatPtr(v float64) *float64 {
 	return &v
@@ -250,12 +225,10 @@ var _ = Describe("BuildTrackingInputs", func() {
 		var jpegBuf bytes.Buffer
 		Expect(jpeg.Encode(&jpegBuf, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil)).To(Succeed())
 
-		store := &fakeChunkStorage{
-			files: map[string][]byte{
-				"gs://test-bucket/" + activeObj: jpegBuf.Bytes(),
-				"gs://test-bucket/" + restObj:   jpegBuf.Bytes(),
-			},
-		}
+		transport := testhelpers.NewMockTransport()
+		store, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+activeObj, jpegBuf.Bytes())
 
 		activeRow := db.ChunkAnalysisResult{
 			ID: 1, StartSecs: floatPtr(0), EndSecs: floatPtr(10),
@@ -269,7 +242,7 @@ var _ = Describe("BuildTrackingInputs", func() {
 			Enabled: true, WorkoutType: "wod", CaptureStart: 10,
 		})
 		Expect(imgs).To(HaveLen(1))
-		Expect(store.downloaded).To(Equal([]string{"gs://test-bucket/" + activeObj}))
+		Expect(transport.Verify()).To(Succeed())
 		Expect(promptStr).To(ContainSubstring(`"movement_hint":"Row"`))
 		Expect(promptStr).To(ContainSubstring(`"station":"rower"`))
 		Expect(promptStr).NotTo(ContainSubstring("keep your back straight"))
@@ -284,12 +257,15 @@ var _ = Describe("BuildTrackingInputs", func() {
 			TargetConfidence:     0.85,
 			TargetCues:           fmt.Sprintf(`{"matched_cues":["shorts"],"ambiguous":false,"confidence":0.85,"station":"floor","reference_image":%q}`, restObj),
 		}
-		store.downloaded = nil
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+activeObj, jpegBuf.Bytes())
 		withRestPrompt, withRestImgs := BuildTrackingInputs(context.Background(), store, []db.ChunkAnalysisResult{activeRow, restRow}, TrackingInputParams{
 			Enabled: true, WorkoutType: "wod", CaptureStart: 20,
 		})
 		Expect(withRestImgs).To(HaveLen(1))
-		Expect(store.downloaded).To(Equal([]string{"gs://test-bucket/" + activeObj}))
+		Expect(transport.Verify()).To(Succeed())
+		for _, r := range transport.Requests() {
+			Expect(r.URL).NotTo(ContainSubstring(restObj))
+		}
 		Expect(withRestPrompt).NotTo(ContainSubstring(`"activity_state":"rest"`))
 	})
 
@@ -304,13 +280,15 @@ var _ = Describe("BuildTrackingInputs", func() {
 		})
 		Expect(fullPrompt).To(ContainSubstring(`"boxes"`))
 		Expect(fullPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
-		Expect(bytes.Count([]byte(fullPrompt), []byte("```target_person"))).To(Equal(1))
+		Expect(bytes.Count([]byte(fullPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
+		Expect(fullPrompt).NotTo(ContainSubstring("```target_person"))
 
 		disabledPrompt := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
 			WorkoutType:               "wod",
 			TrackingContinuityEnabled: false,
 		})
-		Expect(bytes.Count([]byte(disabledPrompt), []byte("```target_person"))).To(Equal(1))
+		Expect(bytes.Count([]byte(disabledPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
+		Expect(disabledPrompt).NotTo(ContainSubstring("```target_person"))
 		Expect(disabledPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
 	})
 })
@@ -379,5 +357,87 @@ var _ = Describe("hasPriorTravelingMovement", func() {
 			{ExerciseType: "Air Squat"},
 			{ExerciseType: "Burpee Broad Jump"},
 		})).To(BeTrue())
+	})
+})
+
+var _ = Describe("ClassifyChunkActivity", func() {
+	It("distinguishes explicit rest, unclassified gaps, visible event overrides, and recovery rules", func() {
+		class, _ := ClassifyChunkActivity(db.ChunkAnalysisResult{}, "wod")
+		Expect(class).To(Equal(ChunkUnclassified))
+
+		class, _ = ClassifyChunkActivity(db.ChunkAnalysisResult{
+			MovementObservations: db.NullableJSONDocument(`{"version":1,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`),
+		}, "wod")
+		Expect(class).To(Equal(ChunkExplicitRest))
+
+		class, mov := ClassifyChunkActivity(db.ChunkAnalysisResult{
+			ObservedSignals:      `{"activity_state":"rest"}`,
+			MovementObservations: db.NullableJSONDocument(`{"version":1,"target_state":"identified","activity_state":"rest","events":[{"movement":"Thruster","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"press"}],"unassessed":[]}`),
+		}, "wod")
+		Expect(class).To(Equal(ChunkActive))
+		Expect(mov).To(Equal("Thruster"))
+
+		class, _ = ClassifyChunkActivity(db.ChunkAnalysisResult{
+			ExerciseType:    "Rest",
+			ObservedSignals: `{"activity_state":"rest_setup"}`,
+		}, "warmup")
+		Expect(class).To(Equal(ChunkActive))
+
+		class, _ = ClassifyChunkActivity(db.ChunkAnalysisResult{
+			ExerciseType: "Walking",
+		}, "cooldown")
+		Expect(class).To(Equal(ChunkExplicitRest))
+	})
+})
+
+var _ = Describe("IsNonExerciseMovement", func() {
+	DescribeTable("classifies exercise vs non-exercise movement labels",
+		func(value string, want bool) {
+			Expect(IsNonExerciseMovement(value)).To(Equal(want))
+		},
+		Entry("empty", "", true),
+		Entry("unknown", "Unknown", true),
+		Entry("walking", "Walking", true),
+		Entry("rest setup", "rest_setup", true),
+		Entry("no exercise tag", "[NO_EXERCISE]", true),
+		Entry("rest prefix", "rest between sets", true),
+		Entry("real movement", "Power Clean", false),
+	)
+})
+
+var _ = Describe("IsExplicitNonExerciseActivity", func() {
+	DescribeTable("identifies explicit non-exercise activity labels without matching empty or unknown",
+		func(value string, want bool) {
+			Expect(IsExplicitNonExerciseActivity(value)).To(Equal(want))
+		},
+		Entry("empty is not explicit", "", false),
+		Entry("unknown is not explicit", "unknown", false),
+		Entry("walking", "walking", true),
+		Entry("rest setup", "rest_setup", true),
+		Entry("no exercise", "[NO_EXERCISE]", true),
+		Entry("exercise", "exercise", false),
+	)
+})
+
+var _ = Describe("DownloadTrackingReference", func() {
+	It("falls back to storageClient.BucketName, validates bucket matches, and returns nil on missing objects", func() {
+		transport := testhelpers.NewMockTransport()
+		store, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/videos/1/s/ref.jpg", []byte("default-bucket"))
+		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/videos/1/s/explicit.jpg", []byte("explicit-bucket"))
+		transport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/videos/1/s/missing.jpg").
+			Reply(http.StatusNotFound).
+			BodyString("not found")
+
+		Expect(DownloadTrackingReference(context.Background(), nil, "b", "videos/1/s/ref.jpg")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), store, "b", "")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), store, "", "videos/1/s/ref.jpg")).To(Equal([]byte("default-bucket")))
+		Expect(DownloadTrackingReference(context.Background(), store, "test-bucket", "videos/1/s/explicit.jpg")).To(Equal([]byte("explicit-bucket")))
+		Expect(DownloadTrackingReference(context.Background(), store, "other-bucket", "videos/1/s/ref.jpg")).To(BeNil())
+		Expect(DownloadTrackingReference(context.Background(), store, "", "videos/1/s/missing.jpg")).To(BeNil())
+		Expect(transport.Verify()).To(Succeed())
 	})
 })

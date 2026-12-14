@@ -103,9 +103,10 @@ var _ = Describe("chunk debug re-analysis helpers", func() {
 
 	Describe("parseChunkDebugCandidate", func() {
 		It("keeps the detected movement, coaching, and structured signals separate", func() {
-			candidate := parseChunkDebugCandidate(`[EXERCISE: Pull-up]
+			candidate, err := parseChunkDebugCandidate(`[EXERCISE: Pull-up]
 바를 당길 때 갈비뼈를 아래로 유지하세요.
 ` + "```observed_signals\n" + `{"movement":"Pull-up","rep_count":3}` + "\n```")
+			Expect(err).NotTo(HaveOccurred())
 
 			Expect(candidate.ExerciseType).To(Equal("Pull-up"))
 			Expect(candidate.Output).To(Equal("바를 당길 때 갈비뼈를 아래로 유지하세요."))
@@ -113,9 +114,43 @@ var _ = Describe("chunk debug re-analysis helpers", func() {
 		})
 
 		It("represents walking or rest as no exercise", func() {
-			candidate := parseChunkDebugCandidate("[NO_EXERCISE]")
+			candidate, err := parseChunkDebugCandidate("[NO_EXERCISE]")
+			Expect(err).NotTo(HaveOccurred())
 			Expect(candidate.ExerciseType).To(BeEmpty())
 			Expect(candidate.Output).To(BeEmpty())
+		})
+
+		It("parses a unified structured JSON candidate response", func() {
+			candidate, err := parseChunkDebugCandidate(`{
+				"has_exercise": true,
+				"exercise_type": "Pull-up",
+				"coaching_feedback": "어깨를 내리고 당기세요.",
+				"observed_signals": {"movement": "Pull-up", "activity_state": "exercise", "rep_count": 4}
+			}`)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(candidate.ExerciseType).To(Equal("Pull-up"))
+			Expect(candidate.Output).To(Equal("어깨를 내리고 당기세요."))
+			Expect(candidate.ObservedSignals).To(HaveKeyWithValue("movement", "Pull-up"))
+			Expect(candidate.ObservedSignals).To(HaveKeyWithValue("rep_count", float64(4)))
+		})
+
+		It("clears exercise and coaching when structured JSON has_exercise is false", func() {
+			candidate, err := parseChunkDebugCandidate(`{
+				"has_exercise": false,
+				"exercise_type": "Walking",
+				"coaching_feedback": "쉬고 있습니다.",
+				"observed_signals": {"movement": "Walking", "activity_state": "walking"}
+			}`)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(candidate.ExerciseType).To(BeEmpty())
+			Expect(candidate.Output).To(BeEmpty())
+		})
+
+		It("rejects truncated structured JSON candidates", func() {
+			_, err := parseChunkDebugCandidate(`{"has_exercise":true,"exercise_type":"Pull-up"`)
+			Expect(err).To(HaveOccurred())
 		})
 	})
 
@@ -135,6 +170,7 @@ var _ = Describe("chunk debug re-analysis helpers", func() {
 			Expect(prompt).To(ContainSubstring("Pull-up, Custom Carry"))
 			Expect(prompt).To(ContainSubstring("심박수만으로 피로를 판정"))
 			Expect(prompt).To(ContainSubstring("주변 기구나 배경 인물은 종목 근거가 아닙니다"))
+			Expect(prompt).To(ContainSubstring("target_person 필드는 이 디버그 재분석에서 사용하지 않으므로 null"))
 			Expect(prompt).NotTo(ContainSubstring("기존 분석 결과:"))
 			Expect(prompt).NotTo(ContainSubstring("개인 종목 혼동 참고"))
 		})
@@ -777,6 +813,147 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 		Expect(completed.Status).To(Equal(db.ChunkReanalysisStatusCompleted))
 		Expect(string(completed.StructuredCandidate)).To(ContainSubstring("Thruster"))
 		Expect(completed.TotalTokens).To(Equal(int32(235)))
+	})
+
+	It("requests structured JSON response schema from Gemini and persists the parsed candidate", func() {
+		start, end := 5.0, 15.0
+		chunk, run := seedRun("structured-json-schema", "gs://test-bucket/videos/1/chunk_001.mp4", &start, &end)
+		expires := time.Now().UTC().Add(time.Hour)
+		sourceURI := "gs://test-bucket/videos/1/" + session.SessionID + "/merged.mp4"
+		testhelpers.CreateChunkReanalysisRun(dbConn, &db.ChunkReanalysisRun{
+			SessionID:             session.SessionID,
+			ProfileID:             profile.ID,
+			ChunkAnalysisResultID: chunk.ID,
+			ClientRequestID:       "prior-exact-source-json-cache",
+			Status:                db.ChunkReanalysisStatusCompleted,
+			SourceKind:            db.ChunkReanalysisSourceSessionVideo,
+			SourceGCSURI:          sourceURI,
+			GeminiFileURI:         geminiBaseURL + "/files/cached-session-json",
+			GeminiFileName:        "files/cached-session-json",
+			GeminiMIMEType:        "video/mp4",
+			GeminiFileExpiresAt:   &expires,
+		})
+
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/1/"+session.SessionID+"/", []string{
+			"videos/1/" + session.SessionID + "/merged.mp4",
+		})
+		geminiTransport.New(geminiBaseURL).
+			Get("/v1beta/files/cached-session-json").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{"name": "files/cached-session-json", "state": "ACTIVE"})
+		geminiTransport.New(geminiBaseURL).
+			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"fileUri":"` + geminiBaseURL + `/files/cached-session-json"`).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": `{"has_exercise":true,"exercise_type":"Pull-up","coaching_feedback":"어깨를 내리고 당기세요.","observed_signals":{"movement":"Pull-up","activity_state":"exercise","rep_count":4}}`}},
+					},
+				}},
+			})
+
+		task, err := NewChunkDebugReanalysisTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		var analyzeBody struct {
+			GenerationConfig struct {
+				MaxOutputTokens  int32  `json:"maxOutputTokens"`
+				ResponseMIMEType string `json:"responseMimeType"`
+				ResponseSchema   *struct {
+					Type       string         `json:"type"`
+					Properties map[string]any `json:"properties"`
+				} `json:"responseSchema"`
+			} `json:"generationConfig"`
+		}
+		for _, request := range geminiTransport.Requests() {
+			if strings.Contains(request.URL, gemini.ModelCarbon4+":generateContent") {
+				Expect(json.Unmarshal(request.Body, &analyzeBody)).To(Succeed())
+			}
+		}
+		Expect(analyzeBody.GenerationConfig.MaxOutputTokens).To(Equal(int32(32768)))
+		Expect(analyzeBody.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema).NotTo(BeNil())
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Type).To(Equal("OBJECT"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("has_exercise"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("exercise_type"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("coaching_feedback"))
+		Expect(analyzeBody.GenerationConfig.ResponseSchema.Properties).To(HaveKey("observed_signals"))
+
+		var completed db.ChunkReanalysisRun
+		Expect(dbConn.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.Status).To(Equal(db.ChunkReanalysisStatusCompleted))
+		var candidate chunkDebugCandidate
+		Expect(json.Unmarshal([]byte(completed.StructuredCandidate), &candidate)).To(Succeed())
+		Expect(candidate.ExerciseType).To(Equal("Pull-up"))
+		Expect(candidate.Output).To(Equal("어깨를 내리고 당기세요."))
+		Expect(candidate.ObservedSignals).To(HaveKeyWithValue("movement", "Pull-up"))
+		Expect(candidate.ObservedSignals).To(HaveKeyWithValue("rep_count", float64(4)))
+	})
+
+	It("caps non-frontier4 HIGH-thinking debug runs with chunkDebugMaxOutputTokens instead of ChunkMaxOutputTokens", func() {
+		start, end := 5.0, 15.0
+		chunk, run := seedRun("structured-json-hydrogen", "gs://test-bucket/videos/1/chunk_001.mp4", &start, &end)
+		Expect(dbConn.Model(&run).Update("model", gemini.ModelHydrogen4).Error).To(Succeed())
+		expires := time.Now().UTC().Add(time.Hour)
+		sourceURI := "gs://test-bucket/videos/1/" + session.SessionID + "/merged.mp4"
+		testhelpers.CreateChunkReanalysisRun(dbConn, &db.ChunkReanalysisRun{
+			SessionID:             session.SessionID,
+			ProfileID:             profile.ID,
+			ChunkAnalysisResultID: chunk.ID,
+			ClientRequestID:       "prior-exact-source-json-hydrogen",
+			Status:                db.ChunkReanalysisStatusCompleted,
+			SourceKind:            db.ChunkReanalysisSourceSessionVideo,
+			SourceGCSURI:          sourceURI,
+			GeminiFileURI:         geminiBaseURL + "/files/cached-session-hydrogen",
+			GeminiFileName:        "files/cached-session-hydrogen",
+			GeminiMIMEType:        "video/mp4",
+			GeminiFileExpiresAt:   &expires,
+		})
+
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/1/"+session.SessionID+"/", []string{
+			"videos/1/" + session.SessionID + "/merged.mp4",
+		})
+		geminiTransport.New(geminiBaseURL).
+			Get("/v1beta/files/cached-session-hydrogen").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{"name": "files/cached-session-hydrogen", "state": "ACTIVE"})
+		geminiTransport.New(geminiBaseURL).
+			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"fileUri":"` + geminiBaseURL + `/files/cached-session-hydrogen"`).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": `{"has_exercise":true,"exercise_type":"Pull-up","coaching_feedback":"어깨를 내리고 당기세요.","observed_signals":{"movement":"Pull-up","activity_state":"exercise","rep_count":4}}`}},
+					},
+				}},
+			})
+
+		task, err := NewChunkDebugReanalysisTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+
+		var analyzeBody struct {
+			GenerationConfig struct {
+				MaxOutputTokens int32 `json:"maxOutputTokens"`
+			} `json:"generationConfig"`
+		}
+		for _, request := range geminiTransport.Requests() {
+			if strings.Contains(request.URL, gemini.ModelHydrogen4+":generateContent") {
+				Expect(json.Unmarshal(request.Body, &analyzeBody)).To(Succeed())
+			}
+		}
+		Expect(analyzeBody.GenerationConfig.MaxOutputTokens).To(Equal(chunkDebugMaxOutputTokens))
 	})
 })
 

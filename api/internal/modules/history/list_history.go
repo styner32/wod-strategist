@@ -238,6 +238,7 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 	}
 
 	recordsBySession := make(map[string][]workoutprogress.Record, len(progressSessionIDs))
+	confirmedBySession := make(map[string][]db.PerformanceRecord, len(progressSessionIDs))
 	if len(progressSessionIDs) > 0 {
 		var recordRows []db.PerformanceRecord
 		if err := dbConn.WithContext(ctx).
@@ -249,7 +250,10 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 
 		for _, row := range recordRows {
 			sessionID := strings.TrimSpace(row.SessionID)
-			recordsBySession[sessionID] = append(recordsBySession[sessionID], performanceRecordResponse(row))
+			recordsBySession[sessionID] = append(recordsBySession[sessionID], PerformanceRecordResponse(row))
+			if row.IsConfirmed() {
+				confirmedBySession[sessionID] = append(confirmedBySession[sessionID], row)
+			}
 		}
 	}
 
@@ -277,6 +281,11 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 		if progress, ok := decodedProgress[i]; ok {
 			progCopy := progress
 			progPtr = &progCopy
+
+			results[i].SetFatigueWorkoutProgress(results[i].WorkoutProgress)
+			if confirmed := confirmedBySession[sessionID]; len(confirmed) > 0 {
+				results[i].SetConfirmedRecords(confirmed)
+			}
 		}
 		results[i].InputStatus = computeHistoryInputStatus(results[i], sessPtr, progPtr, recordsBySession[sessionID])
 		results[i].WorkoutProgress = nil
@@ -284,7 +293,7 @@ func populateHistoryInputStatus(ctx context.Context, dbConn *gorm.DB, profileID 
 	return nil
 }
 
-func performanceRecordResponse(row db.PerformanceRecord) workoutprogress.Record {
+func PerformanceRecordResponse(row db.PerformanceRecord) workoutprogress.Record {
 	record := workoutprogress.Record{ID: row.ID, SessionID: row.SessionID, IntervalID: row.IntervalID, SourceVersion: row.SourceVersion, Status: row.Status, Outcome: workoutprogress.NormalizedOutcome(row.Outcome), Movement: row.Movement, Start: row.StartSecs, End: row.EndSecs, Reps: row.Reps, LoadKG: row.LoadKG, Measurement: row.Measurement, Technique: row.Technique, WorkoutPrescription: row.WorkoutPrescription, RepsPerMinute: row.RepsPerMinute, RateBasis: row.RateBasis, MedianCycleSeconds: row.MedianCycleSeconds, PerformedAt: row.PerformedAt, ConfirmedAt: row.ConfirmedAt}
 	record.ElapsedSeconds = row.ElapsedSeconds
 	record.PerformedAtSource = row.PerformedAtSource

@@ -45,7 +45,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 	}
 	stream := func(text string) {
 		body, _ := json.Marshal(map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]any{"toolCall": map[string]string{"toolType": "MEDIA_PROCESSING"}}, map[string]any{"toolResponse": map[string]string{"toolType": "MEDIA_PROCESSING"}}, map[string]string{"text": text}}}}}, "usageMetadata": map[string]int{"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 20, "toolUsePromptTokenCount": 65, "totalTokenCount": 100}})
-		transport.New(base).Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").MatchBodyContains(`"thinkingLevel":"HIGH"`).MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).MatchBodyContains(`"fileUri":"https://example.test/shared"`).Reply(200).Header("Content-Type", "text/event-stream").Body([]byte("data: " + string(body) + "\n\n"))
+		transport.New(base).Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").MatchBodyContains(`"thinkingLevel":"MEDIUM"`).MatchBodyContains(`"maxOutputTokens":12288`).MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).MatchBodyContains(`"fileUri":"https://example.test/shared"`).Reply(200).Header("Content-Type", "text/event-stream").Body([]byte("data: " + string(body) + "\n\n"))
 	}
 	BeforeAll(func() {
 		var err error
@@ -142,7 +142,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(usages).To(HaveLen(1))
 		Expect(usages[0].TotalTokens).To(Equal(int64(100)))
 		// Retrying the persistence step must not double-count a generated request.
-		w.saveTokenUsageForRequest(sid, a.ProfileID, "highlight:agentic", *usages[0].RequestKey, gemini.UsageFromComparison(nil, gemini.ModelHydrogen4))
+		w.saveTokenUsageForRequest(sid, a.ProfileID, "highlight:agentic", *usages[0].RequestKey, gemini.UsageFromComparisonWithThoughts(nil, gemini.ModelHydrogen4, ""))
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(1))
 	})
@@ -545,5 +545,43 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(thoughts[0].TaskType).To(Equal("highlight:agentic"))
 		Expect(thoughts[0].ThinkingTokens).To(Equal(int64(42)))
 		Expect(thoughts[0].ThoughtSummary).To(Equal("private agentic reasoning step"))
+	})
+	It("marks highlight failed without retry and persists usage on MAX_TOKENS", func() {
+		id, err := w.ScheduleAnalysisEnrichment(context.Background(), sid, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		transport.New(base).Get("/v1beta/files/shared").Reply(200).JSON(map[string]any{
+			"name": "files/shared", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "60s"},
+		})
+		task(id, "prepare", 0)
+
+		sseBody, _ := json.Marshal(map[string]any{
+			"candidates": []any{map[string]any{
+				"finishReason": "MAX_TOKENS",
+				"content": map[string]any{"parts": []any{
+					map[string]any{"toolCall": map[string]string{"toolType": "MEDIA_PROCESSING"}},
+					map[string]any{"toolResponse": map[string]string{"toolType": "MEDIA_PROCESSING"}},
+					map[string]string{"text": `{"target_status":"confirmed"`},
+				}},
+			}},
+			"usageMetadata": map[string]int{"promptTokenCount": 10, "candidatesTokenCount": 200, "thoughtsTokenCount": 12088, "toolUsePromptTokenCount": 65, "totalTokenCount": 12363},
+		})
+		transport.New(base).
+			Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").
+			MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
+			MatchBodyContains(`"maxOutputTokens":12288`).
+			Reply(200).
+			Header("Content-Type", "text/event-stream").
+			Body([]byte("data: " + string(sseBody) + "\n\n"))
+
+		task(id, "highlight", 0)
+
+		_, b := load()
+		Expect(b.Items[0].Status).To(Equal("failed"))
+		Expect(b.Items[0].Error).To(Equal("응답 토큰 한도에 도달했습니다. 자동 재호출하지 않습니다."))
+
+		var usages []db.TokenUsage
+		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
+		Expect(usages).To(HaveLen(1))
+		Expect(usages[0].TotalTokens).To(Equal(int64(12363)))
 	})
 }, Ordered)

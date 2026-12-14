@@ -9,14 +9,14 @@ import (
 
 var _ = Describe("Pass 2 continuous windows", func() {
 	It("observes a continuous bout up to 150 seconds in one call", func() {
-		windows := splitPass2Windows([]Segment{{Start: "18:20.37", End: "19:30.37", Type: "Row"}})
+		windows := splitPass2WindowsWithNaturalBoundaries([]Segment{{Start: "18:20.37", End: "19:30.37", Type: "Row"}}, nil, nil, 0, nil)
 		Expect(windows).To(HaveLen(1))
 		Expect(windows[0].Split).To(BeFalse())
 		Expect(windows[0].Seg.Start).To(Equal("18:20.37"))
 	})
 
 	It("splits a long bout with 5-second overlap and contiguous cores", func() {
-		windows := splitPass2Windows([]Segment{{Start: "0:00", End: "6:40", Type: "Thruster"}})
+		windows := splitPass2WindowsWithNaturalBoundaries([]Segment{{Start: "0:00", End: "6:40", Type: "Thruster"}}, nil, nil, 0, nil)
 		Expect(windows).To(HaveLen(3))
 		for i, w := range windows {
 			Expect(w.Split).To(BeTrue())
@@ -31,7 +31,7 @@ var _ = Describe("Pass 2 continuous windows", func() {
 	})
 
 	It("counts a repetition crossing an internal split exactly once and stitches the windows back", func() {
-		windows := splitPass2Windows([]Segment{{Start: "0:00", End: "5:00", Type: "Thruster"}})
+		windows := splitPass2WindowsWithNaturalBoundaries([]Segment{{Start: "0:00", End: "5:00", Type: "Thruster"}}, nil, nil, 0, nil)
 		Expect(windows).To(HaveLen(2))
 		split := windows[0].CoreEnd
 		rep := func(start, end float64) activity.Observation {
@@ -75,7 +75,7 @@ var _ = Describe("Pass 2 continuous windows", func() {
 	It("extends outer bout clips up to 5s into continuous skipped_non_exercise rest, owns boundary-completing reps, and clips spillover rest", func() {
 		segments := []Segment{{Start: "7:53.40", End: "7:55.41", Type: "Power Snatch"}}
 		gaps := []workoutprogress.Gap{{Start: 475.41, End: 495.25, Clock: "media", Reason: skippedNonExerciseReason}}
-		windows := splitPass2WindowsWithRestContext(segments, gaps, nil, 0)
+		windows := splitPass2WindowsWithNaturalBoundaries(segments, gaps, nil, 0, nil)
 		Expect(windows).To(HaveLen(1))
 		Expect(windows[0].Split).To(BeFalse())
 		Expect(windows[0].CoreStart).To(BeNumerically("~", 473.40, 1e-6))
@@ -132,7 +132,7 @@ var _ = Describe("Pass 2 continuous windows", func() {
 		}
 
 		// Midpoint bisection (48.0s) for a 6s shared skipped gap + wodStart clamp at 8.0s.
-		windows := splitPass2WindowsWithRestContext(segments, gaps, nil, 8.0)
+		windows := splitPass2WindowsWithNaturalBoundaries(segments, gaps, nil, 8.0, nil)
 		Expect(windows).To(HaveLen(2))
 		Expect(windows[0].Seg.Start).To(Equal("0:08"))
 		Expect(windows[0].LeadRestSecs).To(BeNumerically("~", 2.0, 1e-6))
@@ -142,7 +142,7 @@ var _ = Describe("Pass 2 continuous windows", func() {
 		Expect(windows[1].LeadRestSecs).To(BeNumerically("~", 3.0, 1e-6))
 
 		// Recording pause at 45.0s blocks trailing spillover on the first bout.
-		paused := splitPass2WindowsWithRestContext(segments, gaps, []float64{45.0}, 0)
+		paused := splitPass2WindowsWithNaturalBoundaries(segments, gaps, []float64{45.0}, 0, nil)
 		Expect(paused[0].Seg.End).To(Equal("0:45"))
 		Expect(paused[0].TrailRestSecs).To(Equal(0.0))
 	})

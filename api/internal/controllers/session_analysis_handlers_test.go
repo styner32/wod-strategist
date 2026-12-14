@@ -4,15 +4,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/session"
 )
 
 var _ = Describe("Session analysis helpers", func() {
-	It("normalizes movement hints without imposing a closed movement list", func() {
-		hints := normalizeMovementHints([]string{" Pull-up ", "pull-up", "Sandbag Over Shoulder", ""})
-
-		Expect(hints).To(Equal([]string{"Pull-up", "Sandbag Over Shoulder"}))
-	})
-
 	It("keeps genuinely unlisted observed movements separate from entered hints", func() {
 		chunks := []db.ChunkAnalysisResult{
 			{Status: "COMPLETED", ExerciseType: "Pull-up"},
@@ -31,7 +26,7 @@ var _ = Describe("Session analysis helpers", func() {
 	})
 
 	It("decodes an empty movement hint document as an empty array", func() {
-		hints, err := decodeMovementHints(nil)
+		hints, err := session.DecodeMovementHints(nil)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(hints).To(BeEmpty())

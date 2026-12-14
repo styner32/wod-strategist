@@ -9,6 +9,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -93,49 +94,24 @@ var _ = Describe("Recovery Workout Analysis & Stretch Recommendations", func() {
 			Expect(wodPrompt).NotTo(ContainSubstring("```score"))
 		})
 
-		It("includeChunkInDeepAnalysis keeps rest_setup for warmup and excludes for wod", func() {
+		It("ClassifyChunkActivity keeps rest_setup for warmup and excludes for wod", func() {
 			restChunk := db.ChunkAnalysisResult{
 				ExerciseType:    "rest",
 				ObservedSignals: `{"movement":"rest","activity_state":"rest"}`,
 			}
-			Expect(includeChunkInDeepAnalysis(restChunk, WorkoutTypeWarmup)).To(BeTrue())
-			Expect(includeChunkInDeepAnalysis(restChunk, WorkoutTypeWOD)).To(BeFalse())
+			class, _ := video_analysis.ClassifyChunkActivity(restChunk, WorkoutTypeWarmup)
+			Expect(class).To(Equal(video_analysis.ChunkActive))
+			class, _ = video_analysis.ClassifyChunkActivity(restChunk, WorkoutTypeWOD)
+			Expect(class).NotTo(Equal(video_analysis.ChunkActive))
 
 			walkChunk := db.ChunkAnalysisResult{
 				ExerciseType:    "walking",
 				ObservedSignals: `{"movement":"walking","activity_state":"walking"}`,
 			}
-			Expect(includeChunkInDeepAnalysis(walkChunk, WorkoutTypeWarmup)).To(BeFalse())
-			Expect(includeChunkInDeepAnalysis(walkChunk, WorkoutTypeWOD)).To(BeFalse())
-		})
-	})
-
-	Context("2. History table rendering", func() {
-		It("renders - intensity and [웜업]/[쿨다운] prefix for recovery sessions", func() {
-			sess1 := testhelpers.CreateSession(dbConn, &db.Session{ProfileID: profileID, WODDescription: "Fran", SessionID: "sess-hist-1"})
-			dbConn.Model(&sess1).Update("workout_type", "wod")
-			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
-				SessionID:      sess1.SessionID,
-				ProfileID:      profileID,
-				Status:         "COMPLETED",
-				SessionScore:   `{"overall":80,"form":85,"intensity":90,"consistency":75}`,
-				WODDescription: "Fran",
-			})
-
-			sess2 := testhelpers.CreateSession(dbConn, &db.Session{ProfileID: profileID, WODDescription: "Hip Mobility", SessionID: "sess-hist-2"})
-			dbConn.Model(&sess2).Update("workout_type", "warmup")
-			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
-				SessionID:      sess2.SessionID,
-				ProfileID:      profileID,
-				Status:         "COMPLETED",
-				SessionScore:   `{"overall":70,"form":75,"intensity":0,"consistency":65}`,
-				WODDescription: "Hip Mobility",
-			})
-
-			historyText := w.buildHistoryContext(profileID, 5)
-			Expect(historyText).To(ContainSubstring("Fran"))
-			Expect(historyText).To(ContainSubstring("[웜업] Hip Mobility"))
-			Expect(historyText).To(ContainSubstring("| - |"))
+			class, _ = video_analysis.ClassifyChunkActivity(walkChunk, WorkoutTypeWarmup)
+			Expect(class).NotTo(Equal(video_analysis.ChunkActive))
+			class, _ = video_analysis.ClassifyChunkActivity(walkChunk, WorkoutTypeWOD)
+			Expect(class).NotTo(Equal(video_analysis.ChunkActive))
 		})
 	})
 

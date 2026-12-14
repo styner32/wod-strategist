@@ -12,8 +12,10 @@ import (
 	"time"
 
 	gcs "cloud.google.com/go/storage"
+	"github.com/wod-strategist/api/internal/workfence"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 )
 
 type Client struct {
@@ -36,7 +38,24 @@ type SizedObjectInfo struct {
 }
 
 func NewClient(ctx context.Context, bucketName string, opts ...option.ClientOption) (*Client, error) {
-	client, err := gcs.NewClient(ctx, opts...)
+	hcOpts := make([]option.ClientOption, 0, len(opts)+2)
+	if os.Getenv("STORAGE_EMULATOR_HOST") != "" {
+		hcOpts = append(hcOpts, option.WithoutAuthentication())
+	} else {
+		hcOpts = append(hcOpts, option.WithScopes(gcs.ScopeFullControl, "https://www.googleapis.com/auth/cloud-platform"))
+	}
+	hcOpts = append(hcOpts, opts...)
+	hc, _, err := htransport.NewClient(ctx, hcOpts...)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := *hc
+	wrapped.Transport = workfence.WrapTransport(hc.Transport)
+
+	clientOpts := make([]option.ClientOption, 0, len(opts)+1)
+	clientOpts = append(clientOpts, opts...)
+	clientOpts = append(clientOpts, option.WithHTTPClient(&wrapped))
+	client, err := gcs.NewClient(ctx, clientOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +85,7 @@ func (c *Client) GenerateSignedURL(objectName string, method string, expires tim
 	}
 	u, err := c.client.Bucket(c.bucketName).SignedURL(objectName, opts)
 	if err != nil {
-		return "", fmt.Errorf("Bucket(%q).SignedURL: %v", c.bucketName, err)
+		return "", fmt.Errorf("Bucket(%q).SignedURL: %w", c.bucketName, err)
 	}
 	return u, nil
 }
@@ -118,10 +137,10 @@ func (c *Client) CopyObjectGeneration(ctx context.Context, source string, source
 func (c *Client) UploadFile(ctx context.Context, file multipart.File, filename string) (string, error) {
 	wc := c.client.Bucket(c.bucketName).Object(filename).NewWriter(ctx)
 	if _, err := io.Copy(wc, file); err != nil {
-		return "", fmt.Errorf("io.Copy: %v", err)
+		return "", fmt.Errorf("io.Copy: %w", err)
 	}
 	if err := wc.Close(); err != nil {
-		return "", fmt.Errorf("Writer.Close: %v", err)
+		return "", fmt.Errorf("Writer.Close: %w", err)
 	}
 
 	// Construct the GCS URI (gs://...) which allows internal access without public internet
@@ -240,16 +259,16 @@ func (c *Client) ListObjects(ctx context.Context, prefix string) ([]string, erro
 func (c *Client) UploadFromFile(ctx context.Context, localPath, objectName string) (string, error) {
 	f, err := os.Open(localPath)
 	if err != nil {
-		return "", fmt.Errorf("os.Open: %v", err)
+		return "", fmt.Errorf("os.Open: %w", err)
 	}
 	defer f.Close()
 
 	wc := c.client.Bucket(c.bucketName).Object(objectName).NewWriter(ctx)
 	if _, err := io.Copy(wc, f); err != nil {
-		return "", fmt.Errorf("io.Copy: %v", err)
+		return "", fmt.Errorf("io.Copy: %w", err)
 	}
 	if err := wc.Close(); err != nil {
-		return "", fmt.Errorf("Writer.Close: %v", err)
+		return "", fmt.Errorf("Writer.Close: %w", err)
 	}
 	return fmt.Sprintf("gs://%s/%s", c.bucketName, objectName), nil
 }
@@ -267,7 +286,7 @@ func ParseGCSURI(uri string) (bucket, object string, err error) {
 
 // DeleteObject is idempotent so a partially completed session cleanup can resume.
 func (c *Client) DeleteObject(ctx context.Context, objectName string) error {
-	err := c.client.Bucket(c.bucketName).Object(objectName).Delete(ctx)
+	err := c.client.Bucket(c.bucketName).Object(objectName).Delete(workfence.AllowCleanup(ctx))
 	if errors.Is(err, gcs.ErrObjectNotExist) {
 		return nil
 	}

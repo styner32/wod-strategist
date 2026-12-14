@@ -3,6 +3,8 @@ package testhelpers
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,14 @@ func loadTestEnv() {
 	loadTestEnvOnce.Do(func() {
 		_ = godotenv.Load("../../.env.test")
 	})
+}
+
+func LoadTestEnv() error {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return fmt.Errorf("failed to resolve testhelpers path")
+	}
+	return godotenv.Load(filepath.Join(filepath.Dir(file), "..", "..", ".env.test"))
 }
 
 func InitDB() (*gorm.DB, error) {

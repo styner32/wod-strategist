@@ -79,15 +79,30 @@ var _ = Describe("Movement evidence and accumulation", func() {
 		Expect(summary.Available).To(BeFalse())
 		Expect(summary.Movements).To(BeEmpty())
 	})
-	DescribeTable("rejects unsafe evidence", func(raw string) {
+	DescribeTable("rejects unsafe evidence", func(raw string, expectedErrSubstr string) {
 		doc, err := Decode([]byte(raw), 0, 10)
 		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(expectedErrSubstr))
 		Expect(doc.Events).To(BeEmpty())
 	},
-		Entry("malformed", "not json"),
-		Entry("missing arrays", `{"version":1,"target_state":"identified","activity_state":"exercise"}`),
-		Entry("negative interval", `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":-1,"end_secs":2,"complete":true,"evidence":"squat"}],"unassessed":[]}`),
+		Entry("malformed", "not json", "malformed json"),
+		Entry("missing arrays", `{"version":1,"target_state":"identified","activity_state":"exercise"}`, "missing required arrays (events_nil=true, unassessed_nil=true)"),
+		Entry("explicit version 0", `{"version":0,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`, "unsupported version 0"),
+		Entry("explicit wrong version", `{"version":2,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`, "unsupported version 2"),
+		Entry("negative interval", `{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":-1,"end_secs":2,"complete":true,"evidence":"squat"}],"unassessed":[]}`, "invalid or overlapping event"),
 	)
+	It("reports invalid Decode interval bounds", func() {
+		doc, err := Decode([]byte(`{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`), 10, 10)
+		Expect(err).To(MatchError(ContainSubstring("invalid interval")))
+		Expect(doc.Unassessed).To(HaveLen(1))
+	})
+	It("defaults omitted version to activity.Version", func() {
+		doc, err := Decode([]byte(`{"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"squat"}],"unassessed":[]}`), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Version).To(Equal(Version))
+		Expect(doc.Events).To(HaveLen(1))
+		Expect(doc.Events[0].Movement).To(Equal("Air Squat"))
+	})
 	It("does not count overlapping events, unknown movements or unobservable repetitions", func() {
 		_, err := Decode(observationJSON(cycle(1, 4), cycle(3, 6)), 0, 10)
 		Expect(err).To(HaveOccurred())
@@ -253,5 +268,300 @@ var _ = Describe("Movement evidence and accumulation", func() {
 		Expect(doc.Events[0].Movement).To(Equal("Hang Power Clean"))
 		Expect(doc.Events[1].Movement).To(Equal("Hang Power Clean"))
 		Expect(doc.Unassessed).To(BeEmpty())
+	})
+
+	It("clamps small IEEE-754 and 2-decimal frame-grid rounding drift at window boundaries while rejecting out-of-tolerance or negative bounds", func() {
+		// WOD Row 2-decimal frame-grid rounding at winStart (574.5333333333328 -> 574.53).
+		wodWinStart, wodWinEnd := 574.5333333333328, 624.066666666666
+		wodDoc, err := Decode(
+			observationJSON(Observation{
+				Movement: "Row",
+				Unit:     "seconds",
+				Start:    574.53,
+				End:      615.03,
+				Complete: true,
+				Evidence: "continuous rowing",
+			}),
+			wodWinStart,
+			wodWinEnd,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(wodDoc.Events).To(HaveLen(1))
+		Expect(wodDoc.Events[0].Start).To(Equal(wodWinStart))
+		Expect(wodDoc.Events[0].End).To(Equal(615.03))
+		owned := Own(wodDoc, 584.4333333333328, 614.1333333333328)
+		Expect(owned.Events).To(HaveLen(1))
+		Expect(owned.Events[0].Start).To(Equal(584.4333333333328))
+		Expect(owned.Events[0].End).To(Equal(614.1333333333328))
+
+		// WARMUP IEEE-754 drift at winStart (138.70000000000002 -> 138.70).
+		warmupWinStart, warmupWinEnd := 138.70000000000002, 188.20000000000005
+		warmupDoc, err := Decode(
+			observationJSON(Observation{
+				Movement: "Air Squat",
+				Unit:     "reps",
+				Start:    138.70,
+				End:      141.00,
+				Complete: true,
+				Evidence: "squat cycle",
+			}),
+			warmupWinStart,
+			warmupWinEnd,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warmupDoc.Events).To(HaveLen(1))
+		Expect(warmupDoc.Events[0].Start).To(Equal(warmupWinStart))
+
+		// WOD & WARMUP last-window IEEE-754 drift at winEnd on unassessed intervals.
+		wodLastRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "rest",
+			"events": [],
+			"unassessed": [{"start_secs": 825.73, "end_secs": 826.6, "reason": "target_out_of_frame"}]
+		}`)
+		wodLastEnd := 826.5999999999989
+		wodLastDoc, err := Decode(wodLastRaw, 812.2333333333322, wodLastEnd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(wodLastDoc.Unassessed).To(HaveLen(1))
+		Expect(wodLastDoc.Unassessed[0].End).To(Equal(wodLastEnd))
+
+		warmupLastRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 1059.85, "end_secs": 1061.0, "reason": "target_not_visible"}]
+		}`)
+		warmupLastEnd := 1060.9999999999984
+		warmupLastDoc, err := Decode(warmupLastRaw, 1040.0999999999983, warmupLastEnd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warmupLastDoc.Unassessed).To(HaveLen(1))
+		Expect(warmupLastDoc.Unassessed[0].End).To(Equal(warmupLastEnd))
+
+		// Reject out-of-tolerance drift and negative timestamps.
+		_, err = Decode(observationJSON(Observation{Movement: "Air Squat", Unit: "reps", Start: 138.70 - 0.1, End: 141.0, Complete: true, Evidence: "out of tolerance start"}), 138.70, 188.20)
+		Expect(err).To(HaveOccurred())
+		_, err = Decode(observationJSON(Observation{Movement: "Air Squat", Unit: "reps", Start: 185.0, End: 188.20 + 0.1, Complete: true, Evidence: "out of tolerance end"}), 138.70, 188.20)
+		Expect(err).To(HaveOccurred())
+		_, err = Decode(observationJSON(Observation{Movement: "Air Squat", Unit: "reps", Start: -0.01, End: 2.0, Complete: true, Evidence: "negative start"}), 0, 10)
+		Expect(err).To(HaveOccurred())
+		_, err = Decode([]byte(`{"version":1,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[{"start_secs":185.0,"end_secs":188.30,"reason":"target_not_visible"}]}`), 138.70, 188.20)
+		Expect(err).To(HaveOccurred())
+	})
+
+	DescribeTable("keeps observations with the wrong unit unassessed", func(movement, unit string, complete bool) {
+		event := Observation{Movement: movement, Unit: unit, Start: 1, End: 4, Complete: complete, Evidence: "visible movement"}
+		doc, err := Decode(observationJSON(event), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Events).To(BeEmpty())
+		Expect(doc.Unassessed).To(ConsistOf(Interval{Start: 1, End: 4, Movement: movement, Reason: "unit_mismatch"}))
+	},
+		Entry("incomplete Bar-Facing Burpee in seconds", "Bar-Facing Burpee", "seconds", false),
+		Entry("completed Burpee Over Bar in seconds", "Burpee Over Bar", "seconds", true),
+		Entry("run in repetitions", "Run", "reps", true),
+	)
+
+	It("counts Bar-Facing Burpee and Burpee Over Bar repetitions cleanly", func() {
+		doc, err := Decode(
+			observationJSON(
+				Observation{Movement: "Bar-Facing Burpee", Unit: "reps", Start: 1, End: 4, Complete: true, Evidence: "burpee facing bar and jump over"},
+				Observation{Movement: "Lateral Burpees Over Bar", Unit: "reps", Start: 5, End: 8, Complete: true, Evidence: "lateral burpee over barbell"},
+			),
+			0,
+			10,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Unassessed).To(BeEmpty())
+		Expect(doc.Events).To(HaveLen(2))
+		Expect(doc.Events[0].Movement).To(Equal("Bar-Facing Burpee"))
+		Expect(doc.Events[1].Movement).To(Equal("Burpee Over Bar"))
+	})
+
+	It("accepts boundary-truncated continuous seconds observations when complete is false and clips cleanly via Own", func() {
+		partialRow := Observation{
+			Movement: "Row",
+			Unit:     "seconds",
+			Start:    0,
+			End:      20,
+			Complete: false,
+			Evidence: "continuous rowing across chunk boundary",
+		}
+		doc, err := Decode(observationJSON(partialRow), 0, 20)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Unassessed).To(BeEmpty())
+		Expect(doc.Events).To(HaveLen(1))
+		Expect(doc.Events[0].Complete).To(BeTrue())
+
+		first := Own(doc, 0, 10)
+		second := Own(doc, 10, 20)
+		Expect(first.Events).To(HaveLen(1))
+		Expect(first.Events[0].Start).To(Equal(0.0))
+		Expect(first.Events[0].End).To(Equal(10.0))
+		Expect(second.Events).To(HaveLen(1))
+		Expect(second.Events[0].Start).To(Equal(10.0))
+		Expect(second.Events[0].End).To(Equal(20.0))
+
+		// Verify reps with complete=false still records incomplete_cycle.
+		partialRep := Observation{
+			Movement: "Air Squat",
+			Unit:     "reps",
+			Start:    8,
+			End:      10,
+			Complete: false,
+			Evidence: "descended without standing",
+		}
+		repDoc, err := Decode(observationJSON(partialRep), 0, 10)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(repDoc.Events).To(BeEmpty())
+		Expect(repDoc.Unassessed).To(HaveLen(1))
+		Expect(repDoc.Unassessed[0].Reason).To(Equal("incomplete_cycle"))
+	})
+
+	It("aligns and validates unsupported_movement_or_unit intervals before promoting them", func() {
+		winStart, winEnd := 138.70000000000002, 188.20
+		driftRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 138.70, "end_secs": 141.0, "reason": "unsupported_movement_or_unit", "movement": "Hang Power Clean"}]
+		}`)
+		doc, err := Decode(driftRaw, winStart, winEnd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Unassessed).To(BeEmpty())
+		Expect(doc.Events).To(HaveLen(1))
+		Expect(doc.Events[0].Movement).To(Equal("Hang Power Clean"))
+		Expect(doc.Events[0].Start).To(Equal(winStart))
+
+		outOfToleranceRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 138.60, "end_secs": 141.0, "reason": "unsupported_movement_or_unit", "movement": "Hang Power Clean"}]
+		}`)
+		_, err = Decode(outOfToleranceRaw, 138.70, winEnd)
+		Expect(err).To(HaveOccurred())
+	})
+
+	Describe("Phase 2: media-clock boundary repetition deduplication", func() {
+		makeReviewedDoc := func(events ...Observation) Observations {
+			return Observations{
+				Version:       Version,
+				DurationSecs:  10,
+				TargetState:   "identified",
+				ActivityState: "exercise",
+				Events:        events,
+				Unassessed:    []Interval{},
+			}
+		}
+
+		It("deduplicates overlapping media-clock reps of the same movement across adjacent reviewed chunks", func() {
+			row1 := source(1, 380, 390)
+			row2 := source(2, 390, 400)
+			row3 := source(3, 400, 410)
+			rows := []db.ChunkAnalysisResult{row1, row2, row3}
+
+			stored := Build(rows, nil)
+			stored.ReviewState = "completed"
+			stored.Reviews = []ReviewedChunk{
+				{
+					ChunkID: row1.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 389.0, End: 390.0, Complete: true, Evidence: "boundary rep in chunk 1"},
+					),
+				},
+				{
+					ChunkID: row2.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 389.0, End: 390.2, Complete: true, Evidence: "duplicate boundary rep seen in chunk 2"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 392.0, End: 394.0, Complete: true, Evidence: "distinct mid-chunk rep"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 398.5, End: 400.0, Complete: true, Evidence: "trailing boundary rep in chunk 2"},
+					),
+				},
+				{
+					ChunkID: row3.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 399.0, End: 400.5, Complete: true, Evidence: "duplicate trailing boundary rep in chunk 3"},
+					),
+				},
+			}
+
+			built := Build(rows, &stored)
+			Expect(built.Movements).To(HaveLen(1))
+			Expect(built.Movements[0].Movement).To(Equal("Deadlift"))
+			Expect(built.Movements[0].Count).To(Equal(3))
+		})
+
+		It("preserves touching or barely-overlapping distinct media-clock reps and never deduplicates chunk-local provisional events", func() {
+			// Subcase A: touching reps and minor <=10% boundary timestamp jitter stay distinct.
+			row1 := source(1, 380, 390)
+			row2 := source(2, 390, 400)
+			rows := []db.ChunkAnalysisResult{row1, row2}
+
+			stored := Build(rows, nil)
+			stored.ReviewState = "completed"
+			stored.Reviews = []ReviewedChunk{
+				{
+					ChunkID: row1.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 385.5, End: 387.5, Complete: true, Evidence: "rep 1"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 387.5, End: 389.8, Complete: true, Evidence: "touching rep 2"},
+					),
+				},
+				{
+					ChunkID: row2.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 389.6, End: 391.6, Complete: true, Evidence: "distinct rep 3 with minor boundary jitter"},
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 391.6, End: 393.6, Complete: true, Evidence: "touching rep 4"},
+					),
+				},
+			}
+
+			built := Build(rows, &stored)
+			Expect(built.Movements).To(HaveLen(1))
+			Expect(built.Movements[0].Movement).To(Equal("Deadlift"))
+			Expect(built.Movements[0].Count).To(Equal(4))
+
+			// Subcase B: provisional (clock == "chunk") events with identical chunk-local timestamps must never deduplicate.
+			provA := source(10, 0, 10)
+			provB := source(11, 10, 20)
+			provisional := Build([]db.ChunkAnalysisResult{provA, provB}, nil)
+			Expect(provisional.Movements).To(HaveLen(1))
+			Expect(provisional.Movements[0].Movement).To(Equal("Air Squat"))
+			Expect(provisional.Movements[0].Count).To(Equal(2))
+
+			// Subcase C: different movements overlapping in media clock are both preserved.
+			storedDiff := Build(rows, nil)
+			storedDiff.ReviewState = "completed"
+			storedDiff.Reviews = []ReviewedChunk{
+				{
+					ChunkID: row1.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Deadlift", Unit: "reps", Start: 388.5, End: 390.0, Complete: true, Evidence: "last deadlift"},
+					),
+				},
+				{
+					ChunkID: row2.ID,
+					State:   "completed",
+					Observations: makeReviewedDoc(
+						Observation{Movement: "Handstand Push-up", Unit: "reps", Start: 388.8, End: 390.2, Complete: true, Evidence: "quick transition HSPU"},
+					),
+				},
+			}
+
+			builtDiff := Build(rows, &storedDiff)
+			Expect(builtDiff.Movements).To(ConsistOf(
+				Total{Movement: "Deadlift", Unit: "reps", Count: 1},
+				Total{Movement: "Handstand Push-up", Unit: "reps", Count: 1},
+			))
+		})
 	})
 })

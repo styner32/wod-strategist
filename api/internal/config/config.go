@@ -4,19 +4,34 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/openai"
 )
 
 const (
 	defaultPort              = "8080"
 	defaultWorkerConcurrency = 5
+
+	PreferredClientGemini = "gemini"
+	PreferredClientOpenAI = "openai"
+
+	DefaultGeminiBatchTimeout     = 20 * time.Minute
+	maxGeminiBatchTimeout         = 24 * time.Hour
+	GeminiBatchTaskVideoSegment   = "video:segment"
+	GeminiBatchTaskActivityReview = "activity:review"
+
+	WorkerModeAsynq              = "asynq"
+	WorkerModeHTTP               = "http"
+	CloudTasksTaskActivityReview = "activity:review"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -26,13 +41,22 @@ var defaultDevAllowedOrigins = []string{
 
 type Common struct {
 	AgenticHighlightsEnabled bool
-	GeminiIncludeThoughts    bool // GEMINI_INCLUDE_THOUGHTS — optional; stores Gemini thought summaries in gemini_thought_logs
+	GeminiIncludeThoughts    bool   // GEMINI_INCLUDE_THOUGHTS — optional; stores Gemini thought summaries in gemini_thought_logs
+	OpenAIAPIKey             string // OPENAI_API_KEY — optional; enables OpenAI text & image parsing
+	OpenAIDefaultModel       string // OPENAI_DEFAULT_MODEL — default "gpt-6-luna"
+	OpenAIReasoningModel     string // OPENAI_REASONING_MODEL — default "gpt-6.2-astra"
+	OpenAIReasoningEffort    string // OPENAI_REASONING_EFFORT — default "medium" (low, medium, high, xhigh, max)
+	PreferredClient          string // PREFERRED_CLIENT — "openai" or "gemini" (defaults to "openai" if OPENAI_API_KEY is set, else "gemini")
 	DatabaseURL              string
 	DBMaxOpenConns           int // DB_MAX_OPEN_CONNS — optional positive integer; defaults to 6 (server) / 6 (worker) within 18 budget (2*server + worker)
 	DBMaxIdleConns           int // DB_MAX_IDLE_CONNS — optional positive integer; defaults to 2
 	RedisURL                 string
 	GCSBucketName            string
 	AppEnv                   string
+	CloudTasksEnabledTypes   []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePath      string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
+	CloudTasksTargetURL      string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -70,13 +94,20 @@ type Worker struct {
 	Common
 	Concurrency          int // WORKER_CONCURRENCY — max concurrent video tasks; defaults to 5
 	GeminiAPIKey         string
-	GeminiModel          string  // GEMINI_MODEL — default "gemini-4-carbon" (deep video analysis)
-	GeminiThinkingLevel  string  // GEMINI_THINKING_LEVEL — default "HIGH"
-	GeminiThinkingChunk  string  // GEMINI_THINKING_CHUNK — default "LOW"
-	GeminiChunkFPS       float64 // GEMINI_CHUNK_FPS — default 2.0; 0 omits explicit FPS metadata
-	GeminiThinkingBudget *int32  // GEMINI_THINKING_BUDGET — optional token count
-	UseCache             bool    // GEMINI_USE_CACHE — enable context caching for long videos
+	GeminiModel                  string  // GEMINI_MODEL — default "gemini-4-carbon" (deep video analysis)
+	GeminiThinkingLevel          string  // GEMINI_THINKING_LEVEL — default "HIGH"
+	GeminiThinkingChunk          string  // GEMINI_THINKING_CHUNK — default "LOW"
+	GeminiThinkingActivityReview string  // GEMINI_THINKING_ACTIVITY_REVIEW — default "LOW"
+	GeminiChunkFPS               float64 // GEMINI_CHUNK_FPS — default 2.0; 0 omits explicit FPS metadata; otherwise [1, 24]
+	GeminiWarmupPass2FPS         float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
+	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
+	GeminiBatchEnabledTasks []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
+	GeminiBatchTimeout      time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
+	UseCache                bool          // GEMINI_USE_CACHE — enable context caching for long videos
 	PipelineMode         string  // PIPELINE_MODE — legacy, optimized, compare
+
+	WorkerMode string // WORKER_MODE — "asynq" (default) or "http" (Cloud Run HTTP worker)
+	Port       string // PORT — HTTP listen port in WORKER_MODE=http; defaults to "8080"
 }
 
 var loadEnvOnce sync.Once
@@ -88,15 +119,26 @@ func InitServer() (Server, error) {
 	if appEnv == "" {
 		appEnv = "production"
 	}
+	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
+	cloudTasksEnabledTypes, cloudTasksQueuePath, cloudTasksTargetURL, cloudTasksServiceAccount, cloudTasksErr := loadCloudTasksConfig()
 
 	cfg := Server{
 		Common: Common{
 			AgenticHighlightsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_AGENTIC_HIGHLIGHTS")), "true"),
 			GeminiIncludeThoughts:    strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_INCLUDE_THOUGHTS")), "true"),
+			OpenAIAPIKey:             openAIKey,
+			OpenAIDefaultModel:       openAIDefaultModel,
+			OpenAIReasoningModel:     openAIReasoningModel,
+			OpenAIReasoningEffort:    openAIEffort,
+			PreferredClient:          preferredClient,
 			DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
+			CloudTasksEnabledTypes:   cloudTasksEnabledTypes,
+			CloudTasksQueuePath:      cloudTasksQueuePath,
+			CloudTasksTargetURL:      cloudTasksTargetURL,
+			CloudTasksServiceAccount: cloudTasksServiceAccount,
 		},
 		JWTSigningSecret:           strings.TrimSpace(os.Getenv("JWT_SIGNING_SECRET")),
 		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -141,9 +183,14 @@ func InitServer() (Server, error) {
 		validatePort(cfg.Port),
 		validateDatabaseURL(cfg.DatabaseURL),
 		validateRedisURL(cfg.RedisURL),
+		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
+		validatePreferredClient(cfg.PreferredClient),
 		quotaErr,
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
+		cloudTasksErr,
+		validateCloudTasksQueuePath(cfg.CloudTasksQueuePath),
+		validateCloudTasksTargetURL(cfg.CloudTasksTargetURL),
 	); err != nil {
 		return Server{}, err
 	}
@@ -185,18 +232,25 @@ func InitWorker() (Worker, error) {
 		thinkingChunk = "LOW"
 	}
 
-	var thinkingBudget *int32
-	if rawBudget := strings.TrimSpace(os.Getenv("GEMINI_THINKING_BUDGET")); rawBudget != "" {
-		if b, err := strconv.ParseInt(rawBudget, 10, 32); err == nil && (b >= 0 || b == -1) {
-			val := int32(b)
-			thinkingBudget = &val
-		}
+	thinkingActivityReview := strings.ToUpper(strings.TrimSpace(os.Getenv("GEMINI_THINKING_ACTIVITY_REVIEW")))
+	if thinkingActivityReview == "" {
+		thinkingActivityReview = "LOW"
 	}
 
-	chunkFPS, chunkFPSErr := parseChunkFPS("GEMINI_CHUNK_FPS")
+	chunkFPS, chunkFPSErr := parseFPS("GEMINI_CHUNK_FPS", true)
+	warmupPass2FPS, warmupPass2FPSErr := parseFPS("GEMINI_WARMUP_PASS2_FPS", false)
+	batchTasks, batchTasksErr := parseGeminiBatchEnabledTasks(os.Getenv("GEMINI_BATCH_ENABLED_TASKS"))
+	batchTimeout, batchTimeoutErr := parseGeminiBatchTimeout(os.Getenv("GEMINI_BATCH_TIMEOUT"))
 	concurrency, concurrencyErr := parsePositiveIntWithDefault("WORKER_CONCURRENCY", defaultWorkerConcurrency)
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
+	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
+	workerMode, workerModeErr := parseWorkerMode(os.Getenv("WORKER_MODE"))
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = defaultPort
+	}
+	cloudTasksEnabledTypes, cloudTasksQueuePath, cloudTasksTargetURL, cloudTasksServiceAccount, cloudTasksErr := loadCloudTasksConfig()
 
 	cfg := Worker{
 		CaptureFeedbackEnabled:           strings.EqualFold(os.Getenv("ENABLE_CAPTURE_FEEDBACK"), "true"),
@@ -209,22 +263,37 @@ func InitWorker() (Worker, error) {
 		Common: Common{
 			AgenticHighlightsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_AGENTIC_HIGHLIGHTS")), "true"),
 			GeminiIncludeThoughts:    strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_INCLUDE_THOUGHTS")), "true"),
+			OpenAIAPIKey:             openAIKey,
+			OpenAIDefaultModel:       openAIDefaultModel,
+			OpenAIReasoningModel:     openAIReasoningModel,
+			OpenAIReasoningEffort:    openAIEffort,
+			PreferredClient:          preferredClient,
 			DatabaseURL:              strings.TrimSpace(os.Getenv("DATABASE_URL")),
 			DBMaxOpenConns:           dbMaxOpenConns,
 			DBMaxIdleConns:           dbMaxIdleConns,
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
+			CloudTasksEnabledTypes:   cloudTasksEnabledTypes,
+			CloudTasksQueuePath:      cloudTasksQueuePath,
+			CloudTasksTargetURL:      cloudTasksTargetURL,
+			CloudTasksServiceAccount: cloudTasksServiceAccount,
 		},
 		Concurrency:          concurrency,
 		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:          model,
-		GeminiThinkingLevel:  thinkingLevel,
-		GeminiThinkingChunk:  thinkingChunk,
-		GeminiChunkFPS:       chunkFPS,
-		GeminiThinkingBudget: thinkingBudget,
-		UseCache:             strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
+		GeminiModel:                  model,
+		GeminiThinkingLevel:          thinkingLevel,
+		GeminiThinkingChunk:          thinkingChunk,
+		GeminiThinkingActivityReview: thinkingActivityReview,
+		GeminiChunkFPS:               chunkFPS,
+		GeminiWarmupPass2FPS:         warmupPass2FPS,
+		GeminiBatchEnabled:           strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
+		GeminiBatchEnabledTasks: batchTasks,
+		GeminiBatchTimeout:      batchTimeout,
+		UseCache:                strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
 		PipelineMode:         pMode,
+		WorkerMode:               workerMode,
+		Port:                     port,
 	}
 
 	if err := validateRequired(
@@ -241,10 +310,21 @@ func InitWorker() (Worker, error) {
 		validateRedisURL(cfg.RedisURL),
 		validateThinkingLevel("GEMINI_THINKING_LEVEL", cfg.GeminiThinkingLevel),
 		validateThinkingLevel("GEMINI_THINKING_CHUNK", cfg.GeminiThinkingChunk),
+		validateThinkingLevel("GEMINI_THINKING_ACTIVITY_REVIEW", cfg.GeminiThinkingActivityReview),
+		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
+		validatePreferredClient(cfg.PreferredClient),
 		chunkFPSErr,
 		concurrencyErr,
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
+		warmupPass2FPSErr,
+		batchTasksErr,
+		batchTimeoutErr,
+		workerModeErr,
+		validatePort(cfg.Port),
+		cloudTasksErr,
+		validateCloudTasksQueuePath(cfg.CloudTasksQueuePath),
+		validateCloudTasksTargetURL(cfg.CloudTasksTargetURL),
 	); err != nil {
 		return Worker{}, err
 	}
@@ -352,16 +432,24 @@ func parsePositiveIntWithDefault(name string, fallback int) (int, error) {
 	return value, nil
 }
 
-// parseChunkFPS defaults to 2.0 FPS when unset and accepts 0 (omit explicit FPS)
-// or a number in [1, 24].
-func parseChunkFPS(name string) (float64, error) {
+// parseFPS defaults to 2.0 FPS when unset.
+// When allowZero is true, 0 is valid and means omit explicit FPS metadata.
+// Every other value must be in [1, 24].
+func parseFPS(name string, allowZero bool) (float64, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
 		return 2.0, nil
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || (value != 0 && (value < 1 || value > 24)) {
-		return 0, fmt.Errorf("%s must be 0 or between 1 and 24, got %q", name, raw)
+	outOfRange := value < 1 || value > 24
+	if allowZero && value == 0 && !math.Signbit(value) {
+		outOfRange = false
+	}
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || outOfRange {
+		if allowZero {
+			return 0, fmt.Errorf("%s must be 0 or between 1 and 24, got %q", name, raw)
+		}
+		return 0, fmt.Errorf("%s must be between 1 and 24, got %q", name, raw)
 	}
 	return value, nil
 }
@@ -417,4 +505,151 @@ func trackingContinuityEnabled(raw string) bool {
 // defaultTrueFlag defaults to true and honours an explicit "false" rollback switch.
 func defaultTrueFlag(raw string) bool {
 	return !strings.EqualFold(strings.TrimSpace(raw), "false")
+}
+
+func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort, preferred string) {
+	apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	defaultModel = strings.TrimSpace(os.Getenv("OPENAI_DEFAULT_MODEL"))
+	if defaultModel == "" {
+		defaultModel = openai.ModelGPT6Luna
+	}
+	reasoningModel = strings.TrimSpace(os.Getenv("OPENAI_REASONING_MODEL"))
+	if reasoningModel == "" {
+		reasoningModel = openai.ModelGPT62Astra
+	}
+	effort = strings.ToLower(strings.TrimSpace(os.Getenv("OPENAI_REASONING_EFFORT")))
+	if effort == "" {
+		effort = openai.DefaultReasoningEffort
+	}
+	preferred = strings.ToLower(strings.TrimSpace(os.Getenv("PREFERRED_CLIENT")))
+	if preferred == "" {
+		if apiKey != "" {
+			preferred = PreferredClientOpenAI
+		} else {
+			preferred = PreferredClientGemini
+		}
+	}
+	return apiKey, defaultModel, reasoningModel, effort, preferred
+}
+
+func validatePreferredClient(preferred string) error {
+	switch strings.ToLower(strings.TrimSpace(preferred)) {
+	case PreferredClientGemini, PreferredClientOpenAI:
+		return nil
+	default:
+		return fmt.Errorf("invalid PREFERRED_CLIENT %q: must be one of %s, %s", preferred, PreferredClientGemini, PreferredClientOpenAI)
+	}
+}
+
+func parseGeminiBatchEnabledTasks(raw string) ([]string, error) {
+	defaultAndAllowed := []string{GeminiBatchTaskVideoSegment, GeminiBatchTaskActivityReview}
+	return parseTaskListEnv("GEMINI_BATCH_ENABLED_TASKS", raw, defaultAndAllowed, defaultAndAllowed)
+}
+
+func loadCloudTasksConfig() ([]string, string, string, string, error) {
+	enabledTypes, err := parseCloudTasksEnabledTypes(os.Getenv("CLOUD_TASKS_ENABLED_TYPES"))
+	return enabledTypes,
+		strings.TrimSpace(os.Getenv("CLOUD_TASKS_QUEUE_PATH")),
+		strings.TrimSpace(os.Getenv("CLOUD_TASKS_TARGET_URL")),
+		strings.TrimSpace(os.Getenv("CLOUD_TASKS_SERVICE_ACCOUNT")),
+		err
+}
+
+func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
+	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{CloudTasksTaskActivityReview})
+}
+
+func parseTaskListEnv(envName, raw string, defaultTasks, allowedTasks []string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return append([]string(nil), defaultTasks...), nil
+	}
+
+	allowed := make(map[string]bool, len(allowedTasks))
+	for _, t := range allowedTasks {
+		allowed[t] = true
+	}
+
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]bool, len(parts))
+	tasks := make([]string, 0, len(parts))
+	hasNone := false
+	for _, part := range parts {
+		token := strings.ToLower(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+		if token == "none" {
+			hasNone = true
+			continue
+		}
+		if !allowed[token] {
+			return nil, fmt.Errorf("%s contains unsupported task %q (allowed: %s, or none)", envName, token, strings.Join(allowedTasks, ", "))
+		}
+		if !seen[token] {
+			seen[token] = true
+			tasks = append(tasks, token)
+		}
+	}
+
+	if hasNone {
+		if len(tasks) > 0 {
+			return nil, fmt.Errorf(`%s cannot combine "none" with other tasks`, envName)
+		}
+		return []string{}, nil
+	}
+	if len(tasks) == 0 {
+		return nil, fmt.Errorf("%s must specify %s, or none", envName, strings.Join(allowedTasks, ", "))
+	}
+	return tasks, nil
+}
+
+func parseWorkerMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return WorkerModeAsynq, nil
+	}
+	switch mode {
+	case WorkerModeAsynq, WorkerModeHTTP:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid WORKER_MODE %q: must be one of %s, %s", raw, WorkerModeAsynq, WorkerModeHTTP)
+	}
+}
+
+func validateCloudTasksQueuePath(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 6 || parts[0] != "projects" || parts[1] == "" || parts[2] != "locations" || parts[3] == "" || parts[4] != "queues" || parts[5] == "" {
+		return fmt.Errorf("CLOUD_TASKS_QUEUE_PATH must match projects/<project>/locations/<location>/queues/<queue>, got %q", raw)
+	}
+	return nil
+}
+
+func validateCloudTasksTargetURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("CLOUD_TASKS_TARGET_URL must be a valid http:// or https:// URL, got %q", raw)
+	}
+	return nil
+}
+
+func parseGeminiBatchTimeout(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultGeminiBatchTimeout, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("GEMINI_BATCH_TIMEOUT must be a valid duration (e.g. 20m), got %q: %w", raw, err)
+	}
+	if d <= 0 || d > maxGeminiBatchTimeout {
+		return 0, fmt.Errorf("GEMINI_BATCH_TIMEOUT must be > 0 and <= 24h, got %s", d)
+	}
+	return d, nil
 }

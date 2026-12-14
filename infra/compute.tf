@@ -26,6 +26,39 @@ resource "google_secret_manager_secret_iam_member" "jwt_signing_secret_accessor"
   member    = "serviceAccount:${google_service_account.run_sa.email}"
 }
 
+locals {
+  # Expose only the presence of a key to count. Terraform still stores secret_data in state.
+  openai_enabled   = nonsensitive(trimspace(var.openai_api_key) != "")
+  preferred_client = local.openai_enabled ? var.preferred_client : "gemini"
+}
+
+resource "google_secret_manager_secret" "openai_api_key" {
+  count     = local.openai_enabled ? 1 : 0
+  secret_id = "${var.app_name}-openai-api-key-${var.environment}"
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
+resource "google_secret_manager_secret_version" "openai_api_key" {
+  count       = local.openai_enabled ? 1 : 0
+  secret      = google_secret_manager_secret.openai_api_key[count.index].id
+  secret_data = trimspace(var.openai_api_key)
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "openai_api_key_accessor" {
+  count     = local.openai_enabled ? 1 : 0
+  secret_id = google_secret_manager_secret.openai_api_key[count.index].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.run_sa.email}"
+}
+
 # API Service
 resource "google_cloud_run_v2_service" "api" {
   name     = "${var.app_name}-api-${var.environment}"
@@ -73,6 +106,22 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
       }
+      dynamic "env" {
+        for_each = google_secret_manager_secret.openai_api_key
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = google_secret_manager_secret_version.openai_api_key[env.key].version
+            }
+          }
+        }
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = local.preferred_client
+      }
       env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
@@ -115,6 +164,26 @@ resource "google_cloud_run_v2_service" "api" {
         value = "production"
       }
       env {
+        name  = "DB_MAX_OPEN_CONNS"
+        value = "5"
+      }
+      env {
+        name  = "CLOUD_TASKS_ENABLED_TYPES"
+        value = var.cloud_tasks_enabled_types
+      }
+      env {
+        name  = "CLOUD_TASKS_QUEUE_PATH"
+        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_TARGET_URL"
+        value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
+      }
+      env {
+        name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
+        value = google_service_account.run_sa.email
+      }
+      env {
         name  = "ENABLE_CHUNK_REANALYSIS"
         value = tostring(var.enable_chunk_reanalysis)
       }
@@ -134,6 +203,7 @@ resource "google_cloud_run_v2_service" "api" {
     google_redis_instance.cache,
     google_secret_manager_secret_version.jwt_signing_secret,
     google_secret_manager_secret_iam_member.jwt_signing_secret_accessor,
+    google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }
 
@@ -181,6 +251,22 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
       }
+      dynamic "env" {
+        for_each = google_secret_manager_secret.openai_api_key
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = google_secret_manager_secret_version.openai_api_key[env.key].version
+            }
+          }
+        }
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = local.preferred_client
+      }
       env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
@@ -206,6 +292,30 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = var.gemini_thinking_level
       }
       env {
+        name  = "GEMINI_THINKING_ACTIVITY_REVIEW"
+        value = var.gemini_thinking_activity_review
+      }
+      env {
+        name  = "GEMINI_CHUNK_FPS"
+        value = var.gemini_chunk_fps
+      }
+      env {
+        name  = "GEMINI_WARMUP_PASS2_FPS"
+        value = var.gemini_warmup_pass2_fps
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED"
+        value = tostring(var.enable_gemini_batch)
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED_TASKS"
+        value = var.gemini_batch_enabled_tasks
+      }
+      env {
+        name  = "GEMINI_BATCH_TIMEOUT"
+        value = var.gemini_batch_timeout
+      }
+      env {
         name  = "ENABLE_CAPTURE_FEEDBACK"
         value = tostring(var.enable_capture_feedback)
       }
@@ -229,12 +339,29 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "PIPELINE_MODE"
         value = var.pipeline_mode
       }
+      env {
+        name  = "CLOUD_TASKS_ENABLED_TYPES"
+        value = var.cloud_tasks_enabled_types
+      }
+      env {
+        name  = "CLOUD_TASKS_QUEUE_PATH"
+        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_TARGET_URL"
+        value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
+      }
+      env {
+        name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
+        value = google_service_account.run_sa.email
+      }
     }
   }
 
   depends_on = [
     google_sql_database_instance.postgres,
-    google_redis_instance.cache
+    google_redis_instance.cache,
+    google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }
 

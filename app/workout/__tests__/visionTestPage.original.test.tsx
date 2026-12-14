@@ -1209,4 +1209,58 @@ describe("session registration and offline gating", () => {
     await waitFor(() => expect(mockReleases.every((release) => release.mock.calls.length === 1)).toBe(true));
     view.unmount();
   });
+
+  it("retries session creation and uploads chunks after transient 408 and 429 errors", async () => {
+    const err408: any = new Error("API Error [408]: Request Timeout");
+    err408.status = 408;
+    const err429: any = new Error("API Error [429]: Too Many Requests");
+    err429.status = 429;
+    mockCreateSession
+      .mockRejectedValueOnce(err408)
+      .mockRejectedValueOnce(err429)
+      .mockResolvedValue({ session_id: mockRef.sessionId, status: "started", workout_type: "wod" });
+
+    const view = render(<VisionTestPage />);
+    await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
+    const callbacks = mockStartCamera.mock.calls[0][0];
+    const start = Date.now();
+
+    await act(async () => {
+      callbacks.onRecordingSegment({
+        status: "ready",
+        path: "file:///documents/run-1/analysis/part-1.mp4",
+        captureStartTimeMs: start,
+        captureEndTimeMs: start + 10000,
+      });
+    });
+
+    await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(view.getByText("overlay.recording.sessionCreateDeferred")).toBeTruthy());
+    expect(mockProcessChunk).not.toHaveBeenCalled();
+
+    await act(async () => {
+      callbacks.onRecordingSegment({
+        status: "ready",
+        path: "file:///documents/run-1/analysis/part-2.mp4",
+        captureStartTimeMs: start + 10000,
+        captureEndTimeMs: start + 20000,
+      });
+    });
+
+    await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(mockProcessChunk).toHaveBeenCalledTimes(2));
+    expect(mockProcessChunk.mock.calls.map((call) => call[0])).toEqual([
+      "file:///documents/run-1/analysis/part-1.mp4",
+      "file:///documents/run-1/analysis/part-2.mp4",
+    ]);
+
+    fireEvent.press(view.getByText("square.fill"));
+    await act(async () => {
+      callbacks.onRecordingSourceFinalized(source());
+      await callbacks.onRecordingFinished(source());
+    });
+    await waitFor(() => expect(mockMergeChunks).toHaveBeenCalledTimes(1));
+    view.unmount();
+  });
 });

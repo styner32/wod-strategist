@@ -28,10 +28,11 @@ import (
 const (
 	TypeChunkDebugReanalysis = "chunk:debug-reanalysis"
 
-	chunkDebugPromptVersion = "chunk-debug-observations-v2"
-	chunkDebugSchemaVersion = "chunk-reanalysis-candidate-v1"
-	chunkDebugMaxRetries    = 2
-	geminiFileCacheTTL      = 47 * time.Hour
+	chunkDebugPromptVersion   = "chunk-debug-observations-v4"
+	chunkDebugSchemaVersion   = "chunk-reanalysis-candidate-v1"
+	chunkDebugMaxRetries      = 2
+	chunkDebugMaxOutputTokens = int32(16384)
+	geminiFileCacheTTL        = 47 * time.Hour
 )
 
 type ChunkDebugReanalysisPayload struct {
@@ -153,12 +154,10 @@ func NewChunkDebugReanalysisTask(runID uint) (*asynq.Task, error) {
 // debug candidate without touching production chunk or final-analysis rows.
 func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq.Task) error {
 	started := time.Now()
+
 	var payload ChunkDebugReanalysisPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.RunID == 0 {
 		return fmt.Errorf("invalid chunk debug re-analysis payload: %w", asynq.SkipRetry)
-	}
-	if w.DB == nil {
-		return fmt.Errorf("chunk debug re-analysis database is not configured: %w", asynq.SkipRetry)
 	}
 
 	retryCount, _ := asynq.GetRetryCount(ctx)
@@ -169,16 +168,9 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 		}
 		return fmt.Errorf("load chunk debug re-analysis run: %w", err)
 	}
+
 	if isChunkReanalysisTerminal(run.Status) {
 		return nil
-	}
-	if w.StorageClient == nil || w.GeminiClient == nil {
-		if err := w.completeChunkDebugRun(ctx, run.ID, db.ChunkReanalysisStatusFailed, started, map[string]any{
-			"safe_error": "The re-analysis worker is not configured.",
-		}); err != nil {
-			return err
-		}
-		return fmt.Errorf("chunk debug re-analysis dependencies are not configured: %w", asynq.SkipRetry)
 	}
 
 	now := time.Now().UTC()
@@ -189,9 +181,11 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 			"started_at": now,
 			"safe_error": "",
 		})
+
 	if claim.Error != nil {
 		return fmt.Errorf("claim chunk debug re-analysis run: %w", claim.Error)
 	}
+
 	if claim.RowsAffected == 0 {
 		return nil
 	}
@@ -233,10 +227,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	// Before the source is prepared either mode is possible; reuse accepts a
 	// candidate of either mode and keeps that candidate's own prompt_hash.
 	reusableHashes := []string{chunkDebugPromptHash(prompt, debugAnalysisModeFrameGrid), chunkDebugPromptHash(prompt, debugAnalysisModeVideo)}
-	defaultClientModel := ""
-	if provider, ok := w.GeminiClient.(interface{ Model() string }); ok {
-		defaultClientModel = provider.Model()
-	}
+	defaultClientModel := w.GeminiClient.Model()
 	selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
 
 	buildSnapshot := func(m chunkDebugMedia) []byte {
@@ -361,26 +352,39 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 		usage    = (*gemini.TokenUsage)(nil)
 	)
 	usedMode := plannedMode
+
+	schemaCtx := gemini.WithResponseSchema(
+		ctx,
+		video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{}),
+	)
+	if !gemini.IsGemini4FrontierModel(selectedModel) {
+		schemaCtx = gemini.WithMaxOutputTokens(schemaCtx, chunkDebugMaxOutputTokens)
+	}
+
 	if plannedMode == debugAnalysisModeFrameGrid {
 		gridOpts := FrameGridOptions{}
 		if media.Kind == db.ChunkReanalysisSourceChunk && target.MediaStartSecs != nil && *target.MediaStartSecs >= 0 {
 			offset := secondsDuration(*target.MediaStartSecs)
 			gridOpts.TimestampOffset = &offset
 		}
+
 		analysis, sheets, usage, err = w.AnalyzeVideoIntervalWithFrameGrids(
-			ctx, file.LocalPath, media.Start, media.End, prompt, selectedModel, gridOpts,
+			schemaCtx, file.LocalPath, media.Start, media.End, prompt, selectedModel, gridOpts,
 		)
 	}
+
 	if plannedMode == debugAnalysisModeVideo || (err != nil && len(sheets) == 0) {
 		if err != nil {
 			w.logger.Warn("frame grid extraction failed for chunk debug run; falling back to video segment analysis",
 				zap.Uint("run_id", run.ID), zap.Error(err))
 		}
+
 		usedMode = debugAnalysisModeVideo
 		analysis, usage, err = w.GeminiClient.AnalyzeSegmentWithModel(
-			ctx, file.URI, chunkDebugMIMEType(file.MIMEType), media.Start, media.End, prompt, selectedModel,
+			schemaCtx, file.URI, chunkDebugMIMEType(file.MIMEType), media.Start, media.End, prompt, selectedModel,
 		)
 	}
+
 	w.saveTokenUsage(target.SessionID, target.ProfileID, "chunk:reanalysis", usage)
 	if err != nil || strings.TrimSpace(analysis) == "" {
 		if err == nil {
@@ -390,7 +394,11 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 			db.ChunkReanalysisStatusFailed, "The analyzer could not produce a candidate.", err)
 	}
 
-	candidate := parseChunkDebugCandidate(analysis)
+	candidate, err := parseChunkDebugCandidate(analysis)
+	if err != nil {
+		return w.failChunkDebugRun(ctx, &run, retryCount, started,
+			db.ChunkReanalysisStatusFailed, "The analyzer returned a malformed candidate.", err)
+	}
 	candidateJSON, err := json.Marshal(candidate)
 	if err != nil {
 		return w.failChunkDebugRun(ctx, &run, retryCount, started,
@@ -788,13 +796,13 @@ func (w *Worker) geminiFileStillExists(ctx context.Context, name string) bool {
 func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) string {
 	prompt := promptpkg.BaseChunkAnalysis()
 	prompt += promptpkg.LevelPolicy(w.lookupFitnessLevel(target.ProfileID))
-	if wod := buildWODContext(target.WODDescription); wod != "" {
+	if wod := promptpkg.BuildWODContext(target.WODDescription); wod != "" {
 		prompt += wod
 	}
-	hints := normalizeMovementHintsForWOD(movementHintsFromDocument(target.MovementHints), target.WODDescription)
-	prompt += buildMovementHintsContext(hints)
+	hints := promptpkg.NormalizeMovementHintsForWOD(movementHintsFromDocument(target.MovementHints), target.WODDescription)
+	prompt += promptpkg.BuildMovementHintsContext(hints)
 	if w.hasChunkTravelingPolicyContext(target.ProfileID, target.SessionID, hints, target.WODDescription) {
-		prompt += TravelingMovementPolicyPrompt
+		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
 	if target.ProfileInjuries != nil && strings.TrimSpace(*target.ProfileInjuries) != "" {
 		prompt += fmt.Sprintf("\n\n## 알려진 부상 사항\n%s\n(영상에서 해당 부위의 위험한 자세가 직접 보일 때만 경고하세요.)", *target.ProfileInjuries)
@@ -815,23 +823,28 @@ func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) strin
 - 기존 분석 결과와 사용자의 교정 내용은 제공되지 않습니다. 현재 영상 근거만 독립적으로 판정하세요.
 - 입력된 WOD 설명은 불완전하고 비배타적인 참고 정보입니다. 영상에서 명확히 보이는 다른 종목도 그대로 식별하세요.
 - 대상 인물이 기구에 직접 접촉하고 해당 동작 패턴을 수행하는지 확인하세요. 주변 기구나 배경 인물은 종목 근거가 아닙니다.
-- 걷기, 휴식, 준비, 장비 세팅은 [NO_EXERCISE]로 판정하고 피로 동작으로 분류하지 마세요.
-- 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 [EXERCISE: Unknown]을 사용하세요.
-- 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 [NO_EXERCISE]를 사용하세요.`
+- 걷기, 휴식, 준비, 장비 세팅은 has_exercise를 false로 판정하고 피로 동작으로 분류하지 마세요.
+- 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 has_exercise를 true, exercise_type을 "Unknown"으로 기록하세요.
+- 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 has_exercise를 false로 기록하세요.
+- 응답 JSON의 target_person 필드는 이 디버그 재분석에서 사용하지 않으므로 null로 두세요.
+`
 	prompt += promptpkg.ObservedSignalsPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 	return prompt
 }
 
-func parseChunkDebugCandidate(analysis string) chunkDebugCandidate {
-	parsed := video_analysis.ParseChunkResponse(analysis, video_analysis.ParseChunkOptions{})
+func parseChunkDebugCandidate(analysis string) (chunkDebugCandidate, error) {
+	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{})
+	if err != nil {
+		return chunkDebugCandidate{}, err
+	}
 	observed := map[string]any{}
 	_ = json.Unmarshal([]byte(parsed.ObservedSignals), &observed)
 	return chunkDebugCandidate{
 		ExerciseType:    parsed.ExerciseType,
 		Output:          parsed.Output,
 		ObservedSignals: observed,
-	}
+	}, nil
 }
 
 func (w *Worker) failChunkDebugRun(ctx context.Context, run *db.ChunkReanalysisRun, retryCount int, started time.Time, terminalStatus, safeError string, cause error) error {

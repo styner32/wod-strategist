@@ -106,7 +106,7 @@ func (ctl *Controller) GetPreWODAdvice(c *gin.Context) {
 	// 4. Gemini call: ONLY when evidence_status == "complete"
 	if readiness.EvidenceStatus == "complete" && ctl.textParser != nil {
 		prompt := fatigue.BuildPreWODAdvicePrompt(readiness, *profile, req.WODDescription, req.Movements, injuries, recentWorkouts...)
-		rawResp, usage, geminiErr := ctl.textParser.ParseText(ctx, prompt)
+		rawResp, usage, geminiErr := ctl.textParser.ParseText(ctl.withFallbackTokenUsage(ctx, c, req.ProfileID, "strategy:pre-wod"), prompt)
 		ctl.recordTokenUsage(c, req.ProfileID, "strategy:pre-wod", usage)
 		if geminiErr == nil && rawResp != "" {
 			match := jsonBlockRegex.FindString(rawResp)
@@ -225,6 +225,7 @@ func (ctl *Controller) loadProfileReadinessAndRecentWorkouts(
 	var recentWODRows []recentWODFeedbackRow
 	var unresolvedCount int64
 	var calibrationProfile db.Profile
+	var confirmedRows []db.PerformanceRecord
 
 	txErr := ctl.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").Error; err != nil {
@@ -243,13 +244,30 @@ func (ctl *Controller) loadProfileReadinessAndRecentWorkouts(
 		}
 
 		// Fetch all sessions with reliable workout_at in [asOf-7d, asOf] without arbitrary limit
-		if err := tx.Select("id", "session_id", "workout_at", "session_score").
+		if err := tx.Select("id", "session_id", "workout_at", "session_score", "workout_progress", "normalized_workout").
 			Where("profile_id = ? AND status = 'COMPLETED' AND archived_at IS NULL", profileID).
 			Where("workout_at >= ? AND workout_at <= ?", sevenDaysAgo, asOf).
 			Where("workout_at_source IN ('session_ulid', 'legacy_local_time')").
 			Order("workout_at DESC").
 			Find(&pastResults).Error; err != nil {
 			return err
+		}
+
+		if len(pastResults) > 0 {
+			progressSessionIDs := []string{}
+			for i := range pastResults {
+				if pastResults[i].WorkoutProgress != nil {
+					progressSessionIDs = append(progressSessionIDs, pastResults[i].TrimmedSessionID())
+				}
+			}
+
+			if len(progressSessionIDs) > 0 {
+				if err := tx.Where("profile_id = ? AND session_id IN ? AND status = ?", profileID, progressSessionIDs, "confirmed").
+					Order("start_secs ASC, id ASC").
+					Find(&confirmedRows).Error; err != nil {
+					return err
+				}
+			}
 		}
 
 		// Fetch recent up to 3 completed non-archived main WOD sessions in [asOf-28d, asOf]
@@ -273,20 +291,36 @@ func (ctl *Controller) loadProfileReadinessAndRecentWorkouts(
 	validSessions := 0
 	records := make([]fatigue.SessionLoadRecord, 0, len(pastResults))
 
+	confirmedBySession := make(map[string][]db.PerformanceRecord)
+	for _, row := range confirmedRows {
+		confirmedBySession[row.SessionID] = append(confirmedBySession[row.SessionID], row)
+	}
+
 	for _, res := range pastResults {
-		loads, ok := fatigue.ComputeSessionMuscleLoads(res.SessionScore)
-		if ok {
-			validSessions++
-			workoutTime := asOf
-			if res.WorkoutAt != nil {
-				workoutTime = *res.WorkoutAt
-			}
-			records = append(records, fatigue.SessionLoadRecord{
-				SessionID:   res.SessionID,
-				CreatedAt:   workoutTime,
-				MuscleLoads: loads,
-			})
+		loadRes, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+			WorkoutProgressJSON:   res.WorkoutProgress,
+			ConfirmedRecords:      confirmedBySession[res.TrimmedSessionID()],
+			NormalizedWorkoutJSON: res.NormalizedWorkout,
+			SessionScoreJSON:      res.SessionScore,
+			ProfileWeightKg:       calibrationProfile.WeightKg,
+		})
+		if !ok {
+			continue
 		}
+
+		loads := loadRes.Loads
+
+		validSessions++
+		workoutTime := asOf
+		if res.WorkoutAt != nil {
+			workoutTime = *res.WorkoutAt
+		}
+		records = append(records, fatigue.SessionLoadRecord{
+			SessionID:      res.SessionID,
+			CreatedAt:      workoutTime,
+			MuscleLoads:    loads,
+			RawMuscleLoads: loadRes.RawLoads,
+		})
 	}
 
 	evidence := fatigue.EvidenceCounts{

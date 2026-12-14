@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
@@ -23,6 +25,8 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/media"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -109,7 +113,6 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		workerInstance := NewWorker(conn, storageClient, "test-bucket", client, queue, zap.New(core))
 		workerInstance.ActivityCountingEnabled = true
 		workerInstance.TrackingContinuityEnabled = true
-		workerInstance.mediaLimiter = newMediaCPULimiter()
 		workerInstance.activityReviewSleep = func(_ context.Context, d time.Duration) error {
 			backoffMu.Lock()
 			observedBackoffs = append(observedBackoffs, d)
@@ -255,7 +258,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 				inRetryPhase := len(observedBackoffs) > 0
 				backoffMu.Unlock()
 				if strings.Contains(req.URL.Path, ":generateContent") && inRetryPhase {
-					if len(w.mediaLimiter.sharedMediaSlot) > 0 {
+					if w.MediaRunner.SlotInUse(media.LaneShared) > 0 {
 						retrySlotHeldDuringAI.Add(1)
 					}
 				}
@@ -264,7 +267,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		w.activityReviewSleep = func(_ context.Context, d time.Duration) error {
 			// Wait briefly for the sibling window's initial FFmpeg extraction to finish so we can
 			// assert that no window holds sharedMediaSlot across its Gemini HTTP calls or retries.
-			Eventually(func() int { return len(w.mediaLimiter.sharedMediaSlot) }, 2*time.Second, 5*time.Millisecond).Should(Equal(0))
+			Eventually(func() int { return w.MediaRunner.SlotInUse(media.LaneShared) }, 2*time.Second, 5*time.Millisecond).Should(Equal(0))
 			backoffMu.Lock()
 			observedBackoffs = append(observedBackoffs, d)
 			backoffMu.Unlock()
@@ -354,7 +357,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(retrySlotHeldDuringAI.Load()).To(BeZero(), "media CPU slot must be released before Gemini generateContent HTTP round-trip")
-		Expect(len(w.mediaLimiter.sharedMediaSlot)).To(Equal(0))
+		Expect(w.MediaRunner.SlotInUse(media.LaneShared)).To(Equal(0))
 
 		// Verify all 3 Window 2 requests sent the exact same extracted frame-grid + tracking image payload.
 		var win2Bodies []string
@@ -658,10 +661,9 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 	})
 
 	It("isolates the dedicated live-chunk CPU slot from contended shared media CPU tasks", func() {
-		limiter := newMediaCPULimiter()
 		testWorker := &Worker{
-			mediaLimiter: limiter,
-			logger:       zap.NewNop(),
+			MediaRunner: media.NewRunner(true, zap.NewNop()),
+			logger:      zap.NewNop(),
 		}
 		baseCtx := withWorkerMediaRuntime(context.Background(), testWorker)
 
@@ -672,7 +674,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 
 		go func() {
 			defer GinkgoRecover()
-			_, err := runMediaExec(withMediaExecutionLane(baseCtx, mediaLaneShared), "hardsub", func(context.Context) error {
+			_, err := runMediaExec(withMediaExecutionLane(baseCtx, media.LaneShared), "hardsub", func(context.Context) error {
 				cur := currentShared.Add(1)
 				for {
 					prev := maxShared.Load()
@@ -693,7 +695,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		// Second shared-lane task must queue behind shared1 and record wait duration without failing.
 		go func() {
 			defer GinkgoRecover()
-			trackedCtx, tracker := withMediaSlotWaitTracker(withMediaExecutionLane(baseCtx, mediaLaneShared))
+			trackedCtx, tracker := media.WithWaitTracker(withMediaExecutionLane(baseCtx, media.LaneShared))
 			_, err := runMediaExec(trackedCtx, "extract_frame_grid", func(context.Context) error {
 				cur := currentShared.Add(1)
 				for {
@@ -713,7 +715,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		// Dedicated live-chunk lane must run immediately while shared lane is saturated!
 		liveStart := time.Now()
 		liveRan := false
-		_, liveErr := runMediaExec(withMediaExecutionLane(baseCtx, mediaLaneLiveChunk), "prepare_chunk", func(execCtx context.Context) error {
+		_, liveErr := runMediaExec(withMediaExecutionLane(baseCtx, media.LaneLiveChunk), "prepare_chunk", func(execCtx context.Context) error {
 			liveRan = true
 			Expect(mediaThreadsLimited(execCtx)).To(BeTrue())
 			return nil
@@ -728,5 +730,232 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		shared2Wait := <-shared2Done
 		Expect(maxShared.Load()).To(Equal(int32(1)), "shared media CPU slot must never exceed concurrency 1")
 		Expect(shared2Wait).To(BeNumerically(">=", 25*time.Millisecond))
+	})
+
+	It("attaches movement_observations responseSchema and maxOutputTokens, retries attempt 1 parse failure once reusing grids, and completes", func() {
+		if !hasFfmpeg() {
+			Skip("ffmpeg not found in PATH")
+		}
+		var reqBodies [][]byte
+		w = newTestWorker(roundTripInspector{
+			base: transport,
+			onRequest: func(req *http.Request) {
+				if strings.Contains(req.URL.Path, ":generateContent") && req.Body != nil {
+					raw, err := io.ReadAll(req.Body)
+					Expect(err).NotTo(HaveOccurred())
+					req.Body = io.NopCloser(bytes.NewReader(raw))
+					reqBodies = append(reqBodies, raw)
+				}
+			},
+		})
+
+		s0, e0 := 0.0, 15.0
+		obs0, err := json.Marshal(activity.Observations{
+			Version:       1,
+			DurationSecs:  15,
+			TargetState:   "identified",
+			ActivityState: "exercise",
+			Events: []activity.Observation{
+				{Movement: "Deadlift", Unit: "reps", Start: 2, End: 5, Complete: true, Evidence: "live dl"},
+			},
+			Unassessed: []activity.Interval{},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		c0 := testhelpers.CreateChunkAnalysisResult(conn, &db.ChunkAnalysisResult{
+			ProfileID:            profile.ID,
+			SessionID:            session.SessionID,
+			FilePath:             fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_0.mp4", profile.ID, session.SessionID),
+			Status:               "COMPLETED",
+			ExerciseType:         "Deadlift",
+			ObservedSignals:      "{}",
+			TargetConfidence:     0.95,
+			StartSecs:            &s0,
+			EndSecs:              &e0,
+			MediaStartSecs:       &s0,
+			MediaEndSecs:         &e0,
+			MovementObservations: obs0,
+		})
+		rows := activity.CanonicalChunks([]db.ChunkAnalysisResult{c0})
+		mergedObject := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, createRealTestMP4Bytes(GinkgoT(), 16))
+
+		// Attempt 1 returns invalid shape without events/unassessed; Attempt 2 returns plain schema JSON (no fence, no version).
+		transport.New(base).
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("(0.000000, 15.000000]").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"text": `{"activities":[{"type":"Deadlift"}]}`},
+				}}}},
+			})
+		transport.New(base).
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("(0.000000, 15.000000]").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"text": `{"target_state":"identified","activity_state":"exercise","events":[{"movement":"Deadlift","unit":"reps","start_secs":2.0,"end_secs":5.0,"complete":true,"evidence":"clean lockout"},{"movement":"Deadlift","unit":"reps","start_secs":7.0,"end_secs":10.0,"complete":true,"evidence":"second rep"}],"unassessed":[]}`},
+				}}}},
+			})
+
+		payload, err := json.Marshal(activityReviewPayload{
+			SessionID:     session.SessionID,
+			ProfileID:     profile.ID,
+			SourceVersion: activity.SourceVersion(rows),
+			Object:        mergedObject,
+			Generation:    1,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+
+		Expect(reqBodies).To(HaveLen(2))
+		Expect(reqBodies[1]).To(Equal(reqBodies[0]), "attempt 2 must reuse extracted frame grids")
+		var genReq struct {
+			GenerationConfig struct {
+				ResponseMIMEType string `json:"responseMimeType"`
+				MaxOutputTokens  int32  `json:"maxOutputTokens"`
+				ResponseSchema   struct {
+					Required   []string `json:"required"`
+					Properties map[string]struct {
+						Items *struct {
+							Properties map[string]struct {
+								Maximum *float64 `json:"maximum"`
+							} `json:"properties"`
+						} `json:"items"`
+					} `json:"properties"`
+				} `json:"responseSchema"`
+			} `json:"generationConfig"`
+		}
+		Expect(json.Unmarshal(reqBodies[0], &genReq)).To(Succeed())
+		Expect(genReq.GenerationConfig.ResponseMIMEType).To(Equal("application/json"))
+		Expect(genReq.GenerationConfig.MaxOutputTokens).To(Equal(video_analysis.ActivityReviewMaxOutputTokens))
+		Expect(genReq.GenerationConfig.ResponseSchema.Required).To(Equal([]string{"target_state", "activity_state", "events", "unassessed"}))
+		Expect(genReq.GenerationConfig.ResponseSchema.Properties).NotTo(HaveKey("version"))
+		Expect(genReq.GenerationConfig.ResponseSchema.Properties["events"].Items.Properties["start_secs"].Maximum).To(HaveValue(Equal(video_analysis.ActivityReviewMaxTimestampSecs)))
+
+		Expect(observedBackoffs).To(Equal([]time.Duration{activityReviewParseRetryDelay}))
+		warnEntries := recordedLogs.FilterMessage("activity review window attempt failed").All()
+		Expect(warnEntries).To(HaveLen(1))
+		ctxMap := warnEntries[0].ContextMap()
+		Expect(ctxMap["stage"]).To(Equal("parse"))
+		Expect(ctxMap["attempt"]).To(Equal(int64(1)))
+		Expect(ctxMap["retryable"]).To(Equal(true))
+		Expect(ctxMap["raw_len"]).To(Equal(int64(len(`{"activities":[{"type":"Deadlift"}]}`))))
+		Expect(ctxMap["raw_snippet"]).To(ContainSubstring("Deadlift"))
+		Expect(ctxMap["error"]).To(ContainSubstring("missing required arrays"))
+
+		Expect(conn.First(&session, session.ID).Error).To(Succeed())
+		var summary activity.Summary
+		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
+		Expect(summary.ReviewState).To(Equal("completed"))
+		Expect(summary.Movements).To(HaveLen(1))
+		Expect(summary.Movements[0].Movement).To(Equal("Deadlift"))
+		Expect(summary.Movements[0].Count).To(Equal(2))
+
+		var ledger activityReviewWindowLedger
+		Expect(json.Unmarshal(session.ActivityReviewAttempts, &ledger)).To(Succeed())
+		Expect(ledger.Windows).To(HaveLen(1))
+		Expect(ledger.Windows[0].ReservedAttempts).To(Equal(2))
+		Expect(ledger.Windows[0].State).To(Equal("completed"))
+	})
+
+	It("stops after attempt 2 parse failure, truncates UTF-8 raw_snippet safely, and marks the window failed", func() {
+		if !hasFfmpeg() {
+			Skip("ffmpeg not found in PATH")
+		}
+		s0, e0 := 0.0, 15.0
+		obs0, err := json.Marshal(activity.Observations{
+			Version:       1,
+			DurationSecs:  15,
+			TargetState:   "identified",
+			ActivityState: "exercise",
+			Events: []activity.Observation{
+				{Movement: "Deadlift", Unit: "reps", Start: 2, End: 5, Complete: true, Evidence: "live dl"},
+			},
+			Unassessed: []activity.Interval{},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		c0 := testhelpers.CreateChunkAnalysisResult(conn, &db.ChunkAnalysisResult{
+			ProfileID:            profile.ID,
+			SessionID:            session.SessionID,
+			FilePath:             fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_0.mp4", profile.ID, session.SessionID),
+			Status:               "COMPLETED",
+			ExerciseType:         "Deadlift",
+			ObservedSignals:      "{}",
+			TargetConfidence:     0.95,
+			StartSecs:            &s0,
+			EndSecs:              &e0,
+			MediaStartSecs:       &s0,
+			MediaEndSecs:         &e0,
+			MovementObservations: obs0,
+		})
+		rows := activity.CanonicalChunks([]db.ChunkAnalysisResult{c0})
+		mergedObject := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, createRealTestMP4Bytes(GinkgoT(), 16))
+
+		longUTF8Reply := strings.Repeat("가", 210)
+		// Register only 2 responses: attempt 2 failure must finalize without triggering attempt 3.
+		transport.New(base).
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("(0.000000, 15.000000]").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"text": "not json at all"},
+				}}}},
+			})
+		transport.New(base).
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("(0.000000, 15.000000]").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+					map[string]any{"text": longUTF8Reply},
+				}}}},
+			})
+
+		payload, err := json.Marshal(activityReviewPayload{
+			SessionID:     session.SessionID,
+			ProfileID:     profile.ID,
+			SourceVersion: activity.SourceVersion(rows),
+			Object:        mergedObject,
+			Generation:    1,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(2))
+		Expect(observedBackoffs).To(Equal([]time.Duration{activityReviewParseRetryDelay}))
+
+		warnEntries := recordedLogs.FilterMessage("activity review window attempt failed").All()
+		Expect(warnEntries).To(HaveLen(2))
+		Expect(warnEntries[0].ContextMap()["attempt"]).To(Equal(int64(1)))
+		Expect(warnEntries[0].ContextMap()["retryable"]).To(Equal(true))
+		Expect(warnEntries[0].ContextMap()["raw_snippet"]).To(Equal("not json at all"))
+		Expect(warnEntries[0].ContextMap()["error"]).To(ContainSubstring("malformed json"))
+
+		secondCtx := warnEntries[1].ContextMap()
+		Expect(secondCtx["attempt"]).To(Equal(int64(2)))
+		Expect(secondCtx["retryable"]).To(Equal(false))
+		snippet, _ := secondCtx["raw_snippet"].(string)
+		Expect(utf8.ValidString(snippet)).To(BeTrue())
+		Expect(strings.HasSuffix(snippet, "...")).To(BeTrue())
+		Expect(utf8.RuneCountInString(snippet)).To(Equal(activityReviewRawSnippetMaxRunes + 3))
+
+		Expect(conn.First(&session, session.ID).Error).To(Succeed())
+		var summary activity.Summary
+		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
+		Expect(summary.ReviewState).To(Equal("partial"))
+		var ledger activityReviewWindowLedger
+		Expect(json.Unmarshal(session.ActivityReviewAttempts, &ledger)).To(Succeed())
+		Expect(ledger.Windows).To(HaveLen(1))
+		Expect(ledger.Windows[0].State).To(Equal("failed"))
+		Expect(ledger.Windows[0].ReservedAttempts).To(Equal(2))
+		Expect(ledger.Windows[0].LastStage).To(Equal("parse"))
+		Expect(ledger.Windows[0].LastError).To(ContainSubstring("malformed json"))
 	})
 })

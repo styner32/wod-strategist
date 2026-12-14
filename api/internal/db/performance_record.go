@@ -49,3 +49,27 @@ func InvalidatePerformanceRecords(tx *gorm.DB, profileID uint, sessionID, source
 	}
 	return query.Updates(map[string]any{"status": "needs_confirmation", "updated_at": time.Now().UTC()}).Error
 }
+
+func (pr *PerformanceRecord) GetLoadIfExists() (float64, string, bool) {
+	if pr == nil || pr.LoadKG == nil || pr.LoadBasis == nil || *pr.LoadKG <= 0 || *pr.LoadBasis == "" {
+		return 0, "", false
+	}
+
+	return *pr.LoadKG, *pr.LoadBasis, true
+}
+
+func (pr *PerformanceRecord) GetRepsIfExists() (int, bool) {
+	if pr == nil || pr.Reps == nil {
+		return 0, false
+	}
+
+	return *pr.Reps, true
+}
+
+func (pr *PerformanceRecord) IsConfirmed() bool {
+	if pr == nil || pr.Status != "confirmed" {
+		return false
+	}
+
+	return true
+}

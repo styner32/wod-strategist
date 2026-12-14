@@ -213,8 +213,8 @@ func (ctl *Controller) ParseWorkoutImage(c *gin.Context) {
 		zap.Int("original_bytes", len(imageBytes)),
 		zap.Int("normalized_bytes", len(normalized)))
 
-	// Call Gemini Flash for parsing
-	output, usage, err := ctl.imageParser.ParseImage(c.Request.Context(), normalized, normalizedMIME, buildWODParsePrompt())
+	// Call AI parser (OpenAI/Gemini routed) for parsing
+	output, usage, err := ctl.imageParser.ParseImage(ctl.withFallbackTokenUsage(c.Request.Context(), c, 0, "image:workout"), normalized, normalizedMIME, buildWODParsePrompt())
 	ctl.recordTokenUsage(c, 0, "image:workout", usage)
 	if err != nil {
 		logger.Log.Error("Gemini ParseImage failed", zap.Error(err))
@@ -322,7 +322,7 @@ func (ctl *Controller) ParseAppearanceImage(c *gin.Context) {
 		return
 	}
 
-	output, usage, err := ctl.imageParser.ParseImage(c.Request.Context(), normalized, normalizedMIME, appearanceParsePrompt)
+	output, usage, err := ctl.imageParser.ParseImage(ctl.withFallbackTokenUsage(c.Request.Context(), c, 0, "image:appearance"), normalized, normalizedMIME, appearanceParsePrompt)
 	ctl.recordTokenUsage(c, 0, "image:appearance", usage)
 	if err != nil {
 		logger.Log.Error("Gemini ParseAppearanceImage failed", zap.Error(err))

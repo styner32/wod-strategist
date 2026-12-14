@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +29,20 @@ var _ = Describe("Independent workout progress helpers", func() {
 	interval := func() workoutprogress.Interval {
 		return workoutprogress.Interval{ID: "set-a", Start: 10, End: 30, Activity: "exercise", Movement: "Power Clean", ObservationRefs: []string{"segment-0"}, RepEvents: []activity.Observation{{Start: 11, End: 13, Movement: "Power Clean", Unit: "reps", Complete: true, Evidence: "visible lift and catch"}}, FormObservations: []workoutprogress.Observation{observation(11, 13, "stable catch"), observation(25, 27, "stable catch")}, ROMObservations: []workoutprogress.Observation{}, PaceObservations: []workoutprogress.Observation{observation(11, 13, "two-second cycle")}}
 	}
+	DescribeTable("preserves the specific burpee label on both the interval and repetition", func(intervalMovement, eventMovement, want string) {
+		raw := fmt.Sprintf(`{"intervals":[{"start_secs":10,"end_secs":30,"activity":"exercise","movement":%q,"target_confirmed":true,"rep_events":[{"start_secs":11,"end_secs":14,"movement":%q,"unit":"reps","complete":true,"evidence":"burpee and jump across the bar"}]}],"unassessed":[]}`, intervalMovement, eventMovement)
+		items, gaps := parseWorkoutObservations(wrap(raw), seg, 0)
+		Expect(gaps).To(BeEmpty())
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Movement).To(Equal(want))
+		Expect(items[0].RepEvents).To(ConsistOf(HaveField("Movement", want)))
+	},
+		Entry("bar-facing interval", "Bar-Facing Burpee", "Burpee", "Bar-Facing Burpee"),
+		Entry("over-bar interval", "Burpee Over Bar", "Burpee", "Burpee Over Bar"),
+		Entry("bar-facing repetition", "Burpee", "Bar-Facing Burpee", "Bar-Facing Burpee"),
+		Entry("over-bar repetition", "Burpee", "Burpee Over Bar", "Burpee Over Bar"),
+	)
+
 	It("retains early and late direct evidence and complete event references", func() {
 		raw := `{"intervals":[{"start_secs":10,"end_secs":30,"activity":"exercise","movement":"Power Clean","target_confirmed":true,"rep_events":[{"movement":"Power Clean","unit":"reps","start_secs":11,"end_secs":13,"complete":true,"evidence":"full visible lift/catch"}],"form_observations":[{"start_secs":11,"end_secs":13,"evidence":"stable catch"},{"start_secs":25,"end_secs":27,"evidence":"late catch drops"}],"rom_observations":[],"pace_observations":[]}],"unassessed":[]}`
 		items, gaps := parseWorkoutObservations(wrap(raw), seg, 2)
@@ -110,7 +125,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 			{ID: "seg-2", Start: 260, End: 270, Activity: "exercise", Movement: "Clean and Jerk", ObservationRefs: []string{"seg-2"}, RepEvents: []activity.Observation{{Start: 262, End: 266, Movement: "Clean and Jerk", Unit: "reps", Complete: true, Evidence: "clean and jerk"}}},
 		}
 		gaps := []workoutprogress.Gap{{Start: 250, End: 260, Clock: "media", Reason: "unconfirmed_target_or_activity"}}
-		recoveredIntervals, recoveredGaps := mergeChunkFallbackObservations(existing, gaps, chunks, WorkoutTypeWOD)
+		recoveredIntervals, recoveredGaps := mergeChunkFallbackObservationsWithOptions(existing, gaps, chunks, WorkoutTypeWOD, true)
 		Expect(recoveredGaps).To(BeEmpty())
 		Expect(recoveredIntervals).To(HaveLen(3))
 		Expect(recoveredIntervals[1].ID).To(Equal("chunk-34221"))
@@ -149,14 +164,14 @@ var _ = Describe("Independent workout progress helpers", func() {
 				},
 			},
 		}
-		keptIntervals, _ := mergeChunkFallbackObservations(pass2Clean, nil, []db.ChunkAnalysisResult{conflictingChunk}, WorkoutTypeWOD)
+		keptIntervals, _ := mergeChunkFallbackObservationsWithOptions(pass2Clean, nil, []db.ChunkAnalysisResult{conflictingChunk}, WorkoutTypeWOD, true)
 		Expect(keptIntervals).To(HaveLen(1))
 		Expect(keptIntervals[0].Movement).To(Equal("Power Clean"))
 		Expect(keptIntervals[0].RepEvents).To(HaveLen(1), "conflicting Pass 1 movement must not inject extra reps or overwrite Pass 2 label")
 
 		compositeChunk := conflictingChunk
 		compositeChunk.MovementObservations = db.NullableJSONDocument(`{"version":1,"duration_secs":10,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Clean & Jerk","unit":"reps","start_secs":6.0,"end_secs":8.8,"complete":true,"evidence":"clean catch then overhead jerk"}],"unassessed":[]}`)
-		upgradedIntervals, _ := mergeChunkFallbackObservations(pass2Clean, nil, []db.ChunkAnalysisResult{compositeChunk}, WorkoutTypeWOD)
+		upgradedIntervals, _ := mergeChunkFallbackObservationsWithOptions(pass2Clean, nil, []db.ChunkAnalysisResult{compositeChunk}, WorkoutTypeWOD, true)
 		Expect(upgradedIntervals).To(HaveLen(1))
 		Expect(upgradedIntervals[0].Movement).To(Equal("Clean & Jerk"))
 		Expect(upgradedIntervals[0].RepEvents).To(HaveLen(2))
@@ -248,6 +263,74 @@ var _ = Describe("Independent workout progress helpers", func() {
 		Expect(progressCoverageComplete(omitted, from, to)).To(BeFalse(), "a budget-omitted edge segment is still part of the workout")
 		paused := workoutprogress.Build([]workoutprogress.Interval{in}, []workoutprogress.Gap{{Start: 50, End: 60, Clock: "capture", Reason: "unverified_capture_mapping"}}, "source")
 		Expect(progressCoverageComplete(paused, 10, 30)).To(BeFalse())
+	})
+
+	It("treats count-only unsupported_movement_or_unit and unit_mismatch gaps inside observed exercise intervals as complete coverage", func() {
+		rowIn := workoutprogress.Interval{
+			ID:               "row-set",
+			Start:            10,
+			End:              40,
+			Activity:         "exercise",
+			Movement:         "Row",
+			ObservationRefs:  []string{"seg-0"},
+			RepEvents:        []activity.Observation{{Start: 11, End: 13, Movement: "Row", Unit: "reps", Complete: true, Evidence: "stroke"}},
+			FormObservations: []workoutprogress.Observation{observation(11, 13, "neutral back"), observation(34, 36, "steady drive")},
+			PaceObservations: []workoutprogress.Observation{observation(11, 36, "continuous steady rowing")},
+		}
+		customIn := workoutprogress.Interval{
+			ID:               "custom-set",
+			Start:            40,
+			End:              70,
+			Activity:         "exercise",
+			Movement:         "Sled Push",
+			ObservationRefs:  []string{"seg-1"},
+			RepEvents:        []activity.Observation{{Start: 42, End: 48, Movement: "Sled Push", Unit: "reps", Complete: true, Evidence: "pushed sled"}},
+			FormObservations: []workoutprogress.Observation{observation(42, 48, "low torso"), observation(60, 66, "steady drive")},
+			PaceObservations: []workoutprogress.Observation{observation(42, 66, "continuous push")},
+		}
+
+		insideCountOnly := workoutprogress.Build([]workoutprogress.Interval{rowIn, customIn}, nil, "source")
+		Expect(insideCountOnly.Unassessed).To(ContainElements(
+			workoutprogress.Gap{Start: 11, End: 13, Clock: "media", Reason: "unit_mismatch", Movement: "Row"},
+			workoutprogress.Gap{Start: 42, End: 48, Clock: "media", Reason: "unsupported_movement_or_unit", Movement: "Sled Push"},
+		))
+
+		from, to := progressAssessedSpan(insideCountOnly)
+		Expect(progressCoverageComplete(insideCountOnly, from, to)).To(BeTrue())
+
+		score := validateWorkoutProgressScore(
+			`{"form":80,"intensity":85,"consistency":90,"movements":{},"summary":"observed WOD"}`,
+			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD},
+			insideCountOnly,
+		)
+		Expect(score).To(MatchJSON(`{"overall":84,"form":80,"intensity":85,"consistency":90,"movements":{},"summary":"observed WOD"}`))
+
+		// Outside observed exercise intervals (or inside rest/unknown, or non-count-only gaps) must still fail coverage.
+		outsideUnsupported := workoutprogress.Build(
+			[]workoutprogress.Interval{rowIn},
+			[]workoutprogress.Gap{{Start: 40, End: 45, Clock: "media", Reason: "unsupported_movement_or_unit", Movement: "Unknown Move"}},
+			"source",
+		)
+		from, to = progressAssessedSpan(outsideUnsupported)
+		Expect(progressCoverageComplete(outsideUnsupported, from, to)).To(BeFalse())
+
+		restUnitMismatch := workoutprogress.Build(
+			[]workoutprogress.Interval{
+				{ID: "rest-a", Start: 10, End: 30, Activity: "rest", ObservationRefs: []string{"seg-0"}},
+			},
+			[]workoutprogress.Gap{{Start: 12, End: 14, Clock: "media", Reason: "unit_mismatch", Movement: "Row"}},
+			"source",
+		)
+		from, to = progressAssessedSpan(restUnitMismatch)
+		Expect(progressCoverageComplete(restUnitMismatch, from, to)).To(BeFalse())
+
+		insideNotVisible := workoutprogress.Build(
+			[]workoutprogress.Interval{rowIn},
+			[]workoutprogress.Gap{{Start: 15, End: 18, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		from, to = progressAssessedSpan(insideNotVisible)
+		Expect(progressCoverageComplete(insideNotVisible, from, to)).To(BeFalse())
 	})
 	It("attaches only unambiguous planned loads as confirmation candidates", func() {
 		items := []workoutprogress.Interval{interval()}
@@ -343,6 +426,9 @@ var _ = Describe("Independent workout progress helpers", func() {
 		result := validateWorkoutProgressScore(`{"overall":100,"form":100,"intensity":100,"consistency":100,"movements":{"Power Clean":{"form":100}},"summary":"확인 불가"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD}, progress)
 		Expect(result).To(MatchJSON(`{"overall":null,"form":null,"intensity":null,"consistency":null,"movements":{},"summary":"확인 불가"}`))
 		Expect(workoutObservationPrompt).To(ContainSubstring("Do not produce a session score"))
+		Expect(workoutObservationPrompt).To(ContainSubstring(`continuous observed active span with unit "seconds"`))
+		Expect(workoutObservationPrompt).NotTo(ContainSubstring("Walking Lunge"))
+		Expect(workoutObservationPrompt).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
 		Expect(workoutProgressAssessmentPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, progress, "", "")).To(ContainSubstring("controlled progressive ROM/depth expansion"))
 		Expect(promptpkg.BaseChunkAnalysis()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
 	})

@@ -2,6 +2,8 @@ package storage_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -12,6 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/workfence"
 	"google.golang.org/api/option"
 )
 
@@ -133,6 +136,80 @@ var _ = Describe("GCS client", func() {
 		It("rejects malformed URIs", func() {
 			_, _, err := storage.ParseGCSURI("gs://test-bucket")
 			Expect(err).To(HaveOccurred())
+		})
+	})
+
+	Describe("workfence RoundTripper", func() {
+		It("blocks DownloadFile and UploadFromFile before HTTP dispatch when guarded", func() {
+			transport := testhelpers.NewMockTransport()
+			client, err := testhelpers.NewStorageClient("test-bucket", transport)
+			Expect(err).NotTo(HaveOccurred())
+
+			errFenced := errors.New("session work cancelled")
+			ctx := workfence.WithGuard(context.Background(), func(context.Context) error {
+				return errFenced
+			})
+
+			tmpDir := GinkgoT().TempDir()
+			destPath := filepath.Join(tmpDir, "blocked.mp4")
+			err = client.DownloadFile(ctx, "gs://test-bucket/videos/blocked.mp4", destPath)
+			Expect(errors.Is(err, errFenced)).To(BeTrue())
+
+			srcPath := filepath.Join(tmpDir, "upload.mp4")
+			Expect(os.WriteFile(srcPath, []byte("video"), 0o600)).To(Succeed())
+			_, err = client.UploadFromFile(ctx, srcPath, "videos/upload.mp4")
+			Expect(errors.Is(err, errFenced)).To(BeTrue())
+
+			Expect(transport.Requests()).To(BeEmpty())
+		})
+
+		It("allows DeleteObject cleanup even when the workfence guard rejects", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(testhelpers.GCSBaseURL).
+				Delete("/storage/v1/b/test-bucket/o/videos/temp.mp4").
+				Reply(http.StatusNoContent)
+
+			client, err := testhelpers.NewStorageClient("test-bucket", transport)
+			Expect(err).NotTo(HaveOccurred())
+
+			errFenced := errors.New("session work cancelled")
+			ctx := workfence.WithGuard(context.Background(), func(context.Context) error {
+				return errFenced
+			})
+
+			Expect(client.DeleteObject(ctx, "videos/temp.mp4")).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
+		})
+
+		It("aborts NewReaderWithGeneration reads when the guarded context is cancelled mid-stream", func() {
+			transport := testhelpers.NewMockTransport()
+			transport.New(testhelpers.GCSBaseURL).
+				Get("/test-bucket/videos/stream.mp4?generation=5").
+				Reply(http.StatusOK).
+				BodyString("chunk-stream-bytes")
+
+			client, err := testhelpers.NewStorageClient("test-bucket", transport)
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx, cancel := context.WithCancel(workfence.WithGuard(context.Background(), func(context.Context) error {
+				return nil
+			}))
+			defer cancel()
+
+			reader, err := client.NewReaderWithGeneration(ctx, "videos/stream.mp4", 5)
+			Expect(err).NotTo(HaveOccurred())
+			defer reader.Close()
+
+			buf := make([]byte, 5)
+			n, err := io.ReadFull(reader, buf)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(buf[:n])).To(Equal("chunk"))
+
+			cancel()
+			n, err = reader.Read(buf)
+			Expect(n).To(Equal(0))
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+			Expect(transport.Verify()).To(Succeed())
 		})
 	})
 })

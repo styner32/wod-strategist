@@ -2,52 +2,13 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/session"
 	"gorm.io/gorm"
 )
-
-func normalizeMovementHints(movements []string) []string {
-	hints := make([]string, 0, len(movements))
-	seen := make(map[string]struct{}, len(movements))
-	for _, movement := range movements {
-		movement = strings.TrimSpace(movement)
-		if movement == "" {
-			continue
-		}
-
-		key := strings.ToLower(movement)
-		if _, duplicate := seen[key]; duplicate {
-			continue
-		}
-		seen[key] = struct{}{}
-		hints = append(hints, movement)
-	}
-	return hints
-}
-
-func movementHintsDocument(movements []string) (db.JSONDocument, error) {
-	raw, err := json.Marshal(normalizeMovementHints(movements))
-	if err != nil {
-		return nil, fmt.Errorf("marshal movement hints: %w", err)
-	}
-	return db.JSONDocument(raw), nil
-}
-
-func decodeMovementHints(document db.JSONDocument) ([]string, error) {
-	if len(document) == 0 {
-		return []string{}, nil
-	}
-
-	var hints []string
-	if err := json.Unmarshal(document, &hints); err != nil {
-		return nil, fmt.Errorf("decode movement hints: %w", err)
-	}
-	return normalizeMovementHints(hints), nil
-}
 
 // persistSessionMovementHints dual-writes movement input for sessions created
 // by newer clients. A nil slice means an older caller omitted the field and
@@ -58,7 +19,7 @@ func persistSessionMovementHints(ctx context.Context, database *gorm.DB, session
 		return nil
 	}
 
-	document, err := movementHintsDocument(movements)
+	document, err := session.MovementHintsDocument(movements)
 	if err != nil {
 		return err
 	}

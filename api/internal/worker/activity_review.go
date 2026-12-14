@@ -18,6 +18,8 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/sensor"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -26,18 +28,65 @@ import (
 
 const TypeActivityReview = "activity:review"
 
-type activityReviewPayload struct {
+var errActivityReviewEnqueueFailed = errors.New("activity review enqueue failed")
+
+// ActivityReviewPayload is the task payload shared across initial review,
+// Gemini batch polls, and manual resume requests.
+type ActivityReviewPayload struct {
 	SessionID     string `json:"session_id"`
 	ProfileID     uint   `json:"profile_id"`
 	SourceVersion string `json:"source_version"`
 	Object        string `json:"object"`
 	Generation    int64  `json:"generation"`
+	RunSeq        int    `json:"run_seq,omitempty"`
+}
+
+type activityReviewPayload = ActivityReviewPayload
+
+// ActivityReviewTaskID returns the deduplicating TaskID for an initial or resumed review run.
+func ActivityReviewTaskID(profileID uint, sessionID, sourceVersion string, generation int64, runSeq int) string {
+	if runSeq > 0 {
+		return fmt.Sprintf("activity:%d:%s:%s:%d:r%d", profileID, sessionID, sourceVersion, generation, runSeq)
+	}
+	return fmt.Sprintf("activity:%d:%s:%s:%d", profileID, sessionID, sourceVersion, generation)
+}
+
+// ActivityReviewPollTaskID returns the deduplicating TaskID for a delayed batch poll.
+func ActivityReviewPollTaskID(profileID uint, sessionID, sourceVersion string, generation int64, runSeq, pollSeq int) string {
+	if runSeq > 0 {
+		return fmt.Sprintf("activity-poll:%d:%s:%s:%d:r%d:%d", profileID, sessionID, sourceVersion, generation, runSeq, pollSeq)
+	}
+	return fmt.Sprintf("activity-poll:%d:%s:%s:%d:%d", profileID, sessionID, sourceVersion, generation, pollSeq)
+}
+
+// NewActivityReviewTask constructs an asynq task for TypeActivityReview.
+func NewActivityReviewTask(payload ActivityReviewPayload, maxRetry int) (*asynq.Task, error) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if maxRetry < 0 {
+		maxRetry = 0
+	}
+	return asynq.NewTask(TypeActivityReview, data, asynq.MaxRetry(maxRetry), asynq.Timeout(activity.ReviewTaskTimeout), asynq.Retention(24*time.Hour)), nil
+}
+
+func (w *Worker) routesActivityReviewToCloudTasks() bool {
+	if w == nil || w.QueueClient == nil {
+		return false
+	}
+	rq, ok := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	return ok && rq.RoutesToCloudTasks(TypeActivityReview)
 }
 
 func (w *Worker) activityRows(ctx context.Context, profileID uint, sessionID string) ([]db.ChunkAnalysisResult, error) {
 	var rows []db.ChunkAnalysisResult
 	err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ?", profileID, sessionID).Find(&rows).Error
 	return activity.CanonicalChunks(rows), err
+}
+
+func (p ActivityReviewPayload) matchesReviewSource(ledger activity.ReviewWindowLedger) bool {
+	return ledger.SourceVersion == p.SourceVersion && ledger.MediaGeneration == p.Generation && ledger.ReviewVersion == activity.Version
 }
 
 // Save under the session lock, compare the original source snapshot, then rebuild
@@ -51,6 +100,11 @@ func (w *Worker) saveActivityReview(ctx context.Context, p activityReviewPayload
 		var rows []db.ChunkAnalysisResult
 		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&rows).Error; err != nil {
 			return err
+		}
+		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+		matching := ok && p.matchesReviewSource(ledger)
+		if ledger.MediaGeneration > p.Generation || (matching && ledger.RunSeq > p.RunSeq) {
+			return errActivitySourceSuperseded
 		}
 		if activity.SourceVersion(rows) != p.SourceVersion {
 			return errors.New("activity source changed")
@@ -67,10 +121,44 @@ func (w *Worker) saveActivityReview(ctx context.Context, p activityReviewPayload
 		if err != nil {
 			return err
 		}
-		return tx.Model(&session).Updates(map[string]any{
+		updates := map[string]any{
 			"activity_summary":               db.JSONDocument(encoded),
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
-		}).Error
+		}
+		// Publish the legacy task lease with its running summary. Its windows
+		// can take longer than the normal per-window stall threshold.
+		if result.ReviewState == "running" || (matching && ledger.RunSeq == p.RunSeq && ledger.LegacyLeaseExpiresAt != nil) {
+			if !matching {
+				ledger = activity.ReviewWindowLedger{
+					SourceVersion: p.SourceVersion, MediaGeneration: p.Generation, ReviewVersion: activity.Version,
+					PendingCancelJobs: appendUniqueStrings(ledger.PendingCancelJobs, batchJobNames(ledger.BatchJobs)...),
+				}
+			}
+			now := time.Now().UTC()
+			if result.ReviewState == "running" {
+				if ledger.RunSeq != p.RunSeq || ledger.StartedAt == nil || ledger.LegacyLeaseExpiresAt == nil || !ledger.LegacyLeaseExpiresAt.After(now) {
+					ledger.StartedAt = &now
+				}
+				ledger.Object, ledger.RunSeq = p.Object, p.RunSeq
+				deadline := ledger.StartedAt.Add(activity.ReviewTaskTimeout)
+				if taskDeadline, ok := ctx.Deadline(); ok && taskDeadline.Before(deadline) {
+					deadline = taskDeadline.UTC()
+				}
+				ledger.LegacyLeaseExpiresAt = &deadline
+				ledger.EnqueueStatus = activity.ReviewEnqueueDispatched
+			} else {
+				ledger.LegacyLeaseExpiresAt = nil
+				if result.ReviewState == "queued" {
+					ledger.QueuedAt = &now
+				}
+			}
+			raw, err := json.Marshal(ledger)
+			if err != nil {
+				return err
+			}
+			updates["activity_review_attempts"] = db.NullableJSONDocument(raw)
+		}
+		return tx.Model(&session).Updates(updates).Error
 	})
 }
 
@@ -92,8 +180,7 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 	if err != nil {
 		return err
 	}
-	summary := activity.Build(rows, nil)
-	if !summary.Available {
+	if !activity.Build(rows, nil).Available {
 		return nil
 	} // old/uploaded recordings are not opted in
 	object := fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID)
@@ -104,57 +191,243 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 	if err != nil {
 		return err
 	}
-	payload := activityReviewPayload{p.SessionID, p.ProfileID, summary.SourceVersion, object, attrs.Generation}
-	if payload.Generation <= 0 {
+	if attrs.Generation <= 0 {
 		return errors.New("activity media generation unavailable")
 	}
-	// Retain a completed or resumable review when merge delivery repeats.
-	var session db.Session
-	if err = w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).First(&session).Error; err != nil {
-		return err
+
+	payload := ActivityReviewPayload{
+		SessionID:  p.SessionID,
+		ProfileID:  p.ProfileID,
+		Object:     object,
+		Generation: attrs.Generation,
 	}
-	var previous activity.Summary
-	_ = json.Unmarshal(session.ActivitySummary, &previous)
-	if previous.SourceVersion == summary.SourceVersion && previous.MediaGeneration == strconv.FormatInt(payload.Generation, 10) {
-		if previous.ReviewState == "completed" || previous.ReviewState == "partial" || previous.ReviewState == "disabled" {
-			return nil
-		}
-		summary = activity.Build(rows, &previous)
-	}
-	summary.ReviewState = "queued"
-	if err = w.saveActivityReview(ctx, payload, &summary); err != nil {
-		return err
-	}
-	data, _ := json.Marshal(payload)
-	task := asynq.NewTask(TypeActivityReview, data, asynq.MaxRetry(2), asynq.Timeout(20*time.Minute), asynq.Retention(24*time.Hour))
-	skippedForDuration := false
+
+	skipEnqueue := false
 	err = w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 		var blocked int64
 		if err := tx.Model(&db.RecordingMediaRun{}).Where("profile_id = ? AND session_id = ? AND version = ? AND failed_stage = ?", p.ProfileID, p.SessionID, db.RecordingMediaVersion, "duration").Count(&blocked).Error; err != nil {
 			return err
 		}
 		if blocked > 0 {
-			skippedForDuration = true
+			skipEnqueue = true
 			return nil
 		}
-		_, enqueueErr := recordingBaseQueue(w.QueueClient).Enqueue(task, asynq.TaskID(fmt.Sprintf("activity:%d:%s:%s:%d", p.ProfileID, p.SessionID, payload.SourceVersion, payload.Generation)))
-		return enqueueErr
-	})
-	if skippedForDuration {
-		return nil
-	}
-	if errors.Is(err, asynq.ErrTaskIDConflict) {
-		if previous.SourceVersion == summary.SourceVersion && previous.MediaGeneration == strconv.FormatInt(payload.Generation, 10) && previous.ReviewState == "failed" {
-			summary.ReviewState = "failed"
-			return w.saveActivityReview(ctx, payload, &summary)
+
+		var session db.Session
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+			First(&session).Error; err != nil {
+			return err
 		}
+
+		var txRows []db.ChunkAnalysisResult
+		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&txRows).Error; err != nil {
+			return err
+		}
+		var previous activity.Summary
+		_ = json.Unmarshal(session.ActivitySummary, &previous)
+		currentGeneration, _ := strconv.ParseInt(previous.MediaGeneration, 10, 64)
+		existingLedger, hasParsedLedger := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+
+		// GCS lookup happens outside the lock. Never roll back a newer merged
+		// object, but include late chunk completions in this reservation.
+		if currentGeneration > payload.Generation || (hasParsedLedger && existingLedger.MediaGeneration > payload.Generation) {
+			skipEnqueue = true
+			return nil
+		}
+		var prior *activity.Summary
+		if currentGeneration == payload.Generation {
+			prior = &previous
+		}
+		summary := activity.Build(txRows, prior)
+		if !summary.Available {
+			skipEnqueue = true
+			return nil
+		}
+		payload.SourceVersion = summary.SourceVersion
+
+		hasMatchingLedger := hasParsedLedger && payload.matchesReviewSource(existingLedger)
+
+		switch summary.ReviewState {
+		case "completed", "partial", "disabled", "failed":
+			skipEnqueue = true
+			return nil
+		}
+		if hasMatchingLedger && existingLedger.EnqueueStatus == activity.ReviewEnqueueFailed {
+			skipEnqueue = true
+			return nil
+		}
+
+		if hasMatchingLedger && existingLedger.RunSeq > 0 && (summary.ReviewState == "queued" || summary.ReviewState == "running") {
+			payload.RunSeq = existingLedger.RunSeq
+			if summary.ReviewState == "running" || existingLedger.EnqueueStatus == activity.ReviewEnqueueDispatched {
+				skipEnqueue = true
+				return nil
+			}
+			// Reserved or uncertain run for same source+generation: ensure QueuedAt exists and proceed to idempotent Enqueue.
+			if existingLedger.QueuedAt == nil {
+				now := time.Now().UTC()
+				existingLedger.QueuedAt = &now
+				rawLedger, lErr := json.Marshal(existingLedger)
+				if lErr != nil {
+					return lErr
+				}
+				return tx.Model(&session).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error
+			}
+			return nil
+		}
+
+		summary.MediaGeneration = strconv.FormatInt(payload.Generation, 10)
+		summary.ReviewState = "queued"
+		rawSummary, mErr := json.Marshal(summary)
+		if mErr != nil {
+			return mErr
+		}
+
+		runSeq := 1
+		if hasParsedLedger && existingLedger.RunSeq >= 1 {
+			runSeq = existingLedger.RunSeq + 1
+		}
+		payload.RunSeq = runSeq
+
+		carriedCancelJobs := existingLedger.PendingCancelJobs
+		if hasParsedLedger && !hasMatchingLedger {
+			carriedCancelJobs = appendUniqueStrings(carriedCancelJobs, batchJobNames(existingLedger.BatchJobs)...)
+		}
+
+		now := time.Now().UTC()
+		reservedLedger := activity.ReviewWindowLedger{
+			SourceVersion:     payload.SourceVersion,
+			MediaGeneration:   payload.Generation,
+			ReviewVersion:     activity.Version,
+			Object:            payload.Object,
+			RunSeq:            runSeq,
+			EnqueueStatus:     activity.ReviewEnqueueReserved,
+			QueuedAt:          &now,
+			PendingCancelJobs: carriedCancelJobs,
+		}
+		if hasMatchingLedger {
+			reservedLedger.Planned = existingLedger.Planned
+			reservedLedger.AutoReviews = existingLedger.AutoReviews
+			reservedLedger.Windows = existingLedger.Windows
+			reservedLedger.BatchJobs = existingLedger.BatchJobs
+			reservedLedger.BatchPollSeq = existingLedger.BatchPollSeq
+		}
+		rawLedger, lErr := json.Marshal(reservedLedger)
+		if lErr != nil {
+			return lErr
+		}
+		return tx.Model(&session).Updates(map[string]any{
+			"activity_summary":               db.JSONDocument(rawSummary),
+			"activity_review_attempts":       db.NullableJSONDocument(rawLedger),
+			"activity_summary_cache_version": activity.SummaryCacheVersion,
+		}).Error
+	})
+	if err != nil || skipEnqueue {
+		return err
+	}
+
+	var enqueueErr error
+	if w.QueueClient == nil {
+		enqueueErr = errors.New("queue client is nil")
+	} else {
+		maxRetry := 2
+		if w.routesActivityReviewToCloudTasks() {
+			maxRetry = 0
+		}
+		task, taskErr := NewActivityReviewTask(payload, maxRetry)
+		if taskErr != nil {
+			enqueueErr = taskErr
+		} else {
+			taskID := ActivityReviewTaskID(payload.ProfileID, payload.SessionID, payload.SourceVersion, payload.Generation, payload.RunSeq)
+			_, enqueueErr = recordingBaseQueue(w.QueueClient).Enqueue(task, asynq.TaskID(taskID))
+		}
+	}
+
+	if recErr := w.recordActivityReviewEnqueueResult(ctx, payload, enqueueErr); recErr != nil {
+		if errors.Is(recErr, db.ErrSessionWorkCancelled) {
+			return recErr
+		}
+		if w.logger != nil {
+			w.logger.Warn("failed to record activity review enqueue result",
+				zap.String("session_id", payload.SessionID),
+				zap.Int("run_seq", payload.RunSeq),
+				zap.Error(recErr))
+		}
+	}
+
+	if enqueueErr == nil || errors.Is(enqueueErr, asynq.ErrTaskIDConflict) {
 		return nil
 	}
-	if err != nil {
-		summary.ReviewState = "failed"
-		_ = w.saveActivityReview(ctx, payload, &summary)
+	return fmt.Errorf("%w: %v", errActivityReviewEnqueueFailed, enqueueErr)
+}
+
+func (w *Worker) recordActivityReviewEnqueueResult(ctx context.Context, p ActivityReviewPayload, enqueueErr error) error {
+	if w == nil || w.DB == nil {
+		return nil
 	}
-	return err
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	return w.withSessionPublication(recordCtx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
+		var session db.Session
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+			First(&session).Error; err != nil {
+			return err
+		}
+		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+		if !ok ||
+			ledger.SourceVersion != p.SourceVersion ||
+			ledger.MediaGeneration != p.Generation ||
+			ledger.ReviewVersion != activity.Version ||
+			ledger.RunSeq != p.RunSeq {
+			return nil
+		}
+
+		updates := map[string]any{}
+		switch {
+		case enqueueErr == nil || errors.Is(enqueueErr, asynq.ErrTaskIDConflict):
+			if ledger.EnqueueStatus == "" ||
+				ledger.EnqueueStatus == activity.ReviewEnqueueReserved ||
+				ledger.EnqueueStatus == activity.ReviewEnqueueUncertain {
+				ledger.EnqueueStatus = activity.ReviewEnqueueDispatched
+				ledger.LastEnqueueError = ""
+			}
+		case IsUncertainEnqueueError(enqueueErr):
+			if ledger.EnqueueStatus == "" || ledger.EnqueueStatus == activity.ReviewEnqueueReserved {
+				ledger.EnqueueStatus = activity.ReviewEnqueueUncertain
+			}
+			ledger.LastEnqueueError = truncateActivityReviewError(enqueueErr.Error())
+		default:
+			if ledger.StartedAt == nil {
+				ledger.EnqueueStatus = activity.ReviewEnqueueFailed
+			}
+			ledger.LastEnqueueError = truncateActivityReviewError(enqueueErr.Error())
+			var summary activity.Summary
+			_ = json.Unmarshal(session.ActivitySummary, &summary)
+			if summary.ReviewState == "" || summary.ReviewState == "queued" || summary.ReviewState == "provisional" {
+				var rows []db.ChunkAnalysisResult
+				if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&rows).Error; err != nil {
+					return err
+				}
+				summary.MediaGeneration = strconv.FormatInt(p.Generation, 10)
+				summary.ReviewState = "failed"
+				built := activity.Build(rows, &summary)
+				if rawSummary, mErr := json.Marshal(built); mErr == nil {
+					updates["activity_summary"] = db.JSONDocument(rawSummary)
+					updates["activity_summary_cache_version"] = activity.SummaryCacheVersion
+				}
+			}
+		}
+
+		rawLedger, err := json.Marshal(ledger)
+		if err != nil {
+			return err
+		}
+		updates["activity_review_attempts"] = db.NullableJSONDocument(rawLedger)
+		return tx.Model(&session).Updates(updates).Error
+	})
 }
 
 func (w *Worker) skipOverlongActivityReview(ctx context.Context, p VideoAnalysisPayload, uri string) error {
@@ -177,13 +450,22 @@ func (w *Worker) skipOverlongActivityReview(ctx context.Context, p VideoAnalysis
 	if err != nil {
 		return err
 	}
-	payload := activityReviewPayload{p.SessionID, p.ProfileID, summary.SourceVersion, object, attrs.Generation}
+	payload := ActivityReviewPayload{
+		SessionID:     p.SessionID,
+		ProfileID:     p.ProfileID,
+		SourceVersion: summary.SourceVersion,
+		Object:        object,
+		Generation:    attrs.Generation,
+	}
 	if payload.Generation <= 0 {
 		return errors.New("activity media generation unavailable")
 	}
 	var session db.Session
 	if err = w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).First(&session).Error; err != nil {
 		return err
+	}
+	if ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts); ok {
+		payload.RunSeq = ledger.RunSeq
 	}
 	var previous activity.Summary
 	_ = json.Unmarshal(session.ActivitySummary, &previous)
@@ -229,10 +511,10 @@ const (
 	activityReviewAccMinCoverage     = 0.50
 )
 
-func activityReviewFrameGridOptions() FrameGridOptions {
+func (w *Worker) activityReviewFrameGridOptions() FrameGridOptions {
 	return FrameGridOptions{
 		FormatSecondsBadge: true,
-		ThinkingLevel:      "MEDIUM",
+		ThinkingLevel:      w.activityReviewThinkingLevel(),
 	}
 }
 
@@ -258,21 +540,6 @@ func rowClockValid(rows []db.ChunkAnalysisResult, i int) bool {
 		}
 	}
 	return true
-}
-
-func reviewBounds(rows []db.ChunkAnalysisResult, i int) (float64, float64, bool) {
-	if !rowClockValid(rows, i) {
-		return 0, 0, false
-	}
-	row := rows[i]
-	start, end := *row.MediaStartSecs, *row.MediaEndSecs
-	if i > 0 && activity.Adjacent(rows[i-1], row) {
-		start = *rows[i-1].MediaStartSecs
-	}
-	if i+1 < len(rows) && activity.Adjacent(row, rows[i+1]) {
-		end = *rows[i+1].MediaEndSecs
-	}
-	return start, end, true
 }
 
 // loadSessionSensorTimeline returns the optional completed Polar H10 sensor timeline
@@ -401,7 +668,7 @@ func isExplicitRestExerciseType(value string) bool {
 	if trimmed == "" || strings.EqualFold(trimmed, "none") {
 		return true
 	}
-	return isExplicitNonExerciseActivity(trimmed)
+	return video_analysis.IsExplicitNonExerciseActivity(trimmed)
 }
 
 func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
@@ -458,10 +725,10 @@ func isPass1ExplicitNotVisible(rows []db.ChunkAnalysisResult, idx int) bool {
 	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) {
 		return false
 	}
-	if row.TargetConfidence >= trackingMinConfidence {
+	if row.TargetConfidence >= video_analysis.TrackingMinConfidence {
 		return false
 	}
-	if tp, ok := parseStoredTargetPerson(row.TargetCues); ok && ((!tp.Ambiguous && len(tp.Boxes) > 0) || tp.ReferenceImage != "") {
+	if tp, ok := video_analysis.ParseStoredTargetPerson(row.TargetCues); ok && ((!tp.Ambiguous && len(tp.Boxes) > 0) || tp.ReferenceImage != "") {
 		return false
 	}
 	if rawSig := strings.TrimSpace(row.ObservedSignals); rawSig != "" && rawSig != "{}" {
@@ -518,7 +785,7 @@ func (w *Worker) cachedPass2TrackingInputs(ctx context.Context, refs []trackingR
 		if img, seen := cache[object]; seen {
 			return img
 		}
-		img := w.downloadTrackingReference(ctx, object)
+		img := video_analysis.DownloadTrackingReference(ctx, w.StorageClient, w.BucketName, object)
 		cache[object] = img
 		return img
 	}
@@ -645,7 +912,11 @@ func (w *Worker) handleActivityReviewTask(ctx context.Context, t *asynq.Task) (t
 	if w.activityReviewWindowRetryEnabled() {
 		return w.handleActivityReviewTaskWindowRetry(ctx, t)
 	}
-	return w.handleActivityReviewTaskLegacy(ctx, t)
+	err := w.handleActivityReviewTaskLegacy(ctx, t)
+	if errors.Is(err, errActivitySourceSuperseded) {
+		return nil
+	}
+	return err
 }
 
 func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Task) (taskErr error) {
@@ -670,6 +941,10 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 	if stored.SourceVersion == p.SourceVersion && currentGeneration > p.Generation {
 		return nil
 	}
+	ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+	if ledger.MediaGeneration > p.Generation || (ok && p.matchesReviewSource(ledger) && ledger.RunSeq > p.RunSeq) {
+		return nil
+	}
 	if currentGeneration != p.Generation {
 		stored = activity.Summary{}
 	}
@@ -686,9 +961,9 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 		return err
 	}
 	defer func() {
-		if taskErr != nil {
+		if taskErr != nil && !errors.Is(taskErr, errActivitySourceSuperseded) {
 			summary.ReviewState = "queued"
-			if getRetryCount(ctx) >= 2 {
+			if getRetryCount(ctx) >= getMaxRetry(ctx, 2) {
 				summary.ReviewState = "failed"
 			}
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -889,17 +1164,18 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 			if batch.Valid && batch.WinEnd <= duration+0.001 {
 				batchPolicy := ""
 				if hasActivityBatchTravelingPolicyContext(session, rows, batch.Indices) {
-					batchPolicy = TravelingMovementPolicyPrompt
+					batchPolicy = promptpkg.TravelingMovementPolicyPrompt
 				}
-				prompt := movementObservationPrompt + batchPolicy + target + batchTrackingPrompt + fmt.Sprintf(
+				prompt := promptpkg.MovementObservationPrompt + batchPolicy + target + batchTrackingPrompt + fmt.Sprintf(
 					"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
 					batch.WinStart, batch.WinEnd, batch.CoreStart, batch.CoreEnd,
 				)
 				started := time.Now()
 				callCtx, cancel := context.WithTimeout(ctx, activityReviewWindowTimeout)
+				structuredCtx := withActivityReviewStructuredOutput(callCtx)
 				segStart := time.Duration(batch.WinStart * float64(time.Second))
 				segEnd := time.Duration(batch.WinEnd * float64(time.Second))
-				gridOpts := activityReviewFrameGridOptions()
+				gridOpts := w.activityReviewFrameGridOptions()
 				gridOpts.ReferenceImages = batchTrackingImages
 				var (
 					raw     string
@@ -911,7 +1187,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 				useFrameGrid := localProbed && frameGridEligible(segEnd-segStart, gridOpts)
 				if useFrameGrid {
 					raw, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
-						callCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelHydrogen4, gridOpts,
+						structuredCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelHydrogen4, gridOpts,
 					)
 				}
 				if !useFrameGrid || (callErr != nil && len(sheets) == 0) {
@@ -926,7 +1202,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 					if upErr != nil {
 						callErr = upErr
 					} else {
-						segCtx := gemini.WithThinkingLevel(callCtx, "MEDIUM")
+						segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
 						if len(batchTrackingImages) > 0 {
 							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
 								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, batchTrackingImages,
@@ -1003,7 +1279,7 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 	if err = w.saveActivityReview(ctx, p, &summary); err != nil {
 		return err
 	}
-	if failed && getRetryCount(ctx) < 2 {
+	if failed && getRetryCount(ctx) < getMaxRetry(ctx, 2) {
 		return errors.New("some activity review windows failed")
 	}
 	return nil

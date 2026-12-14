@@ -26,6 +26,7 @@ var _ = Describe("GET /api/v1/analytics/cost", func() {
 		sid := "WOD-20261106-01JCOSTSCALAR00000001"
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sid, ProfileID: profile.ID})
 
+		baseTime := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
 		seedRows := []db.TokenUsage{
 			testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{
 				UserID:          &user.ID,
@@ -36,7 +37,7 @@ var _ = Describe("GET /api/v1/analytics/cost", func() {
 				PromptTokens:    400000,
 				CandidateTokens: 80000,
 				TotalTokens:     530000,
-				CreatedAt:       cost.ArgonStandardPricingStartsAt.Add(time.Hour),
+				CreatedAt:       baseTime.Add(time.Hour),
 				UsageMetadata:   db.NullableJSONDocument(`{"promptTokenCount":400000,"candidatesTokenCount":80000,"thoughtsTokenCount":50000,"cachedContentTokenCount":100000,"totalTokenCount":530000}`),
 			}),
 			testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{
@@ -48,7 +49,7 @@ var _ = Describe("GET /api/v1/analytics/cost", func() {
 				PromptTokens:    200000,
 				CandidateTokens: 40000,
 				TotalTokens:     250000,
-				CreatedAt:       cost.ArgonStandardPricingStartsAt.Add(2 * time.Hour),
+				CreatedAt:       baseTime.Add(2 * time.Hour),
 				UsageMetadata:   db.NullableJSONDocument(`{"promptTokenCount":200000,"candidatesTokenCount":40000,"toolUsePromptTokenCount":10000,"totalTokenCount":250000}`),
 			}),
 			testhelpers.CreateTokenUsage(dbConn, &db.TokenUsage{
@@ -60,7 +61,7 @@ var _ = Describe("GET /api/v1/analytics/cost", func() {
 				PromptTokens:    0,
 				CandidateTokens: 0,
 				TotalTokens:     0,
-				CreatedAt:       cost.ArgonStandardPricingStartsAt.Add(3 * time.Hour),
+				CreatedAt:       baseTime.Add(3 * time.Hour),
 				UsageMetadata:   db.NullableJSONDocument(`{}`),
 			}),
 		}

@@ -17,6 +17,9 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/movement"
 	"github.com/wod-strategist/api/internal/timeline"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -40,6 +43,8 @@ const (
 	// maxConcurrentSegmentAnalyses bounds parallel Pass 2 segment calls against
 	// the already-uploaded full video file URI.
 	maxConcurrentSegmentAnalyses = 5
+
+	defaultWarmupPass2FPS = 2.0
 
 	PersonalProfilePrompt = `
 ## 개인 프로필
@@ -444,6 +449,8 @@ type Segment struct {
 	End         string `json:"end"`         // Format: "MM:SS"
 	Type        string `json:"type"`        // e.g., "Snatch", "Burpee"
 	Description string `json:"description"` // Context from the model
+
+	hasUnknownMovement bool // Pass 1 uncertainty omitted from the concrete candidate list
 }
 
 // buildIndexPrompt creates the prompt for Pass 1 (Flash model indexing).
@@ -515,7 +522,7 @@ func formatDuration(d time.Duration) string {
 }
 
 func (w *Worker) ensureMergedPlaybackVideo(ctx context.Context, p VideoAnalysisPayload, localFilePath string) bool {
-	if p.ProfileID == 0 || w.StorageClient == nil {
+	if p.ProfileID == 0 {
 		return false
 	}
 	mergedObjectName := fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID)
@@ -710,6 +717,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			}
 		}
 	}()
+
 	if upload.VideoDuration > maxAnalysisVideoDuration {
 		w.logger.Error("Uploaded video duration exceeds maximum analysis limit",
 			zap.String("session_id", p.SessionID),
@@ -856,7 +864,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	omittedSegments := omittedIndexedSegments(indexedSegments, segments)
 
 	// ── Pass 2: Observe each segment independently ──
-	wodContext := buildWODContext(p.WODDescription)
+	wodContext := promptpkg.BuildWODContext(p.WODDescription)
 
 	var wodEvidence []wodSegmentEvidence
 	var progressIntervals []workoutprogress.Interval
@@ -869,7 +877,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	var highlightCandidates []highlightCandidate
 	type segmentAnalysisResult struct {
 		analysis string
-		usage    *gemini.TokenUsage
 		err      error
 	}
 
@@ -888,8 +895,18 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	)
 	trackingRefs := w.loadTrackingReferences(ctx, p.SessionID, p.ProfileID)
 	segResults := make([]segmentAnalysisResult, len(windows))
-	sem := make(chan struct{}, maxConcurrentSegmentAnalyses)
-	var segWG sync.WaitGroup
+
+	type preparedPass2Window struct {
+		idx    int
+		seg    Segment
+		start  time.Duration
+		end    time.Duration
+		prompt string
+		model  string
+		fps    float64
+		images [][]byte
+	}
+	preparedWindows := make([]preparedPass2Window, len(windows))
 	for i, win := range windows {
 		seg := win.Seg
 		start := convertToSeconds(seg.Start)
@@ -900,59 +917,302 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		segPrompt += trackingPrompt
 		if newWOD {
 			segPrompt += wodSegmentEvidencePrompt
-			segPrompt += ObservationOnlyOutputCheckPrompt
+			segPrompt += promptpkg.ObservationOnlyOutputCheckPrompt
 		} else if trackingPrompt != "" {
-			segPrompt += ObservationOnlyOutputCheckPrompt
+			segPrompt += promptpkg.ObservationOnlyOutputCheckPrompt
 		}
-		useFlash := isUnknownSegment(seg)
-
-		segWG.Add(1)
-		go func(idx int, s Segment, segStart, segEnd time.Duration, prompt string, flash bool, images [][]byte) {
-			defer segWG.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			w.logger.Info("Pass 2: Analyzing segment",
-				zap.Int("segment", idx+1),
-				zap.Int("total", len(windows)),
-				zap.String("type", s.Type),
-				zap.Duration("start", segStart),
-				zap.Duration("end", segEnd),
-				zap.Bool("score_prompt", false),
-				zap.Bool("flash_model", flash),
-				zap.Int("tracking_references", len(images)))
-
-			var (
-				segAnalysis string
-				segUsage    *gemini.TokenUsage
-				err         error
-			)
-			switch {
-			case len(images) > 0:
-				model := ""
-				if flash {
-					model = gemini.ModelHydrogen4
-				}
-				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, model, images,
-				)
-			case flash:
-				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModel(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
-				)
-			default:
-				segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegment(
-					ctx, upload.FileURI, upload.MIMEType, segStart, segEnd, prompt,
-				)
-			}
-			segResults[idx] = segmentAnalysisResult{
-				analysis: segAnalysis,
-				usage:    segUsage,
-				err:      err,
-			}
-		}(i, seg, start, end, segPrompt, useFlash, trackingImages)
+		segModel, segFPS := w.resolvePass2SegmentOptions(p.WorkoutType, seg)
+		preparedWindows[i] = preparedPass2Window{
+			idx:    i,
+			seg:    seg,
+			start:  start,
+			end:    end,
+			prompt: segPrompt,
+			model:  segModel,
+			fps:    segFPS,
+			images: trackingImages,
+		}
 	}
-	segWG.Wait()
+
+	defaultClientModel := strings.TrimSpace(w.GeminiClient.Model())
+
+	runPass2Sync := func(items []preparedPass2Window) {
+		sem := make(chan struct{}, maxConcurrentSegmentAnalyses)
+		var segWG sync.WaitGroup
+		for _, item := range items {
+			segWG.Add(1)
+			go func(pw preparedPass2Window) {
+				defer segWG.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				effectiveFPS := 5.0
+				if pw.fps > 0 {
+					effectiveFPS = pw.fps
+				}
+				loggedModel := pw.model
+				if loggedModel == "" {
+					loggedModel = defaultClientModel
+				}
+
+				w.logger.Info("Pass 2: Analyzing segment",
+					zap.Int("segment", pw.idx+1),
+					zap.Int("total", len(windows)),
+					zap.String("type", pw.seg.Type),
+					zap.Duration("start", pw.start),
+					zap.Duration("end", pw.end),
+					zap.String("model", loggedModel),
+					zap.Float64("fps", effectiveFPS),
+					zap.Bool("score_prompt", false),
+					zap.Bool("flash_model", pw.model == gemini.ModelHydrogen4),
+					zap.Int("tracking_references", len(pw.images)))
+
+				segCtx := ctx
+				if pw.fps > 0 {
+					segCtx = gemini.WithSegmentFPS(segCtx, pw.fps)
+				}
+
+				var (
+					segAnalysis string
+					segUsage    *gemini.TokenUsage
+					err         error
+				)
+				switch {
+				case len(pw.images) > 0:
+					segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
+						segCtx, upload.FileURI, upload.MIMEType, pw.start, pw.end, pw.prompt, pw.model, pw.images,
+					)
+				case pw.model != "":
+					segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegmentWithModel(
+						segCtx, upload.FileURI, upload.MIMEType, pw.start, pw.end, pw.prompt, pw.model,
+					)
+				default:
+					segAnalysis, segUsage, err = w.GeminiClient.AnalyzeSegment(
+						segCtx, upload.FileURI, upload.MIMEType, pw.start, pw.end, pw.prompt,
+					)
+				}
+				w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment", segUsage)
+				segResults[pw.idx] = segmentAnalysisResult{
+					analysis: segAnalysis,
+					err:      err,
+				}
+			}(item)
+		}
+		segWG.Wait()
+	}
+
+	if batchClient, ok := w.segmentBatchClient(); ok && len(preparedWindows) > 0 {
+		var modelOrder []string
+		grouped := make(map[string][]preparedPass2Window)
+		for _, item := range preparedWindows {
+			effModel := strings.TrimSpace(item.model)
+			if effModel == "" {
+				effModel = defaultClientModel
+			}
+			if _, exists := grouped[effModel]; !exists {
+				modelOrder = append(modelOrder, effModel)
+			}
+			grouped[effModel] = append(grouped[effModel], item)
+		}
+
+		type pass2BatchUnit struct {
+			model string
+			items []preparedPass2Window
+		}
+		var (
+			batchUnits    []pass2BatchUnit
+			oversizedSync []preparedPass2Window
+		)
+		for _, groupModel := range modelOrder {
+			group := grouped[groupModel]
+			rawSizes := make([]int, len(group))
+			for i, item := range group {
+				rawSizes[i] = pass2WindowInlineRawBytes(item.prompt, item.images)
+			}
+			subBatches, oversized := partitionInlineBatchIndices(
+				rawSizes,
+				videoSegmentBatchMaxRawBytes,
+				videoSegmentBatchMaxSingleRawBytes,
+				videoSegmentBatchMaxItems,
+			)
+			for _, idx := range oversized {
+				item := group[idx]
+				w.logger.Warn("Pass 2 segment inline payload exceeds single-item batch cap; using synchronous analysis",
+					zap.String("session_id", p.SessionID),
+					zap.String("model", groupModel),
+					zap.Int("segment", item.idx+1),
+					zap.Int("raw_bytes", rawSizes[idx]),
+					zap.Int("tracking_references", len(item.images)))
+				oversizedSync = append(oversizedSync, item)
+			}
+			for _, indices := range subBatches {
+				items := make([]preparedPass2Window, len(indices))
+				for k, idx := range indices {
+					items[k] = group[idx]
+				}
+				batchUnits = append(batchUnits, pass2BatchUnit{model: groupModel, items: items})
+			}
+		}
+
+		type pass2BatchUnitOutcome struct {
+			skippedForHeadroom bool
+			results            []gemini.BatchSegmentResult
+			err                error
+			fatalCancelErr     error
+		}
+		outcomes := make([]pass2BatchUnitOutcome, len(batchUnits))
+		if len(batchUnits) > 0 {
+			batchGroupCtx, cancelBatchGroup := context.WithCancel(ctx)
+			defer cancelBatchGroup()
+
+			concurrency := len(batchUnits)
+			if concurrency > maxConcurrentPass2Batches {
+				concurrency = maxConcurrentPass2Batches
+			}
+			sem := make(chan struct{}, concurrency)
+			var batchWG sync.WaitGroup
+
+			for unitIdx, unit := range batchUnits {
+				batchWG.Add(1)
+				go func(idx int, u pass2BatchUnit) {
+					defer batchWG.Done()
+					select {
+					case sem <- struct{}{}:
+					case <-batchGroupCtx.Done():
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchGroupCtx.Err()}
+						return
+					}
+					defer func() { <-sem }()
+
+					if err := batchGroupCtx.Err(); err != nil {
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: err}
+						return
+					}
+
+					remainingWaves := pass2BatchRemainingWaves(idx, len(batchUnits), maxConcurrentPass2Batches)
+					groupTimeout, canBatch := pass2BatchTimeout(batchGroupCtx, w.geminiBatchTimeout(), remainingWaves)
+					if !canBatch {
+						outcomes[idx] = pass2BatchUnitOutcome{skippedForHeadroom: true}
+						return
+					}
+
+					reqs := make([]gemini.BatchSegmentRequest, 0, len(u.items))
+					for _, item := range u.items {
+						effFPS := 5.0
+						if item.fps > 0 {
+							effFPS = item.fps
+						}
+						w.logger.Info("Pass 2: Analyzing segment",
+							zap.Int("segment", item.idx+1),
+							zap.Int("total", len(windows)),
+							zap.String("type", item.seg.Type),
+							zap.Duration("start", item.start),
+							zap.Duration("end", item.end),
+							zap.String("model", u.model),
+							zap.Float64("fps", effFPS),
+							zap.Bool("score_prompt", false),
+							zap.Bool("flash_model", item.model == gemini.ModelHydrogen4),
+							zap.Bool("batch", true),
+							zap.Int("tracking_references", len(item.images)))
+						reqs = append(reqs, gemini.BatchSegmentRequest{
+							FileURI:  upload.FileURI,
+							MIMEType: upload.MIMEType,
+							Start:    item.start,
+							End:      item.end,
+							FPS:      effFPS,
+							Prompt:   item.prompt,
+							Images:   item.images,
+						})
+					}
+
+					batchCtx, cancel := context.WithTimeout(batchGroupCtx, groupTimeout)
+					batchResults, batchErr := batchClient.AnalyzeSegmentsBatch(batchCtx, u.model, reqs)
+					cancel()
+					// A sibling may cancel the group before results are merged.
+					for _, br := range batchResults {
+						w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment:batch", br.Usage)
+					}
+					if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchErr}
+						cancelBatchGroup()
+						return
+					}
+					if batchGroupCtx.Err() != nil {
+						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchGroupCtx.Err()}
+						return
+					}
+					outcomes[idx] = pass2BatchUnitOutcome{results: batchResults, err: batchErr}
+				}(unitIdx, unit)
+			}
+			batchWG.Wait()
+		}
+
+		for _, out := range outcomes {
+			if errors.Is(out.fatalCancelErr, db.ErrSessionWorkCancelled) {
+				return out.fatalCancelErr
+			}
+		}
+		for _, out := range outcomes {
+			if out.fatalCancelErr != nil {
+				return out.fatalCancelErr
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		var syncFallback []preparedPass2Window
+		for unitIdx, unit := range batchUnits {
+			groupModel := unit.model
+			group := unit.items
+			out := outcomes[unitIdx]
+			if out.skippedForHeadroom {
+				w.logger.Warn("Insufficient task deadline headroom for Pass 2 batch; using synchronous analysis",
+					zap.String("session_id", p.SessionID),
+					zap.String("model", groupModel),
+					zap.Int("segment_count", len(group)))
+				syncFallback = append(syncFallback, group...)
+				continue
+			}
+			if out.err != nil || len(out.results) != len(group) {
+				batchErr := out.err
+				if batchErr == nil {
+					batchErr = fmt.Errorf("unexpected batch result count: got %d, want %d", len(out.results), len(group))
+				}
+				w.logger.Warn("Pass 2 batch segment analysis failed; falling back to synchronous analysis",
+					zap.String("session_id", p.SessionID),
+					zap.String("model", groupModel),
+					zap.Int("segment_count", len(group)),
+					zap.Error(batchErr))
+				syncFallback = append(syncFallback, group...)
+				continue
+			}
+			for j, br := range out.results {
+				if br.Err != nil && isRetryableActivityReviewAIError(ctx, br.Err) {
+					w.logger.Warn("Pass 2 batch item hit transient error; retrying segment synchronously",
+						zap.String("session_id", p.SessionID),
+						zap.String("model", groupModel),
+						zap.Int("segment", group[j].idx+1),
+						zap.Error(br.Err))
+					if br.Usage != nil {
+						apiCalls++
+					}
+					syncFallback = append(syncFallback, group[j])
+					continue
+				}
+				segResults[group[j].idx] = segmentAnalysisResult{
+					analysis: br.Analysis,
+					err:      br.Err,
+				}
+			}
+		}
+		syncFallback = append(syncFallback, oversizedSync...)
+		if len(syncFallback) > 0 {
+			runPass2Sync(syncFallback)
+		}
+	} else {
+		runPass2Sync(preparedWindows)
+	}
 
 	for i, win := range windows {
 		seg := win.Seg
@@ -961,7 +1221,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		res := segResults[i]
 
 		apiCalls++
-		w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment", res.usage)
 		if res.err != nil {
 			wodComplete = false
 			_, failedGaps := parseWorkoutObservations("", win.core(), i)
@@ -1162,7 +1421,7 @@ func preserveWarmupTrajectories(all, selected []Segment, budget int) []Segment {
 	seenTypes := map[string]bool{}
 	for _, seg := range append(append([]Segment(nil), selected...), all...) {
 		key := strings.ToLower(strings.TrimSpace(seg.Type))
-		if !seenTypes[key] && !isNonExerciseMovement(seg.Type) {
+		if !seenTypes[key] && !video_analysis.IsNonExerciseMovement(seg.Type) {
 			types = append(types, key)
 			seenTypes[key] = true
 		}
@@ -1251,14 +1510,14 @@ func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment,
 
 	prompt += independentSegmentPolicy
 	if IsRecoveryWorkoutType(p.WorkoutType) {
-		prompt += RecoveryChunkPolicyPrompt
+		prompt += promptpkg.RecoveryChunkPolicyPrompt
 	}
 	if hasSegmentTravelingPolicyContext(p, seg) {
-		prompt += TravelingMovementPolicyPrompt
+		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
-	prompt += MovementEvidenceRulesPrompt
-	prompt += ObservationOnlyRulesPrompt
-	prompt += SpinalObservationRulesPrompt
+	prompt += promptpkg.MovementEvidenceRulesPrompt
+	prompt += promptpkg.ObservationOnlyRulesPrompt
+	prompt += promptpkg.SpinalObservationRulesPrompt
 
 	if len(p.Injuries) > 0 {
 		prompt += fmt.Sprintf("%s\n   - 부상 부위: %s", InjuryTimestampPrompt, strings.Join(p.Injuries, ", "))
@@ -1267,7 +1526,7 @@ func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment,
 	prompt += highlightSelectionPromptFor(p.WorkoutType)
 	prompt += MobilityOutputPrompt
 
-	prompt += buildMovementHintsContext(normalizeMovementHintsForWOD(p.Movements, p.WODDescription))
+	prompt += promptpkg.BuildMovementHintsContext(promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription))
 
 	if len(p.Injuries) > 0 {
 		prompt += fmt.Sprintf("%s\n## 알려진 부상 사항: %s", KnownInjuriesPrompt, strings.Join(p.Injuries, ", "))
@@ -1281,33 +1540,8 @@ func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment,
 - 클립 내의 초 단위로 부상 위험이 있는 정확한 시점을 설명하세요.`, seg.Start, seg.End)
 
 	prompt += workoutObservationPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 	return prompt
-}
-
-func (w *Worker) buildMobilityHistoryContext(ctx context.Context, profileID uint, excludeSessionID string) string {
-	if w.DB == nil || profileID == 0 {
-		return ""
-	}
-	history, err := db.BuildMobilityHistory(ctx, w.DB, profileID, excludeSessionID)
-	if err != nil || len(history) == 0 {
-		return ""
-	}
-
-	var sb strings.Builder
-	sb.WriteString("\n\n## 최근 관절 가동성 제한 이력 (누적 관찰기록)\n")
-	sb.WriteString("| 관절 부위 | 방향 | 관찰 항목 | 관찰 세션 수 | 주요 운동 예시 |\n")
-	sb.WriteString("|-----------|------|-----------|:------------:|----------------|\n")
-	for _, item := range history {
-		movements := strings.Join(item.Movements, ", ")
-		if movements == "" {
-			movements = "-"
-		}
-		sb.WriteString(fmt.Sprintf("| %s | %s | %s | %d개 세션 | %s |\n",
-			item.Joint, item.Side, item.Observation, item.SessionCount, movements))
-	}
-	sb.WriteString("위 알려진 관절 제한 항목을 참고하여 오늘 웜업/쿨다운 자세와 가동범위를 주의 깊게 관찰하세요.\n")
-	return sb.String()
 }
 
 // parseSegments extracts the JSON array of Segment from the model's indexing output.
@@ -1352,19 +1586,6 @@ func (w *Worker) queryMaxChunkEndSecs(sessionID string) float64 {
 	return db.MaxCompletedChunkMediaEndSecs(chunks)
 }
 
-// buildSegmentsFromChunks queries completed chunk analysis records from the DB
-// and converts them to Segment structs. Only verified offsets in the merged media
-// timeline are safe here; capture-clock timestamps must never be applied to the
-// session video. Chunks with no detected exercise are filtered out, while Unknown
-// buildSegmentsFromChunks constructs candidate video segments from existing
-// chunk_analysis_results rows in DB.
-// Walking, rest, and setup rows are omitted for WOD sessions, while Unknown
-// is retained so the deeper analyzer can revalidate it from the video.
-func (w *Worker) buildSegmentsFromChunks(sessionID string, workoutType string) []Segment {
-	segments, _ := w.buildChunkSegments(sessionID, workoutType)
-	return segments
-}
-
 func (w *Worker) loadSessionTimelineChunks(sessionID string, workoutType string) []timelineChunk {
 	if w.DB == nil {
 		return nil
@@ -1400,26 +1621,6 @@ func (w *Worker) buildChunkSegments(sessionID string, workoutType string) ([]Seg
 	// Continuous active chunks form one bout regardless of chunk edges or
 	// label jitter; a single non-active chunk between active ones is bridged.
 	return buildContinuousSegments(timeline)
-}
-
-// chunkClassifiedNonExercise reports a chunk whose analysis explicitly
-// classified it as walking/rest/setup. An unlabelled chunk is unclassified, not rest.
-func chunkClassifiedNonExercise(chunk db.ChunkAnalysisResult, workoutType string) bool {
-	class, _ := classifyChunkActivity(chunk, workoutType)
-	return class == chunkExplicitRest
-}
-
-// includeChunkInDeepAnalysis reports a chunk that, on its own, is observed by
-// Pass 2. Sequence smoothing (buildContinuousSegments) can additionally bridge
-// a single non-active chunk between active neighbours.
-func includeChunkInDeepAnalysis(chunk db.ChunkAnalysisResult, workoutType string) bool {
-	class, _ := classifyChunkActivity(chunk, workoutType)
-	return class == chunkActive
-}
-
-func isWalkingActivity(val string) bool {
-	norm := strings.ToLower(strings.TrimSpace(val))
-	return norm == "walk" || norm == "walking"
 }
 
 func formatSegmentTimestamp(seconds float64) string {
@@ -1646,18 +1847,20 @@ func parseSegmentTimestamp(input string) (time.Duration, bool) {
 	return 0, false
 }
 
-// filterSegments removes segments whose start or end timestamps exceed the
-// actual video duration. This catches hallucinated timestamps that the model
-// generates beyond the video's real length.
+// filterSegments returns valid media intervals in chronological order. The
+// model can emit sets out of order, and a malformed timestamp is not time zero.
 func filterSegments(segments []Segment, videoDuration time.Duration) []Segment {
 	var valid []Segment
 	for _, seg := range segments {
-		startDur := convertToSeconds(seg.Start)
-		endDur := convertToSeconds(seg.End)
-		if startDur <= videoDuration && endDur <= videoDuration+5*time.Second {
+		startDur, startOK := parseSegmentTimestamp(seg.Start)
+		endDur, endOK := parseSegmentTimestamp(seg.End)
+		if startOK && endOK && startDur >= 0 && startDur < videoDuration && endDur > startDur && endDur <= videoDuration+5*time.Second {
 			valid = append(valid, seg)
 		}
 	}
+	sort.SliceStable(valid, func(i, j int) bool {
+		return convertToSeconds(valid[i].Start) < convertToSeconds(valid[j].Start)
+	})
 	return valid
 }
 
@@ -1866,9 +2069,9 @@ func (w *Worker) handleVideoAnalysisLegacy(ctx context.Context, p VideoAnalysisP
 }
 
 func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs float64) string {
-	prompt := analysisPromptFor(p.WorkoutType) + MovementEvidenceRulesPrompt + ObservationOnlyRulesPrompt + SpinalObservationRulesPrompt
+	prompt := analysisPromptFor(p.WorkoutType) + promptpkg.MovementEvidenceRulesPrompt + promptpkg.ObservationOnlyRulesPrompt + promptpkg.SpinalObservationRulesPrompt
 
-	if wod := buildWODContext(p.WODDescription); wod != "" {
+	if wod := promptpkg.BuildWODContext(p.WODDescription); wod != "" {
 		prompt += wod
 	}
 
@@ -1881,7 +2084,7 @@ func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs f
 	prompt += highlightSelectionPromptFor(p.WorkoutType)
 	prompt += MobilityOutputPrompt
 
-	prompt += buildMovementHintsContext(normalizeMovementHintsForWOD(p.Movements, p.WODDescription))
+	prompt += promptpkg.BuildMovementHintsContext(promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription))
 
 	if len(p.Injuries) > 0 {
 		prompt += fmt.Sprintf("%s\n## 알려진 부상 사항: %s", KnownInjuriesPrompt, strings.Join(p.Injuries, ", "))
@@ -1911,13 +2114,13 @@ func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs f
 
 	prompt += independentSegmentPolicy
 	if IsRecoveryWorkoutType(p.WorkoutType) {
-		prompt += RecoveryChunkPolicyPrompt
+		prompt += promptpkg.RecoveryChunkPolicyPrompt
 	}
 	if hasLegacyTravelingPolicyContext(p) {
-		prompt += TravelingMovementPolicyPrompt
+		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
 	prompt += workoutObservationPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 
 	return prompt
 }
@@ -2004,4 +2207,225 @@ func firstNonEmpty(ss []string) string {
 
 func isUnknownSegment(seg Segment) bool {
 	return strings.EqualFold(strings.TrimSpace(seg.Type), "unknown")
+}
+
+func (w *Worker) warmupPass2FPS() float64 {
+	if w != nil && w.WarmupPass2FPS > 0 && !math.IsNaN(w.WarmupPass2FPS) && !math.IsInf(w.WarmupPass2FPS, 0) {
+		return w.WarmupPass2FPS
+	}
+	return defaultWarmupPass2FPS
+}
+
+const (
+	pass2SyncFallbackHeadroom          = 10 * time.Minute
+	videoSegmentBatchMaxRawBytes       = 8 * 1024 * 1024  // 8 MiB raw -> ~10.7 MiB base64 JSON, well under 20 MB inline limit
+	videoSegmentBatchMaxSingleRawBytes = 14 * 1024 * 1024 // 14 MiB raw -> ~18.7 MiB base64 JSON max for a single-segment batch
+	videoSegmentBatchMaxItems          = 25
+	maxConcurrentPass2Batches          = 4
+)
+
+func pass2WindowInlineRawBytes(prompt string, images [][]byte) int {
+	rawBytes := len(prompt)
+	for _, img := range images {
+		rawBytes += len(img)
+	}
+	return rawBytes
+}
+
+// partitionInlineBatchIndices splits item indices into size- and count-bounded
+// inline batch chunks, routing any single item larger than maxSingleRawBytes
+// directly to oversized (for synchronous execution).
+func partitionInlineBatchIndices(rawSizes []int, maxRawBytes, maxSingleRawBytes, maxItems int) (batches [][]int, oversized []int) {
+	eligible := make([]int, 0, len(rawSizes))
+	for i, sz := range rawSizes {
+		if maxSingleRawBytes > 0 && sz > maxSingleRawBytes {
+			oversized = append(oversized, i)
+			continue
+		}
+		eligible = append(eligible, i)
+	}
+	if len(eligible) == 0 {
+		return nil, oversized
+	}
+	chunks := partitionActivityReviewBatchItems(len(eligible), func(j int) int {
+		return rawSizes[eligible[j]]
+	}, maxRawBytes, maxItems)
+	batches = make([][]int, 0, len(chunks))
+	for _, chunk := range chunks {
+		mapped := make([]int, len(chunk))
+		for k, j := range chunk {
+			mapped[k] = eligible[j]
+		}
+		batches = append(batches, mapped)
+	}
+	return batches, oversized
+}
+
+func pass2BatchRemainingWaves(unitIdx, totalUnits, maxConcurrent int) int {
+	if totalUnits <= 0 || maxConcurrent <= 0 {
+		return 1
+	}
+	totalWaves := (totalUnits + maxConcurrent - 1) / maxConcurrent
+	remaining := totalWaves - (unitIdx / maxConcurrent)
+	if remaining < 1 {
+		return 1
+	}
+	return remaining
+}
+
+func pass2BatchTimeout(ctx context.Context, configured time.Duration, remainingGroups int) (time.Duration, bool) {
+	if configured <= 0 {
+		configured = defaultGeminiBatchTimeout
+	}
+	if remainingGroups < 1 {
+		remainingGroups = 1
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return configured, true
+	}
+	budget := time.Until(deadline) - pass2SyncFallbackHeadroom
+	if budget <= 0 {
+		return 0, false
+	}
+	perGroup := budget / time.Duration(remainingGroups)
+	if perGroup <= 0 {
+		return 0, false
+	}
+	if perGroup < configured {
+		return perGroup, true
+	}
+	return configured, true
+}
+
+const (
+	wodCyclicPass2FPS           = 2.0
+	wodSlowPass2FPS             = 3.0
+	chunkCandidatePrefixPattern = "청크 후보 종목:"
+)
+
+var pass2AdaptiveMovementFPS = buildPass2AdaptiveMovementFPS()
+
+func buildPass2AdaptiveMovementFPS() map[string]float64 {
+	fpsByMovement := make(map[string]float64)
+	cyclicMovements := []string{
+		"Row",
+		"Echo Bike",
+		"Bike Erg",
+		"Skierg",
+		"Run",
+		"Shuttle Run",
+		"Farmer's Carry",
+	}
+	for _, name := range cyclicMovements {
+		fpsByMovement[name] = wodCyclicPass2FPS
+	}
+	for _, group := range movement.MovementGroups {
+		if group.Category == "Yoga" {
+			for _, name := range group.Movements {
+				fpsByMovement[name] = wodCyclicPass2FPS
+			}
+		}
+	}
+	slowStepMovements := []string{
+		"Wall Walk",
+		"Handstand Walk",
+		"Box Step-up",
+		"Box Step-over",
+		"DB Box Step-up",
+		"DB Box Step-over",
+		"Weighted Box Step-up",
+		"Weighted Box Step-over",
+		"Sandbag Box Step-up",
+		"Sandbag Box Step-over",
+	}
+	for _, name := range slowStepMovements {
+		fpsByMovement[name] = wodSlowPass2FPS
+	}
+	return fpsByMovement
+}
+
+func splitSegmentMovementLabels(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if canonical := movement.Canonical(trimmed); canonical != "" {
+		return []string{canonical}
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '/' || r == '+' || r == '|'
+	})
+	labels := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if piece := strings.TrimSpace(part); piece != "" {
+			labels = append(labels, piece)
+		}
+	}
+	return labels
+}
+
+func extractChunkCandidateLabels(description string) []string {
+	rest := description
+	var labels []string
+	for {
+		idx := strings.Index(rest, chunkCandidatePrefixPattern)
+		if idx < 0 {
+			break
+		}
+		after := rest[idx+len(chunkCandidatePrefixPattern):]
+		clause := after
+		if pipe := strings.Index(after, "|"); pipe >= 0 {
+			clause = after[:pipe]
+			rest = after[pipe+1:]
+		} else {
+			rest = ""
+		}
+		labels = append(labels, splitSegmentMovementLabels(clause)...)
+		if rest == "" {
+			break
+		}
+	}
+	return labels
+}
+
+// adaptivePass2FPS lowers WOD Pass 2 sampling only when every movement in the bout
+// (both Segment.Type and any Pass 1 chunk candidate list) is a known cyclic/Yoga (2 FPS)
+// or slow/step (3 FPS) movement. Any fast, mixed, ambiguous, or unrecognized movement
+// returns 0 so callers keep the full 5.0 FPS default.
+func adaptivePass2FPS(seg Segment) float64 {
+	if seg.hasUnknownMovement {
+		return 0
+	}
+	labels := splitSegmentMovementLabels(seg.Type)
+	labels = append(labels, extractChunkCandidateLabels(seg.Description)...)
+	if len(labels) == 0 {
+		return 0
+	}
+
+	maxFPS := 0.0
+	for _, label := range labels {
+		canonical := movement.Canonical(label)
+		if canonical == "" {
+			return 0
+		}
+		fps, ok := pass2AdaptiveMovementFPS[canonical]
+		if !ok || fps <= 0 {
+			return 0
+		}
+		if fps > maxFPS {
+			maxFPS = fps
+		}
+	}
+	return maxFPS
+}
+
+func (w *Worker) resolvePass2SegmentOptions(workoutType string, seg Segment) (model string, fps float64) {
+	if NormalizeWorkoutType(workoutType) == WorkoutTypeWarmup {
+		return gemini.ModelHydrogen4, w.warmupPass2FPS()
+	}
+	if isUnknownSegment(seg) {
+		return gemini.ModelHydrogen4, 0
+	}
+	return "", adaptivePass2FPS(seg)
 }

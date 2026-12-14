@@ -1,0 +1,215 @@
+# Cloud Tasks queue and scale-to-zero Cloud Run HTTP worker pilot (activity:review)
+
+resource "google_cloud_tasks_queue" "activity_review" {
+  name     = "${var.app_name}-activity-review-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 5
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts  = 1
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 4
+  }
+
+  depends_on = [
+    google_project_service.apis,
+  ]
+}
+
+resource "google_cloud_run_v2_service" "worker_http" {
+  name     = "${var.app_name}-worker-http-${var.environment}"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+
+  template {
+    service_account                  = google_service_account.run_sa.email
+    timeout                          = "1800s"
+    max_instance_request_concurrency = 1
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 1
+    }
+
+    vpc_access {
+      network_interfaces {
+        network    = google_compute_network.vpc.name
+        subnetwork = google_compute_subnetwork.subnet.name
+      }
+      egress = "PRIVATE_RANGES_ONLY"
+    }
+
+    containers {
+      image = "${var.region}-docker.pkg.dev/${var.project_id}/${var.app_name}-repo-${var.environment}/worker:latest"
+
+      resources {
+        limits = {
+          memory = "4Gi"
+          cpu    = "2"
+        }
+        cpu_idle = true
+      }
+
+      ports {
+        container_port = 8080
+      }
+
+      startup_probe {
+        http_get {
+          path = "/health"
+          port = 8080
+        }
+      }
+
+      env {
+        name  = "APP_ENV"
+        value = "production"
+      }
+      env {
+        name  = "WORKER_MODE"
+        value = "http"
+      }
+      env {
+        name  = "DB_MAX_OPEN_CONNS"
+        value = "2"
+      }
+      env {
+        name  = "DB_MAX_IDLE_CONNS"
+        value = "1"
+      }
+      env {
+        name  = "CLOUD_TASKS_ENABLED_TYPES"
+        value = var.cloud_tasks_enabled_types
+      }
+      env {
+        name  = "CLOUD_TASKS_QUEUE_PATH"
+        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
+        value = google_service_account.run_sa.email
+      }
+      env {
+        name  = "DATABASE_URL"
+        value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
+      }
+      env {
+        name  = "REDIS_URL"
+        value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+      }
+      env {
+        name  = "GEMINI_API_KEY"
+        value = var.gemini_api_key
+      }
+      dynamic "env" {
+        for_each = google_secret_manager_secret.openai_api_key
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = google_secret_manager_secret_version.openai_api_key[env.key].version
+            }
+          }
+        }
+      }
+      env {
+        name  = "PREFERRED_CLIENT"
+        value = local.preferred_client
+      }
+      env {
+        name  = "GCS_BUCKET_NAME"
+        value = google_storage_bucket.uploads.name
+      }
+      env {
+        name  = "GEMINI_USE_CACHE"
+        value = true
+      }
+      env {
+        name  = "GEMINI_MODEL"
+        value = var.gemini_model
+      }
+      env {
+        name  = "GEMINI_INCLUDE_THOUGHTS"
+        value = tostring(var.gemini_include_thoughts)
+      }
+      env {
+        name  = "GEMINI_THINKING_CHUNK"
+        value = var.gemini_thinking_chunk
+      }
+      env {
+        name  = "GEMINI_THINKING_LEVEL"
+        value = var.gemini_thinking_level
+      }
+      env {
+        name  = "GEMINI_THINKING_ACTIVITY_REVIEW"
+        value = var.gemini_thinking_activity_review
+      }
+      env {
+        name  = "GEMINI_CHUNK_FPS"
+        value = var.gemini_chunk_fps
+      }
+      env {
+        name  = "GEMINI_WARMUP_PASS2_FPS"
+        value = var.gemini_warmup_pass2_fps
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED"
+        value = tostring(var.enable_gemini_batch)
+      }
+      env {
+        name  = "GEMINI_BATCH_ENABLED_TASKS"
+        value = var.gemini_batch_enabled_tasks
+      }
+      env {
+        name  = "GEMINI_BATCH_TIMEOUT"
+        value = var.gemini_batch_timeout
+      }
+      env {
+        name  = "ENABLE_CAPTURE_FEEDBACK"
+        value = tostring(var.enable_capture_feedback)
+      }
+      env {
+        name  = "ENABLE_CONTEXTUAL_COACHING"
+        value = tostring(var.enable_contextual_coaching)
+      }
+      env {
+        name  = "ENABLE_AGENTIC_HIGHLIGHTS"
+        value = tostring(var.enable_agentic_highlights)
+      }
+      env {
+        name  = "ENABLE_ACTIVITY_COUNTING"
+        value = tostring(var.enable_activity_counting)
+      }
+      env {
+        name  = "ENABLE_TRACKING_CONTINUITY"
+        value = tostring(var.enable_tracking_continuity)
+      }
+      env {
+        name  = "PIPELINE_MODE"
+        value = var.pipeline_mode
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_sql_database_instance.postgres,
+    google_redis_instance.cache,
+    google_cloud_tasks_queue.activity_review,
+    google_secret_manager_secret_iam_member.openai_api_key_accessor,
+  ]
+}
+
+resource "google_cloud_run_v2_service_iam_member" "worker_http_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.worker_http.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.run_sa.email}"
+}

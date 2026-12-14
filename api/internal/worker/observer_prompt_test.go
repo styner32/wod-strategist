@@ -5,6 +5,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/db"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 )
@@ -24,7 +25,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		Expect(prompt).To(ContainSubstring("가능성"))
 		Expect(prompt).To(ContainSubstring("모든 JSON 문자열에 동일하게 적용"))
 		Expect(prompt).To(ContainSubstring("여러 세트를 하나의 긴 휴식으로 덮지 마세요"))
-		Expect(strings.HasSuffix(prompt, ObservationOnlyOutputCheckPrompt)).To(BeTrue())
+		Expect(strings.HasSuffix(prompt, promptpkg.ObservationOnlyOutputCheckPrompt)).To(BeTrue())
 		for _, obsolete := range []string{
 			"피로가 자세에 어떤 영향을", "힘의 누수(Force Leakage)",
 			"피로 신호로 인정", "피로는 운동 반복 중에만 판정",
@@ -88,7 +89,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 
 	DescribeTable("does not reintroduce muscle weakness or effort prescriptions through fitness policy",
 		func(level string) {
-			prompt := promptpkg.BaseChunkAnalysis() + promptpkg.LevelPolicy(level) + promptpkg.ObservedSignalsPrompt + ObservationOnlyOutputCheckPrompt
+			prompt := promptpkg.BaseChunkAnalysis() + promptpkg.LevelPolicy(level) + promptpkg.ObservedSignalsPrompt + promptpkg.ObservationOnlyOutputCheckPrompt
 			checkBoundary(prompt)
 			Expect(prompt).NotTo(ContainSubstring("피로를 무시"))
 			Expect(prompt).NotTo(ContainSubstring("수행 여유가 있어 보이면"))
@@ -119,8 +120,8 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWarmup})
 		checkBoundary(prompt)
 		Expect(prompt).To(ContainSubstring("기구 없이 수행하는 맨몸 동작"))
-		Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 [NO_EXERCISE]를 출력하지"))
-		Expect(prompt).To(ContainSubstring("운동은 보이지만 정확한 종목이 불명확하면 [EXERCISE: Unknown]"))
+		Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 has_exercise를 false로 출력하지"))
+		Expect(prompt).To(ContainSubstring(`운동은 보이지만 정확한 종목이 불명확하면 has_exercise를 true, exercise_type을 "Unknown"으로`))
 	})
 
 	It("enforces visual takeoff distinction for Box Jump vs Box Step-up and boundary incomplete_cycle rules", func() {
@@ -198,5 +199,20 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		checkBoundary(bbjSegPrompt)
 		Expect(bbjSegPrompt).To(ContainSubstring("이동형 종목 관찰 규칙"))
 		Expect(bbjSegPrompt).To(ContainSubstring("Burpee Broad Jump"))
+	})
+
+	It("enforces per-rep two-foot takeoff for Box Jump vs Step-up and lockout plus foot-recovery completion for Split Jerk in Activity Review prompts", func() {
+		reviewPrompt := buildActivityReviewWindowPrompt(
+			db.Session{WorkoutType: WorkoutTypeWOD},
+			nil,
+			activityReviewWindowSlot{WinStart: 0, WinEnd: 30, CoreStart: 10, CoreEnd: 20},
+			"", "",
+		)
+		Expect(reviewPrompt).To(ContainSubstring(promptpkg.MovementObservationPrompt))
+		Expect(reviewPrompt).To(ContainSubstring("두 발이 바닥에서 동시에 떨어져 양발로 점프 도약하는 순간이 직접 보일 때만 분류"))
+		Expect(reviewPrompt).To(ContainSubstring("양발 동시 이륙 없이 한 발을 먼저 박스 위에 딛고 체중을 실어 올라서면"))
+		Expect(reviewPrompt).To(ContainSubstring("반드시 Box Step-up / Box Step-over로 분류"))
+		Expect(reviewPrompt).To(ContainSubstring("팔꿈치 완전 락아웃과 양발 회수·정렬까지 완료했을 때만 complete: true"))
+		Expect(reviewPrompt).To(ContainSubstring("발 회수 전에 바벨을 내리거나 떨어뜨리면 미완료이므로 complete: false로 unassessed(reason: incomplete_cycle) 기록"))
 	})
 })

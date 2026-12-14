@@ -7,6 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
@@ -255,15 +256,15 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 				if end > 1759.07 {
 					end = 1759.07
 				}
-				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: chunkActive, Movement: "Box Step-up", Candidates: []string{"Box Step-up"}})
+				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: video_analysis.ChunkActive, Movement: "Box Step-up", Candidates: []string{"Box Step-up"}})
 			}
-			timeline = append(timeline, timelineChunk{Start: 1759.07, End: 1769.07, Class: chunkActive, BridgedRest: true})
+			timeline = append(timeline, timelineChunk{Start: 1759.07, End: 1769.07, Class: video_analysis.ChunkActive, BridgedRest: true})
 			for s := 1769.07; s < 1896.77-0.01; s += 10.0 {
 				end := s + 10.0
 				if end > 1896.77 {
 					end = 1896.77
 				}
-				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: chunkActive, Movement: "Wallball Shot", Candidates: []string{"Wallball Shot"}})
+				timeline = append(timeline, timelineChunk{Start: s, End: end, Class: video_analysis.ChunkActive, Movement: "Wallball Shot", Candidates: []string{"Wallball Shot"}})
 			}
 
 			segments := []Segment{{
@@ -292,6 +293,119 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 			prompt1 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[1].Seg, "", "", false)
 			Expect(prompt1).To(ContainSubstring("이 구간의 이전 청크 라벨은 'Wallball Shot'입니다"))
 			Expect(prompt1).NotTo(ContainSubstring("'Box Step-up'"))
+		})
+	})
+
+	Describe("Phase 2: standalone Pass 1 chunk fallback guardrails (WOD-20261208-01M99M6BPT55FERBG0W4DBX533 chunk-41924)", func() {
+		wallballPass2Base := func() []workoutprogress.Interval {
+			return []workoutprogress.Interval{
+				{
+					ID:              "segment-9:interval-1",
+					Start:           1302.2,
+					End:             1330.6,
+					Activity:        "exercise",
+					Movement:        "Wallball Shot",
+					ObservationRefs: []string{"segment-9:interval-1"},
+					RepEvents: []activity.Observation{
+						{Movement: "Wallball Shot", Unit: "reps", Start: 1329.1, End: 1330.6, Complete: true, Evidence: "15번째 스쿼트 후 투척 완료"},
+					},
+				},
+				{
+					ID:              "segment-9:interval-2",
+					Start:           1330.6,
+					End:             1333.0,
+					Activity:        "rest",
+					ObservationRefs: []string{"segment-9:interval-2"},
+				},
+			}
+		}
+
+		partnerWallballChunk := func(targetConf float64, cues string) db.ChunkAnalysisResult {
+			return db.ChunkAnalysisResult{
+				ID:               41924,
+				SessionID:        "WOD-20261208-01M99M6BPT55FERBG0W4DBX533",
+				ProfileID:        10,
+				Status:           "COMPLETED",
+				FilePath:         "gs://bucket/videos/10/WOD-20261208-01M99M6BPT55FERBG0W4DBX533/chunk_41924.mp4",
+				ExerciseType:     "Wallball Shot",
+				StartSecs:        fPtr(1360.35),
+				EndSecs:          fPtr(1370.25),
+				MediaStartSecs:   fPtr(1347.10),
+				MediaEndSecs:     fPtr(1357.00),
+				TargetConfidence: targetConf,
+				TargetCues:       cues,
+				MovementObservations: makeChunkObs(9.90, "identified", "exercise", []activity.Observation{
+					{Movement: "Wallball Shot", Unit: "reps", Start: 0.495, End: 1.98, Complete: true, Evidence: "partner rep 1"},
+					{Movement: "Wallball Shot", Unit: "reps", Start: 2.475, End: 3.96, Complete: true, Evidence: "partner rep 2"},
+					{Movement: "Wallball Shot", Unit: "reps", Start: 4.455, End: 5.94, Complete: true, Evidence: "partner rep 3"},
+					{Movement: "Wallball Shot", Unit: "reps", Start: 6.435, End: 8.415, Complete: true, Evidence: "partner rep 4"},
+				}),
+			}
+		}
+
+		It("does not insert a standalone Pass 1 fallback chunk over a Pass 2 not_visible, target_not_visible, or skipped_non_exercise gap", func() {
+			partner := partnerWallballChunk(0.85, `{"matched_cues":["어두운 반팔 티셔츠","짧은 검은 머리"],"ambiguous":false,"confidence":0.85}`)
+
+			for _, reason := range []string{"not_visible", "target_not_visible", skippedNonExerciseReason} {
+				gaps := []workoutprogress.Gap{{Start: 1333.0, End: 1357.0, Clock: "media", Reason: reason}}
+				recovered, recoveredGaps := mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), gaps, []db.ChunkAnalysisResult{partner}, WorkoutTypeWOD, true)
+				Expect(recovered).To(HaveLen(2), "Pass 2 "+reason+" gap must block standalone chunk fallback insertion")
+				Expect(recoveredGaps).To(HaveLen(1))
+				Expect(recoveredGaps[0].End).To(BeNumerically("~", 1357.0, 1e-6))
+			}
+
+			// Control case: Pass 2 failure/uncertainty (unconfirmed_target_or_activity) should still recover verified chunk reps.
+			controlGaps := []workoutprogress.Gap{{Start: 1347.10, End: 1357.00, Clock: "media", Reason: "unconfirmed_target_or_activity"}}
+			recoveredCtrl, recoveredCtrlGaps := mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), controlGaps, []db.ChunkAnalysisResult{partner}, WorkoutTypeWOD, true)
+			Expect(recoveredCtrl).To(HaveLen(3))
+			Expect(recoveredCtrl[2].ID).To(Equal("chunk-41924"))
+			Expect(recoveredCtrlGaps).To(BeEmpty())
+		})
+
+		It("rejects ambiguous, low-confidence, or out-of-frame-isolated standalone Pass 1 fallback chunks", func() {
+			ambiguousChunk := partnerWallballChunk(0.90, `{"ambiguous":true,"confidence":0.90}`)
+			got, _ := mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), nil, []db.ChunkAnalysisResult{ambiguousChunk}, WorkoutTypeWOD, true)
+			Expect(got).To(HaveLen(2), "ambiguous standalone chunk must not be inserted")
+
+			lowConfChunk := partnerWallballChunk(0.55, `{"ambiguous":false,"confidence":0.55}`)
+			got, _ = mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), nil, []db.ChunkAnalysisResult{lowConfChunk}, WorkoutTypeWOD, true)
+			Expect(got).To(HaveLen(2), "low-confidence standalone chunk must not be inserted")
+
+			// Exact 41923 -> 41924 -> 41925 isolated out-of-frame perimeter sequence without a covering Pass 2 gap:
+			outOfFrameLeft := db.ChunkAnalysisResult{
+				ID:                   41923,
+				SessionID:            "WOD-20261208-01M99M6BPT55FERBG0W4DBX533",
+				ProfileID:            10,
+				Status:               "COMPLETED",
+				FilePath:             "gs://bucket/videos/10/WOD-20261208-01M99M6BPT55FERBG0W4DBX533/chunk_41923.mp4",
+				ExerciseType:         "Wallball Shot",
+				StartSecs:            fPtr(1350.45),
+				EndSecs:              fPtr(1360.35),
+				MediaStartSecs:       fPtr(1337.20),
+				MediaEndSecs:         fPtr(1347.10),
+				TargetConfidence:     0.85,
+				TargetCues:           `{"ambiguous":false,"confidence":0.85}`,
+				MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":9.90,"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[{"start_secs":0,"end_secs":9.9,"reason":"target person is mostly out of frame on the right edge"}]}`),
+			}
+			partner := partnerWallballChunk(0.85, `{"matched_cues":["어두운 반팔 티셔츠","짧은 검은 머리"],"ambiguous":false,"confidence":0.85}`)
+			restRight := db.ChunkAnalysisResult{
+				ID:                   41925,
+				SessionID:            "WOD-20261208-01M99M6BPT55FERBG0W4DBX533",
+				ProfileID:            10,
+				Status:               "COMPLETED",
+				FilePath:             "gs://bucket/videos/10/WOD-20261208-01M99M6BPT55FERBG0W4DBX533/chunk_41925.mp4",
+				ExerciseType:         "None",
+				StartSecs:            fPtr(1370.25),
+				EndSecs:              fPtr(1380.22),
+				MediaStartSecs:       fPtr(1357.00),
+				MediaEndSecs:         fPtr(1366.97),
+				TargetConfidence:     0.90,
+				TargetCues:           `{"ambiguous":false,"confidence":0.90}`,
+				MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":9.97,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`),
+			}
+
+			got, _ = mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), nil, []db.ChunkAnalysisResult{outOfFrameLeft, partner, restRight}, WorkoutTypeWOD, true)
+			Expect(got).To(HaveLen(2), "isolated chunk immediately after out-of-frame exit and followed by rest must not be inserted")
 		})
 	})
 })

@@ -103,7 +103,9 @@ var _ = Describe("runFFmpegMixAudio media integrity", func() {
 			Expect(w.runFFmpegMixAudio(context.Background(), source, narration, output)).To(Succeed())
 			Expect(verifyVideoFrameSequence(context.Background(), output, []videoFrameSignature{frames})).To(Succeed())
 			Expect(verifyVideoDuration(context.Background(), output, 3, 0.1)).To(Succeed())
-			Expect(videoHasAudioStream(context.Background(), output)).To(BeTrue())
+			prof, err := probeChunkStreamProfile(context.Background(), output)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(prof.HasAudio).To(BeTrue())
 		},
 		Entry("short narration over a truly audio-free video", false, 0.25),
 		Entry("narration longer than an audio-free video", false, 5.0),

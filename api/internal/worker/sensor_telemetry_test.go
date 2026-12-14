@@ -1,16 +1,15 @@
 package worker_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
+	"net/http"
+	"strings"
 	"time"
 
-	gcs "cloud.google.com/go/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -19,55 +18,15 @@ import (
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
-	"strings"
 )
-
-type mockSensorStorageClient struct {
-	content    string
-	generation int64
-	readErr    error
-}
-
-func (m *mockSensorStorageClient) DownloadFile(ctx context.Context, gcsURI, destPath string) error {
-	return nil
-}
-func (m *mockSensorStorageClient) DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error {
-	return nil
-}
-func (m *mockSensorStorageClient) BucketName() string {
-	return "test-bucket"
-}
-func (m *mockSensorStorageClient) UploadFromFile(ctx context.Context, localPath, objectName string) (string, error) {
-	return "", nil
-}
-func (m *mockSensorStorageClient) ListObjects(ctx context.Context, prefix string) ([]string, error) {
-	return nil, nil
-}
-func (m *mockSensorStorageClient) ObjectAttrs(ctx context.Context, objectName string) (*gcs.ObjectAttrs, error) {
-	return &gcs.ObjectAttrs{
-		Size:        int64(len(m.content)),
-		ContentType: "application/x-ndjson",
-		Generation:  m.generation,
-	}, nil
-}
-func (m *mockSensorStorageClient) NewReaderWithGeneration(ctx context.Context, objectName string, gen int64) (io.ReadCloser, error) {
-	if m.readErr != nil {
-		return nil, m.readErr
-	}
-	return io.NopCloser(stringsReader(m.content)), nil
-}
-
-func stringsReader(s string) io.Reader {
-	return bytes.NewReader([]byte(s))
-}
 
 var _ = Describe("SensorTelemetry", func() {
 	var (
-		dbConn      *gorm.DB
-		w           *worker.Worker
-		mockStorage *mockSensorStorageClient
-		profile     db.Profile
-		analysis    db.AnalysisResult
+		dbConn           *gorm.DB
+		w                *worker.Worker
+		storageTransport *testhelpers.MockTransport
+		profile          db.Profile
+		analysis         db.AnalysisResult
 	)
 
 	BeforeEach(func() {
@@ -81,8 +40,10 @@ var _ = Describe("SensorTelemetry", func() {
 			BirthYear: &birthYear,
 		})
 
-		mockStorage = &mockSensorStorageClient{generation: 100}
-		w = worker.NewWorker(dbConn, mockStorage, "test-bucket", nil, nil, zap.NewNop())
+		storageTransport = testhelpers.NewMockTransport()
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+		w = worker.NewWorker(dbConn, storageClient, "test-bucket", nil, nil, zap.NewNop())
 	})
 
 	It("processes valid sensor telemetry, computes HR bonus, and transitions state to COMPLETED", func() {
@@ -96,7 +57,11 @@ var _ = Describe("SensorTelemetry", func() {
 {"k":"end","t":6000,"pause_intervals":[],"device":{"battery_percent_end":90},"summary":{"hr_samples":3,"acc_samples":0,"dropped_packets":null,"gaps":0,"write_failures":0,"dropped_lines":0}}
 `, sessionID, profile.ID)
 
-		mockStorage.content = ndjsonContent
+		objectName := fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_%s.ndjson", profile.ID, sessionID, reqUUID)
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get(fmt.Sprintf("/test-bucket/%s?generation=100", objectName)).
+			Reply(http.StatusOK).
+			BodyString(ndjsonContent)
 		h := sha256.Sum256([]byte(ndjsonContent))
 		shaStr := hex.EncodeToString(h[:])
 
@@ -105,7 +70,7 @@ var _ = Describe("SensorTelemetry", func() {
 		procData := map[string]any{
 			"schema_version":    1,
 			"request_id":        reqUUID,
-			"object_name":       fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_%s.ndjson", profile.ID, sessionID, reqUUID),
+			"object_name":       objectName,
 			"target_generation": "100",
 			"size_bytes":        int64(len(ndjsonContent)),
 			"sha256":            shaStr,
@@ -135,6 +100,7 @@ var _ = Describe("SensorTelemetry", func() {
 
 		err = w.HandleSensorTelemetryTask(context.Background(), task)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(storageTransport.Verify()).To(Succeed())
 
 		// Verify row in DB is COMPLETED
 		var updated db.AnalysisResult
@@ -246,7 +212,11 @@ var _ = Describe("SensorTelemetry", func() {
 			sid := fmt.Sprintf("WOD-20261025-01HYBRIDV3000%d", idx)
 			reqID := fmt.Sprintf("d0000000-0000-0000-0000-00000000000%d", idx)
 			ndjson := buildV3NDJSON(sid)
-			mockStorage.content = ndjson
+			objectName := fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_%s.ndjson", profile.ID, sid, reqID)
+			storageTransport.New(testhelpers.GCSBaseURL).
+				Get(fmt.Sprintf("/test-bucket/%s?generation=100", objectName)).
+				Reply(http.StatusOK).
+				BodyString(ndjson)
 			sumHash := sha256.Sum256([]byte(ndjson))
 
 			restSrc := "profile"
@@ -256,7 +226,7 @@ var _ = Describe("SensorTelemetry", func() {
 			procData := map[string]any{
 				"schema_version":    1,
 				"request_id":        reqID,
-				"object_name":       fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_%s.ndjson", profile.ID, sid, reqID),
+				"object_name":       objectName,
 				"target_generation": "100",
 				"size_bytes":        int64(len(ndjson)),
 				"sha256":            hex.EncodeToString(sumHash[:]),
@@ -295,6 +265,7 @@ var _ = Describe("SensorTelemetry", func() {
 			task, err := worker.NewSensorTelemetryTask(row.ID, profile.ID, reqID, 1)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
 
 			var updatedRow db.AnalysisResult
 			Expect(dbConn.First(&updatedRow, row.ID).Error).NotTo(HaveOccurred())

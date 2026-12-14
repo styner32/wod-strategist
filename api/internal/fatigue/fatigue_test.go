@@ -61,6 +61,16 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 				}
 			}
 		})
+
+		It("maps Bar-Facing Burpee and Burpee Over Bar (including BFB/BOB aliases) to jump-over-bar burpee weights", func() {
+			for _, name := range []string{"Bar-Facing Burpee", "BFB", "Burpee Over Bar", "BOB"} {
+				w := fatigue.GetMovementWeights(name)
+				Expect(w.CardioMetabolic).To(Equal(1.0), name)
+				Expect(w.ShouldersPush).To(Equal(0.6), name)
+				Expect(w.QuadsSquat).To(BeNumerically(">=", 0.6), name)
+				Expect(w.PosteriorChain).To(BeNumerically(">=", 0.4), name)
+			}
+		})
 	})
 
 	Context("ComputeSessionMuscleLoads", func() {
@@ -88,6 +98,53 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 			Expect(loads).To(BeNil())
 			_, ok = fatigue.ComputeSessionMuscleLoads(`{"movements":{"Power Clean":{"form":80}}}`)
 			Expect(ok).To(BeTrue(), "legacy scores without an intensity key stay readable")
+		})
+
+		It("applies the 0.5 minimum intensity floor for explicit non-v1 intensity=0 instead of 1.0", func() {
+			warmupLoads, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":0,"movements":{"Front Squat":{"form":85}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(warmupLoads[fatigue.GroupQuadsSquat]).To(Equal(13.5))
+
+			wodLoads, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"Front Squat":{"form":85}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(wodLoads[fatigue.GroupQuadsSquat]).To(Equal(27.0))
+
+			legacyLoads, ok := fatigue.ComputeSessionMuscleLoads(`{"movements":{"Front Squat":{"form":85}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(legacyLoads[fatigue.GroupQuadsSquat]).To(Equal(27.0))
+		})
+
+		It("excludes stretching and mobility movements from muscle loads while preserving real lunges", func() {
+			for _, name := range []string{
+				"runner's lunge", "Runner’s Lunge", "World's Greatest Stretch", "Hamstring Stretch",
+				"Hip Mobility", "Yoga", "Pigeon Pose", "Child's Pose", "Downward Dog", "Cat-Cow",
+				"햄스트링 스트레칭",
+			} {
+				Expect(fatigue.IsNonLoadMovement(name)).To(BeTrue(), name)
+			}
+			for _, name := range []string{
+				"Lunge", "Walking Lunge", "DB Overhead Lunge", "Barbell Lunge",
+				"Back Squat", "Front Squat", "Air Squat", "Dead Hang",
+			} {
+				Expect(fatigue.IsNonLoadMovement(name)).To(BeFalse(), name)
+			}
+
+			Expect(fatigue.GetMovementWeights("Runner's Lunge")).To(Equal(fatigue.MovementMuscleWeights{}))
+			Expect(fatigue.GetMovementWeights("Hamstring Stretch")).To(Equal(fatigue.MovementMuscleWeights{}))
+
+			mobilityOnly, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":0,"movements":{"Runner's Lunge":{"form":80},"World's Greatest Stretch":{"form":80},"Yoga":{"form":80}}}`)
+			Expect(ok).To(BeFalse())
+			Expect(mobilityOnly).To(BeNil())
+
+			frontOnly, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"Front Squat":{"form":80}}}`)
+			Expect(ok).To(BeTrue())
+			withMobility, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"Front Squat":{"form":80},"Runner's Lunge":{"form":80}}}`)
+			Expect(ok).To(BeTrue())
+			Expect(withMobility).To(Equal(frontOnly))
+
+			shortToken, ok := fatigue.ComputeSessionMuscleLoads(`{"intensity":70,"movements":{"box":{},"ring":{}}}`)
+			Expect(ok).To(BeFalse())
+			Expect(shortToken).To(BeNil())
 		})
 	})
 
@@ -547,4 +604,133 @@ var _ = Describe("Recent WOD effort reflection", func() {
 		Entry("a range containing the score", 6, "RPE 6~7 (회복 및 기술 중심)", 6, "RPE 6~7 (회복 및 기술 중심)"),
 		Entry("an empty label", 7, "", 7, "RPE 7"),
 	)
+})
+
+var _ = Describe("ComputeCurrentReadiness with RawMuscleLoads (v3 observation decay)", func() {
+	It("produces identical readiness whether WARMUP and WOD are recorded as two separate sessions or one combined session", func() {
+		now := time.Now().UTC()
+		workoutAt := now.Add(-1 * time.Hour)
+
+		warmupRaw := map[string]float64{
+			fatigue.GroupShouldersPush:   6.0,
+			fatigue.GroupUpperPullGrip:   7.5,
+			fatigue.GroupPosteriorChain:  19.0,
+			fatigue.GroupQuadsSquat:      16.0,
+			fatigue.GroupCoreMidline:     14.0,
+			fatigue.GroupCardioMetabolic: 13.0,
+		}
+		wodRaw := map[string]float64{
+			fatigue.GroupShouldersPush:   18.0,
+			fatigue.GroupUpperPullGrip:   19.0,
+			fatigue.GroupPosteriorChain:  40.0,
+			fatigue.GroupQuadsSquat:      45.0,
+			fatigue.GroupCoreMidline:     36.0,
+			fatigue.GroupCardioMetabolic: 32.0,
+		}
+		combinedRaw := make(map[string]float64, len(fatigue.AllMuscleGroups))
+		for _, g := range fatigue.AllMuscleGroups {
+			combinedRaw[g] = warmupRaw[g] + wodRaw[g]
+		}
+
+		splitEvidence := fatigue.EvidenceCounts{TotalSessions: 2, ValidSessions: 2}
+		combinedEvidence := fatigue.EvidenceCounts{TotalSessions: 1, ValidSessions: 1}
+
+		splitReadiness := fatigue.ComputeCurrentReadiness([]fatigue.SessionLoadRecord{
+			{SessionID: "warmup-1", CreatedAt: workoutAt, RawMuscleLoads: warmupRaw},
+			{SessionID: "wod-1", CreatedAt: workoutAt, RawMuscleLoads: wodRaw},
+		}, splitEvidence, now)
+
+		combinedReadiness := fatigue.ComputeCurrentReadiness([]fatigue.SessionLoadRecord{
+			{SessionID: "combined-1", CreatedAt: workoutAt, RawMuscleLoads: combinedRaw},
+		}, combinedEvidence, now)
+
+		Expect(splitReadiness.OverallFatigueScore).NotTo(BeNil())
+		Expect(*splitReadiness.OverallFatigueScore).To(BeNumerically(">", 0))
+		Expect(splitReadiness.OverallFatigueScore).To(Equal(combinedReadiness.OverallFatigueScore))
+		Expect(splitReadiness.Muscles).To(Equal(combinedReadiness.Muscles))
+	})
+
+	It("saturates multi-day raw loads without pegging all muscles at 100 and decays smoothly over 22h and 46h", func() {
+		now := time.Now().UTC()
+		evidence := fatigue.EvidenceCounts{TotalSessions: 3, ValidSessions: 3}
+		records := []fatigue.SessionLoadRecord{
+			{
+				SessionID: "day-1",
+				CreatedAt: now.Add(-1 * time.Hour),
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupShouldersPush:   35.0,
+					fatigue.GroupUpperPullGrip:   20.0,
+					fatigue.GroupPosteriorChain:  70.0,
+					fatigue.GroupQuadsSquat:      65.0,
+					fatigue.GroupCoreMidline:     45.0,
+					fatigue.GroupCardioMetabolic: 50.0,
+				},
+			},
+			{
+				SessionID: "day-2",
+				CreatedAt: now.Add(-25 * time.Hour),
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupShouldersPush:   35.0,
+					fatigue.GroupUpperPullGrip:   20.0,
+					fatigue.GroupPosteriorChain:  70.0,
+					fatigue.GroupQuadsSquat:      65.0,
+					fatigue.GroupCoreMidline:     45.0,
+					fatigue.GroupCardioMetabolic: 50.0,
+				},
+			},
+			{
+				SessionID: "day-3",
+				CreatedAt: now.Add(-49 * time.Hour),
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupShouldersPush:   35.0,
+					fatigue.GroupUpperPullGrip:   20.0,
+					fatigue.GroupPosteriorChain:  70.0,
+					fatigue.GroupQuadsSquat:      65.0,
+					fatigue.GroupCoreMidline:     45.0,
+					fatigue.GroupCardioMetabolic: 50.0,
+				},
+			},
+		}
+
+		r0 := fatigue.ComputeCurrentReadiness(records, evidence, now)
+		r22 := fatigue.ComputeCurrentReadiness(records, evidence, now.Add(22*time.Hour))
+		r46 := fatigue.ComputeCurrentReadiness(records, evidence, now.Add(46*time.Hour))
+
+		Expect(r0.OverallFatigueScore).NotTo(BeNil())
+		Expect(r0.Muscles[fatigue.GroupPosteriorChain].FatigueScore).To(BeNumerically("<", 95))
+		Expect(r0.Muscles[fatigue.GroupPosteriorChain].FatigueScore).To(BeNumerically(">", r0.Muscles[fatigue.GroupUpperPullGrip].FatigueScore+20))
+
+		Expect(*r0.OverallFatigueScore).To(BeNumerically(">", *r22.OverallFatigueScore))
+		Expect(*r22.OverallFatigueScore).To(BeNumerically(">", *r46.OverallFatigueScore))
+	})
+
+	It("converts legacy v2 MuscleLoads via inverse saturation when mixed with v3 RawMuscleLoads and safely clamps 100-point legacy scores", func() {
+		now := time.Now().UTC()
+		evidence := fatigue.EvidenceCounts{TotalSessions: 2, ValidSessions: 2}
+		records := []fatigue.SessionLoadRecord{
+			{
+				SessionID: "v3-recent",
+				CreatedAt: now,
+				RawMuscleLoads: map[string]float64{
+					fatigue.GroupQuadsSquat: 40.0,
+				},
+			},
+			{
+				SessionID: "v2-legacy",
+				CreatedAt: now,
+				MuscleLoads: map[string]float64{
+					fatigue.GroupQuadsSquat:     85.0,
+					fatigue.GroupPosteriorChain: 100.0,
+					fatigue.GroupShouldersPush:  0.0,
+				},
+			},
+		}
+
+		res := fatigue.ComputeCurrentReadiness(records, evidence, now)
+
+		Expect(res.OverallFatigueScore).NotTo(BeNil())
+		Expect(res.Muscles[fatigue.GroupQuadsSquat].FatigueScore).To(BeNumerically("~", 78, 1))
+		Expect(res.Muscles[fatigue.GroupPosteriorChain].FatigueScore).To(BeNumerically("~", 94, 1))
+		Expect(res.Muscles[fatigue.GroupShouldersPush].FatigueScore).To(Equal(0))
+	})
 })

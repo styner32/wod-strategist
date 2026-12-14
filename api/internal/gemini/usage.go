@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	argonMaxOutputTokens = int32(32768)
-	argonRequestTimeout  = 20 * time.Minute
+	frontier4MaxOutputTokens = int32(32768)
+	frontier4RequestTimeout  = 20 * time.Minute
 )
 
 // generateContent retains only usage metadata for accounting, including empty or
@@ -27,7 +27,7 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		if config != nil {
 			bounded = *config
 		}
-		bounded.MaxOutputTokens = argonMaxOutputTokens
+		bounded.MaxOutputTokens = frontier4MaxOutputTokens
 		if bounded.ThinkingConfig == nil {
 			bounded.ThinkingConfig = c.thinkingConfigForModel(model)
 		} else {
@@ -40,7 +40,7 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		}
 		config = &bounded
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, argonRequestTimeout)
+		ctx, cancel = context.WithTimeout(ctx, frontier4RequestTimeout)
 		defer cancel()
 	} else {
 		needStripBudget := gemini4 && config != nil && config.ThinkingConfig != nil && config.ThinkingConfig.ThinkingBudget != nil
@@ -67,6 +67,22 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 			}
 			config = &cfgCopy
 		}
+	}
+	schema := ResponseSchemaFromContext(ctx)
+	maxTokens := MaxOutputTokensFromContext(ctx)
+	if schema != nil || maxTokens > 0 {
+		cfgCopy := genai.GenerateContentConfig{}
+		if config != nil {
+			cfgCopy = *config
+		}
+		if schema != nil {
+			cfgCopy.ResponseMIMEType = "application/json"
+			cfgCopy.ResponseSchema = schema
+		}
+		if maxTokens > 0 {
+			cfgCopy.MaxOutputTokens = maxTokens
+		}
+		config = &cfgCopy
 	}
 	captured := &VideoModeResult{}
 	retryCapture := &retryAfterCapture{}
@@ -101,11 +117,11 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		}
 	}
 	usage := UsageFromComparisonWithThoughts(envelope.Usage, model, thoughts.String())
-	if frontier4 && err == nil {
-		if envelope.ContinuationToken != "" {
+	if err == nil {
+		if frontier4 && envelope.ContinuationToken != "" {
 			return nil, usage, fmt.Errorf("%s output is incomplete: continuation is required", model)
 		}
-		if resp != nil {
+		if (frontier4 || schema != nil || maxTokens > 0) && resp != nil {
 			for _, candidate := range resp.Candidates {
 				if candidate != nil && candidate.FinishReason == genai.FinishReasonMaxTokens {
 					return nil, usage, fmt.Errorf("%s output is incomplete: MAX_TOKENS", model)
@@ -116,14 +132,9 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 	return resp, usage, err
 }
 
-// UsageFromComparison preserves missing counters rather than inventing zeros.
-// Legacy int32 counters remain for existing reanalysis response contracts.
-func UsageFromComparison(details *ComparisonUsage, model string) *TokenUsage {
-	return UsageFromComparisonWithThoughts(details, model, "")
-}
-
 // UsageFromComparisonWithThoughts attaches an optional thought summary (`json:"-"`)
 // alongside token usage metadata without exposing thought text in JSON payloads.
+// Preserves missing counters rather than inventing zeros.
 func UsageFromComparisonWithThoughts(details *ComparisonUsage, model, thoughtSummary string) *TokenUsage {
 	usage := &TokenUsage{Model: model, Details: details, ThoughtSummary: thoughtSummary}
 	if details != nil {

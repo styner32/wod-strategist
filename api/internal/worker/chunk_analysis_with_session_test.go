@@ -19,6 +19,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
@@ -533,5 +534,90 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		var count int64
 		Expect(dbConn.Model(&db.ChunkAnalysisResult{}).Where("session_id = ?", otherSessionID).Count(&count).Error).To(Succeed())
 		Expect(count).To(BeZero())
+	})
+
+	It("returns a retryable error, records token usage, and persists no row when Gemini returns truncated structured JSON", func() {
+		chunkURI := "gs://test-bucket/chunks/sess-truncated-json/chunk_001.mp4"
+		testhelpers.MockGCSDownload(storageTransport, chunkURI)
+
+		transport := testhelpers.NewMockTransport()
+		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:       geminiAPIKey,
+			BaseURL:      geminiBaseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		w.GeminiClient = realClient
+
+		transport.New(geminiBaseURL).
+			Post("/upload/v1beta/files").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").
+			JSON(map[string]any{})
+		transport.New(geminiBaseURL).
+			Post("/upload-session").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			Header("X-Goog-Upload-Status", "final").
+			JSON(map[string]any{
+				"file": map[string]any{
+					"name": "files/mock-chunk",
+					"uri":  geminiBaseURL + "/files/mock-chunk",
+				},
+			})
+		transport.New(geminiBaseURL).
+			Get("/v1beta/files/mock-chunk").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{"name": "files/mock-chunk", "state": "ACTIVE"})
+		transport.New(geminiBaseURL).
+			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": `{"has_exercise":true,"movement_observations":{"target_state":"ident`}},
+					},
+				}},
+				"usageMetadata": map[string]any{
+					"promptTokenCount":     150,
+					"candidatesTokenCount": 400,
+					"totalTokenCount":      550,
+				},
+			})
+		transport.New(geminiBaseURL).
+			Delete("/v1beta/files/mock-chunk").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			Reply(http.StatusOK).
+			JSON(map[string]any{})
+
+		task, err := NewChunkAnalysisWithSessionTask(
+			sessionID,
+			chunkURI,
+			profile.ID,
+			0.0, 10.0,
+			110,
+			0.3,
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		err = w.HandleChunkAnalysisWithSessionTask(context.Background(), task)
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, asynq.SkipRetry)).To(BeFalse())
+		Expect(errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse)).To(BeTrue())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+
+		var chunkCount int64
+		Expect(dbConn.Model(&db.ChunkAnalysisResult{}).Where("session_id = ?", sessionID).Count(&chunkCount).Error).To(Succeed())
+		Expect(chunkCount).To(BeZero())
+
+		var usageCount int64
+		Expect(dbConn.Model(&db.TokenUsage{}).Where("session_id = ? AND task_type = ?", sessionID, "chunk:analysis").Count(&usageCount).Error).To(Succeed())
+		Expect(usageCount).To(Equal(int64(1)))
 	})
 })

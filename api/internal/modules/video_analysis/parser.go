@@ -2,6 +2,7 @@ package video_analysis
 
 import (
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -48,8 +49,138 @@ type scannedChunkBlocks struct {
 	cleanText            string
 }
 
+func parseStructuredChunkResponse(raw string, opts ParseChunkOptions) (ParsedChunkAnalysis, bool) {
+	candidate := unwrapJSONFence(raw)
+	if !strings.HasPrefix(candidate, "{") {
+		return ParsedChunkAnalysis{}, false
+	}
+
+	var doc structuredChunkResponse
+	if err := json.Unmarshal([]byte(candidate), &doc); err != nil || doc.HasExercise == nil {
+		return ParsedChunkAnalysis{}, false
+	}
+
+	exerciseType := ""
+	output := ""
+	observedSignals := "{}"
+	if *doc.HasExercise {
+		exerciseType = strings.TrimSpace(doc.ExerciseType)
+		output = strings.TrimSpace(doc.CoachingFeedback)
+		if blocks := rawJSONBlocks(doc.ObservedSignals); len(blocks) > 0 {
+			observedSignals = SanitizeObservedSignals(blocks[0])
+		}
+	}
+
+	targetCues, targetConfidence := parseTargetPersonBlocks(rawJSONBlocks(doc.TargetPerson))
+
+	parsed := ParsedChunkAnalysis{
+		ExerciseType:     exerciseType,
+		Output:           output,
+		ObservedSignals:  observedSignals,
+		TargetCues:       targetCues,
+		TargetConfidence: targetConfidence,
+	}
+	if opts.CaptureFeedbackEnabled {
+		parsed.CaptureAssessment = parseCaptureAssessmentBlocks(rawJSONBlocks(doc.CaptureAssessment))
+	}
+	if opts.ActivityCountingEnabled {
+		parsed.MovementObservations = parseMovementObservationBlocks(rawJSONBlocks(doc.MovementObservations), opts.DurationSecs, exerciseType)
+	}
+	return parsed, true
+}
+
+// ErrMalformedStructuredChunkResponse indicates the model emitted a structured JSON
+// envelope (often truncated, wrong root type, or missing required keys) rather than legacy plain-text output.
+var ErrMalformedStructuredChunkResponse = errors.New("malformed structured chunk JSON response")
+
+func unwrapJSONFence(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "```") && strings.HasSuffix(trimmed, "```") {
+		if nl := strings.IndexByte(trimmed, '\n'); nl != -1 && nl < len(trimmed)-3 {
+			tag := strings.TrimSpace(trimmed[3:nl])
+			if tag == "" || strings.EqualFold(tag, "json") {
+				return strings.TrimSpace(trimmed[nl+1 : len(trimmed)-3])
+			}
+		}
+	}
+	return trimmed
+}
+
+func isStructuredJSONArrayPrefix(s string) bool {
+	if !strings.HasPrefix(s, "[") {
+		return false
+	}
+	rest := strings.TrimSpace(s[1:])
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ']', '{', '[', '"', '-':
+		return true
+	default:
+		if rest[0] >= '0' && rest[0] <= '9' {
+			return true
+		}
+		return strings.HasPrefix(rest, "true") || strings.HasPrefix(rest, "false") || strings.HasPrefix(rest, "null")
+	}
+}
+
+func isStructuredJSONBodyPrefix(body string) bool {
+	cleaned := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(body), "```"))
+	return strings.HasPrefix(cleaned, "{") || isStructuredJSONArrayPrefix(cleaned) || cleaned == "null"
+}
+
+func looksLikeStructuredJSON(raw string) bool {
+	candidate := unwrapJSONFence(raw)
+	if strings.HasPrefix(candidate, "{") || isStructuredJSONArrayPrefix(candidate) || candidate == "null" {
+		return true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "```") {
+		return false
+	}
+	if nl := strings.IndexByte(trimmed, '\n'); nl != -1 {
+		tag := strings.TrimSpace(trimmed[3:nl])
+		if tag == "" || strings.EqualFold(tag, "json") {
+			return isStructuredJSONBodyPrefix(trimmed[nl+1:])
+		}
+		return false
+	}
+	after := strings.TrimSpace(trimmed[3:])
+	if len(after) >= 4 && strings.EqualFold(after[:4], "json") &&
+		(len(after) == 4 || after[4] == ' ' || after[4] == '\t' || after[4] == '\r' || after[4] == '{' || after[4] == '[') {
+		after = strings.TrimSpace(after[4:])
+	}
+	return isStructuredJSONBodyPrefix(after)
+}
+
+func rawJSONBlocks(raw json.RawMessage) []string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	return []string{trimmed}
+}
+
+// ParseChunkResponseStrict parses a Gemini chunk response and rejects malformed
+// or truncated structured JSON outputs instead of falling back to legacy plain-text output.
+func ParseChunkResponseStrict(raw string, opts ParseChunkOptions) (ParsedChunkAnalysis, error) {
+	if parsed, ok := parseStructuredChunkResponse(raw, opts); ok {
+		return parsed, nil
+	}
+	if looksLikeStructuredJSON(raw) {
+		return ParsedChunkAnalysis{}, ErrMalformedStructuredChunkResponse
+	}
+	return ParseChunkResponse(raw, opts), nil
+}
+
 // ParseChunkResponse parses a raw Gemini chunk analysis response in a single pass.
 func ParseChunkResponse(raw string, opts ParseChunkOptions) ParsedChunkAnalysis {
+	// new structured response parser that combine all tokenized blocks into a single parsed response
+	if parsed, ok := parseStructuredChunkResponse(raw, opts); ok {
+		return parsed
+	}
+
 	blocks := scanFencedBlocks(raw)
 	exerciseType, cleanOutput := extractExerciseTag(blocks.cleanText)
 
@@ -155,7 +286,7 @@ func SanitizeObservedSignals(raw string) string {
 	activityState, _ := values["activity_state"].(string)
 	fatigueEstablished, _ := values["fatigue_visually_established"].(bool)
 
-	if isNonExerciseMovement(movement) || isExplicitNonExerciseActivity(activityState) || strings.EqualFold(strings.TrimSpace(activityState), "unknown") {
+	if IsNonExerciseMovement(movement) || IsExplicitNonExerciseActivity(activityState) || strings.EqualFold(strings.TrimSpace(activityState), "unknown") {
 		clearFatigueSignals(values)
 	} else if fatigueEstablished {
 		evidenceTypes := AllowedFatigueEvidenceTypes(values["fatigue_evidence_types"])
@@ -304,8 +435,8 @@ func parseTargetPersonBlocks(blocks []string) (string, float64) {
 	}
 	merged.Confidence = conf
 	merged.Boxes = validTrackingBoxes(merged.Boxes)
-	merged.FrameRegion = sanitizeTrackingLabel(merged.FrameRegion)
-	merged.Station = sanitizeTrackingLabel(merged.Station)
+	merged.FrameRegion = SanitizeTrackingLabel(merged.FrameRegion)
+	merged.Station = SanitizeTrackingLabel(merged.Station)
 	merged.ReferenceImage = ""
 
 	cleanedJSON, err := json.Marshal(merged)
@@ -347,7 +478,7 @@ func parseMovementObservationBlocks(blocks []string, duration float64, exerciseT
 	for _, body := range blocks {
 		observations, _ = activity.Decode([]byte(body), 0, duration)
 	}
-	if isNonExerciseMovement(exerciseType) && observations.ActivityState == "exercise" {
+	if IsNonExerciseMovement(exerciseType) && observations.ActivityState == "exercise" {
 		observations = activity.Unknown(0, duration, "conflicting_exercise_state")
 	}
 	raw, _ := json.Marshal(observations)

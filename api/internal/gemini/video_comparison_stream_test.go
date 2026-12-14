@@ -77,7 +77,7 @@ var _ = Describe("Streaming video comparison", func() {
 		var events []StreamProgress
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		r := newClient(gatedStreamTransport{base: transport, gate: gate, first: len(first)}).CompareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{RawResponse: &raw, OnEvent: func(p StreamProgress) {
+		r := newClient(gatedStreamTransport{base: transport, gate: gate, first: len(first)}).compareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{RawResponse: &raw, OnEvent: func(p StreamProgress) {
 			events = append(events, p)
 			if p.Event == 1 {
 				close(gate)
@@ -103,7 +103,7 @@ var _ = Describe("Streaming video comparison", func() {
 
 	It("can lower media resolution while keeping HIGH thinking and Agentic processing", func() {
 		transport.New(base).Post(path).MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
-		r := newClient(transport).CompareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "DB windows only", genai.MediaProcessingAgentic, StreamComparisonOptions{MediaResolution: genai.MediaResolutionLow})
+		r := newClient(transport).compareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "DB windows only", genai.MediaProcessingAgentic, StreamComparisonOptions{MediaResolution: genai.MediaResolutionLow})
 		Expect(r.Outcome).To(Equal("completed"))
 		Expect(string(r.Request)).To(ContainSubstring(`"thinkingLevel":"HIGH"`))
 		Expect(string(r.Request)).To(ContainSubstring(`"mediaProcessing":"AGENTIC"`))
@@ -117,7 +117,7 @@ var _ = Describe("Streaming video comparison", func() {
 		var raw bytes.Buffer
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		r := newClient(gatedStreamTransport{base: transport, gate: gate, first: len(first)}).CompareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{RawResponse: &raw})
+		r := newClient(gatedStreamTransport{base: transport, gate: gate, first: len(first)}).compareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{RawResponse: &raw})
 		Expect(r.Outcome).To(Equal("failed"))
 		Expect(r.Error).To(ContainSubstring("deadline exceeded"))
 		Expect(r.MediaToolCalls).To(Equal(1))
@@ -132,7 +132,7 @@ var _ = Describe("Streaming video comparison", func() {
 		body := strings.ReplaceAll(first+last, `"toolType":"MEDIA_PROCESSING"`, `"id":"call_507536"`)
 		transport.New(base).Post(path).Reply(200).Body([]byte(body))
 		var events []StreamProgress
-		r := newClient(transport).CompareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{OnEvent: func(p StreamProgress) { events = append(events, p) }})
+		r := newClient(transport).compareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{OnEvent: func(p StreamProgress) { events = append(events, p) }})
 		Expect(r.Outcome).To(Equal("completed"))
 		Expect(r.UntypedToolCalls).To(Equal(1))
 		Expect(r.UntypedToolResponses).To(Equal(1))
@@ -144,7 +144,7 @@ var _ = Describe("Streaming video comparison", func() {
 		body := "data: " + `{"candidates":[{"index":0,"finishReason":"TOO_MANY_TOOL_CALLS","content":{"parts":[{"toolCall":{"id":"terminal"}},{"text":""}]}},{"content":{"parts":[{"toolResponse":{"id":"terminal"}}]}}]}` + "\n\n"
 		transport.New(base).Post(path).Reply(200).Body([]byte(body))
 		var progress StreamProgress
-		r := newClient(transport).CompareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{OnEvent: func(p StreamProgress) { progress = p }})
+		r := newClient(transport).compareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{OnEvent: func(p StreamProgress) { progress = p }})
 		Expect(r.FinishReason).To(Equal("TOO_MANY_TOOL_CALLS"))
 		Expect(r.BodyEOF).To(BeTrue())
 		Expect(r.Outcome).To(Equal("failed"))
@@ -155,7 +155,7 @@ var _ = Describe("Streaming video comparison", func() {
 
 	DescribeTable("does not turn empty or failed streams into success", func(status int, body, outcome string) {
 		transport.New(base).Post(path).Reply(status).Body([]byte(body))
-		r := newClient(transport).CompareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{})
+		r := newClient(transport).compareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{})
 		Expect(r.Outcome).To(Equal(outcome))
 		Expect(r.Response).To(Equal([]byte(body)))
 		Expect(r.HTTPAttempts).To(Equal(1))
@@ -173,11 +173,38 @@ var _ = Describe("Streaming video comparison", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 		transport.New(base).Post(path).MatchBodyContains(`"includeThoughts":true`).Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(first + last))
-		r := c.CompareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{})
+		r := c.compareVideoModeStream(context.Background(), base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{})
 		Expect(r.Outcome).To(Equal("completed"))
 		Expect(r.Text).To(Equal("[]"))
 		Expect(r.ThoughtSummary).To(Equal("private thought"))
 		u := UsageFromComparisonWithThoughts(r.Usage, ModelHydrogen4, r.ThoughtSummary)
 		Expect(u.ThoughtSummary).To(Equal("private thought"))
+	})
+
+	It("AnalyzeHighlightAgentic forces MEDIUM thinking, LOW media resolution, and MaxOutputTokens cap", func() {
+		transport.New(base).Post(path).
+			MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
+			MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).
+			MatchBodyContains(`"mediaProcessing":"AGENTIC"`).
+			MatchBodyContains(`"maxOutputTokens":12288`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
+		r := newClient(transport).AnalyzeHighlightAgentic(context.Background(), base+"/files/f", "video/mp4", "observe highlight")
+		Expect(r.Outcome).To(Equal("completed"))
+		Expect(r.HTTPAttempts).To(Equal(1))
+	})
+
+	It("falls back to WithMaxOutputTokens in compareVideoModeStream and lets explicit opts override it", func() {
+		transport.New(base).Post(path).
+			MatchBodyContains(`"maxOutputTokens":4096`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
+		ctx := WithMaxOutputTokens(context.Background(), 4096)
+		r1 := newClient(transport).compareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{})
+		Expect(r1.Outcome).To(Equal("completed"))
+
+		transport.New(base).Post(path).
+			MatchBodyContains(`"maxOutputTokens":8192`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
+		r2 := newClient(transport).compareVideoModeStream(ctx, base+"/files/f", "video/mp4", "prompt", genai.MediaProcessingAgentic, StreamComparisonOptions{MaxOutputTokens: 8192})
+		Expect(r2.Outcome).To(Equal("completed"))
 	})
 })

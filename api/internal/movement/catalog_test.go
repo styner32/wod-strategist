@@ -113,6 +113,20 @@ var _ = Describe("movement catalog", func() {
 		Entry("Korean DB Overhead Lunge", "덤벨 오버헤드 런지", "DB Overhead Lunge"),
 		Entry("Korean DB Overhead Walking Lunge", "덤벨 오버헤드 워킹 런지", "DB Overhead Walking Lunge"),
 		Entry("Korean Burpee Broad Jump", "버피 브로드 점프", "Burpee Broad Jump"),
+		Entry("Bar-Facing Burpee", "Bar-Facing Burpee", "Bar-Facing Burpee"),
+		Entry("Bar-Facing Burpees plural", "Bar-Facing Burpees", "Bar-Facing Burpee"),
+		Entry("Bar Facing Burpee spaced", "bar facing burpee", "Bar-Facing Burpee"),
+		Entry("BFB abbreviation", "BFB", "Bar-Facing Burpee"),
+		Entry("Korean Bar-Facing Burpee", "바 페이싱 버피", "Bar-Facing Burpee"),
+		Entry("Korean Bar-Facing Burpee compact", "바페이싱버피", "Bar-Facing Burpee"),
+		Entry("Burpee Over Bar", "Burpee Over Bar", "Burpee Over Bar"),
+		Entry("Burpees Over Bar plural", "Burpees Over Bar", "Burpee Over Bar"),
+		Entry("Burpee Over the Bar", "Burpee Over the Bar", "Burpee Over Bar"),
+		Entry("Lateral Burpee Over Bar", "Lateral Burpees Over Bar", "Burpee Over Bar"),
+		Entry("BOB abbreviation", "BOB", "Burpee Over Bar"),
+		Entry("Korean Burpee Over Bar", "버피 오버 바", "Burpee Over Bar"),
+		Entry("Korean Burpee Over Bar compact", "버피오버바", "Burpee Over Bar"),
+		Entry("Korean Lateral Burpee Over Bar", "래터럴 버피 오버 바", "Burpee Over Bar"),
 	)
 
 	Describe("traveling and distance-lunge promotion", func() {
@@ -130,6 +144,8 @@ var _ = Describe("movement catalog", func() {
 			Expect(movement.IsTraveling("Power Clean")).To(BeFalse())
 			Expect(movement.IsTraveling("Row")).To(BeFalse())
 			Expect(movement.IsTraveling("Box Jump Over")).To(BeFalse())
+			Expect(movement.IsTraveling("Bar-Facing Burpee")).To(BeFalse())
+			Expect(movement.IsTraveling("Burpee Over Bar")).To(BeFalse())
 
 			Expect(movement.IsTravelingPolicyMovement("DB Overhead Walking Lunge")).To(BeTrue())
 			Expect(movement.IsTravelingPolicyMovement("Burpee Broad Jump")).To(BeTrue())

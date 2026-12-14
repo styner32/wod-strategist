@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 )
 
 const (
@@ -103,7 +105,7 @@ func NormalizeHighlightSegmentsJSON(raw string, options HighlightNormalizeOption
 			// A v2 parent without observations has no exact evidence. Never turn
 			// its padded playback range back into a fabricated observation.
 			if len(segment.Observations) == 0 ||
-				(strings.TrimSpace(segment.Movement) != "" && isNonExerciseMovement(segment.Movement)) {
+				(strings.TrimSpace(segment.Movement) != "" && video_analysis.IsNonExerciseMovement(segment.Movement)) {
 				continue
 			}
 			source := highlightSource{Index: index, Movement: segment.Movement}
@@ -154,53 +156,6 @@ func HighlightSegmentHasObservationType(segment HighlightSegment, kinds ...strin
 		}
 	}
 	return false
-}
-
-// RebuildHighlightSegment validates exact observations and recomputes the
-// parent projection and playback range from only the retained evidence.
-func RebuildHighlightSegment(segment HighlightSegment, options HighlightNormalizeOptions) (HighlightSegment, bool) {
-	options = options.withDefaults()
-	hasTechniqueObservation := HighlightSegmentHasObservationType(segment, HighlightObservationTechnique)
-	preserveEvaluationKeyTag := HighlightSegmentHasTag(segment, HighlightTagKeyMoment) && !hasTechniqueObservation
-	var candidates []highlightCandidate
-	for _, observation := range segment.Observations {
-		start, err := parseTimestampToSeconds(observation.Start)
-		if err != nil {
-			continue
-		}
-		end, err := parseTimestampToSeconds(observation.End)
-		if err != nil || end <= start {
-			continue
-		}
-		if !validObservationType(observation.Type) || !validConfidence(observation.Confidence) {
-			continue
-		}
-		if options.VideoEndSeconds > options.VideoStartSeconds &&
-			(start < options.VideoStartSeconds || end > options.VideoEndSeconds) {
-			continue
-		}
-		tags := []string(nil)
-		if observation.Type == HighlightObservationTechnique || preserveEvaluationKeyTag {
-			tags = append(tags, HighlightTagKeyMoment)
-		}
-		candidates = append(candidates, highlightCandidate{
-			Observation: observation,
-			Movement:    segment.Movement,
-			Tags:        tags,
-			Start:       start,
-			End:         end,
-			Source:      highlightSource{Index: -1},
-		})
-	}
-	if len(candidates) == 0 {
-		return HighlightSegment{}, false
-	}
-
-	group := newHighlightGroup(candidates[0], options)
-	for _, candidate := range candidates[1:] {
-		addCandidateToGroup(&group, candidate)
-	}
-	return buildHighlightEvent(group, options), true
 }
 
 func parseHighlightCandidates(output string, source highlightSource) []highlightCandidate {
@@ -358,7 +313,7 @@ func candidatesFromObservation(observation HighlightObservation, movement string
 	if strings.TrimSpace(movement) == "" {
 		movement = source.Movement
 	}
-	if strings.TrimSpace(movement) != "" && isNonExerciseMovement(movement) {
+	if strings.TrimSpace(movement) != "" && video_analysis.IsNonExerciseMovement(movement) {
 		return nil
 	}
 	observation.Start = formatSegmentTimestamp(start)
@@ -409,7 +364,7 @@ func candidatesFromLegacySegment(segment HighlightSegment, source highlightSourc
 	if movement == "" {
 		movement = strings.TrimSpace(source.Movement)
 	}
-	if strings.TrimSpace(movement) != "" && isNonExerciseMovement(movement) {
+	if strings.TrimSpace(movement) != "" && video_analysis.IsNonExerciseMovement(movement) {
 		return nil
 	}
 	observation := HighlightObservation{

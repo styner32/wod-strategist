@@ -11,6 +11,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
+	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -449,9 +450,9 @@ func (w *Worker) buildInjuryAnalysisPrompt(p InjuryAnalysisPayload) string {
 
 	personalProfile := w.lookupProfileString(p.ProfileID)
 	prompt += fmt.Sprintf("\n\n## 개인 프로필\n%s", personalProfile)
-	prompt += ObservationOnlyRulesPrompt
-	prompt += SpinalObservationRulesPrompt
-	prompt += ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ObservationOnlyRulesPrompt
+	prompt += promptpkg.SpinalObservationRulesPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
 
 	return prompt
 }

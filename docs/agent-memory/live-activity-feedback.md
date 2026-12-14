@@ -33,7 +33,7 @@
   `target_person` instruction (`trackingOutputPrompt`, omitting legacy
   `TargetPersonPrompt` so duplicate blocks are never requested), attaches up to
   two marked reference JPEGs (`trackingReferenceMaxWidth = 512`, placed **after**
-  the video `FileData` part in `AnalyzeChunkVideoWithImages` and
+  the video `FileData` part in `AnalyzeChunkVideo` and
   `AnalyzeSegmentWithModelAndImages` so static snapshots never bias dynamic motion
   judgment; prefers `chunkActive` references over `[NO_EXERCISE]` rest chunks for
   both the latest reference within 60 s of the chunk start and the session anchor)
@@ -121,7 +121,7 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
   when both capture and verified media clocks are continuous (1 ms rounding
   tolerance). Actual pauses/camera cooldown are hard evidence boundaries.
 - Own repetitions by completion in `(core_start, core_end]`; clip timed events
-  to the core. Reviewed evidence replaces that core's provisional evidence.
+  to the core. Reviewed evidence replaces that core's provisional evidence. When aggregating totals in `activity.Build`, reviewed `clock == "media"` `reps` events are deduplicated across chunk boundaries if they overlap a previously counted same-movement (`CanonicalMovement`) rep by `>= 50%` of the shorter event duration (while preserving touching/minor-jitter reps, `seconds` events, and chunk-local `clock == "chunk"` provisional events).
 - Persist each window and resume successful windows on retry. Asynq has two
   retries, a 20-minute task timeout, and 90-second window deadlines. Failed
   windows retain provisional evidence with explicit unassessed coverage.
@@ -146,7 +146,8 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
   - **Catalog coverage (`Box Step-up` / `Box Step-over`):** Canonical `Box Step-up`, `Box Step-over`, `DB Box Step-up`, `DB Box Step-over`, `Weighted Box Step-up`, `Weighted Box Step-over`, `Sandbag Box Step-up`, `Sandbag Box Step-over` (plus English/Korean aliases) are registered in `internal/movement/catalog.go` and `internal/fatigue/fatigue.go` so `activity.Decode` counts them as `reps` instead of `unsupported_movement_or_unit`.
   - **Durable per-window retry ledger & `GET /history` summary cache (2026-11-06, migration `000064`):**
     - `ACTIVITY_REVIEW_WINDOW_RETRY_ENABLED` (default `true`): freezes window composition + auto-completed (`rest`/`not_visible`) chunks in `sessions.activity_review_attempts` keyed by `(source_version, media_generation, review_version, win_start, win_end, core_start, core_end)`. Succeeded windows are never re-called; in-task retries reuse the single downloaded `merged.mp4`, extracted `[]FrameGridSheet`s, and `[][]byte` tracking reference images. Separates `60s` frame-extraction timeout (after CPU slot wait) from `180s` AI call timeout (`20m` overall task timeout kept). Retries only transient network/`429`/`5xx`/AI timeout errors (`Retry-After` header prioritized, otherwise `5s`, `15s`) up to `3` durable reserved attempts across process restarts/redeliveries, merging each window in a short TX under `withSessionPublication` + `sessions` `FOR UPDATE` and finalizing exhausted windows as `partial` (`review_failed`) without wasted Asynq retries.
-    - `HISTORY_SUMMARY_CACHE_ENABLED` (default `true`): `sessions.activity_summary_cache_version` (`0` = invalid, `1` = `activity.SummaryCacheVersion`) is invalidated unconditionally by `trg_chunk_analysis_invalidate_summary_insert_delete` and `trg_chunk_analysis_invalidate_summary_update` on `chunk_analysis_results` `INSERT`/`DELETE`/relevant `UPDATE` (acquiring the `sessions` row lock even when already `0`) and set to `1` by `FOR UPDATE` summary writers (`live_feedback`, `activity_review`, `ArchiveHistory`, and `cmd/admin backfill-activity-summaries`). `GET /api/v1/history` reuses `activity.DecodeValidCachedSummary` (`Reviews` stripped) when `cache_version == 1` and batch-queries `chunk_analysis_results` only for invalid/unbackfilled sessions (`GET` never enqueues background jobs).
+    - `HISTORY_SUMMARY_CACHE_ENABLED` defaults to `true`. History reuses a valid decoded summary only when `sessions.activity_summary_cache_version == activity.SummaryCacheVersion` (2). Version 1 totals predate overlapping media rep deduplication. Rebuild them using the original version 1 observations and reviews. History reads rebuild only invalid or stale sessions and never enqueue work. Use `cmd/admin backfill-activity-summaries` to persist the new totals without AI calls.
+    - Chunk inserts, deletes and relevant updates invalidate the cache under the session lock even when the version is already 0. Summary writers set version 2 under `FOR UPDATE`. Archive preserves a valid version and leaves other summaries invalid.
 - Store review schema version, media generation, and a source fingerprint of
   canonical chunk identity/status/times/observations. Canonicalize JSON before
   hashing because PostgreSQL JSONB reorders keys. Coaching timestamps/text are

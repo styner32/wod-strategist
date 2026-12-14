@@ -929,6 +929,12 @@ function VisionTestPageContent() {
 
   // --- Chunk Recording Logic (Raw Camera) ---
 
+  const isPermanent4xxError = (error: unknown): boolean => {
+    const statusCode = getErrorStatusCode(error);
+    if (statusCode === 408 || statusCode === 429) return false;
+    return is4xxError(error);
+  };
+
   const ensureSessionCreated = async (
     capture: OriginalCapture,
     options: { maxRetries?: number; retryDelayMs?: number } = {},
@@ -942,7 +948,7 @@ function VisionTestPageContent() {
       try {
         await capture.creatingSession;
       } catch (error) {
-        if (maxRetries <= 1 || capture.sessionCreationFailedPermanently || is4xxError(error)) {
+        if (maxRetries <= 1 || capture.sessionCreationFailedPermanently || isPermanent4xxError(error)) {
           throw error;
         }
       }
@@ -973,7 +979,7 @@ function VisionTestPageContent() {
           return;
         } catch (error) {
           lastError = error;
-          if (is4xxError(error)) {
+          if (isPermanent4xxError(error)) {
             capture.sessionCreationFailedPermanently = true;
             capture.sessionCreationPermanentError = error;
             throw error;
@@ -1020,7 +1026,7 @@ function VisionTestPageContent() {
           );
         } catch (sessionError) {
           console.warn("Session creation unavailable during chunk recovery", sessionError);
-          if (finalPass || is4xxError(sessionError) || !mounted.current) {
+          if (finalPass || isPermanent4xxError(sessionError) || !mounted.current) {
             releaseFailedChunks(capture);
           }
           return;
@@ -1049,7 +1055,7 @@ function VisionTestPageContent() {
           clearRetryBanner();
           item.release();
         } catch (retryError) {
-          if (finalPass || is4xxError(retryError) || !mounted.current) {
+          if (finalPass || isPermanent4xxError(retryError) || !mounted.current) {
             item.release();
           } else {
             remaining.push(item, ...capture.failedChunks.splice(0));
@@ -1175,7 +1181,7 @@ function VisionTestPageContent() {
           }
         } catch (error) {
           capture.failedUploads += 1;
-          const is4xx = is4xxError(error);
+          const is4xx = isPermanent4xxError(error);
           const statusCode = getErrorStatusCode(error);
           console.warn("Analysis upload failed; gallery archive is independent", error);
           if (is4xx) {

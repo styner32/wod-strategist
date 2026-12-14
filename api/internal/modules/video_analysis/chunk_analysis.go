@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -22,24 +22,6 @@ var ErrProfileNotFound = errors.New("profile not found")
 var ErrSessionNotFound = errors.New("session not found")
 var ErrInvalidSessionProfile = errors.New("session belongs to another profile")
 var ErrChunkAnalysisEmpty = errors.New("chunk analysis is empty")
-
-// TODO: Remove ChunkStorageClient and ChunkGeminiClient and accept concrete
-// *storage.Client and *gemini.Client directly once worker session cancellation
-// fencing (sessionWorkStorage / sessionWorkGemini) moves to an HTTP RoundTripper.
-type ChunkStorageClient interface {
-	DownloadFile(ctx context.Context, gcsURI, destPath string) error
-	DownloadFileWithGeneration(ctx context.Context, gcsURI string, generation int64, destPath string) error
-	UploadFromFile(ctx context.Context, localPath, objectName string) (string, error)
-	BucketName() string
-}
-
-type ChunkGeminiClient interface {
-	AnalyzeChunkVideo(ctx context.Context, filePath, prompt, model string) (string, string, *gemini.TokenUsage, error)
-	AnalyzeChunkVideoWithImages(ctx context.Context, filePath, prompt, model string, images [][]byte) (string, string, *gemini.TokenUsage, error)
-	DeleteFile(ctx context.Context, name string) error
-}
-
-var sceneScoreRegex = regexp.MustCompile(`lavfi\.scene_score=([\d.]+)`)
 
 func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID string, filePath string) (*db.Profile, *db.Session, error) {
 	if !strings.HasPrefix(filePath, "gs://") {
@@ -91,8 +73,8 @@ func AnalyzeChunkVideo(
 	ctx context.Context,
 	dbConn *gorm.DB,
 	mediaRunner *media.Runner,
-	storageClient ChunkStorageClient,
-	geminiClient ChunkGeminiClient,
+	storageClient *storage.Client,
+	geminiClient *gemini.Client,
 	profile *db.Profile,
 	session *db.Session,
 	localFilePath string,
@@ -125,21 +107,18 @@ func AnalyzeChunkVideo(
 		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, opts, trackingPrompt),
 	)
 
-	var analysis string
-	var geminiFile string
-	var usage *gemini.TokenUsage
+	callCtx := gemini.WithMaxOutputTokens(
+		gemini.WithResponseSchema(ctx, BuildChunkResponseSchema(opts)),
+		ChunkMaxOutputTokens,
+	)
 
-	if len(trackingImages) > 0 {
-		analysis, geminiFile, usage, err = geminiClient.AnalyzeChunkVideoWithImages(
-			ctx,
-			localFilePath,
-			chunkPrompt,
-			gemini.ModelHydrogen4,
-			trackingImages,
-		)
-	} else {
-		analysis, geminiFile, usage, err = geminiClient.AnalyzeChunkVideo(ctx, localFilePath, chunkPrompt, gemini.ModelHydrogen4)
-	}
+	analysis, geminiFile, usage, err := geminiClient.AnalyzeChunkVideo(
+		callCtx,
+		localFilePath,
+		chunkPrompt,
+		gemini.ModelHydrogen4,
+		trackingImages,
+	)
 
 	if geminiFile != "" {
 		defer func() {
@@ -154,7 +133,7 @@ func AnalyzeChunkVideo(
 
 	motionScore := waitMotionScore()
 
-	if analysis == "" {
+	if strings.TrimSpace(analysis) == "" {
 		logger.Log.Warn("Chunk analysis returned empty output", zap.String("session_id", session.SessionID), zap.String("file_path", filePath))
 		return "", nil, usage, ErrChunkAnalysisEmpty
 	}
