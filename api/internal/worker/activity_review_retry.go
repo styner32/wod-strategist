@@ -1097,6 +1097,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	if duration <= 0 {
 		return errors.New("activity review media duration unavailable")
 	}
+
 	if duration > maxAnalysisVideoDuration.Seconds() {
 		w.logger.Warn("Activity review skipped: video duration exceeds maximum analysis limit",
 			zap.String("session_id", p.SessionID),
@@ -1105,8 +1106,13 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		if err := w.failOverlongActivityReviewWindows(ctx, p, workerToken); err != nil {
 			return err
 		}
+
+		if err := dispatchPoll(); err != nil {
+			return err
+		}
+
 		releaseActiveLeasesOnAbort = false
-		if hasPendingCancelToRetry {
+		if hasPendingCancelToRetry && pollSeq == 0 {
 			if cleanupErr := w.schedulePendingBatchCancelCleanup(ctx, p); cleanupErr != nil {
 				return cleanupErr
 			}

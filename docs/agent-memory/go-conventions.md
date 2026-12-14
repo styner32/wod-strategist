@@ -45,7 +45,7 @@
   when the route under test does not use them.
 - When the real handler returns 400 (missing body) instead of 401 (middleware
   blocked), that proves the request reached the handler — no mock needed.
-- See [backend-testing.md](backend-testing.md) for worker-specific patterns.
+- **Spec structure and shared clients:** Use one `Describe` per function or route, test one behavior per `It`, keep pure-function `Describe` blocks outside DB containers, share `*Worker` + `MockTransport` via `BeforeAll` (`DeferCleanup(sqlDB.Close)`) and `transport.Reset()` in `BeforeEach`, and format struct/JSON fixtures across multiple lines. See [backend-testing.md](backend-testing.md#spec-structure--readability) for details and examples.
 
 ## Function Signatures
 
@@ -53,6 +53,12 @@
 - When adding a new handler, register it directly in `SetupRouter`
   (`api.GET("/path", ctl.Method)`) — no route-definition tables, no
   interface methods to declare.
+
+## Formatting & Readability
+
+- **Multiline structs and JSON literals:** Format multi-field struct literals across multiple lines and embedded JSON strings as indented multiline raw string literals (`` `...` ``) instead of cramped single lines.
+- **Decompose long multi-stage functions:** Split long functions that mix validation, DB lookup, external API calls, and post-processing into small, single-purpose helpers with clear names.
+- **Normalize at external boundaries only:** Keep defensive string normalization (trimming, casing, alias matching) and range coercion at untrusted input boundaries (AI responses, user inputs, external APIs). Inside internal Go code, rely on typed constants and existing invariants rather than redundant normalization.
 
 ## Initialization errors
 

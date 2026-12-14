@@ -2,7 +2,7 @@
 
 This document outlines the architecture, mathematical model, database schema, and API contracts for the multi-muscle group fatigue tracking and Pre-WOD Strategy coaching system.
 
-> Planned change, not implemented (2026-09-07): [Single-table sensor analysis and workout load design](../polar-sensor-analysis-design.md) specifies optional sensor fields in `analysis_results`, frozen calculation inputs, canonical workout timestamps, and evidence-aware API responses. The descriptions below remain the current implementation baseline; the linked design must not be reported as deployed behavior.
+> See also: [wod-training-load.md](wod-training-load.md) for WOD onset/evaluation/training-load contracts, [movement-fatigue-evidence.md](movement-fatigue-evidence.md) for visual-evidence boundaries, and [movement-catalog.md](movement-catalog.md) for catalog touchpoints.
 
 ## 1. 6 Functional Muscle Groups & Movement Patterns
 
@@ -19,30 +19,55 @@ The system divides CrossFit and functional fitness movements into 6 core anatomi
 
 ## 2. Load Calculation & Decay Model
 
-These are heuristic software scores and configured decay constants, not measured biological recovery or medical readiness. Source: `api/internal/fatigue/fatigue.go`. The visual-evidence contract remains separate: [movement-fatigue-evidence.md](movement-fatigue-evidence.md).
+These are heuristic software scores and configured decay constants, not measured biological recovery or medical readiness. Sources: `api/internal/fatigue/fatigue.go`, `movement_profile.go`, `observation_load.go`. The visual-evidence contract remains separate: [movement-fatigue-evidence.md](movement-fatigue-evidence.md).
 
-### (1) Session Load Formulation
-$$\text{Load}_{\text{muscle}} = \sum_{\text{movements}} \left( \min\left(50, \frac{\text{Volume}}{20} \times 30\right) \times \text{Weight}_{\text{muscle}} \times \text{IntensityFactor} \times \text{FatigueMultiplier} \right)$$
-- `IntensityFactor`: `max(0.5, min(1.5, SessionScore.Intensity / 70.0))` for positive intensity; otherwise `1.0`.
-- `Volume`: sum of chunk `rep_count`, with `3` substituted for nonpositive/missing reps. If no chunk volume remains, use `20` for each scored movement; if no movements remain, return `30 × IntensityFactor` for every group. These are implementation fallbacks, not measured volume.
-- `FatigueMultiplier`: `1.0 + min(0.5, VisualFatigueCount * 0.15)` when `fatigue_visually_established` is observed.
-- Heart rate bonus: only when `HeartRateBPM > 140`, add `min(20.0, (HeartRateBPM - 140) * 0.5)` to `cardio_metabolic` (except the no-movement early return). This score adjustment does not establish a visual fatigue event.
-- Capped at 100.0 per group per session.
+### (1) Observation-Based Session Load (`v3`, `ComputeSessionMuscleLoadsFromInput`)
+Used whenever `WorkoutProgressJSON` contains valid intervals or `ConfirmedRecords` contains active confirmed windows matching `progress.SourceVersion`.
 
-### (2) Exponential Decay
-$$\text{ResidualFatigue}(t) = \sum_{s \in \text{Sessions}} \text{Load}_s \times 2^{-\frac{\Delta t}{T_{1/2}}}$$
-- Accumulated group scores are capped at 100 and rounded to integers before applying these states:
-  - $0 \sim 25\%$: `fresh` (신선 / 최적 수행 가능)
-  - $26 \sim 50\%$: `moderate` (보통)
-  - $51 \sim 75\%$: `fatigued` (피로 주의 / 중량 감량 및 템포 조절 권장)
-  - $76 \sim 100\%$: `exhausted` (극심한 피로 / 대체 동작 또는 적극적 회복 권장)
+1. **Movement Profiles & Non-Load Exclusions (`movement_profile.go`, `fatigue.go`)**:
+   - `movementProfileCatalog` maps normalized canonical movements across 6 mechanical intensity tiers (`MovementLoadProfile`: `StrainPerRep`, `StrainPerMin`, `TimedOnly`, `RefKg`, `RefBasis` = `LoadBasisTotal` `"total"` | `LoadBasisPerImplement` `"per_implement"`), falling back to `defaultMovementLoadProfile` (`StrainPerRep: 0.65`, `StrainPerMin: 12.0`, `LoadBasisTotal`).
+   - `IsNonLoadMovement` filters out `unknown`, `walking`, `rest`, `setup`, `warmup`, `cooldown`, mobility/yoga/stretches (`stretch`, `mobility`, `yoga`, `foam roll`, `runner's lunge`, `pose`, `opener`), and non-load holds (`quadruped hold`). Strength holds (`Dead Hang`, `Plank`, `Hollow Hold`) remain loaded.
+2. **Confirmed Window Deduplication (`IndexConfirmedRecords`, `loadIntervals`, `appendObservedSlice`)**:
+   - Filters `Status == "confirmed"` matching non-empty `SourceVersion` and runs `workoutprogress.ActiveRecords` supersession so a merged multi-set/gap confirmation overrides covered observations cleanly without double counting.
+   - Non-completed confirmed outcomes (`NormalizedOutcome(Outcome) != "completed"`, e.g. `"rest"` / `"incomplete"`) suppress covered intervals.
+   - Timed windows deduct overlapping observed explicit `rest` intervals (`in.Activity == "rest"` with `w.Measurement == "window"`). Uncovered portions of observed `exercise` intervals outside confirmed windows retain `RepEvents` clipped via `activity.Own` (zero remaining reps skips duration fallback; `ID` is cleared so anchor overrides never reapply).
+3. **Base Strain Priority (`computeIntervalBaseStrain`)**:
+   - `TimedOnly` movements → `(durSecs / 60.0) * StrainPerMin` (summing positive `"seconds"` `RepEvents`, else `interval.End - interval.Start`).
+   - Confirmed `Reps` (`record.GetRepsIfExists()`) → skipped if `<= 0`; otherwise `float64(reps) * StrainPerRep`.
+   - Unconfirmed observed `RepEvents` (`complete && unit == "reps"`) → `float64(observedReps) * StrainPerRep`.
+   - Duration fallback when `durSecs > 0` → `(durSecs / 60.0) * StrainPerMin`.
+4. **4-Tier Load Resolution & Scaling (`loadIntervalLoad`, `ComputeLoadFactor`)**:
+   - Load priority: (1) confirmed record `GetLoadIfExists()` (`LoadKG == nil` means explicitly unweighted `1.0x`, never inherits other sets) → (2) session-averaged confirmed movement loads normalized via `profile.referenceBasisKg(kg, basis)` → (3) `workoutprogress.Kilograms(interval.Load)` → (4) averaged `ResolveNormalizedWorkoutLoads(NormalizedWorkoutJSON)` (using `profile.RefBasis`) → (5) `1.0x`.
+   - When `profile.RefBasis == LoadBasisPerImplement` and `basis == LoadBasisTotal`, `effectiveKg = loadKg / 2.0`. Multiplier = `clamp(sqrt(effectiveKg / profile.RefKg), MinLoadMultiplier=0.65, MaxLoadMultiplier=1.40)`. (`ProfileWeightKg` is threaded for future Phase 2 bodyweight scaling.)
+5. **Group Distribution & Single-Session Saturation (`SessionSaturationK = 75.0`)**:
+   - Interval strain (`baseStrain * loadFactor`) is distributed via `GetMovementWeights(canonicalName)` into `RawLoads` (rounded to 2 decimals) and mapped onto 0–100 via `SaturateMuscleScore(accumulatedStrain, SessionSaturationK)`:
+     $$\text{Score}_{1\text{dp}} = 100 \times \left(1 - e^{-\text{accumulatedStrain} / 75.0}\right)$$
+   - Returns `CalculationVersion: 3`.
+
+### (2) Legacy Fallback (`v2`, `ComputeSessionMuscleLoads`)
+Used when `WorkoutProgressJSON` fails decoding or yields no valid intervals/windows (`CalculationVersion: 2`).
+- Rejects v1 `session_score` payloads with missing or explicit `null` `intensity` (`(nil, false)`).
+- Matches normalized catalog/alias keys or `!movement.IsAmbiguous` whole-phrase matches (`len >= 3`, longest-first via `sortedCatalogKeys`), ignoring `IsNonLoadMovement` entries.
+- Applies `baseStrain = 30.0 * intensityFactor`, where `intensityFactor = clamp(intensity / 70.0, 0.5, 1.5)` whenever `intensity > 0 || len(evidence.Intensity) > 0` (so `intensity: 0` floors at `0.5`, while absent legacy `intensity` keeps `1.0`), capped to `[0, 100]`.
+- Standalone helper `ComputeLegacySessionMuscleLoadsWithSignals` (unused by current endpoints) computes volume from chunk signals and heart-rate `cardio_metabolic` bonus when `> 140` BPM.
+
+### (3) 7-Day Exponential Decay (`ComputeCurrentReadiness`, `ReadinessSaturationK = 120.0`)
+Evaluates `SessionLoadRecord` entries within `[asOf - 7d, asOf]` using per-group `HalfLifeHours[g]`:
+- **v3 Raw-Stimulus Mode (`useRawMode = true`)**: active when any in-window record carries non-empty `RawMuscleLoads`. Sums decayed `RawMuscleLoads[g]` across sessions (preserving split-session vs combined-session invariance) and applies `SaturateMuscleScore(accumulatedFatigue[g], ReadinessSaturationK)` (`120.0`) once at the end. Any mixed legacy v2 record lacking `RawMuscleLoads` is converted via inverse saturation first to avoid double saturation:
+  $$\text{raw} = -75.0 \times \ln\left(1 - \frac{\min(99.0, s)}{100.0}\right)$$
+- **Pure Legacy Mode (`useRawMode = false`)**: sums decayed `MuscleLoads[g]` and clamps at `min(100.0, sum)`.
+- Integer group scores map to states:
+  - $0 \sim 25\%$: `fresh` (`신선`)
+  - $26 \sim 50\%$: `moderate` (`보통`)
+  - $51 \sim 75\%$: `fatigued` (`피로 주의`)
+  - $76 \sim 100\%$: `exhausted` (`극심한 피로`)
 
 ## 3. Storage & Calculation Strategy (Zero Schema Changes)
 
-- **No DB Schema Changes**: `AnalysisResult` requires no new columns.
-- **On-the-Fly Derivation**: When `/strategies/pre-wod-advice` is called, past completed, non-archived session records (last 7 days, at most 20) are retrieved and their 6-muscle loads are derived on-the-fly from `session_score.movements`, `session_score.intensity`, and movement weight catalog.
-- **Current callers**: both `GetPreWODAdvice` and `populateSessionFatigue` pass `ComputeSessionMuscleLoads(sessionScore, nil, 0)`. They currently use the score/movement fallbacks, not chunk reps, visual-fatigue counts, or BPM bonuses. The complete formula above describes helper capability, not inputs already connected to those endpoints.
-- **Real-Time Exponential Decay**: The configured half-life decay is applied at query time relative to `time.Now()`.
+- **No DB Schema Changes**: `AnalysisResult` requires no new columns for v3 fatigue. To expose `WorkoutProgress` and confirmed `PerformanceRecord`s downstream without serializing raw `workout_progress` in list responses or creating a `db -> workoutprogress -> activity -> db` import cycle, `db.AnalysisResult` stores `gorm:"-" json:"-"` transient fields (`fatigueWorkoutProgress NullableJSONDocument`, `confirmedRecords []PerformanceRecord`) via `FatigueWorkoutProgress`/`SetFatigueWorkoutProgress` and `ConfirmedRecords`/`SetConfirmedRecords`.
+- **7-Day Readiness Loader (`api/internal/controllers/strategy_handlers.go`, `loadProfileReadinessAndRecentWorkouts`)**:
+  - Inside a `REPEATABLE READ READ ONLY` transaction, queries all completed non-archived sessions in `[asOf - 7d, asOf]` with reliable `workout_at_source` (`SELECT id, session_id, workout_at, session_score, workout_progress, normalized_workout`, including `WARMUP`/`ACCESSORY` so real volume/loads count proportionally without fixed penalty), plus a single batched query for confirmed `performance_records` on sessions with `workout_progress`.
+  - Computes each session via `fatigue.ComputeSessionMuscleLoadsFromInput(..., ProfileWeightKg: calibrationProfile.WeightKg)` and passes both `MuscleLoads` and `RawMuscleLoads` to `fatigue.ComputeCurrentReadiness`.
 
 ## 4. API Endpoint
 
@@ -80,11 +105,16 @@ $$\text{ResidualFatigue}(t) = \sum_{s \in \text{Sessions}} \text{Load}_s \times 
 - Rendered in Step 2 (Confirm) of `app/workout/setup.tsx`.
 - Automatically fetches advice upon entering confirm step when profile and WOD description / movements are present.
 
-## 6. Per-Workout Fatigue in Workout History
+## 6. Per-Workout Fatigue in History & Session Endpoints
 
-- **Endpoint**: `GET /api/v1/history?profile_id={id}`
+- **Endpoints**:
+  - `GET /api/v1/history?profile_id={id}`: `history.List` / `populateHistoryInputStatus` (`api/internal/modules/history/list_history.go`) attaches `SetFatigueWorkoutProgress` and confirmed `PerformanceRecord`s (reusing the batched `performance_records` query with zero extra SQL round-trips) before clearing `WorkoutProgress = nil`.
+  - `GET /analysis/:session_id` (`handlers.go`) and `GET /api/v1/sessions/:session_id/analysis` (`session_analysis_handlers.go`): call `ctl.attachConfirmedPerformanceRecords` before computing `SessionFatigue`.
 - **Field**: `AnalysisResult.SessionFatigue` (`gorm:"-" json:"session_fatigue,omitempty"`)
-- **Computation**: In `api/internal/controllers/highlight_response.go`, `populateSessionFatigue` derives `session_fatigue` for completed sessions from `SessionScore` using `fatigue.ComputeSessionMuscleLoads`.
+- **Computation (`api/internal/controllers/highlight_response.go`, `populateSessionFatigueWithSchema`)**:
+  - Reads `res.FatigueWorkoutProgress()` first, falling back to `res.WorkoutProgress`, and enters calculation even when `SessionScore` is empty/null-intensity as long as `progressJSON` is present.
+  - Calls `fatigue.ComputeSessionMuscleLoadsFromInput` and emits `LoadCalculationVersion: 3` (observation) or `2` (legacy fallback) under `X-Workout-Load-Schema: 1`.
+  - Blended session score: `round(0.60 * top2Avg + 0.40 * wholeBodyAvg)`, with verified fresh HR cardiovascular floor `>= 40` (`HeartRateAdjusted = true`).
 - **UI Components**:
   - `features/wod/ui/WorkoutFatigueCard.tsx`: Renders overall workout load badge (color-coded) and 6 muscle group progress bars with top loaded muscle summary.
   - `features/wod/ui/HistoryList.tsx`: Displays compact fatigue pill next to date in collapsed card view, and expands to full `WorkoutFatigueCard` in detailed report view.

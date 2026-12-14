@@ -41,10 +41,63 @@ See also: [migrations.md](migrations.md).
   `wod_test` DB and Redis DB 15, and `CleanupDB` truncates every table.
 - Never run two test invocations concurrently (IDE runners, second
   worktree) — they will corrupt each other's state.
-- DB connections are **suite-scoped**: opened lazily on demand or in `BeforeSuite`, cleaned with
+- DB connections are **suite-scoped**: opened lazily on demand or in `BeforeSuite` (or once per `Ordered` integration `Describe` in `BeforeAll` with `DeferCleanup(sqlDB.Close)`), cleaned with
   `CleanupDB` in `BeforeEach`. Do not call `InitDB()` per spec — each call
   opens a GORM pool that is never closed. In the `controllers` package, DB initialization is deferred via `ensureTestDB()` so pure unit specs do not require a live database. (Some worker suites still do
   this; migrate them opportunistically when touching those files.)
+
+## Spec structure & readability
+- **One `Describe` per function (or route) + pure/integration split:**
+  - Group specs by function under test (`Describe("detectWODStart")`, `Describe("synthesizeWODWithProgress")`, etc.) so fixtures, wire parsers, and `BeforeEach` setup stay scoped to that function.
+  - Use `Context` blocks for sub-scenarios (invalid input, boundary tolerance, upstream errors).
+  - Keep pure-function `Describe` blocks (`trimWODSegments`, `decodeWODEvidenceList`) at top level outside DB-backed containers so they run without opening PostgreSQL or allocating a `MockTransport`.
+- **One behavior per `It`:**
+  - Do not bundle multiple independent cases (`Case 1`, `Case 2`, ...) inside a single `It`. Split each case into its own `It` (or `DescribeTable` + `Entry` for tabular pure cases).
+- **Sharing `*Worker` and `MockTransport` across `It` specs:**
+  - When multiple `It` blocks share a DB connection and Gemini client, put `Ordered, ContinueOnFailure` on the outer `Describe`, create `conn` (+ `DeferCleanup(sqlDB.Close)`), `transport := testhelpers.NewMockTransport()`, `gemini.Client`, and `w := &Worker{...}` once in `BeforeAll`, and wipe state in `BeforeEach`:
+    ```go
+    var _ = Describe("Feature group", Ordered, ContinueOnFailure, func() {
+        var (
+            conn      *gorm.DB
+            transport *testhelpers.MockTransport
+            w         *Worker
+        )
+
+        BeforeAll(func() {
+            var err error
+            conn, err = testhelpers.InitDB()
+            Expect(err).NotTo(HaveOccurred())
+            sqlDB, err := conn.DB()
+            Expect(err).NotTo(HaveOccurred())
+            DeferCleanup(sqlDB.Close)
+
+            transport = testhelpers.NewMockTransport()
+            client, err := gemini.NewClientWithOptions(
+                context.Background(),
+                zap.NewNop(),
+                gemini.Options{
+                    APIKey:     "test",
+                    HTTPClient: &http.Client{Transport: transport},
+                },
+            )
+            Expect(err).NotTo(HaveOccurred())
+
+            w = &Worker{DB: conn, GeminiClient: client, logger: zap.NewNop()}
+        })
+
+        BeforeEach(func() {
+            testhelpers.CleanupDB(conn)
+            transport.Reset()
+        })
+    })
+    ```
+  - Because `http.Client` holds the `*MockTransport` pointer, `transport.Reset()` clears both `Expectations` and captured `requests` between specs without recreating `MockTransport`, `gemini.Client`, or `Worker` inside individual `It` blocks.
+  - Always pair `ContinueOnFailure` with `Ordered` when `Ordered` is used solely for `BeforeAll`; without it, a single failing `It` skips all remaining independent specs in the container.
+- **Multiline structs & JSON fixtures:**
+  - Format multi-field struct literals across multiple lines (one field per line) and JSON payloads/responses as indented multiline raw string literals (`` `...` ``) rather than cramped single-line strings.
+- **Helper reuse & scoping:**
+  - Reuse existing helpers (`mockGeminiTextSuccess`, `ptr`, `testhelpers.Create*` factories, Gomega `HaveValue(...)`) instead of repeating nested `map[string]any{"candidates": ...}` boilerplate.
+  - Keep request/wire parsing helpers scoped to the `Describe` that matches that wire shape (e.g., text-only `extractTextPrompt` inside `synthesizeWODWithProgress` vs `VideoMetadata`-asserting `parseWODStartWire` inside `detectWODStart`).
 
 ## Controller (route) tests
 
@@ -79,7 +132,7 @@ Do not introduce:
 - ad-hoc HTTP servers unless existing helpers cannot cover the case
 
 ## Layer 1 — Database
-Suite-scoped connection, per-spec cleanup:
+Suite-scoped connection (`BeforeSuite`) or `Ordered, ContinueOnFailure` container connection (`BeforeAll` + `DeferCleanup(sqlDB.Close)`), with per-spec cleanup in `BeforeEach`:
 
 ```go
 var dbConn *gorm.DB
@@ -210,6 +263,8 @@ All shared worker test utilities live in `worker_test_helpers_test.go`:
 | Symbol | Purpose |
 |---|---|
 | `makeVideoAnalysisTask(p)` | Marshals a payload into `*asynq.Task` |
+| `ptr[T](v)` | Returns a pointer to literal/value `v` (`worker_test_helpers_test.go`) |
+| `mockGeminiTextSuccess(t, text)` | Stubs a `Hydrogen4` `:generateContent` text reply on `MockTransport` (`preferred_client_test.go`) |
 | `hasFfmpeg()` | Returns true if `ffmpeg` is in `PATH` |
 | `createTinyMP4(t)` | Creates a 1-second black mp4 via ffmpeg; skips the test if unavailable |
 
