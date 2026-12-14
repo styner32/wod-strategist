@@ -615,15 +615,15 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 					ProfileID:   profile.ID,
 					WorkoutType: "wod",
 				})
-				chunkStart, chunkEnd := 450.0, 600.0
+				// Capture 488s is halfway through the chunk, at media 485s.
 				testhelpers.CreateChunkAnalysisResult(conn, &db.ChunkAnalysisResult{
 					SessionID:      session.SessionID,
 					ProfileID:      profile.ID,
 					Status:         "COMPLETED",
-					StartSecs:      &chunkStart,
-					EndSecs:        &chunkEnd,
-					MediaStartSecs: &chunkStart,
-					MediaEndSecs:   &chunkEnd,
+					StartSecs:      ptr(450.0),
+					EndSecs:        ptr(526.0),
+					MediaStartSecs: ptr(450.0),
+					MediaEndSecs:   ptr(520.0),
 				})
 				testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{
 					SessionID:     session.SessionID,
@@ -648,7 +648,8 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 						},
 						"points": [
 							{"start_ms": 460000, "heart_rate_bpm": {"status": "valid", "value": 112}},
-							{"start_ms": 488000, "heart_rate_bpm": {"status": "valid", "value": 146}}
+							{"start_ms": 488000, "heart_rate_bpm": {"status": "valid", "value": 146}},
+							{"start_ms": 526000, "heart_rate_bpm": {"status": "valid", "value": 159}}
 						]
 					}`),
 				})
@@ -679,7 +680,8 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 				Expect(transport.Verify()).To(Succeed())
 
 				wire := expectBoundedLowResWindow(transport.Requests()[0].Body, "455s", "515s")
-				Expect(wire.Prompt).To(ContainSubstring(`"bpm":146`))
+				Expect(wire.Prompt).To(ContainSubstring(`{"seconds":485,"bpm":146}`))
+				Expect(wire.Prompt).NotTo(ContainSubstring(`"bpm":159`), "HR samples at capture end are outside the chunk")
 			})
 
 			It("extends the window end to at least candidate+15s when the first segment is shorter than 15s", func() {

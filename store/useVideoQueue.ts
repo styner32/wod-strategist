@@ -2,7 +2,6 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { File } from "expo-file-system";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { Video } from "react-native-compressor";
-import { Alert } from "react-native";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
@@ -480,18 +479,6 @@ async function _runUpload(
 // Selector Hooks
 // ==========================================
 
-/** Returns only items that are actively processing (encoding or uploading) */
-export const useActiveItems = () =>
-  useVideoQueue((s) =>
-    s.items.filter((i) => i.status === "ENCODING" || i.status === "UPLOADING")
-  );
-
 /** Returns count of items in queue (excluding UPLOADED) */
 export const useQueueCount = () =>
   useVideoQueue((s) => s.items.filter((i) => i.status !== "UPLOADED").length);
-
-/** Returns true if any item is actively processing */
-export const useIsProcessing = () =>
-  useVideoQueue((s) =>
-    s.items.some((i) => i.status === "ENCODING" || i.status === "UPLOADING")
-  );

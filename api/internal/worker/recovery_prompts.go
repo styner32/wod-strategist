@@ -52,33 +52,6 @@ const (
 4. **개선 솔루션 (Actionable Feedback)**:
    - 직접 보인 자세에 대한 짧은 동작 큐만 제시하고 근거가 없으면 팁을 만들지 마세요. (속도/강도를 올리라는 팁은 엄격히 금지됩니다.)`
 
-	RecoveryScoreOutputPrompt = `
-
-## 세션 점수 (Session Score)
-분석이 끝나면 반드시 아래 형식의 **score** JSON 블록을 출력하세요.
-
-**점수 규칙:**
-- **웜업/쿨다운 평가**: 수행 강도(intensity)는 평가하지 않으며 항상 0점입니다.
-- **점수 인플레이션 금지**: 기준은 절대적이며, 가동성과 자세 정확도(form), 세션 수행의 일관성(consistency)을 바탕으로 평가하세요.
-- 천천히 수행하는 스트레칭 홀드와 가동성 동작은 유효한 평가 대상 운동입니다.
-- 사용자 입력이 아니라 영상에서 대상 인물에게 직접 관찰되고 재검증된 동작만 movements와 점수에 포함하세요.
-
-` + "```score\n" + `{
-  "overall": 0,
-  "form": 0,
-  "intensity": 0,
-  "consistency": 0,
-  "movements": {},
-  "summary": "한 문장 요약 (한국어, 오늘 웜업/쿨다운 세션의 핵심 평가)"
-}` + "\n```\n" + `
-- overall: form×0.7 + consistency×0.3
-- form: 자세 정확도 및 가동 범위 (0=매우 나쁨, 100=완벽한 가동 범위 및 정렬)
-- intensity: 0 (웜업/쿨다운에서는 평가하지 않음)
-- consistency: 세션 전반에 걸친 호흡, 조절력, 자세 유지의 일관성
-- 조절력·정렬을 유지한 점진적 가동범위 확장만으로 consistency를 감점하지 마세요. 전체 진행 비교는 모든 독립 관찰을 모은 최종 평가에서만 수행하세요.
-- movements: 관찰된 동작별 form만 기록 (예: {"Pigeon Pose": {"form": 85}, "Cossack Squat": {"form": 70}})
-- summary: 이번 세션 핵심 한 줄 요약 (한국어)`
-
 	RecoveryHighlightSelectionPrompt = `
 
 5. **하이라이트 시각 근거 (Highlight Evidence)**:

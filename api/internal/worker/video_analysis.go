@@ -912,7 +912,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		start := convertToSeconds(seg.Start)
 		end := convertToSeconds(seg.End)
 
-		segPrompt := w.buildSegmentAnalysisPrompt(p, seg, wodContext, "", false)
+		segPrompt := w.buildSegmentAnalysisPrompt(p, seg, wodContext)
 		trackingPrompt, trackingImages := w.pass2TrackingInputs(ctx, trackingRefs, start.Seconds(), end.Seconds())
 		segPrompt += trackingPrompt
 		if newWOD {
@@ -1483,9 +1483,7 @@ const continuousSegmentPolicy = `
 자세·가동범위·템포 평가는 현재 구간에서 보이는 것만 기록하고, 직전 운동이나 누적 수행을 원인이나 변명으로 쓰지 마세요.
 `
 
-// Legacy history/final parameters are deliberately ignored. A video observer
-// has the same inputs at the beginning and end of a session.
-func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment, wodContext, _ string, _ bool) string {
+func (w *Worker) buildSegmentAnalysisPrompt(p VideoAnalysisPayload, seg Segment, wodContext string) string {
 	personalProfile := w.lookupProfileString(p.ProfileID)
 
 	prompt := fmt.Sprintf(`# 운동 영상 분석 요청

@@ -491,6 +491,23 @@ var _ = Describe("progressChunksByMediaTime", func() {
 })
 
 var _ = Describe("mapProgressCaptureTimes", func() {
+	It("does not interpolate across an unmapped chunk or discard later verified footage", func() {
+		chunks := progressChunksByMediaTime([]db.ChunkAnalysisResult{
+			{StartSecs: ptr(0.0), EndSecs: ptr(10.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0)},
+			{StartSecs: ptr(10.0), EndSecs: ptr(20.0)},
+			{StartSecs: ptr(20.0), EndSecs: ptr(32.0), MediaStartSecs: ptr(20.0), MediaEndSecs: ptr(30.0)},
+		})
+		items, _ := mapProgressCaptureTimes([]workoutprogress.Interval{
+			{Start: 5, End: 25},
+			{Start: 25, End: 30},
+		}, nil, chunks)
+
+		Expect(items[0].CaptureStart).To(BeNil())
+		Expect(items[0].CaptureEnd).To(BeNil())
+		Expect(items[1].CaptureStart).To(HaveValue(Equal(26.0)))
+		Expect(items[1].CaptureEnd).To(HaveValue(Equal(32.0)))
+	})
+
 	It("maps each side of a shared media boundary to its own capture endpoint", func() {
 		chunks := progressChunksByMediaTime([]db.ChunkAnalysisResult{
 			{StartSecs: ptr(0.0), EndSecs: ptr(10.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0)},

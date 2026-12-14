@@ -56,7 +56,7 @@ var _ = Describe("Pass 2 continuous windows", func() {
 		seg := Segment{Type: "Row", Description: candidateMovementsPrefix + "Row, Burpee | keep your back straight"}
 		Expect(segmentCandidateMovements(seg)).To(Equal([]string{"Row", "Burpee"}))
 		Expect(segmentCandidateMovements(Segment{Description: "keep your back straight"})).To(BeEmpty())
-		prompt := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, seg, "", "", false)
+		prompt := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, seg, "")
 		Expect(prompt).To(ContainSubstring("청크 후보 종목(확정 아님): Row, Burpee"))
 		Expect(prompt).To(ContainSubstring("직전 운동이나 누적 수행을 원인이나 변명으로 쓰지 마세요"))
 		Expect(prompt).NotTo(ContainSubstring("keep your back straight"))

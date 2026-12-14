@@ -306,7 +306,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 			continue
 		}
 		segCorrections := correctionsForSegment(promptCorrections, start.Seconds(), end.Seconds())
-		prompt := w.buildSegmentAnalysisPrompt(p, segment, wodContext, "", false)
+		prompt := w.buildSegmentAnalysisPrompt(p, segment, wodContext)
 		trackingPrompt, trackingImages := w.pass2TrackingInputs(ctx, trackingRefs, start.Seconds(), end.Seconds())
 		prompt += trackingPrompt
 		if newWOD {

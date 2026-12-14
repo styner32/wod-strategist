@@ -285,114 +285,6 @@ func StateFromFatigueScore(score int) (string, string) {
 	}
 }
 
-// ComputeLegacySessionMuscleLoadsWithSignals calculates 0-100 base muscle loads for a single session using chunk signals.
-func ComputeLegacySessionMuscleLoadsWithSignals(
-	sessionScoreJSON string,
-	chunkSignals []string,
-	heartRateBPM int,
-) map[string]float64 {
-	loads := make(map[string]float64)
-	for _, g := range AllMuscleGroups {
-		loads[g] = 0.0
-	}
-
-	type scoreParsed struct {
-		Intensity int                       `json:"intensity"`
-		Movements map[string]map[string]int `json:"movements"`
-	}
-
-	var score scoreParsed
-	if sessionScoreJSON != "" && sessionScoreJSON != "{}" {
-		_ = json.Unmarshal([]byte(sessionScoreJSON), &score)
-	}
-
-	intensityFactor := 1.0
-	if score.Intensity > 0 {
-		intensityFactor = math.Max(0.5, math.Min(1.5, float64(score.Intensity)/70.0))
-	}
-
-	// Parse chunk signals for rep counts, cadence drop, and visual fatigue
-	movementVolume := make(map[string]float64)
-	movementFatigueCount := make(map[string]int)
-
-	for _, sigRaw := range chunkSignals {
-		if strings.TrimSpace(sigRaw) == "" || sigRaw == "{}" {
-			continue
-		}
-		var sig map[string]any
-		if err := json.Unmarshal([]byte(sigRaw), &sig); err != nil {
-			continue
-		}
-
-		mov, _ := sig["movement"].(string)
-		mov = strings.TrimSpace(mov)
-		if mov == "" || strings.EqualFold(mov, "unknown") || strings.EqualFold(mov, "walking") || strings.EqualFold(mov, "rest") {
-			continue
-		}
-
-		reps, _ := sig["rep_count"].(float64)
-		if reps <= 0 {
-			reps = 3.0 // default estimate per active chunk
-		}
-		movementVolume[mov] += reps
-
-		if fatigueEst, _ := sig["fatigue_visually_established"].(bool); fatigueEst {
-			movementFatigueCount[mov]++
-		}
-	}
-
-	// If no chunk signals, fall back to movements in sessionScore
-	if len(movementVolume) == 0 && len(score.Movements) > 0 {
-		for mov := range score.Movements {
-			movementVolume[mov] = 20.0 // reasonable baseline per movement
-		}
-	}
-
-	// If still empty, give a modest baseline
-	if len(movementVolume) == 0 {
-		baseLoad := 30.0 * intensityFactor
-		for _, g := range AllMuscleGroups {
-			loads[g] = math.Round(baseLoad*10) / 10
-		}
-		return loads
-	}
-
-	// Calculate accumulated loads per muscle group
-	for mov, volume := range movementVolume {
-		weights := GetMovementWeights(mov)
-		fatigueMultiplier := 1.0
-		if count := movementFatigueCount[mov]; count > 0 {
-			fatigueMultiplier = 1.0 + math.Min(0.5, float64(count)*0.15)
-		}
-
-		// Base movement strain = (volume / 25.0) * 35.0 capped reasonably
-		movStrain := math.Min(50.0, (volume/20.0)*30.0) * intensityFactor * fatigueMultiplier
-
-		loads[GroupShouldersPush] += movStrain * weights.ShouldersPush
-		loads[GroupUpperPullGrip] += movStrain * weights.UpperPullGrip
-		loads[GroupPosteriorChain] += movStrain * weights.PosteriorChain
-		loads[GroupQuadsSquat] += movStrain * weights.QuadsSquat
-		loads[GroupCoreMidline] += movStrain * weights.CoreMidline
-		loads[GroupCardioMetabolic] += movStrain * weights.CardioMetabolic
-	}
-
-	// Heart rate adjustment if available
-	if heartRateBPM > 140 {
-		hrBonus := math.Min(20.0, float64(heartRateBPM-140)*0.5)
-		loads[GroupCardioMetabolic] += hrBonus
-	}
-
-	// Cap individual session loads at 100
-	for _, g := range AllMuscleGroups {
-		loads[g] = math.Round(math.Min(100.0, loads[g])*10) / 10
-	}
-
-	return loads
-}
-
-// ComputeSessionMuscleLoads computes 0-100 muscle loads for a session using
-// movements from sessionScore. Deterministic calculation without sensor bonus (v2).
-// Returns (loads, true) if valid movements exist, or (nil, false) if no valid movements exist.
 // IsNonLoadMovement reports whether a normalized movement key names no trained
 // strength/conditioning movement (empty, unknown, rest, warmup/cooldown, mobility,
 // stretching, yoga). Such entries add no muscle load and are not listed as recent
@@ -442,6 +334,7 @@ func containsWholePhrase(haystack, needle string) bool {
 	}
 }
 
+// ComputeSessionMuscleLoads derives the v2 fallback load from scored movements and intensity.
 func ComputeSessionMuscleLoads(sessionScoreJSON string) (map[string]float64, bool) {
 	var evidence struct {
 		Version   int             `json:"evaluation_version"`
@@ -533,14 +426,6 @@ func ComputeSessionMuscleLoads(sessionScoreJSON string) (map[string]float64, boo
 	}
 
 	return loads, true
-}
-
-// ComputeSessionMuscleLoadsWithSensor is deprecated. Use ComputeSessionMuscleLoads.
-func ComputeSessionMuscleLoadsWithSensor(
-	sessionScoreJSON string,
-	_ string,
-) (map[string]float64, bool) {
-	return ComputeSessionMuscleLoads(sessionScoreJSON)
 }
 
 // DetermineEvidenceStatus calculates the evidence status from session counts.

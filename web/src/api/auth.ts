@@ -22,8 +22,5 @@ export const authApi = {
   webLogin: (username: string, password: string) =>
     api.post<WebAuthResponse>('/auth/web/login', { username, password }),
 
-  webSignup: (username: string, password: string) =>
-    api.post<WebAuthResponse>('/auth/web/signup', { username, password }),
-
   webLogout: () => api.post<void>('/auth/web/logout'),
 };

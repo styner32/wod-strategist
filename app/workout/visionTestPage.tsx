@@ -213,12 +213,6 @@ async function compressAnalysisChunk(path: string, timeoutMs: number): Promise<s
   }
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function formatElapsed(ms: number): string {
   const totalSecs = Math.floor(ms / 1000);
   const mins = Math.floor(totalSecs / 60);
@@ -733,7 +727,6 @@ function VisionTestPageContent() {
   const bpmRef = useRef(0);
   const {
     bpm,
-    quality: hrQuality,
     getReading,
     resetQuality,
     status: hrStatus,
@@ -759,7 +752,6 @@ function VisionTestPageContent() {
       }
     },
   });
-  // const { bpm, status: hrStatus } = useHeartRate();
 
   const handleOpenHrDevicePicker = useCallback(() => {
     const lines = [
@@ -2624,31 +2616,6 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     minWidth: 0,
   },
-  lapToastContainer: {
-    position: "absolute",
-    top: Platform.OS === "ios" ? 56 : 36,
-    alignSelf: "center",
-    zIndex: 999,
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "rgba(11, 20, 32, 0.95)",
-    borderWidth: 1,
-    borderColor: "#00F0FF",
-    borderRadius: 20,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    gap: 8,
-    shadowColor: "#00F0FF",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.35,
-    shadowRadius: 8,
-    elevation: 8,
-  },
-  lapToastText: {
-    color: "#E2E8F0",
-    fontSize: 12,
-    fontWeight: "700",
-  },
   landscapeHint: {
     position: "absolute",
     top: 48,
@@ -3284,12 +3251,6 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     paddingHorizontal: 8,
     paddingVertical: 3,
-  },
-  syncDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: "#30D158",
   },
   syncBadgeText: {
     color: "#30D158",

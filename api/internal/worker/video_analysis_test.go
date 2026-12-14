@@ -177,8 +177,6 @@ var _ = Describe("open-set movement prompts", func() {
 			VideoAnalysisPayload{Movements: []string{"Rope Climb"}},
 			Segment{Start: "0:10", End: "0:20", Type: "Rope Climb"},
 			"",
-			"",
-			false,
 		)
 
 		Expect(prompt).To(ContainSubstring("중간 종목 라벨 (확정 아님)"))
@@ -188,18 +186,12 @@ var _ = Describe("open-set movement prompts", func() {
 	})
 
 	It("keeps every segment independent of historical or cumulative assessment", func() {
-		context := "\n\n## 세션 전체 구조화 피로 근거 (모든 수신 청크 집계)\n- 구조화 청크: 4"
-		first := w.buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, Segment{Start: "0:00", End: "0:10", Type: "Snatch"}, "", context, false)
-		last := w.buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, Segment{Start: "0:10", End: "0:20", Type: "Snatch"}, "", context, true)
+		prompt := w.buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, Segment{Start: "0:10", End: "0:20", Type: "Snatch"}, "")
 
-		Expect(first).NotTo(ContainSubstring("모든 수신 청크 집계"))
-		Expect(last).NotTo(ContainSubstring("모든 수신 청크 집계"))
-		Expect(last).NotTo(ContainSubstring("구조화 청크: 4"))
-		Expect(last).NotTo(ContainSubstring("```score"))
-		Expect(last).To(ContainSubstring("workout_observations"))
-		Expect(last).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
-		unchanged := w.buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, Segment{Start: "0:10", End: "0:20", Type: "Snatch"}, "", "a different history and prior score", false)
-		Expect(last).To(Equal(unchanged))
+		Expect(prompt).NotTo(ContainSubstring("모든 수신 청크 집계"))
+		Expect(prompt).NotTo(ContainSubstring("```score"))
+		Expect(prompt).To(ContainSubstring("workout_observations"))
+		Expect(prompt).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
 	})
 })
 

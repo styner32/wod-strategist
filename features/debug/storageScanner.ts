@@ -313,9 +313,6 @@ const listDirItems = async (baseDir: string): Promise<CacheItem[]> => {
   return results;
 };
 
-export const listCacheItems = () => listDirItems(cacheDirectory!);
-export const listDocumentItems = () => listDirItems(documentDirectory!);
-
 /**
  * Delete a single item by name from a directory.
  * Uses the new File API which handles tmp/ paths correctly.
@@ -337,9 +334,6 @@ const deleteDirItem = async (baseDir: string, name: string): Promise<void> => {
   // Fallback to legacy API
   await deleteAsync(fullPath, { idempotent: true });
 };
-
-export const deleteCacheItem = (name: string) => deleteDirItem(cacheDirectory!, name);
-export const deleteDocumentItem = (name: string) => deleteDirItem(documentDirectory!, name);
 
 /**
  * Delete all files in a directory. Returns the number of items deleted.
@@ -377,11 +371,6 @@ const deleteAllInDir = async (
 
   return deleted;
 };
-
-export const deleteCacheFiles = (onProgress?: (file: string) => void) =>
-  deleteAllInDir(cacheDirectory!, onProgress);
-export const deleteDocumentFiles = (onProgress?: (file: string) => void) =>
-  deleteAllInDir(documentDirectory!, onProgress);
 
 /**
  * List/delete items in any container subdirectory by relative path.

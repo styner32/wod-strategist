@@ -51,19 +51,6 @@ type HREvent struct {
 	RR      []float64 `json:"rr,omitempty"`
 }
 
-type GapStartEvent struct {
-	Kind   string  `json:"k"`
-	Time   float64 `json:"t"`
-	GapID  int64   `json:"gap_id"`
-	Reason string  `json:"reason,omitempty"`
-}
-
-type GapEndEvent struct {
-	Kind  string  `json:"k"`
-	Time  float64 `json:"t"`
-	GapID int64   `json:"gap_id"`
-}
-
 type PauseInterval struct {
 	StartOffsetMs float64 `json:"start_offset_ms"`
 	EndOffsetMs   float64 `json:"end_offset_ms"`

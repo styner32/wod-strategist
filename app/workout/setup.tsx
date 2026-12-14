@@ -2306,11 +2306,6 @@ const styles = StyleSheet.create({
     paddingTop: 10,
     paddingBottom: 170,
   },
-  confirmListContent: {
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 190,
-  },
 
   // Text Mode Bento
   textModeBento: {

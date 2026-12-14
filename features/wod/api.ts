@@ -326,10 +326,6 @@ export async function createProfile(
   });
 }
 
-export async function getProfile(id: number): Promise<ProfileResponse> {
-  return apiClient<ProfileResponse>(`/profiles/${id}`);
-}
-
 export async function listProfiles(
   includeArchived = false,
 ): Promise<ProfileResponse[]> {
@@ -349,12 +345,6 @@ export async function updateProfile(
 
 export async function archiveProfile(id: number): Promise<void> {
   return apiClient(`/profiles/${id}/archive`, {
-    method: "POST",
-  });
-}
-
-export async function unarchiveProfile(id: number): Promise<void> {
-  return apiClient(`/profiles/${id}/unarchive`, {
     method: "POST",
   });
 }
@@ -465,14 +455,6 @@ export interface CompleteSensorUploadResponse {
   retryable: boolean;
 }
 
-export interface SensorStatusResponse {
-  request_id: string;
-  version: string;
-  state: string;
-  last_error_code?: string | null;
-  retryable: boolean;
-}
-
 export async function prepareSensorUpload(
   sessionId: string,
   req: PrepareSensorUploadRequest,
@@ -496,16 +478,6 @@ export async function completeSensorUpload(
       method: "POST",
       bodyPayload: req,
     },
-  );
-}
-
-export async function getSensorStatus(
-  sessionId: string,
-  profileId: number,
-): Promise<SensorStatusResponse> {
-  const params = new URLSearchParams({ profile_id: String(profileId) });
-  return apiClient<SensorStatusResponse>(
-    `/sessions/${sessionId}/sensor-status?${params.toString()}`,
   );
 }
 

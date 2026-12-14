@@ -1033,9 +1033,6 @@ function stripMarkdown(text: string): string {
 }
 
 /**
- * Hook that manages history data fetching, exposed for the parent
- * to wire pull-to-refresh on ParallaxScrollView.
- *
  * Auto-polls every 10s while any PENDING items exist so the
  * processing section updates live without manual pull-to-refresh.
  */

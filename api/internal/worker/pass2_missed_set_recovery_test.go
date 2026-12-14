@@ -282,7 +282,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 			Expect(windows[0].CoreEnd).To(BeNumerically("~", 1769.07, 1e-2))
 			Expect(windows[0].CoreEnd - windows[0].CoreStart).To(BeNumerically("<=", maxPass2WindowSecs))
 			Expect(windows[0].Seg.Type).To(Equal("Box Step-up"))
-			prompt0 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[0].Seg, "", "", false)
+			prompt0 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[0].Seg, "")
 			Expect(prompt0).To(ContainSubstring("이 구간의 이전 청크 라벨은 'Box Step-up'입니다"))
 			Expect(prompt0).NotTo(ContainSubstring("'Wallball Shot'"))
 
@@ -290,7 +290,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 			Expect(windows[1].CoreEnd).To(BeNumerically("~", 1896.77, 1e-2))
 			Expect(windows[1].CoreEnd - windows[1].CoreStart).To(BeNumerically("<=", maxPass2WindowSecs))
 			Expect(windows[1].Seg.Type).To(Equal("Wallball Shot"))
-			prompt1 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[1].Seg, "", "", false)
+			prompt1 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[1].Seg, "")
 			Expect(prompt1).To(ContainSubstring("이 구간의 이전 청크 라벨은 'Wallball Shot'입니다"))
 			Expect(prompt1).NotTo(ContainSubstring("'Box Step-up'"))
 		})

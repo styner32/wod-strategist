@@ -1,7 +1,6 @@
 package testhelpers
 
 import (
-	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -355,24 +354,4 @@ func (t *MockTransport) buildResponse(exp *Expectation, req *http.Request) *http
 		ProtoMinor:    1,
 		ContentLength: int64(len(exp.RespBody)),
 	}
-}
-
-func CreateMockZipArchive(filename string, data []byte) ([]byte, error) {
-	buf := new(bytes.Buffer)
-	zipWriter := zip.NewWriter(buf)
-
-	f, err := zipWriter.Create(filename)
-	if err != nil {
-		return nil, err
-	}
-
-	if _, err := f.Write(data); err != nil {
-		return nil, err
-	}
-
-	if err := zipWriter.Close(); err != nil {
-		return nil, err
-	}
-
-	return buf.Bytes(), nil
 }

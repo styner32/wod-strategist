@@ -81,15 +81,12 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 			Expect(loads).To(BeNil())
 		})
 
-		It("calculates deterministic loads without sensor HR bonus", func() {
+		It("computes load from scored movements without a heart-rate bonus", func() {
 			scoreJSON := `{"intensity":70,"movements":{"Thruster":{},"Pull-up":{}}}`
 			loads, ok := fatigue.ComputeSessionMuscleLoads(scoreJSON)
 			Expect(ok).To(BeTrue())
-			Expect(loads).NotTo(BeNil())
-			Expect(loads[fatigue.GroupShouldersPush]).To(BeNumerically(">", 0.0))
-			// Deterministic check: loads are identical regardless of sensor presence
-			loadsWithSensor, _ := fatigue.ComputeSessionMuscleLoadsWithSensor(scoreJSON, `{"quality":{"valid_hr":true,"is_complete":true},"hr_bonus":15.0}`)
-			Expect(loads[fatigue.GroupCardioMetabolic]).To(Equal(loadsWithSensor[fatigue.GroupCardioMetabolic]))
+			Expect(loads[fatigue.GroupShouldersPush]).To(Equal(33.0))
+			Expect(loads[fatigue.GroupCardioMetabolic]).To(Equal(39.0))
 		})
 
 		It("does not default the load factor when assessment withheld intensity", func() {

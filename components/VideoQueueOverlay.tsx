@@ -1,4 +1,4 @@
-import { useIsProcessing, useQueueCount, useVideoQueue } from "@/store/useVideoQueue";
+import { useQueueCount, useVideoQueue } from "@/store/useVideoQueue";
 import { t } from "@/features/i18n";
 import * as ExpoRouter from "expo-router";
 import { router } from "expo-router";
@@ -18,7 +18,6 @@ import {
  */
 export function VideoQueueOverlay() {
   const count = useQueueCount();
-  const isProcessing = useIsProcessing();
   const items = useVideoQueue((s) => s.items);
   const pathname =
     typeof ExpoRouter.usePathname === "function"

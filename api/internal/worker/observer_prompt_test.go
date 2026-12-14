@@ -43,7 +43,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			if legacy {
 				prompt = w.buildAnalysisPrompt(p, 60)
 			} else {
-				prompt = w.buildSegmentAnalysisPrompt(p, Segment{Start: "0:10.25", End: "0:30.75", Type: "Power Clean"}, "", "", false)
+				prompt = w.buildSegmentAnalysisPrompt(p, Segment{Start: "0:10.25", End: "0:30.75", Type: "Power Clean"}, "")
 			}
 			checkBoundary(prompt)
 			Expect(prompt).To(ContainSubstring("rep_events"))
@@ -131,7 +131,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		segPrompt := wCounting.buildSegmentAnalysisPrompt(
 			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over", Movements: []string{"Box Jump Over"}},
 			Segment{Start: "14:10", End: "14:30", Type: "Box Jump Over"},
-			"", "", false,
+			"",
 		)
 		checkBoundary(segPrompt)
 		Expect(segPrompt).To(ContainSubstring("Box Step-up / Box Step-over"))
@@ -176,25 +176,18 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			WODDescription: "For Time:\n21 Thrusters\n200ft DB Overhead Walking Lunge",
 			Movements:      []string{"Thruster", "DB Overhead Walking Lunge"},
 		}
-		thrusterSegPrompt := w.buildSegmentAnalysisPrompt(mixedPayload, Segment{Start: "0:00", End: "0:40", Type: "Thruster"}, "", "", false)
+		thrusterSegPrompt := w.buildSegmentAnalysisPrompt(mixedPayload, Segment{Start: "0:00", End: "0:40", Type: "Thruster"}, "")
 		checkBoundary(thrusterSegPrompt)
 		Expect(thrusterSegPrompt).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
 
-		pureThrusterSegPrompt := w.buildSegmentAnalysisPrompt(
-			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "For Time:\n21 Thrusters\n200ft DB Overhead Walking Lunge", Movements: []string{"Thruster", "DB Overhead Walking Lunge"}},
-			Segment{Start: "0:00", End: "0:40", Type: "Thruster"},
-			"", "", false,
-		)
-		Expect(thrusterSegPrompt).To(Equal(pureThrusterSegPrompt))
-
-		lungeSegPrompt := w.buildSegmentAnalysisPrompt(mixedPayload, Segment{Start: "0:45", End: "1:30", Type: "Dumbbell Overhead Lunge"}, "", "", false)
+		lungeSegPrompt := w.buildSegmentAnalysisPrompt(mixedPayload, Segment{Start: "0:45", End: "1:30", Type: "Dumbbell Overhead Lunge"}, "")
 		checkBoundary(lungeSegPrompt)
 		Expect(lungeSegPrompt).To(ContainSubstring("이동형 종목 관찰 규칙"))
 
 		bbjSegPrompt := w.buildSegmentAnalysisPrompt(
 			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, Movements: []string{"Burpee Broad Jump"}},
 			Segment{Start: "1:30", End: "2:10", Type: "Burpee Broad Jump"},
-			"", "", false,
+			"",
 		)
 		checkBoundary(bbjSegPrompt)
 		Expect(bbjSegPrompt).To(ContainSubstring("이동형 종목 관찰 규칙"))

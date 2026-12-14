@@ -49,7 +49,7 @@ Used when `WorkoutProgressJSON` fails decoding or yields no valid intervals/wind
 - Rejects v1 `session_score` payloads with missing or explicit `null` `intensity` (`(nil, false)`).
 - Matches normalized catalog/alias keys or `!movement.IsAmbiguous` whole-phrase matches (`len >= 3`, longest-first via `sortedCatalogKeys`), ignoring `IsNonLoadMovement` entries.
 - Applies `baseStrain = 30.0 * intensityFactor`, where `intensityFactor = clamp(intensity / 70.0, 0.5, 1.5)` whenever `intensity > 0 || len(evidence.Intensity) > 0` (so `intensity: 0` floors at `0.5`, while absent legacy `intensity` keeps `1.0`), capped to `[0, 100]`.
-- Standalone helper `ComputeLegacySessionMuscleLoadsWithSignals` (unused by current endpoints) computes volume from chunk signals and heart-rate `cardio_metabolic` bonus when `> 140` BPM.
+- The v2 fallback uses the score alone. It adds no heart-rate bonus.
 
 ### (3) 7-Day Exponential Decay (`ComputeCurrentReadiness`, `ReadinessSaturationK = 120.0`)
 Evaluates `SessionLoadRecord` entries within `[asOf - 7d, asOf]` using per-group `HalfLifeHours[g]`:

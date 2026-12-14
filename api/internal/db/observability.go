@@ -48,17 +48,6 @@ func WithQueryStats(ctx context.Context) (context.Context, *QueryStats) {
 	return context.WithValue(ctx, queryStatsKey{}, stats), stats
 }
 
-func QueryStatsFromContext(ctx context.Context) (QueryStatsSnapshot, bool) {
-	if ctx == nil {
-		return QueryStatsSnapshot{}, false
-	}
-	stats, ok := ctx.Value(queryStatsKey{}).(*QueryStats)
-	if !ok || stats == nil {
-		return QueryStatsSnapshot{}, false
-	}
-	return stats.Snapshot(), true
-}
-
 func (s *QueryStats) Snapshot() QueryStatsSnapshot {
 	if s == nil {
 		return QueryStatsSnapshot{}

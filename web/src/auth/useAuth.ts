@@ -10,7 +10,6 @@ export function useAuth() {
     data: user,
     isLoading,
     isError,
-    error,
   } = useQuery<MeResponse>({
     queryKey: ME_QUERY_KEY,
     queryFn: authApi.me,
@@ -24,16 +23,10 @@ export function useAuth() {
     window.location.href = '/login';
   };
 
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: ME_QUERY_KEY });
-  };
-
   return {
     user,
     isLoading,
     isAuthenticated: !!user && !isError,
     logout,
-    invalidate,
-    error,
   };
 }
