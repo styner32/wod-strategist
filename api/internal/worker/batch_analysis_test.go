@@ -492,7 +492,7 @@ var _ = Describe("Batch API integration", func() {
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
 			transport.New(geminiBaseURL).
-				Post("/v1beta/models/"+gemini.ModelCarbon4+":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelCarbon4 + ":batchGenerateContent").
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "batch backend down"}})
 
@@ -684,8 +684,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(batchUsages).To(HaveLen(2))
 		})
 
-		It("submits and polls multiple Pass 2 sub-batches concurrently", func() {
-			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARALLEL000"
+		prepareParallelPass2 := func(sessionID string) *testhelpers.MockTransport {
 			ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
 			ref1Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_1.jpg", profile.ID, sessionID)
 			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
@@ -722,6 +721,12 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
+			return transport
+		}
+
+		It("submits and polls multiple Pass 2 sub-batches concurrently", func() {
+			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARALLEL000"
+			transport := prepareParallelPass2(sessionID)
 			transport.New(geminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
@@ -775,6 +780,61 @@ var _ = Describe("Batch API integration", func() {
 			var batchUsages []db.TokenUsage
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment:batch").Find(&batchUsages).Error).To(Succeed())
 			Expect(batchUsages).To(HaveLen(2))
+		})
+
+		It("records a completed Pass 2 sub-batch exactly once before its sibling is cancelled", func() {
+			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARTIAL00000"
+			transport := prepareParallelPass2(sessionID)
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				MatchBodyContains(`"startOffset":"47.500s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":     "batches/pending",
+					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
+				})
+			transport.New(geminiBaseURL).Post("/v1beta/batches/pending:cancel").Reply(http.StatusOK).JSON(map[string]any{})
+			transport.New(geminiBaseURL).Delete("/v1beta/files/mock-batch-video").Reply(http.StatusOK).JSON(map[string]any{})
+			polling := make(chan struct{})
+			var pollOnce sync.Once
+			attachGeminiClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet && req.URL.Path == "/v1beta/batches/pending" {
+					pollOnce.Do(func() { close(polling) })
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return transport.RoundTrip(req)
+			}))
+
+			runCtx, cancel := context.WithCancel(context.Background())
+			task := makeVideoTask(sessionID, WorkoutTypeWarmup)
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				done <- w.HandleVideoAnalysisTask(runCtx, task)
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+				}
+			}()
+			Eventually(polling, 5*time.Second).Should(BeClosed())
+			loadUsage := func() []db.TokenUsage {
+				var rows []db.TokenUsage
+				Expect(dbConn.Where("session_id = ? AND task_type IN ?", sessionID, []string{"video:segment", "video:segment:batch"}).Find(&rows).Error).To(Succeed())
+				return rows
+			}
+			Eventually(loadUsage, 3*time.Second).Should(HaveLen(1))
+			cancel()
+			Eventually(done, 5*time.Second).Should(Receive(MatchError(context.Canceled)))
+			usage := loadUsage()
+			Expect(usage).To(HaveLen(1))
+			Expect(usage[0].TaskType).To(Equal("video:segment:batch"))
+			Expect(usage[0].TotalTokens).To(BeNumerically("==", 600))
+			Expect(transport.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
 		})
 
 		It("falls back synchronously only for failed Pass 2 sub-batches while preserving completed sub-batches", func() {
@@ -1166,7 +1226,7 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			transport.New(geminiBaseURL).
-				Post("/v1beta/models/"+gemini.ModelHydrogen4+":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "batch failed"}})
 
@@ -2120,13 +2180,13 @@ var _ = Describe("Batch API integration", func() {
 				ReviewVersion:   activity.Version,
 				Windows: []activityReviewWindowSlot{
 					{
-						Key: fmt.Sprintf("%s:1:%d:%.6f:%.6f:%.6f:%.6f", sv, activity.Version, s1, e1, s1, e1),
+						Key:      fmt.Sprintf("%s:1:%d:%.6f:%.6f:%.6f:%.6f", sv, activity.Version, s1, e1, s1, e1),
 						ChunkIDs: []uint{c1.ID}, Indices: []int{0},
 						WinStart: s1, WinEnd: e1, CoreStart: s1, CoreEnd: e1,
 						Valid: true, State: "pending", SyncOnly: true,
 					},
 					{
-						Key: fmt.Sprintf("%s:1:%d:%.6f:%.6f:%.6f:%.6f", sv, activity.Version, s2, e2, s2, e2),
+						Key:      fmt.Sprintf("%s:1:%d:%.6f:%.6f:%.6f:%.6f", sv, activity.Version, s2, e2, s2, e2),
 						ChunkIDs: []uint{c2.ID}, Indices: []int{1},
 						WinStart: s2, WinEnd: e2, CoreStart: s2, CoreEnd: e2,
 						Valid: true, State: "pending", ReservedAttempts: 1,

@@ -3,7 +3,9 @@ package fatigue
 import (
 	"encoding/json"
 	"math"
+	"sort"
 
+	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/movement"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -39,6 +41,7 @@ type ResolvedLoad struct {
 type ConfirmedRecordIndex struct {
 	ByIntervalID   map[string]db.PerformanceRecord
 	ByMovementLoad map[string]ResolvedLoad
+	windows        []workoutprogress.Record
 }
 
 // ResolveNormalizedWorkoutLoads parses a normalized_workout JSON array into a map of
@@ -93,23 +96,43 @@ func IndexConfirmedRecords(records []db.PerformanceRecord, sourceVersion string)
 		return result
 	}
 
+	// Apply the same supersession rules as performance history before propagating
+	// a movement's load. An older covered set must not affect another interval.
+	candidates := make([]workoutprogress.Record, 0, len(records))
+	rowIndex := make(map[string]int, len(records))
+	for i, record := range records {
+		if !record.IsConfirmed() || record.SourceVersion != sourceVersion {
+			continue
+		}
+		rowIndex[record.IntervalID] = i
+		candidates = append(candidates, workoutprogress.Record{
+			ID: record.ID, SessionID: record.SessionID, IntervalID: record.IntervalID,
+			Status: record.Status, ConfirmedAt: record.ConfirmedAt, PerformedAt: record.PerformedAt,
+			Start: record.StartSecs, End: record.EndSecs, ElapsedSeconds: record.ElapsedSeconds,
+			Measurement: record.Measurement, Movement: record.Movement,
+		})
+	}
+	active := workoutprogress.ActiveRecords(candidates)
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].Start == active[j].Start {
+			return active[i].IntervalID < active[j].IntervalID
+		}
+		return active[i].Start < active[j].Start
+	})
+
 	weights := map[string][]float64{}
-	for _, record := range records {
-		if record.Status != "confirmed" || record.SourceVersion != sourceVersion {
-			continue
-		}
-
+	for _, window := range active {
+		record := records[rowIndex[window.IntervalID]]
 		result.ByIntervalID[record.IntervalID] = record
-
-		if record.Outcome == "rest" {
+		if activity.ValidInterval(window.Start, window.End) {
+			result.windows = append(result.windows, window)
+		}
+		if workoutprogress.NormalizedOutcome(record.Outcome) != "completed" {
 			continue
 		}
 
-		if record.LoadKG == nil || *record.LoadKG <= 0.0 {
-			continue
-		}
-
-		if record.LoadBasis == nil || *record.LoadBasis == "" {
+		kg, basis, ok := record.GetLoadIfExists()
+		if !ok {
 			continue
 		}
 
@@ -118,21 +141,12 @@ func IndexConfirmedRecords(records []db.PerformanceRecord, sourceVersion string)
 			canonicalMov = canonical
 		}
 		normalizedMovement := movement.NormalizeKey(canonicalMov)
-		weights[normalizedMovement] = append(weights[normalizedMovement], *record.LoadKG)
-
-		result.ByMovementLoad[normalizedMovement] = ResolvedLoad{
-			Basis: *record.LoadBasis,
-		}
+		profile := GetMovementProfile(canonicalMov)
+		weights[normalizedMovement] = append(weights[normalizedMovement], profile.referenceBasisKg(kg, basis))
 	}
 
 	for movKey, movWeights := range weights {
-		averageWeight := averageFloats(movWeights)
-		if load, ok := result.ByMovementLoad[movKey]; ok {
-			result.ByMovementLoad[movKey] = ResolvedLoad{
-				KG:    averageWeight,
-				Basis: load.Basis,
-			}
-		}
+		result.ByMovementLoad[movKey] = ResolvedLoad{KG: averageFloats(movWeights), Basis: GetMovementProfile(movKey).RefBasis}
 	}
 
 	return result
@@ -153,7 +167,7 @@ func ComputeIntervalRawStrain(
 	confirmedRecord, hasRecord := confirmed.ByIntervalID[interval.ID]
 	var recordPtr *db.PerformanceRecord
 	if hasRecord {
-		if confirmedRecord.Outcome == "rest" {
+		if workoutprogress.NormalizedOutcome(confirmedRecord.Outcome) != "completed" {
 			return "", 0, false
 		}
 
@@ -253,12 +267,13 @@ func loadIntervalLoad(
 	record *db.PerformanceRecord,
 	normalizedLoads map[string]float64,
 ) (float64, string) {
-	// user-confirmed load
-	if loadKg, loadBasis, ok := record.GetLoadIfExists(); ok {
+	// A confirmed null load explicitly means no external weight.
+	if record != nil {
+		loadKg, loadBasis, _ := record.GetLoadIfExists()
 		return loadKg, loadBasis
 	}
 
-	// load from movment
+	// load from movement
 	if load, ok := confirmed.ByMovementLoad[key]; ok {
 		return load.KG, load.Basis
 	}
@@ -287,11 +302,76 @@ func averageFloats(floats []float64) float64 {
 	return sum / float64(len(floats))
 }
 
+// A confirmation's ID points to its anchor, but its media range can cover
+// several intervals or a user-identified gap. Count each window once and
+// retain only the portions of the original observations outside all windows.
+func loadIntervals(observed []workoutprogress.Interval, windows []workoutprogress.Record) []workoutprogress.Interval {
+	if len(windows) == 0 {
+		return observed
+	}
+	out := make([]workoutprogress.Interval, len(windows), len(windows)+len(observed))
+	for i, w := range windows {
+		// The synthetic interval represents duration only. Keep the actual
+		// media bounds in windows for matching and clipping observations.
+		duration := w.ElapsedSeconds
+		if !isFinitePositive(duration) {
+			duration = w.End - w.Start
+		}
+		out[i] = workoutprogress.Interval{ID: w.IntervalID, Activity: "exercise", Movement: w.Movement, End: duration}
+	}
+
+	first := 0
+	for _, in := range observed {
+		for first < len(windows) && windows[first].End <= in.Start {
+			first++
+		}
+		if first == len(windows) || windows[first].Start >= in.End {
+			out = append(out, in)
+			continue
+		}
+		cursor := in.Start
+		for i := first; i < len(windows) && windows[i].Start < in.End; i++ {
+			w := windows[i]
+			if in.Activity == "rest" && w.Measurement == "window" && in.ID != w.IntervalID {
+				// Match Confirm's time base. Non-identity capture mappings
+				// are valid only for wholly included source intervals.
+				rest := min(in.End, w.End) - max(in.Start, w.Start)
+				if w.ElapsedSeconds > 0 && in.CaptureStart != nil && in.CaptureEnd != nil && in.Start >= w.Start && in.End <= w.End {
+					rest = *in.CaptureEnd - *in.CaptureStart
+				}
+				out[i].End -= rest
+			}
+			out = appendObservedSlice(out, in, cursor, w.Start)
+			cursor = max(cursor, w.End)
+		}
+		out = appendObservedSlice(out, in, cursor, in.End)
+	}
+	return out
+}
+
+func appendObservedSlice(out []workoutprogress.Interval, in workoutprogress.Interval, start, end float64) []workoutprogress.Interval {
+	if start >= end || in.Activity != "exercise" {
+		return out
+	}
+	if len(in.RepEvents) > 0 {
+		// Completion belongs to (start,end]. Do not switch to a duration
+		// estimate if all of the original evidence was inside a confirmation.
+		in.RepEvents = activity.Own(activity.Observations{Events: in.RepEvents}, start, end).Events
+		if len(in.RepEvents) == 0 {
+			return out
+		}
+	}
+	in.ID = "" // Never reapply the anchor's override to an uncovered slice.
+	in.Start, in.End = start, end
+	return append(out, in)
+}
+
 // ComputeSessionMuscleLoadsFromInput computes session muscle loads from observed
 // workout progress, user-confirmed performance records, and normalized workout weights.
 func ComputeSessionMuscleLoadsFromInput(in SessionLoadInput) (SessionLoadResult, bool) {
 	progress, err := workoutprogress.Decode(in.WorkoutProgressJSON)
-	if err != nil || len(progress.Intervals) == 0 {
+	confirmed := IndexConfirmedRecords(in.ConfirmedRecords, progress.SourceVersion)
+	if err != nil || (len(progress.Intervals) == 0 && len(confirmed.windows) == 0) {
 		// fallback to legacy v2
 		loads, ok := ComputeSessionMuscleLoads(in.SessionScoreJSON)
 		if !ok {
@@ -300,14 +380,13 @@ func ComputeSessionMuscleLoadsFromInput(in SessionLoadInput) (SessionLoadResult,
 		return SessionLoadResult{Loads: loads, CalculationVersion: 2}, true
 	}
 
-	confirmed := IndexConfirmedRecords(in.ConfirmedRecords, progress.SourceVersion)
 	normalizedLoads := ResolveNormalizedWorkoutLoads(in.NormalizedWorkoutJSON)
 
 	rawLoads := make(map[string]float64, len(AllMuscleGroups))
 	loads := make(map[string]float64, len(AllMuscleGroups))
 	validAny := false
 
-	for _, interval := range progress.Intervals {
+	for _, interval := range loadIntervals(progress.Intervals, confirmed.windows) {
 		canonicalName, strain, ok := ComputeIntervalRawStrain(interval, confirmed, normalizedLoads, in.ProfileWeightKg)
 		if !ok {
 			continue

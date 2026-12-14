@@ -278,6 +278,7 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		nextLedger.EnqueueStatus = activity.ReviewEnqueueReserved
 		nextLedger.QueuedAt = &now
 		nextLedger.StartedAt = nil
+		nextLedger.LegacyLeaseExpiresAt = nil
 		nextLedger.NextPollAt = nil
 		nextLedger.PollEnqueueStatus = ""
 		nextLedger.LastEnqueueError = ""

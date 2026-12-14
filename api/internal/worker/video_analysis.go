@@ -449,6 +449,8 @@ type Segment struct {
 	End         string `json:"end"`         // Format: "MM:SS"
 	Type        string `json:"type"`        // e.g., "Snatch", "Burpee"
 	Description string `json:"description"` // Context from the model
+
+	hasUnknownMovement bool // Pass 1 uncertainty omitted from the concrete candidate list
 }
 
 // buildIndexPrompt creates the prompt for Pass 1 (Flash model indexing).
@@ -875,9 +877,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	var highlightCandidates []highlightCandidate
 	type segmentAnalysisResult struct {
 		analysis string
-		usage    *gemini.TokenUsage
 		err      error
-		taskType string
 	}
 
 	// Continuous bouts are observed whole; only bouts longer than
@@ -991,11 +991,10 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 						segCtx, upload.FileURI, upload.MIMEType, pw.start, pw.end, pw.prompt,
 					)
 				}
+				w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment", segUsage)
 				segResults[pw.idx] = segmentAnalysisResult{
 					analysis: segAnalysis,
-					usage:    segUsage,
 					err:      err,
-					taskType: "video:segment",
 				}
 			}(item)
 		}
@@ -1129,6 +1128,10 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 					batchCtx, cancel := context.WithTimeout(batchGroupCtx, groupTimeout)
 					batchResults, batchErr := batchClient.AnalyzeSegmentsBatch(batchCtx, u.model, reqs)
 					cancel()
+					// A sibling may cancel the group before results are merged.
+					for _, br := range batchResults {
+						w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment:batch", br.Usage)
+					}
 					if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
 						outcomes[idx] = pass2BatchUnitOutcome{fatalCancelErr: batchErr}
 						cancelBatchGroup()
@@ -1193,16 +1196,13 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 						zap.Error(br.Err))
 					if br.Usage != nil {
 						apiCalls++
-						w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment:batch", br.Usage)
 					}
 					syncFallback = append(syncFallback, group[j])
 					continue
 				}
 				segResults[group[j].idx] = segmentAnalysisResult{
 					analysis: br.Analysis,
-					usage:    br.Usage,
 					err:      br.Err,
-					taskType: "video:segment:batch",
 				}
 			}
 		}
@@ -1221,11 +1221,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		res := segResults[i]
 
 		apiCalls++
-		taskType := res.taskType
-		if taskType == "" {
-			taskType = "video:segment"
-		}
-		w.saveTokenUsage(p.SessionID, p.ProfileID, taskType, res.usage)
 		if res.err != nil {
 			wodComplete = false
 			_, failedGaps := parseWorkoutObservations("", win.core(), i)
@@ -1852,18 +1847,20 @@ func parseSegmentTimestamp(input string) (time.Duration, bool) {
 	return 0, false
 }
 
-// filterSegments removes segments whose start or end timestamps exceed the
-// actual video duration. This catches hallucinated timestamps that the model
-// generates beyond the video's real length.
+// filterSegments returns valid media intervals in chronological order. The
+// model can emit sets out of order, and a malformed timestamp is not time zero.
 func filterSegments(segments []Segment, videoDuration time.Duration) []Segment {
 	var valid []Segment
 	for _, seg := range segments {
-		startDur := convertToSeconds(seg.Start)
-		endDur := convertToSeconds(seg.End)
-		if startDur <= videoDuration && endDur <= videoDuration+5*time.Second {
+		startDur, startOK := parseSegmentTimestamp(seg.Start)
+		endDur, endOK := parseSegmentTimestamp(seg.End)
+		if startOK && endOK && startDur >= 0 && startDur < videoDuration && endDur > startDur && endDur <= videoDuration+5*time.Second {
 			valid = append(valid, seg)
 		}
 	}
+	sort.SliceStable(valid, func(i, j int) bool {
+		return convertToSeconds(valid[i].Start) < convertToSeconds(valid[j].Start)
+	})
 	return valid
 }
 
@@ -2397,6 +2394,9 @@ func extractChunkCandidateLabels(description string) []string {
 // or slow/step (3 FPS) movement. Any fast, mixed, ambiguous, or unrecognized movement
 // returns 0 so callers keep the full 5.0 FPS default.
 func adaptivePass2FPS(seg Segment) float64 {
+	if seg.hasUnknownMovement {
+		return 0
+	}
 	labels := splitSegmentMovementLabels(seg.Type)
 	labels = append(labels, extractChunkCandidateLabels(seg.Description)...)
 	if len(labels) == 0 {

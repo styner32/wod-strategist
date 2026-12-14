@@ -66,7 +66,174 @@ func makeRepInterval(id, mov string, start float64, reps int, step float64, load
 	}
 }
 
+func confirmLoadRecord(progress workoutprogress.Progress, input workoutprogress.Confirmation) db.PerformanceRecord {
+	GinkgoHelper()
+	if input.Measurement == "" {
+		input.Measurement = "set"
+	}
+	input.Technique = "unspecified"
+	r, err := workoutprogress.Confirm(progress, input)
+	Expect(err).NotTo(HaveOccurred())
+	row := db.PerformanceRecord{
+		IntervalID: r.IntervalID, SourceVersion: r.SourceVersion, Status: r.Status, Outcome: r.Outcome,
+		Movement: r.Movement, StartSecs: r.Start, EndSecs: r.End, ElapsedSeconds: r.ElapsedSeconds,
+		Reps: r.Reps, LoadKG: r.LoadKG, Measurement: r.Measurement,
+	}
+	if r.Load != nil {
+		row.LoadBasis = &r.Load.Basis
+	}
+	return row
+}
+
 var _ = Describe("Observation-Based Session Muscle Loads", func() {
+	Context("Confirmed media windows", func() {
+		// Deadlift contributes 1.35 per rep to the posterior chain at its reference weight.
+		It("counts a merged set once, ignoring superseded confirmations and their loads", func() {
+			prog, raw := buildProgressJSON(
+				makeRepInterval("a", "Deadlift", 0, 5, 2, nil),
+				makeRepInterval("b", "Deadlift", 10, 5, 2, nil),
+				makeRepInterval("c", "Deadlift", 20, 2, 2, nil),
+			)
+			merged := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "a", Start: 0, End: 20, Reps: workoutprogress.IntPtr(10),
+			})
+			old := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "b", Start: 10, End: 20, Reps: workoutprogress.IntPtr(4),
+				Load: &workoutprogress.Load{Value: 160, Unit: "kg", Basis: "total"},
+			})
+			res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{old, merged},
+			})
+			Expect(ok).To(BeTrue())
+			Expect(res.RawLoads[fatigue.GroupPosteriorChain]).To(Equal(16.2))
+		})
+
+		DescribeTable("preserves only completions outside a corrected (start,end] range",
+			func(outcome string, reps *int, expected float64) {
+				prog, raw := buildProgressJSON(
+					makeRepInterval("a", "Deadlift", 0, 5, 2, nil),
+					makeRepInterval("b", "Deadlift", 10, 5, 2, nil),
+				)
+				row := confirmLoadRecord(prog, workoutprogress.Confirmation{
+					IntervalID: "a", Start: 4, End: 16, Outcome: outcome, Reps: reps,
+				})
+				res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+					WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{row},
+				})
+				Expect(ok).To(BeTrue())
+				Expect(res.RawLoads[fatigue.GroupPosteriorChain]).To(Equal(expected))
+			},
+			Entry("merged rest", "rest", (*int)(nil), 5.4),
+			Entry("rejected repetitions", "incomplete", (*int)(nil), 5.4),
+			Entry("corrected repetitions", "completed", workoutprogress.IntPtr(2), 8.1),
+		)
+
+		It("does not invent duration for a residual slice with no remaining completions", func() {
+			prog, raw := buildProgressJSON(makeRepInterval("a", "Deadlift", 0, 5, 2, nil))
+			row := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "a", Start: 1, End: 10, Outcome: "incomplete",
+			})
+			_, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{row},
+			})
+			Expect(ok).To(BeFalse())
+		})
+
+		It("counts a synthetic confirmation in a gap-only timeline", func() {
+			prog := workoutprogress.Build(nil, []workoutprogress.Gap{
+				{Clock: "media", Start: 0, End: 10, Reason: "not_analyzed"},
+			}, "gap")
+			raw, err := json.Marshal(prog)
+			Expect(err).NotTo(HaveOccurred())
+			row := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "unassessed-1", Start: 0, End: 10, Movement: "Deadlift", Reps: workoutprogress.IntPtr(4),
+			})
+			res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{row},
+			})
+			Expect(ok).To(BeTrue())
+			Expect(res.CalculationVersion).To(Equal(3))
+			Expect(res.RawLoads[fatigue.GroupPosteriorChain]).To(Equal(5.4))
+		})
+
+		It("clips timed events around partial rest and excludes rest within a confirmed window", func() {
+			prog, raw := buildProgressJSON(
+				workoutprogress.Interval{ID: "a", Start: 0, End: 40, Activity: "exercise", Movement: "Row", RepEvents: buildTimedEvent("Row", 5, 35)},
+				workoutprogress.Interval{ID: "r", Start: 40, End: 60, Activity: "rest"},
+				workoutprogress.Interval{ID: "b", Start: 60, End: 100, Activity: "exercise", Movement: "Row", RepEvents: buildTimedEvent("Row", 60, 100)},
+			)
+			rest := confirmLoadRecord(prog, workoutprogress.Confirmation{IntervalID: "a", Start: 10, End: 25, Outcome: "rest"})
+			window := confirmLoadRecord(prog, workoutprogress.Confirmation{IntervalID: "b", Start: 30, End: 80, Measurement: "window"})
+			res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{window, rest},
+			})
+			Expect(ok).To(BeTrue())
+			// 5 + 5 seconds of original Row, 30 confirmed active seconds and 20s trailing.
+			Expect(res.RawLoads[fatigue.GroupCardioMetabolic]).To(Equal(9.9))
+		})
+
+		It("uses confirmed elapsed time when capture and media durations differ", func() {
+			prog, raw := buildProgressJSON(
+				workoutprogress.Interval{ID: "a", Start: 0, End: 35, Activity: "exercise", Movement: "Row",
+					CaptureStart: workoutprogress.Float64Ptr(10), CaptureEnd: workoutprogress.Float64Ptr(40)},
+				workoutprogress.Interval{ID: "r", Start: 35, End: 40, Activity: "rest",
+					CaptureStart: workoutprogress.Float64Ptr(40), CaptureEnd: workoutprogress.Float64Ptr(50)},
+				workoutprogress.Interval{ID: "b", Start: 40, End: 75, Activity: "exercise", Movement: "Row",
+					CaptureStart: workoutprogress.Float64Ptr(50), CaptureEnd: workoutprogress.Float64Ptr(80)},
+			)
+			row := confirmLoadRecord(prog, workoutprogress.Confirmation{IntervalID: "a", Start: 0, End: 75, Measurement: "window"})
+			Expect(row.ElapsedSeconds).To(Equal(70.0))
+			res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{row},
+			})
+			Expect(ok).To(BeTrue())
+			Expect(res.RawLoads[fatigue.GroupCardioMetabolic]).To(Equal(9.9))
+		})
+
+		It("honors explicit no-load over another set, an observed candidate and the prescription", func() {
+			prog, raw := buildProgressJSON(
+				makeRepInterval("a", "Deadlift", 0, 5, 2, &workoutprogress.Load{Value: 160, Unit: "kg", Basis: "total"}),
+				makeRepInterval("b", "Deadlift", 10, 5, 2, nil),
+			)
+			noLoad := confirmLoadRecord(prog, workoutprogress.Confirmation{IntervalID: "a", Start: 0, End: 10, Reps: workoutprogress.IntPtr(5)})
+			heavy := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "b", Start: 10, End: 20, Reps: workoutprogress.IntPtr(5),
+				Load: &workoutprogress.Load{Value: 160, Unit: "kg", Basis: "total"},
+			})
+			res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw, ConfirmedRecords: []db.PerformanceRecord{noLoad, heavy},
+				NormalizedWorkoutJSON: `[{"movement":"Deadlift","weight_kg":160}]`,
+			})
+			Expect(ok).To(BeTrue())
+			Expect(res.RawLoads[fatigue.GroupPosteriorChain]).To(Equal(16.2))
+		})
+
+		It("normalizes mixed total and per-implement loads before averaging in either order", func() {
+			prog, raw := buildProgressJSON(
+				makeRepInterval("a", "DB Box Step-up", 0, 5, 2, nil),
+				makeRepInterval("b", "DB Box Step-up", 10, 5, 2, nil),
+				makeRepInterval("c", "DB Box Step-up", 20, 5, 2, nil),
+			)
+			perSide := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "a", Start: 0, End: 10, Reps: workoutprogress.IntPtr(5),
+				Load: &workoutprogress.Load{Value: 15, Unit: "kg", Basis: "per_implement"},
+			})
+			total := confirmLoadRecord(prog, workoutprogress.Confirmation{
+				IntervalID: "b", Start: 10, End: 20, Reps: workoutprogress.IntPtr(5),
+				Load: &workoutprogress.Load{Value: 66.14, Unit: "lb", Basis: "total"},
+			})
+			baseline, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{WorkoutProgressJSON: raw})
+			Expect(ok).To(BeTrue())
+			for _, rows := range [][]db.PerformanceRecord{{total, perSide}, {perSide, total}} {
+				res, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+					WorkoutProgressJSON: raw, ConfirmedRecords: rows,
+				})
+				Expect(ok).To(BeTrue())
+				Expect(res.RawLoads).To(Equal(baseline.RawLoads))
+			}
+		})
+	})
+
 	Context("Movement mechanical intensity tiers and volume scaling", func() {
 		It("scores loaded Back Squat and Front Squat significantly higher than bodyweight Air Squat for the same rep count", func() {
 			_, airRaw := buildProgressJSON(makeRepInterval("interval-1", "Air Squat", 0, 24, 2.0, nil))

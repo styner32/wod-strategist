@@ -47,7 +47,9 @@ type pass2Window struct {
 }
 
 func (w pass2Window) core() Segment {
-	return Segment{Start: formatSegmentTimestamp(w.CoreStart), End: formatSegmentTimestamp(w.CoreEnd), Type: w.Seg.Type, Description: w.Seg.Description}
+	core := w.Seg
+	core.Start, core.End = formatSegmentTimestamp(w.CoreStart), formatSegmentTimestamp(w.CoreEnd)
+	return core
 }
 
 func hasHardBoundaryNear(point float64, hardBoundaries []float64, tol float64) bool {
@@ -202,12 +204,14 @@ func subwindowSegmentFromChunks(baseSeg Segment, coreStart, coreEnd float64, smo
 	order := []string{}
 	var candidates []string
 	var descriptions []string
+	hasUnknownMovement := false
 	matched := 0
 	for _, c := range smoothed {
 		if c.Class != video_analysis.ChunkActive || c.End <= coreStart+0.05 || c.Start >= coreEnd-0.05 {
 			continue
 		}
 		matched++
+		hasUnknownMovement = hasUnknownMovement || c.hasUnknownMovement
 		if !c.BridgedRest && video_analysis.IsConcreteMovement(c.Movement) {
 			key := strings.ToLower(activity.CanonicalMovement(c.Movement))
 			if key == "" {
@@ -250,6 +254,7 @@ func subwindowSegmentFromChunks(baseSeg Segment, coreStart, coreEnd float64, smo
 	}
 	out.Type = movement
 	out.Description = desc
+	out.hasUnknownMovement = hasUnknownMovement
 	return out
 }
 

@@ -30,6 +30,7 @@ type timelineChunk struct {
 	Movement                 string // label hint for Pass 2; "Unknown" when unclear
 	Candidates               []string
 	completeCycles           map[string]int
+	hasUnknownMovement       bool // retained even when smoothing replaces the label
 	UserFixed                bool // a saved correction decided the class; never smoothed
 	BridgedRest              bool // originally non-active, bridged between active neighbours
 	Description              string
@@ -113,6 +114,11 @@ func bridgeChunks(out []timelineChunk, prev, next timelineChunk, from, to int) {
 // its own complete cycles. Saved user corrections are never overridden.
 func smoothChunkSequence(chunks []timelineChunk) []timelineChunk {
 	out := append([]timelineChunk(nil), chunks...)
+	for i, c := range chunks {
+		if c.Class == video_analysis.ChunkActive && !video_analysis.IsConcreteMovement(c.Movement) {
+			out[i].hasUnknownMovement = true
+		}
+	}
 	for i := 1; i+1 < len(chunks); i++ {
 		prev, cur, next := chunks[i-1], chunks[i], chunks[i+1]
 		if prev.Class != video_analysis.ChunkActive || cur.UserFixed || !timelineContinuous(prev, cur) {
@@ -215,7 +221,9 @@ func boutSegment(chunks []timelineChunk, first, last int) Segment {
 	order := []string{}
 	var candidates []string
 	var descriptions []string
+	hasUnknownMovement := false
 	for _, c := range chunks[first : last+1] {
+		hasUnknownMovement = hasUnknownMovement || c.hasUnknownMovement
 		if video_analysis.IsConcreteMovement(c.Movement) {
 			key := strings.ToLower(activity.CanonicalMovement(c.Movement))
 			if key == "" {
@@ -247,5 +255,8 @@ func boutSegment(chunks []timelineChunk, first, last int) Segment {
 	if len(candidates) > 1 {
 		desc = "청크 후보 종목: " + strings.Join(candidates, ", ") + " | " + desc
 	}
-	return Segment{Start: formatSegmentTimestamp(start), End: formatSegmentTimestamp(end), Type: movement, Description: desc}
+	return Segment{
+		Start: formatSegmentTimestamp(start), End: formatSegmentTimestamp(end),
+		Type: movement, Description: desc, hasUnknownMovement: hasUnknownMovement,
+	}
 }

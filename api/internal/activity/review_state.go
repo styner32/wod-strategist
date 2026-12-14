@@ -10,6 +10,7 @@ import (
 
 const (
 	ReviewMaxWindowAttempts = 3
+	ReviewTaskTimeout       = 20 * time.Minute
 	ReviewQueuedStaleAfter  = 2 * time.Minute
 	ReviewPollGraceAfter    = 90 * time.Second
 	ReviewRunningStaleAfter = 4 * time.Minute
@@ -77,6 +78,9 @@ type ReviewWindowLedger struct {
 	BatchJobs         []ReviewBatchJob   `json:"batch_jobs,omitempty"`
 	PendingCancelJobs []string           `json:"pending_cancel_jobs,omitempty"`
 	BatchPollSeq      int                `json:"batch_poll_seq,omitempty"`
+
+	// The legacy worker has one task deadline and no per-window leases.
+	LegacyLeaseExpiresAt *time.Time `json:"legacy_lease_expires_at,omitempty"`
 }
 
 // ParseReviewLedger decodes sessions.activity_review_attempts JSONB.
@@ -147,21 +151,22 @@ func EvaluateResume(summary *Summary, rawAttempts db.NullableJSONDocument, isArc
 	}
 
 	if summary.ReviewState == "queued" {
-		if matchingLedger && parsed.QueuedAt != nil && !now.Before(parsed.QueuedAt.Add(ReviewQueuedStaleAfter)) {
-			return true, ResumeReasonQueueTimeout
-		}
-		if !matchingLedger {
+		if !matchingLedger || parsed.QueuedAt == nil || !now.Before(parsed.QueuedAt.Add(ReviewQueuedStaleAfter)) {
 			return true, ResumeReasonQueueTimeout
 		}
 		return false, ""
 	}
 
 	if state == "running" {
+		if matchingLedger && parsed.LegacyLeaseExpiresAt != nil && now.Before(*parsed.LegacyLeaseExpiresAt) {
+			return false, ""
+		}
 		if matchingLedger && parsed.PollEnqueueStatus == ReviewEnqueueFailed {
 			return true, ResumeReasonPollEnqueueFailed
 		}
 		if matchingLedger {
-			hasExpiredLease := false
+			// An explicit task deadline can be shorter than the general stall timeout.
+			hasExpiredLease := parsed.LegacyLeaseExpiresAt != nil
 			hasFutureBackoff := false
 			for _, win := range parsed.Windows {
 				if win.State != "pending" {
@@ -182,6 +187,13 @@ func EvaluateResume(summary *Summary, rawAttempts db.NullableJSONDocument, isArc
 			}
 			if len(parsed.BatchJobs) > 0 {
 				return true, ResumeReasonPollStalled
+			}
+			// During rollout an older legacy worker can publish "running"
+			// with only the initial reservation as evidence of when it began.
+			if parsed.StartedAt == nil && parsed.LegacyLeaseExpiresAt == nil && parsed.QueuedAt != nil &&
+				!parsed.Planned && len(parsed.Windows) == 0 && parsed.NextPollAt == nil && parsed.PollEnqueueStatus == "" &&
+				now.Before(parsed.QueuedAt.Add(ReviewTaskTimeout)) {
+				return false, ""
 			}
 			if hasFutureBackoff && parsed.StartedAt != nil && now.Before(parsed.StartedAt.Add(ReviewRunningStaleAfter)) {
 				return false, ""

@@ -134,6 +134,7 @@ var _ = Describe("RoutingQueueClient", func() {
 	It("dispatches enabled activity:review tasks to Cloud Tasks with envelope, OIDC, deadline clamping, and schedule time", func() {
 		var capturedPath string
 		var capturedReq cloudtasks.CreateTaskRequest
+		scheduled := time.Now().UTC().Add(time.Minute)
 		svc := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {
 			capturedPath = r.URL.Path
 			body, readErr := io.ReadAll(r.Body)
@@ -142,7 +143,8 @@ var _ = Describe("RoutingQueueClient", func() {
 
 			rw.Header().Set("Content-Type", "application/json")
 			Expect(json.NewEncoder(rw).Encode(&cloudtasks.Task{
-				Name: testQueuePath + "/tasks/created-task-id",
+				Name:         testQueuePath + "/tasks/created-task-id",
+				ScheduleTime: scheduled.Format(time.RFC3339Nano),
 			})).To(Succeed())
 		})
 
@@ -170,6 +172,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		Expect(fallback.tasks).To(BeEmpty())
 		Expect(info.Type).To(Equal(TypeActivityReview))
 		Expect(info.ID).To(Equal("created-task-id"))
+		Expect(info.NextProcessAt).To(BeTemporally("==", scheduled))
 
 		Expect(capturedPath).To(Equal("/v2/" + testQueuePath + "/tasks"))
 		Expect(capturedReq.Task).NotTo(BeNil())

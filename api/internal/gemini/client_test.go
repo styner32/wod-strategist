@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/workfence"
 	"go.uber.org/zap"
 	"google.golang.org/genai"
 )
@@ -744,7 +745,19 @@ var _ = Describe("Gemini client", func() {
 			apiKey  = "test-api-key"
 		)
 
-		It("deletes the remote file", func() {
+		DescribeTable("bounds remote file deletion", func(timeout time.Duration, canceledSession bool) {
+			ctx := context.Background()
+			if timeout != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			if canceledSession {
+				sessionCtx, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = workfence.WithGuard(sessionCtx, func(context.Context) error { return context.Canceled })
+			}
+
 			transport := testhelpers.NewMockTransport()
 			transport.New(baseURL).
 				Delete("/v1beta/files/mock-file").
@@ -752,16 +765,36 @@ var _ = Describe("Gemini client", func() {
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
 
+			var deadline time.Time
+			observer := frontierRequestObserver(func(req *http.Request) (*http.Response, error) {
+				deadline, _ = req.Context().Deadline()
+				return transport.RoundTrip(req)
+			})
 			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
 				APIKey:     apiKey,
 				BaseURL:    baseURL,
-				HTTPClient: &http.Client{Transport: transport},
+				HTTPClient: &http.Client{Transport: observer},
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(client.DeleteFile(context.Background(), "files/mock-file")).To(Succeed())
+			start := time.Now()
+			Expect(client.DeleteFile(ctx, "files/mock-file")).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
-		})
+			if timeout > 0 && timeout < time.Minute {
+				callerDeadline, _ := ctx.Deadline()
+				Expect(deadline).To(BeTemporally("==", callerDeadline))
+			} else {
+				Expect(deadline).To(BeTemporally(">=", start.Add(time.Minute)))
+				Expect(deadline).To(BeTemporally("<=", time.Now().Add(time.Minute)))
+			}
+		},
+			Entry("limits background cleanup to one minute", time.Duration(0), false),
+			Entry("caps a longer caller timeout", 5*time.Minute, false),
+			Entry("honors a shorter caller timeout", 10*time.Second, false),
+			Entry("allows cleanup after session cancellation", time.Duration(0), true),
+			Entry("allows bounded cleanup after the session deadline passes", -time.Second, true),
+			Entry("keeps a shorter deadline after session cancellation", 10*time.Second, true),
+		)
 
 		It("returns an error when delete fails", func() {
 			transport := testhelpers.NewMockTransport()

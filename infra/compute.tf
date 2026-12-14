@@ -26,6 +26,39 @@ resource "google_secret_manager_secret_iam_member" "jwt_signing_secret_accessor"
   member    = "serviceAccount:${google_service_account.run_sa.email}"
 }
 
+locals {
+  # Expose only the presence of a key to count. Terraform still stores secret_data in state.
+  openai_enabled   = nonsensitive(trimspace(var.openai_api_key) != "")
+  preferred_client = local.openai_enabled ? var.preferred_client : "gemini"
+}
+
+resource "google_secret_manager_secret" "openai_api_key" {
+  count     = local.openai_enabled ? 1 : 0
+  secret_id = "${var.app_name}-openai-api-key-${var.environment}"
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
+resource "google_secret_manager_secret_version" "openai_api_key" {
+  count       = local.openai_enabled ? 1 : 0
+  secret      = google_secret_manager_secret.openai_api_key[count.index].id
+  secret_data = trimspace(var.openai_api_key)
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "openai_api_key_accessor" {
+  count     = local.openai_enabled ? 1 : 0
+  secret_id = google_secret_manager_secret.openai_api_key[count.index].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.run_sa.email}"
+}
+
 # API Service
 resource "google_cloud_run_v2_service" "api" {
   name     = "${var.app_name}-api-${var.environment}"
@@ -73,13 +106,21 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
       }
-      env {
-        name  = "OPENAI_API_KEY"
-        value = var.openai_api_key
+      dynamic "env" {
+        for_each = google_secret_manager_secret.openai_api_key
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = google_secret_manager_secret_version.openai_api_key[env.key].version
+            }
+          }
+        }
       }
       env {
         name  = "PREFERRED_CLIENT"
-        value = var.preferred_client
+        value = local.preferred_client
       }
       env {
         name  = "GCS_BUCKET_NAME"
@@ -162,6 +203,7 @@ resource "google_cloud_run_v2_service" "api" {
     google_redis_instance.cache,
     google_secret_manager_secret_version.jwt_signing_secret,
     google_secret_manager_secret_iam_member.jwt_signing_secret_accessor,
+    google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }
 
@@ -209,13 +251,21 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
       }
-      env {
-        name  = "OPENAI_API_KEY"
-        value = var.openai_api_key
+      dynamic "env" {
+        for_each = google_secret_manager_secret.openai_api_key
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = google_secret_manager_secret_version.openai_api_key[env.key].version
+            }
+          }
+        }
       }
       env {
         name  = "PREFERRED_CLIENT"
-        value = var.preferred_client
+        value = local.preferred_client
       }
       env {
         name  = "GCS_BUCKET_NAME"
@@ -310,7 +360,8 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
 
   depends_on = [
     google_sql_database_instance.postgres,
-    google_redis_instance.cache
+    google_redis_instance.cache,
+    google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }
 

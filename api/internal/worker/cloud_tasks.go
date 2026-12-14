@@ -238,6 +238,12 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	}
 
 	taskInfoID := sanitizedID
+	nextProcessAt := parsed.processAt
+	if created != nil && created.ScheduleTime != "" {
+		if scheduled, err := time.Parse(time.RFC3339Nano, created.ScheduleTime); err == nil {
+			nextProcessAt = scheduled.UTC()
+		}
+	}
 	if created != nil && created.Name != "" {
 		if idx := strings.LastIndex(created.Name, "/"); idx >= 0 && idx+1 < len(created.Name) {
 			taskInfoID = created.Name[idx+1:]
@@ -251,7 +257,7 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 		Payload:       task.Payload(),
 		MaxRetry:      parsed.maxRetry,
 		Timeout:       parsed.timeout,
-		NextProcessAt: parsed.processAt,
+		NextProcessAt: nextProcessAt,
 	}, nil
 }
 

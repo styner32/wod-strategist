@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -98,6 +99,73 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		row.FilePath = fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_%g.mp4", profile.ID, session.SessionID, start)
 		return testhelpers.CreateChunkAnalysisResult(conn, &row)
 	}
+
+	It("dispatches the current source when a failed chunk completes during the GCS lookup", func() {
+		row := createChunkRow(0, 10)
+		Expect(conn.Model(&row).Update("status", "FAILED").Error).To(Succeed())
+		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
+		storageTransport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + object).
+			Reply(200).JSON(map[string]any{"name": object, "bucket": "test-bucket", "generation": "17"})
+		ctTransport := testhelpers.NewMockTransport()
+		ctTransport.New("https://cloudtasks.googleapis.com").Post("/v2/" + testQueuePath + "/tasks").
+			Reply(200).JSON(map[string]any{"name": testQueuePath + "/tasks/review"})
+		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: ctTransport}))
+		Expect(err).NotTo(HaveOccurred())
+		w := makeWorker(svc)
+		w.StorageClient, err = testhelpers.NewStorageClient("test-bucket", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			// Complete the chunk between the eligibility read and the locked reservation.
+			if err := conn.Model(&row).Update("status", "COMPLETED").Error; err != nil {
+				return nil, err
+			}
+			return storageTransport.RoundTrip(r)
+		}))
+		Expect(err).NotTo(HaveOccurred())
+
+		p := VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID}
+		Expect(w.enqueueActivityReview(context.Background(), p, "gs://test-bucket/"+object)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(ctTransport.Verify()).To(Succeed())
+		Expect(ctTransport.Requests()).To(HaveLen(1))
+		var request cloudtasks.CreateTaskRequest
+		Expect(json.Unmarshal(ctTransport.Requests()[0].Body, &request)).To(Succeed())
+		body, err := base64.StdEncoding.DecodeString(request.Task.HttpRequest.Body)
+		Expect(err).NotTo(HaveOccurred())
+		var envelope CloudTasksTaskEnvelope
+		Expect(json.Unmarshal(body, &envelope)).To(Succeed())
+		var payload ActivityReviewPayload
+		Expect(json.Unmarshal(envelope.Payload, &payload)).To(Succeed())
+		Expect(conn.First(&row, row.ID).Error).To(Succeed())
+		expected := activity.SourceVersion([]db.ChunkAnalysisResult{row})
+		Expect(payload.SourceVersion).To(Equal(expected))
+		Expect(conn.First(&session, session.ID).Error).To(Succeed())
+		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+		Expect(ok).To(BeTrue())
+		Expect(ledger.SourceVersion).To(Equal(expected))
+		Expect(ledger.EnqueueStatus).To(Equal(activity.ReviewEnqueueDispatched))
+		var summary activity.Summary
+		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
+		Expect(summary.SourceVersion).To(Equal(expected))
+		Expect(summary.ReviewState).To(Equal("queued"))
+		Expect(summary.Movements).To(HaveLen(1))
+	})
+
+	It("does not replace a newer merged generation even if chunk observations have changed", func() {
+		createChunkRow(0, 10)
+		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
+		ledger := activity.ReviewWindowLedger{
+			SourceVersion: "earlier-observations", MediaGeneration: 18, ReviewVersion: activity.Version, RunSeq: 3,
+		}
+		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
+		storageTransport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + object).
+			Reply(200).JSON(map[string]any{"name": object, "bucket": "test-bucket", "generation": "17"})
+
+		w := makeWorker(nil)
+		p := VideoAnalysisPayload{ProfileID: profile.ID, SessionID: session.SessionID}
+		Expect(w.enqueueActivityReview(context.Background(), p, "gs://test-bucket/"+object)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		Expect(conn.First(&session, session.ID).Error).To(Succeed())
+		Expect([]byte(session.ActivityReviewAttempts)).To(MatchJSON([]byte(recordingJSON(ledger))))
+	})
 
 	It("releases profiles FOR UPDATE before calling Cloud Tasks CreateTask on initial enqueue", func() {
 		createChunkRow(0, 10)
@@ -204,7 +272,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		nextPollAt := now.Add(15 * time.Second)
 		pollDone := make(chan error, 1)
 		go func() {
-			pollDone <- scoped.enqueueActivityReviewBatchPoll(workCtx, payload, 1, 15*time.Second, nextPollAt)
+			pollDone <- scoped.enqueueActivityReviewBatchPoll(workCtx, payload, 1, nextPollAt)
 		}()
 
 		Eventually(ctStarted, 3*time.Second).Should(BeClosed())
@@ -228,6 +296,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
 		Expect(ok).To(BeTrue())
 		Expect(ledger.PollEnqueueStatus).To(Equal(activity.ReviewEnqueueDispatched))
+		Expect(ledger.NextPollAt).To(HaveValue(BeTemporally("==", nextPollAt)))
 	})
 
 	It("keeps an uncertain Cloud Tasks poll running until the scheduled poll grace expires", func() {
@@ -376,6 +445,53 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		canAfter, reasonAfter := activity.EvaluateResume(&summary, session.ActivityReviewAttempts, false, ledger.QueuedAt.Add(activity.ReviewQueuedStaleAfter))
 		Expect(canAfter).To(BeTrue())
 		Expect(reasonAfter).To(Equal(activity.ResumeReasonQueueTimeout))
+	})
+
+	It("protects a legacy review during its media read and releases it on failure", func() {
+		row := createChunkRow(0, 10)
+		p := ActivityReviewPayload{
+			SessionID: session.SessionID, ProfileID: profile.ID, Generation: 17, RunSeq: 1,
+			SourceVersion: activity.SourceVersion([]db.ChunkAnalysisResult{row}),
+			Object:        fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID),
+		}
+		queued := time.Now().UTC().Add(-time.Hour)
+		ledger := activity.ReviewWindowLedger{
+			SourceVersion: p.SourceVersion, MediaGeneration: p.Generation, ReviewVersion: activity.Version,
+			RunSeq: p.RunSeq, QueuedAt: &queued, EnqueueStatus: activity.ReviewEnqueueDispatched,
+		}
+		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
+		w := makeWorker(nil)
+		w.ActivityReviewWindowRetryEnabled = BoolPtr(false)
+		var inFlight db.Session
+		storageTransport.New(testhelpers.GCSBaseURL).Get("/test-bucket/" + p.Object).Reply(http.StatusNotFound)
+		var err error
+		w.StorageClient, err = testhelpers.NewStorageClient("test-bucket", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if err := conn.First(&inFlight, session.ID).Error; err != nil {
+				return nil, err
+			}
+			return storageTransport.RoundTrip(r)
+		}))
+		Expect(err).NotTo(HaveOccurred())
+		task, err := NewActivityReviewTask(p, 0)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleActivityReviewTask(WithMaxRetry(context.Background(), 0), task)).To(HaveOccurred())
+		Expect(storageTransport.Verify()).To(Succeed())
+		var summary activity.Summary
+		Expect(json.Unmarshal(inFlight.ActivitySummary, &summary)).To(Succeed())
+		Expect(summary.ReviewState).To(Equal("running"))
+		running, ok := activity.ParseReviewLedger(inFlight.ActivityReviewAttempts)
+		Expect(ok).To(BeTrue())
+		Expect(running.StartedAt).NotTo(BeNil())
+		Expect(running.RunSeq).To(Equal(p.RunSeq))
+		can, _ := activity.EvaluateResume(&summary, inFlight.ActivityReviewAttempts, false, running.StartedAt.Add(5*time.Minute))
+		Expect(can).To(BeFalse())
+
+		Expect(conn.First(&session, session.ID).Error).To(Succeed())
+		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
+		Expect(summary.ReviewState).To(Equal("failed"))
+		can, reason := activity.EvaluateResume(&summary, session.ActivityReviewAttempts, false, time.Now().UTC())
+		Expect(can).To(BeTrue())
+		Expect(reason).To(Equal(activity.ResumeReasonExecutionFailed))
 	})
 
 	DescribeTable("drops stale RunSeq task deliveries before any GCS or Gemini work", func(windowRetry bool, taskSeq int) {

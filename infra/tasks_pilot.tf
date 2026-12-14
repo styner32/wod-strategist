@@ -106,13 +106,21 @@ resource "google_cloud_run_v2_service" "worker_http" {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
       }
-      env {
-        name  = "OPENAI_API_KEY"
-        value = var.openai_api_key
+      dynamic "env" {
+        for_each = google_secret_manager_secret.openai_api_key
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = google_secret_manager_secret_version.openai_api_key[env.key].version
+            }
+          }
+        }
       }
       env {
         name  = "PREFERRED_CLIENT"
-        value = var.preferred_client
+        value = local.preferred_client
       }
       env {
         name  = "GCS_BUCKET_NAME"
@@ -194,6 +202,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
     google_cloud_tasks_queue.activity_review,
+    google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }
 

@@ -228,6 +228,13 @@ func GetMovementProfile(name string) MovementLoadProfile {
 	return catalog
 }
 
+func (profile MovementLoadProfile) referenceBasisKg(loadKg float64, basis string) float64 {
+	if profile.RefBasis == LoadBasisPerImplement && basis == LoadBasisTotal {
+		return loadKg / 2.0
+	}
+	return loadKg
+}
+
 // ComputeLoadFactor returns a clamped [0.65, 1.40] multiplier for an observed
 // or confirmed external load relative to the movement's reference weight.
 func ComputeLoadFactor(loadKg float64, basis string, profile MovementLoadProfile, profileWeightKg *float64) float64 {
@@ -235,11 +242,7 @@ func ComputeLoadFactor(loadKg float64, basis string, profile MovementLoadProfile
 		return 1.0
 	}
 
-	effectiveKg := loadKg
-	if profile.RefBasis == LoadBasisPerImplement && basis == LoadBasisTotal {
-		effectiveKg = loadKg / 2.0
-	}
-
+	effectiveKg := profile.referenceBasisKg(loadKg, basis)
 	multiplier := math.Sqrt(effectiveKg / profile.RefKg)
 
 	if multiplier < MinLoadMultiplier {

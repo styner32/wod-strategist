@@ -123,23 +123,29 @@ var _ = Describe("GET /api/v1/history", func() {
 				for _, cr := range chunkBatch {
 					var obs activity.Observations
 					Expect(json.Unmarshal(cr.MovementObservations, &obs)).To(Succeed())
+					obs.Events[0].Start += *cr.MediaStartSecs
+					obs.Events[0].End += *cr.MediaStartSecs
 					reviews = append(reviews, activity.ReviewedChunk{
 						ChunkID:      cr.ID,
 						State:        "completed",
 						Observations: obs,
 					})
 				}
+				// Cache v1 counted a boundary rep from both overlapping review windows.
+				reviews[0].Observations.Events[0].Start, reviews[0].Observations.Events[0].End = 9, 10
+				reviews[1].Observations.Events[0].Start, reviews[1].Observations.Events[0].End = 9, 10.2
 				built := activity.Build(chunkBatch, &activity.Summary{
 					SourceVersion: activity.SourceVersion(chunkBatch),
 					ReviewVersion: activity.Version,
 					ReviewState:   "completed",
 					Reviews:       reviews,
 				})
+				built.Movements[0].Count = chunksPerSess
 				rawSummary, err := json.Marshal(built)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(dbConn.Model(&sess).Updates(map[string]any{
 					"activity_summary":               db.JSONDocument(rawSummary),
-					"activity_summary_cache_version": 0, // Still unbackfilled!
+					"activity_summary_cache_version": 1,
 				}).Error).To(Succeed())
 			case 3:
 				reviews := make([]activity.ReviewedChunk, 0, len(chunkBatch))
@@ -230,6 +236,14 @@ var _ = Describe("GET /api/v1/history", func() {
 		Expect(applyStats.ScannedSessions).To(Equal(sessionCount))
 		Expect(applyStats.Updated).To(Equal(sessionCount))
 		Expect(applyStats.AlreadyValid).To(Equal(0))
+
+		var rebuiltSession db.Session
+		Expect(dbConn.Where("session_id = ?", protectedSessionID).First(&rebuiltSession).Error).To(Succeed())
+		Expect(rebuiltSession.ActivitySummaryCacheVersion).To(Equal(activity.SummaryCacheVersion))
+		var rebuilt activity.Summary
+		Expect(json.Unmarshal(rebuiltSession.ActivitySummary, &rebuilt)).To(Succeed())
+		Expect(rebuilt.Reviews).To(HaveLen(chunksPerSess))
+		Expect(rebuilt.Movements[0].Count).To(Equal(chunksPerSess - 1))
 
 		var verifyAnalysis db.AnalysisResult
 		Expect(dbConn.Where("profile_id = ? AND session_id = ?", profile.ID, protectedSessionID).First(&verifyAnalysis).Error).To(Succeed())

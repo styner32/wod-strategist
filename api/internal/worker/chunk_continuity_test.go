@@ -61,6 +61,44 @@ var _ = Describe("Pass 1 chunk continuity", func() {
 		Expect(skipped).To(BeEmpty())
 	})
 
+	DescribeTable("preserves unknown movement evidence when deciding Pass 2 FPS",
+		func(rows []db.ChunkAnalysisResult, wantFPS float64) {
+			segments, skipped := build(rows...)
+			Expect(skipped).To(BeEmpty())
+			Expect(segments).To(HaveLen(1))
+			Expect(segments[0].Type).To(Equal("Row"))
+			model, fps := (&Worker{}).resolvePass2SegmentOptions(WorkoutTypeWOD, segments[0])
+			Expect(model).To(BeEmpty())
+			Expect(fps).To(Equal(wantFPS))
+		},
+		Entry("trailing unknown keeps the full rate", []db.ChunkAnalysisResult{
+			rowing(0), chunkAt(1, "Unknown", `{}`, ""),
+		}, 0.0),
+		Entry("smoothing a lone unknown does not lower the rate", []db.ChunkAnalysisResult{
+			rowing(0), chunkAt(1, "", `{"activity_state":"exercise"}`, ""), rowing(2),
+		}, 0.0),
+		Entry("bridged explicit rest still permits the cyclic rate", []db.ChunkAnalysisResult{
+			rowing(0), falseRest(1), rowing(2),
+		}, wodCyclicPass2FPS),
+	)
+
+	It("keeps the full rate only in the split window containing an unknown movement", func() {
+		var timeline []timelineChunk
+		for i := 0; i < 20; i++ {
+			row := rowing(i)
+			if i == 14 {
+				row = chunkAt(i, "Unknown", `{}`, "")
+			}
+			timeline = append(timeline, newTimelineChunk(row, WorkoutTypeWOD))
+		}
+		segments, _ := buildContinuousSegments(timeline)
+		Expect(segments).To(HaveLen(1))
+		windows := splitPass2WindowsWithNaturalBoundaries(segments, nil, nil, 0, timeline)
+		Expect(windows).To(HaveLen(2))
+		Expect(adaptivePass2FPS(windows[0].Seg)).To(Equal(wodCyclicPass2FPS))
+		Expect(adaptivePass2FPS(windows[1].Seg)).To(BeZero())
+	})
+
 	Describe("Phase 2: 20s false-rest bridging vs 30s+ real rest", func() {
 		It("bridges two consecutive explicit rest chunks (20s) between continuous active chunks", func() {
 			hspu := func(i int) db.ChunkAnalysisResult {

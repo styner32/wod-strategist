@@ -94,9 +94,11 @@ variable "gemini_batch_timeout" {
 }
 
 variable "openai_api_key" {
-  description = "API Key for OpenAI API"
+  description = "Optional OpenAI API key. Leave empty to use Gemini only."
   type        = string
   sensitive   = true
+  default     = ""
+  nullable    = false
 }
 
 variable "preferred_client" {

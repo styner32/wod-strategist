@@ -68,7 +68,7 @@ func NewActivityReviewTask(payload ActivityReviewPayload, maxRetry int) (*asynq.
 	if maxRetry < 0 {
 		maxRetry = 0
 	}
-	return asynq.NewTask(TypeActivityReview, data, asynq.MaxRetry(maxRetry), asynq.Timeout(20*time.Minute), asynq.Retention(24*time.Hour)), nil
+	return asynq.NewTask(TypeActivityReview, data, asynq.MaxRetry(maxRetry), asynq.Timeout(activity.ReviewTaskTimeout), asynq.Retention(24*time.Hour)), nil
 }
 
 func (w *Worker) routesActivityReviewToCloudTasks() bool {
@@ -85,10 +85,8 @@ func (w *Worker) activityRows(ctx context.Context, profileID uint, sessionID str
 	return activity.CanonicalChunks(rows), err
 }
 
-func (p ActivityReviewPayload) supersededBy(raw db.NullableJSONDocument) bool {
-	ledger, ok := activity.ParseReviewLedger(raw)
-	return ok && ledger.SourceVersion == p.SourceVersion && ledger.MediaGeneration == p.Generation &&
-		ledger.ReviewVersion == activity.Version && ledger.RunSeq > p.RunSeq
+func (p ActivityReviewPayload) matchesReviewSource(ledger activity.ReviewWindowLedger) bool {
+	return ledger.SourceVersion == p.SourceVersion && ledger.MediaGeneration == p.Generation && ledger.ReviewVersion == activity.Version
 }
 
 // Save under the session lock, compare the original source snapshot, then rebuild
@@ -103,7 +101,9 @@ func (w *Worker) saveActivityReview(ctx context.Context, p activityReviewPayload
 		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&rows).Error; err != nil {
 			return err
 		}
-		if p.supersededBy(session.ActivityReviewAttempts) {
+		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+		matching := ok && p.matchesReviewSource(ledger)
+		if ledger.MediaGeneration > p.Generation || (matching && ledger.RunSeq > p.RunSeq) {
 			return errActivitySourceSuperseded
 		}
 		if activity.SourceVersion(rows) != p.SourceVersion {
@@ -121,10 +121,44 @@ func (w *Worker) saveActivityReview(ctx context.Context, p activityReviewPayload
 		if err != nil {
 			return err
 		}
-		return tx.Model(&session).Updates(map[string]any{
+		updates := map[string]any{
 			"activity_summary":               db.JSONDocument(encoded),
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
-		}).Error
+		}
+		// Publish the legacy task lease with its running summary. Its windows
+		// can take longer than the normal per-window stall threshold.
+		if result.ReviewState == "running" || (matching && ledger.RunSeq == p.RunSeq && ledger.LegacyLeaseExpiresAt != nil) {
+			if !matching {
+				ledger = activity.ReviewWindowLedger{
+					SourceVersion: p.SourceVersion, MediaGeneration: p.Generation, ReviewVersion: activity.Version,
+					PendingCancelJobs: appendUniqueStrings(ledger.PendingCancelJobs, batchJobNames(ledger.BatchJobs)...),
+				}
+			}
+			now := time.Now().UTC()
+			if result.ReviewState == "running" {
+				if ledger.RunSeq != p.RunSeq || ledger.StartedAt == nil || ledger.LegacyLeaseExpiresAt == nil || !ledger.LegacyLeaseExpiresAt.After(now) {
+					ledger.StartedAt = &now
+				}
+				ledger.Object, ledger.RunSeq = p.Object, p.RunSeq
+				deadline := ledger.StartedAt.Add(activity.ReviewTaskTimeout)
+				if taskDeadline, ok := ctx.Deadline(); ok && taskDeadline.Before(deadline) {
+					deadline = taskDeadline.UTC()
+				}
+				ledger.LegacyLeaseExpiresAt = &deadline
+				ledger.EnqueueStatus = activity.ReviewEnqueueDispatched
+			} else {
+				ledger.LegacyLeaseExpiresAt = nil
+				if result.ReviewState == "queued" {
+					ledger.QueuedAt = &now
+				}
+			}
+			raw, err := json.Marshal(ledger)
+			if err != nil {
+				return err
+			}
+			updates["activity_review_attempts"] = db.NullableJSONDocument(raw)
+		}
+		return tx.Model(&session).Updates(updates).Error
 	})
 }
 
@@ -146,8 +180,7 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 	if err != nil {
 		return err
 	}
-	precheckSummary := activity.Build(rows, nil)
-	if !precheckSummary.Available {
+	if !activity.Build(rows, nil).Available {
 		return nil
 	} // old/uploaded recordings are not opted in
 	object := fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID)
@@ -163,11 +196,10 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 	}
 
 	payload := ActivityReviewPayload{
-		SessionID:     p.SessionID,
-		ProfileID:     p.ProfileID,
-		SourceVersion: precheckSummary.SourceVersion,
-		Object:        object,
-		Generation:    attrs.Generation,
+		SessionID:  p.SessionID,
+		ProfileID:  p.ProfileID,
+		Object:     object,
+		Generation: attrs.Generation,
 	}
 
 	skipEnqueue := false
@@ -192,43 +224,43 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&txRows).Error; err != nil {
 			return err
 		}
-		canonicalRows := activity.CanonicalChunks(txRows)
-		if activity.SourceVersion(canonicalRows) != payload.SourceVersion {
-			skipEnqueue = true
-			return nil
-		}
-
 		var previous activity.Summary
 		_ = json.Unmarshal(session.ActivitySummary, &previous)
 		currentGeneration, _ := strconv.ParseInt(previous.MediaGeneration, 10, 64)
 		existingLedger, hasParsedLedger := activity.ParseReviewLedger(session.ActivityReviewAttempts)
 
-		if (previous.SourceVersion == payload.SourceVersion && currentGeneration > payload.Generation) ||
-			(hasParsedLedger && existingLedger.SourceVersion == payload.SourceVersion && existingLedger.MediaGeneration > payload.Generation) {
+		// GCS lookup happens outside the lock. Never roll back a newer merged
+		// object, but include late chunk completions in this reservation.
+		if currentGeneration > payload.Generation || (hasParsedLedger && existingLedger.MediaGeneration > payload.Generation) {
 			skipEnqueue = true
 			return nil
 		}
+		var prior *activity.Summary
+		if currentGeneration == payload.Generation {
+			prior = &previous
+		}
+		summary := activity.Build(txRows, prior)
+		if !summary.Available {
+			skipEnqueue = true
+			return nil
+		}
+		payload.SourceVersion = summary.SourceVersion
 
-		sameVersionGen := previous.SourceVersion == payload.SourceVersion && previous.MediaGeneration == strconv.FormatInt(payload.Generation, 10)
-		hasMatchingLedger := hasParsedLedger &&
-			existingLedger.SourceVersion == payload.SourceVersion &&
-			existingLedger.MediaGeneration == payload.Generation &&
-			existingLedger.ReviewVersion == activity.Version
+		hasMatchingLedger := hasParsedLedger && payload.matchesReviewSource(existingLedger)
 
-		if sameVersionGen {
-			if previous.ReviewState == "completed" || previous.ReviewState == "partial" || previous.ReviewState == "disabled" || previous.ReviewState == "failed" {
-				skipEnqueue = true
-				return nil
-			}
+		switch summary.ReviewState {
+		case "completed", "partial", "disabled", "failed":
+			skipEnqueue = true
+			return nil
 		}
 		if hasMatchingLedger && existingLedger.EnqueueStatus == activity.ReviewEnqueueFailed {
 			skipEnqueue = true
 			return nil
 		}
 
-		if hasMatchingLedger && existingLedger.RunSeq > 0 && (previous.ReviewState == "queued" || previous.ReviewState == "running") {
+		if hasMatchingLedger && existingLedger.RunSeq > 0 && (summary.ReviewState == "queued" || summary.ReviewState == "running") {
 			payload.RunSeq = existingLedger.RunSeq
-			if previous.ReviewState == "running" || existingLedger.EnqueueStatus == activity.ReviewEnqueueDispatched {
+			if summary.ReviewState == "running" || existingLedger.EnqueueStatus == activity.ReviewEnqueueDispatched {
 				skipEnqueue = true
 				return nil
 			}
@@ -245,16 +277,9 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 			return nil
 		}
 
-		var summary activity.Summary
-		if sameVersionGen {
-			summary = activity.Build(canonicalRows, &previous)
-		} else {
-			summary = activity.Build(canonicalRows, nil)
-		}
 		summary.MediaGeneration = strconv.FormatInt(payload.Generation, 10)
 		summary.ReviewState = "queued"
-		builtSummary := activity.Build(canonicalRows, &summary)
-		rawSummary, mErr := json.Marshal(builtSummary)
+		rawSummary, mErr := json.Marshal(summary)
 		if mErr != nil {
 			return mErr
 		}
@@ -916,7 +941,8 @@ func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Ta
 	if stored.SourceVersion == p.SourceVersion && currentGeneration > p.Generation {
 		return nil
 	}
-	if p.supersededBy(session.ActivityReviewAttempts) {
+	ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+	if ledger.MediaGeneration > p.Generation || (ok && p.matchesReviewSource(ledger) && ledger.RunSeq > p.RunSeq) {
 		return nil
 	}
 	if currentGeneration != p.Generation {

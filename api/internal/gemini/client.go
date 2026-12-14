@@ -680,11 +680,17 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 
 func (c *Client) DeleteFile(ctx context.Context, name string) error {
 	cleanupCtx := workfence.AllowCleanup(ctx)
+	now := time.Now()
+	deadline := now.Add(time.Minute)
 	if workfence.HasGuard(ctx) {
-		var cancel context.CancelFunc
-		cleanupCtx, cancel = context.WithTimeout(context.WithoutCancel(cleanupCtx), time.Minute)
-		defer cancel()
+		// Allow cleanup after session cancellation, preserving any earlier live deadline.
+		if d, ok := cleanupCtx.Deadline(); ok && d.After(now) && d.Before(deadline) {
+			deadline = d
+		}
+		cleanupCtx = context.WithoutCancel(cleanupCtx)
 	}
+	cleanupCtx, cancel := context.WithDeadline(cleanupCtx, deadline)
+	defer cancel()
 	resp, err := c.client.Files.Delete(cleanupCtx, name, nil)
 	if err != nil {
 		return fmt.Errorf("failed to delete file: %w", err)

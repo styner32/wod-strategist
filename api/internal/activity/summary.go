@@ -12,9 +12,9 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 )
 
-// SummaryCacheVersion identifies the stored sessions.activity_summary wire/cache
-// schema verified by GET /api/v1/history and summary writers.
-const SummaryCacheVersion = Version
+// SummaryCacheVersion tracks aggregation changes independently of the observation
+// and review format. Version 2 rebuilds overlapping media reps from existing reviews.
+const SummaryCacheVersion = 2
 
 type Total struct {
 	Movement string  `json:"movement"`

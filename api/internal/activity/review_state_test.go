@@ -195,6 +195,54 @@ var _ = Describe("EvaluateResume", func() {
 		can, reason = activity.EvaluateResume(baseSummary("queued"), nil, false, now)
 		Expect(can).To(BeTrue())
 		Expect(reason).To(Equal(activity.ResumeReasonQueueTimeout))
+
+		legacy := baseLedger()
+		legacy.QueuedAt = nil
+		can, reason = activity.EvaluateResume(baseSummary("queued"), marshalLedger(legacy), false, now)
+		Expect(can).To(BeTrue())
+		Expect(reason).To(Equal(activity.ResumeReasonQueueTimeout))
+	})
+
+	It("uses the queue time while an older legacy worker has not written a start or lease", func() {
+		ledger := baseLedger()
+		ledger.QueuedAt = &now
+		ledger.Windows = nil
+		summary := baseSummary("running")
+		can, reason := activity.EvaluateResume(summary, marshalLedger(ledger), false, now.Add(time.Second))
+		Expect(can).To(BeFalse())
+		Expect(reason).To(BeEmpty())
+
+		can, reason = activity.EvaluateResume(summary, marshalLedger(ledger), false, now.Add(activity.ReviewTaskTimeout))
+		Expect(can).To(BeTrue())
+		Expect(reason).To(Equal(activity.ResumeReasonExecutionStalled))
+	})
+
+	It("waits for a running legacy task's deadline and still recovers unmarked historical runs", func() {
+		ledger := baseLedger()
+		start := now.Add(-5 * time.Minute)
+		deadline := start.Add(activity.ReviewTaskTimeout)
+		ledger.StartedAt = &start
+		ledger.LegacyLeaseExpiresAt = &deadline
+		// Rollback can inherit a prior window plan with a stale poll.
+		ledger.BatchJobs = []activity.ReviewBatchJob{{JobName: "batches/old"}}
+		can, _ := activity.EvaluateResume(baseSummary("running"), marshalLedger(ledger), false, deadline.Add(-time.Second))
+		Expect(can).To(BeFalse())
+		can, _ = activity.EvaluateResume(baseSummary("running"), marshalLedger(ledger), false, deadline)
+		Expect(can).To(BeTrue())
+
+		ledger.BatchJobs = nil
+		shortDeadline := start.Add(time.Minute)
+		ledger.LegacyLeaseExpiresAt = &shortDeadline
+		can, reason := activity.EvaluateResume(baseSummary("running"), marshalLedger(ledger), false, shortDeadline)
+		Expect(can).To(BeTrue())
+		Expect(reason).To(Equal(activity.ResumeReasonExecutionStalled))
+
+		historical := baseLedger()
+		historical.Windows = nil
+		historical.QueuedAt = nil
+		can, reason = activity.EvaluateResume(baseSummary("running"), marshalLedger(historical), false, now)
+		Expect(can).To(BeTrue())
+		Expect(reason).To(Equal(activity.ResumeReasonExecutionStalled))
 	})
 
 	It("evaluates running sessions across poll enqueue failure, active lease, poll grace, backoff, and stall", func() {
