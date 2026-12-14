@@ -417,32 +417,6 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			doneEarly = true
 			return clearSupersededBatchJobs()
 		}
-		if !w.ActivityCountingEnabled {
-			initialSummary.MediaGeneration = strconv.FormatInt(p.Generation, 10)
-			initialSummary.ReviewState = "disabled"
-			disabledSummary := activity.Build(rows, &initialSummary)
-			rawSummary, mErr := json.Marshal(disabledSummary)
-			if mErr != nil {
-				return mErr
-			}
-			updates := map[string]any{
-				"activity_summary":               db.JSONDocument(rawSummary),
-				"activity_summary_cache_version": activity.SummaryCacheVersion,
-			}
-			if hasParsedLedger {
-				hadActiveJobs := len(existingLedger.BatchJobs) > 0
-				if hadActiveJobs {
-					existingLedger.PendingCancelJobs = appendUniqueStrings(existingLedger.PendingCancelJobs, batchJobNames(existingLedger.BatchJobs)...)
-					existingLedger.BatchJobs = nil
-					if rawLedger, lErr := json.Marshal(existingLedger); lErr == nil {
-						updates["activity_review_attempts"] = db.NullableJSONDocument(rawLedger)
-					}
-				}
-				pendingCancelJobsToDrain = appendUniqueStrings(pendingCancelJobsToDrain, existingLedger.PendingCancelJobs...)
-			}
-			doneEarly = true
-			return tx.Model(&session).Updates(updates).Error
-		}
 
 		ledgerLoaded := hasMatchingLedger && (existingLedger.Planned || len(existingLedger.Windows) > 0 || len(existingLedger.AutoReviews) > 0)
 

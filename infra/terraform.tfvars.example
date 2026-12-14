@@ -8,20 +8,12 @@ environment          = "dev"
 jwt_secret           = "your-jwt-secret"
 cloudflare_api_token = "your-cloudflare-api-token"
 cloudflare_zone_id   = "your-cloudflare-zone-id"
-pipeline_mode        = "legacy"
 gemini_model         = "gemini-4-carbon"
 
 # Rollout of AI-consuming re-analysis feature flags
 # Set to false to avoid exposing AI-consuming operations unless explicitly needed/quota has been approved.
 enable_chunk_reanalysis   = false
 enable_session_reanalysis = false
-
-# Independent live feedback features for new mobile recordings (worker only).
-# Set each flag to true to enable it; contextual coaching and count review add AI requests.
-enable_capture_feedback    = false
-enable_contextual_coaching = false
-enable_activity_counting   = false
-enable_tracking_continuity = true
 
 # Gemini thinking levels (LOW, MEDIUM, HIGH) and optional thought-summary logging
 gemini_thinking_chunk           = "LOW"
@@ -38,6 +30,6 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# To run the pilot, set enable_activity_counting = true above and set this to "activity:review".
+# To run the Cloud Tasks HTTP worker pilot, set this to "activity:review".
 # Failed Cloud Tasks reviews can be resumed from the session detail page.
 cloud_tasks_enabled_types = ""

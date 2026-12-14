@@ -116,18 +116,6 @@ var _ = Describe("InitServer", func() {
 		Expect(cfg.SessionReanalysisEnabled).To(BeTrue())
 	})
 
-	It("defaults HISTORY_SUMMARY_CACHE_ENABLED to true and disables only on explicit false", func() {
-		setEnv("HISTORY_SUMMARY_CACHE_ENABLED", "")
-		cfg, err := config.InitServer()
-		Expect(err).NotTo(HaveOccurred())
-		Expect(cfg.HistorySummaryCacheEnabled).To(BeTrue())
-
-		setEnv("HISTORY_SUMMARY_CACHE_ENABLED", " FaLsE ")
-		cfgDisabled, err := config.InitServer()
-		Expect(err).NotTo(HaveOccurred())
-		Expect(cfgDisabled.HistorySummaryCacheEnabled).To(BeFalse())
-	})
-
 	It("leaves the session re-analysis quota to the controller default when unset and parses an explicit value", func() {
 		setEnv("SESSION_REANALYSIS_DAILY_QUOTA", "")
 		cfg, err := config.InitServer()
@@ -374,41 +362,6 @@ var _ = Describe("InitWorker", func() {
 		})
 	})
 
-	Context("live feedback feature switches", func() {
-		It("defaults all new features off and enables each independently", func() {
-			setEnv("ENABLE_CAPTURE_FEEDBACK", "")
-			setEnv("ENABLE_CONTEXTUAL_COACHING", "")
-			setEnv("ENABLE_ACTIVITY_COUNTING", "")
-			cfg, err := config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.CaptureFeedbackEnabled).To(BeFalse())
-			Expect(cfg.ContextualCoachingEnabled).To(BeFalse())
-			Expect(cfg.ActivityCountingEnabled).To(BeFalse())
-			setEnv("ENABLE_ACTIVITY_COUNTING", "true")
-			cfg, err = config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.ActivityCountingEnabled).To(BeTrue())
-			Expect(cfg.CaptureFeedbackEnabled).To(BeFalse())
-			Expect(cfg.ContextualCoachingEnabled).To(BeFalse())
-		})
-
-		It("enables tracking continuity by default and honours explicit values", func() {
-			setEnv("ENABLE_TRACKING_CONTINUITY", "")
-			setEnv("APP_ENV", "production")
-			cfg, err := config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.TrackingContinuityEnabled).To(BeTrue())
-			setEnv("ENABLE_TRACKING_CONTINUITY", "false")
-			cfg, err = config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.TrackingContinuityEnabled).To(BeFalse())
-			setEnv("ENABLE_TRACKING_CONTINUITY", "TrUe")
-			cfg, err = config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.TrackingContinuityEnabled).To(BeTrue())
-		})
-	})
-
 	Context("GeminiModel and ThinkingConfig", func() {
 		It("defaults to ModelCarbon4, HIGH thinking level, and LOW chunk thinking level", func() {
 			setEnv("GEMINI_MODEL", "")
@@ -651,26 +604,6 @@ var _ = Describe("InitWorker", func() {
 			Entry("zero db idle pool", "DB_MAX_IDLE_CONNS", "0"),
 			Entry("negative db idle pool", "DB_MAX_IDLE_CONNS", "-2"),
 		)
-
-		It("defaults worker rollback switches to true and disables each only on explicit false", func() {
-			setEnv("ACTIVITY_REVIEW_WINDOW_RETRY_ENABLED", "")
-			setEnv("PASS2_REST_FALLBACK_SPLIT_ENABLED", "")
-			setEnv("WORKER_MEDIA_CPU_SLOTS_ENABLED", "")
-			cfg, err := config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfg.ActivityReviewWindowRetryEnabled).To(BeTrue())
-			Expect(cfg.Pass2RestFallbackSplitEnabled).To(BeTrue())
-			Expect(cfg.MediaCPUSlotsEnabled).To(BeTrue())
-
-			setEnv("ACTIVITY_REVIEW_WINDOW_RETRY_ENABLED", "false")
-			setEnv("PASS2_REST_FALLBACK_SPLIT_ENABLED", " FALSE ")
-			setEnv("WORKER_MEDIA_CPU_SLOTS_ENABLED", "False")
-			cfgDisabled, err := config.InitWorker()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(cfgDisabled.ActivityReviewWindowRetryEnabled).To(BeFalse())
-			Expect(cfgDisabled.Pass2RestFallbackSplitEnabled).To(BeFalse())
-			Expect(cfgDisabled.MediaCPUSlotsEnabled).To(BeFalse())
-		})
 
 		It("defaults OpenAI models and reasoning effort and honors overrides while rejecting none", func() {
 			setEnv("OPENAI_API_KEY", "")

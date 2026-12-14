@@ -25,7 +25,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		Expect(prompt).To(ContainSubstring("가능성"))
 		Expect(prompt).To(ContainSubstring("모든 JSON 문자열에 동일하게 적용"))
 		Expect(prompt).To(ContainSubstring("여러 세트를 하나의 긴 휴식으로 덮지 마세요"))
-		Expect(strings.HasSuffix(prompt, promptpkg.ObservationOnlyOutputCheckPrompt)).To(BeTrue())
+		Expect(prompt).To(ContainSubstring(promptpkg.ObservationOnlyOutputCheckPrompt))
 		for _, obsolete := range []string{
 			"피로가 자세에 어떤 영향을", "힘의 누수(Force Leakage)",
 			"피로 신호로 인정", "피로는 운동 반복 중에만 판정",
@@ -36,16 +36,12 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		}
 	}
 
-	DescribeTable("preserves complete timed evidence across deep and legacy workout routes",
-		func(workoutType string, legacy bool) {
+	DescribeTable("preserves complete timed evidence across workout segment routes",
+		func(workoutType string) {
 			p := VideoAnalysisPayload{WorkoutType: workoutType, Movements: []string{"Power Clean"}, Injuries: []string{"Knee"}}
-			var prompt string
-			if legacy {
-				prompt = w.buildAnalysisPrompt(p, 60)
-			} else {
-				prompt = w.buildSegmentAnalysisPrompt(p, Segment{Start: "0:10.25", End: "0:30.75", Type: "Power Clean"}, "")
-			}
+			prompt := w.buildSegmentAnalysisPrompt(p, Segment{Start: "0:10.25", End: "0:30.75", Type: "Power Clean"}, "")
 			checkBoundary(prompt)
+			Expect(strings.HasSuffix(prompt, promptpkg.ObservationOnlyOutputCheckPrompt)).To(BeTrue())
 			Expect(prompt).To(ContainSubstring("rep_events"))
 			Expect(prompt).To(ContainSubstring("form_observations"))
 			Expect(prompt).To(ContainSubstring("rom_observations"))
@@ -55,14 +51,10 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			Expect(prompt).To(ContainSubstring("type: positive_form("))
 			Expect(prompt).To(ContainSubstring("limited_*는 현재 동작에서 보인 범위만"))
 		},
-		Entry("WOD segment", WorkoutTypeWOD, false),
-		Entry("warmup segment", WorkoutTypeWarmup, false),
-		Entry("cooldown segment", WorkoutTypeCooldown, false),
-		Entry("accessory segment", WorkoutTypeAccessory, false),
-		Entry("WOD legacy", WorkoutTypeWOD, true),
-		Entry("warmup legacy", WorkoutTypeWarmup, true),
-		Entry("cooldown legacy", WorkoutTypeCooldown, true),
-		Entry("accessory legacy", WorkoutTypeAccessory, true),
+		Entry("WOD segment", WorkoutTypeWOD),
+		Entry("warmup segment", WorkoutTypeWarmup),
+		Entry("cooldown segment", WorkoutTypeCooldown),
+		Entry("accessory segment", WorkoutTypeAccessory),
 	)
 
 	DescribeTable("keeps chunk metrics unknown for physiological judgments after context injection",
@@ -126,7 +118,6 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 
 	It("enforces visual takeoff distinction for Box Jump vs Box Step-up and boundary incomplete_cycle rules", func() {
 		wCounting := NewWorker(nil, nil, "", nil, nil, zap.NewNop())
-		wCounting.ActivityCountingEnabled = true
 
 		segPrompt := wCounting.buildSegmentAnalysisPrompt(
 			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over", Movements: []string{"Box Jump Over"}},
@@ -141,14 +132,8 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		basePrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"})
 		checkBoundary(basePrompt)
 		Expect(basePrompt).To(ContainSubstring("Box Step-up / Box Step-over"))
-
-		livePrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
-			WorkoutType:             WorkoutTypeWOD,
-			WODDescription:          "Box Jump Over",
-			ActivityCountingEnabled: true,
-		})
-		Expect(livePrompt).To(ContainSubstring("Box Step-up"))
-		Expect(livePrompt).To(ContainSubstring("reason: incomplete_cycle"))
+		Expect(basePrompt).To(ContainSubstring("Box Step-up"))
+		Expect(basePrompt).To(ContainSubstring("reason: incomplete_cycle"))
 	})
 
 	It("injects TravelingMovementPolicyPrompt only for traveling lunge / Burpee Broad Jump contexts while keeping stationary prompts untouched", func() {

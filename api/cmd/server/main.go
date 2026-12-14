@@ -162,7 +162,6 @@ func main() {
 		GitCommit:                  GitCommit,
 		EnableChunkReanalysis:      cfg.ChunkReanalysisEnabled,
 		EnableSessionReanalysis:    cfg.SessionReanalysisEnabled,
-		HistorySummaryCacheEnabled: &cfg.HistorySummaryCacheEnabled,
 		RecognitionReviewModel:     cfg.GeminiModel,
 		EnableAgenticHighlights:    cfg.AgenticHighlightsEnabled,
 

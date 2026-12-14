@@ -36,9 +36,6 @@ func (w *Worker) resumeLiveChunk(ctx context.Context, p VideoAnalysisPayload) (b
 }
 
 func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
-	if !w.ActivityCountingEnabled {
-		return
-	}
 	duration := 0.0
 	if activity.Timed(*row) {
 		duration = *row.EndSecs - *row.StartSecs
@@ -138,7 +135,7 @@ func clipText(s string, n int) string {
 }
 
 func (w *Worker) addContextualCoaching(ctx context.Context, current *db.ChunkAnalysisResult) {
-	if !w.ContextualCoachingEnabled || !coachingEligible(*current) || len(current.ContextualCoaching) > 0 {
+	if !coachingEligible(*current) || len(current.ContextualCoaching) > 0 {
 		return
 	}
 	started := time.Now()
@@ -239,7 +236,7 @@ func (w *Worker) refreshLiveActivity(ctx context.Context, result *db.ChunkAnalys
 		return err
 	}
 
-	if reviewNeeded && w.ActivityCountingEnabled {
+	if reviewNeeded {
 		if err := w.enqueueActivityReview(ctx, VideoAnalysisPayload{ProfileID: result.ProfileID, SessionID: result.SessionID}, fmt.Sprintf("gs://%s/videos/%d/%s/merged.mp4", w.BucketName, result.ProfileID, result.SessionID)); err != nil {
 			if errors.Is(err, errActivityReviewEnqueueFailed) {
 				if w.logger != nil {

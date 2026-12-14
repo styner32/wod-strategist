@@ -56,7 +56,7 @@ func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayloa
 		}
 		var chunks []db.ChunkAnalysisResult
 		if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error == nil {
-			intervals, gaps = mergeChunkFallbackObservationsWithOptions(intervals, gaps, chunks, p.WorkoutType, w.pass2RestFallbackSplitEnabled())
+			intervals, gaps = mergeChunkFallbackObservations(intervals, gaps, chunks, p.WorkoutType)
 			timed := progressChunksByMediaTime(chunks)
 			hardBoundaries = captureDiscontinuityPoints(timed)
 			intervals, gaps = mapProgressCaptureTimes(intervals, gaps, timed)

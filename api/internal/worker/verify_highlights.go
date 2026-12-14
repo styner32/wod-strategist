@@ -209,15 +209,7 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 		}
 		w.PublishEnrichmentOutbox(ctx, p.SessionID)
 
-		pMode := string(w.PipelineMode)
-		if pMode == "" && w.UseCache {
-			pMode = string(PipelineModeOptimized)
-		}
-		variant := "legacy"
-		if pMode == "optimized" || pMode == "compare" {
-			variant = "optimized"
-		}
-		w.recordStageMetrics(p.SessionID, profileID, "verify_highlights", variant, 0, 0, uploadBytes, time.Since(started))
+		w.recordStageMetrics(p.SessionID, profileID, "verify_highlights", "optimized", 0, 0, uploadBytes, time.Since(started))
 		return nil
 	}
 
@@ -298,16 +290,7 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 		apiCalls = 2
 	}
 
-	// Map pipeline mode to legacy/optimized variant
-	pMode := string(w.PipelineMode)
-	if pMode == "" && w.UseCache {
-		pMode = string(PipelineModeOptimized)
-	}
-	variant := "legacy"
-	if pMode == "optimized" || pMode == "compare" {
-		variant = "optimized"
-	}
-	w.recordStageMetrics(p.SessionID, profileID, "verify_highlights", variant, apiCalls, 0, uploadBytes, time.Since(started))
+	w.recordStageMetrics(p.SessionID, profileID, "verify_highlights", "optimized", apiCalls, 0, uploadBytes, time.Since(started))
 
 	return nil
 }

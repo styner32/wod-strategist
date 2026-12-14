@@ -355,7 +355,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 
 	schemaCtx := gemini.WithResponseSchema(
 		ctx,
-		video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{}),
+		video_analysis.BuildBaseChunkResponseSchema(),
 	)
 	if !gemini.IsGemini4FrontierModel(selectedModel) {
 		schemaCtx = gemini.WithMaxOutputTokens(schemaCtx, chunkDebugMaxOutputTokens)

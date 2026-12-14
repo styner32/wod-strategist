@@ -199,15 +199,14 @@ type chunkFallbackMerger struct {
 	origGaps            []workoutprogress.Gap
 }
 
-// mergeChunkFallbackObservationsWithOptions restores verified chunk-level repetition events
+// mergeChunkFallbackObservations restores verified chunk-level repetition events
 // (target_state == "identified", activity_state == "exercise", complete == true)
 // when Pass 2 segment observation omitted or rejected the chunk window.
-func mergeChunkFallbackObservationsWithOptions(
+func mergeChunkFallbackObservations(
 	intervals []workoutprogress.Interval,
 	gaps []workoutprogress.Gap,
 	chunks []db.ChunkAnalysisResult,
 	workoutType string,
-	allowRestSplit bool,
 ) ([]workoutprogress.Interval, []workoutprogress.Gap) {
 	if len(chunks) == 0 {
 		return intervals, gaps
@@ -240,9 +239,7 @@ func mergeChunkFallbackObservationsWithOptions(
 		ref := fmt.Sprintf("chunk-%d", chunk.ID)
 		switch {
 		case targetIdx >= 0 && m.outIntervals[targetIdx].Activity == "rest":
-			if allowRestSplit {
-				m.splitRestInterval(chunkIdx, targetIdx, missing, ref, cStart, cEnd)
-			}
+			m.splitRestInterval(chunkIdx, targetIdx, missing, ref, cStart, cEnd)
 		case targetIdx >= 0:
 			m.mergeIntoInterval(targetIdx, missing, ref, cStart, cEnd)
 		case !hasPartialOverlap:

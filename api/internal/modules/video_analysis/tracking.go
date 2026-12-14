@@ -94,7 +94,6 @@ func (h TrackingHandoff) empty() bool {
 
 // TrackingInputParams holds inputs required to load prior tracking context for a chunk.
 type TrackingInputParams struct {
-	Enabled      bool
 	WorkoutType  string
 	CaptureStart float64
 }
@@ -564,9 +563,6 @@ func renderTrackingReference(ctx context.Context, mediaRunner *media.Runner, vid
 // BuildTrackingInputs returns the tracking prompt and reference images for a chunk
 // starting at CaptureStart without waiting on slower prior chunks.
 func BuildTrackingInputs(ctx context.Context, storageClient *storage.Client, priorChunks []db.ChunkAnalysisResult, in TrackingInputParams) (string, [][]byte) {
-	if !in.Enabled {
-		return "", nil
-	}
 	if in.CaptureStart <= 0 || len(priorChunks) == 0 {
 		return TrackingOutputPrompt, nil
 	}

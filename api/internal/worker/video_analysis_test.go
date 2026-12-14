@@ -32,101 +32,7 @@ import (
 // Unit tests — no DB required
 // ---------------------------------------------------------------------------
 
-var _ = Describe("buildAnalysisPrompt", func() {
-	var w *Worker
-
-	BeforeEach(func() {
-		w = &Worker{logger: zap.NewNop(), MediaRunner: media.NewRunner(true, zap.NewNop())}
-	})
-
-	It("uses the WOD prompt and keeps injury context when the workout type is wod", func() {
-		prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{
-			WorkoutType: WorkoutTypeWOD,
-			Movements:   []string{"Burpee"},
-			Injuries:    []string{"Shoulder"},
-		}, 0)
-
-		Expect(prompt).To(ContainSubstring("# 운동 영상 분석 요청"))
-		Expect(prompt).To(ContainSubstring("운동 후보 힌트"))
-		Expect(prompt).To(ContainSubstring("Burpee"))
-		Expect(prompt).To(ContainSubstring("영상에 등장한다는 보장이 없습니다"))
-		Expect(prompt).To(ContainSubstring("## 알려진 부상 사항: Shoulder"))
-	})
-	It("keeps legacy full-video observation independent and moves all session scoring to final assessment", func() {
-		for _, workoutType := range []string{WorkoutTypeAccessory, WorkoutTypeCooldown, WorkoutTypeWOD} {
-			prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{WorkoutType: workoutType, WODDescription: "User workout plan"}, 30.125)
-			Expect(prompt).To(ContainSubstring("workout_observations"))
-			Expect(prompt).To(ContainSubstring("full-video media seconds 0.000 through 30.125000000"))
-			Expect(prompt).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
-			Expect(prompt).NotTo(ContainSubstring("```score"))
-			Expect(prompt).NotTo(ContainSubstring("세션 전체 구조화 피로 근거"))
-			Expect(prompt).NotTo(ContainSubstring("개인 종목 혼동 참고"))
-		}
-	})
-
-	It("includes injury timestamp section when injuries are present", func() {
-		prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{
-			WorkoutType: WorkoutTypeWOD,
-			Movements:   []string{"Back Squat"},
-			Injuries:    []string{"Lower Back"},
-		}, 0)
-
-		Expect(prompt).To(ContainSubstring("부상 관련 타임스탬프"))
-		Expect(prompt).To(ContainSubstring("부상 부위: Lower Back"))
-		Expect(prompt).To(ContainSubstring("json"))
-	})
-
-	It("does NOT include injury timestamp section when no injuries", func() {
-		prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{
-			WorkoutType: WorkoutTypeWOD,
-			Movements:   []string{"Burpee"},
-		}, 0)
-
-		Expect(prompt).NotTo(ContainSubstring("부상 관련 타임스탬프"))
-	})
-
-	It("requires visible target evidence and excludes unseen planned movements and non-exercise fatigue", func() {
-		prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{
-			SessionID:      "session-evidence",
-			WODDescription: "For Time: Pull-up, Rope Climb, then accessory work",
-			Movements:      []string{"Pull-up", "Rope Climb"},
-		}, 60)
-
-		Expect(prompt).To(ContainSubstring("기구 접촉"))
-		Expect(prompt).To(ContainSubstring("배경 인물"))
-		Expect(prompt).To(ContainSubstring("목록에 있어도 보이지 않으면 결과·점수·하이라이트에서 제외"))
-		Expect(prompt).To(ContainSubstring("걷기, 휴식, 회복, 준비, 장비 세팅, Unknown은 하이라이트"))
-		Expect(prompt).To(ContainSubstring("fatigue_onset와 fatigue_point는 관찰 단계에서 출력하지 마세요"))
-	})
-
-	It("requests at most three exact evidence items without category quotas", func() {
-		prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD}, 60)
-
-		Expect(prompt).To(ContainSubstring("구간당 최대 3개"))
-		Expect(prompt).To(ContainSubstring("카테고리별 개수 할당량은 없습니다"))
-		Expect(prompt).To(ContainSubstring("confidence"))
-		Expect(prompt).To(ContainSubstring("0.0~1.0"))
-		for _, evidenceType := range []string{
-			HighlightObservationPositiveForm,
-			HighlightObservationFormIssue,
-			HighlightObservationTechnique,
-		} {
-			Expect(prompt).To(ContainSubstring(evidenceType))
-		}
-		Expect(prompt).NotTo(ContainSubstring("카테고리별 최소"))
-		Expect(prompt).NotTo(ContainSubstring("2개 이상"))
-		Expect(prompt).NotTo(ContainSubstring("무제한"))
-	})
-
-	It("uses the default profile when ProfileID is 0", func() {
-		prompt := w.buildAnalysisPrompt(VideoAnalysisPayload{
-			WorkoutType: WorkoutTypeWOD,
-			ProfileID:   0,
-		}, 0)
-
-		Expect(prompt).To(ContainSubstring("1984년 10월 17일"))
-	})
-
+var _ = Describe("WorkoutType normalization and validation", func() {
 	It("normalizes known workout types and defaults unknown to wod", func() {
 		Expect(NormalizeWorkoutType("warmup")).To(Equal(WorkoutTypeWarmup))
 		Expect(NormalizeWorkoutType("WARMUP")).To(Equal(WorkoutTypeWarmup))
@@ -444,15 +350,14 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		dbConn           *gorm.DB
 		storageTransport *testhelpers.MockTransport
 		queueClient      *asynq.Client
-		inspector        *asynq.Inspector
 		w                *Worker
 		profileID        uint
 	)
 
 	// setupGeminiTransport creates a real gemini.Client backed by MockTransport
-	// and wires it into w. It registers the standard 5-request chain:
-	//   upload-start → upload-finalize → poll(ACTIVE) → generateContent → deleteFile
-	// Returns the transport so each test can call Verify() and inspect Requests().
+	// and wires it into w. It registers the two-pass upload + index fallback +
+	// ModelCarbon4 segment analysis chain. Returns the transport so each test
+	// can call Verify() and inspect Requests().
 	setupGeminiTransport := func(generateContentText string) *testhelpers.MockTransport {
 		transport := testhelpers.NewMockTransport()
 		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
@@ -488,7 +393,20 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 			Get("/v1beta/files/mock-file").
 			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
 			Reply(http.StatusOK).
-			JSON(map[string]any{"name": "files/mock-file", "state": "ACTIVE"})
+			JSON(map[string]any{"name": "files/mock-file", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "45s"}})
+
+		transport.New(geminiBaseURL).
+			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains("Output JSON Schema").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": "[]"}},
+					},
+				}},
+			})
 
 		// The generateContent body must reference the file URI returned by the
 		// upload chain — a client that drops or mangles it fails here, not in prod.
@@ -501,25 +419,6 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 				"candidates": []map[string]any{{
 					"content": map[string]any{
 						"parts": []map[string]any{{"text": generateContentText}},
-					},
-				}},
-			})
-
-		transport.New(geminiBaseURL).
-			Delete("/v1beta/files/mock-file").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			Reply(http.StatusOK).
-			JSON(map[string]any{})
-
-		transport.New(geminiBaseURL).
-			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			SetOptional().
-			Reply(http.StatusOK).
-			JSON(map[string]any{
-				"candidates": []map[string]any{{
-					"content": map[string]any{
-						"parts": []map[string]any{{"text": "```movements\n{\"movements\":[{\"movement\":\"burpee\",\"is_main\":true}]}\n```"}},
 					},
 				}},
 			})
@@ -540,7 +439,6 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		Expect(sErr).NotTo(HaveOccurred())
 
 		queueClient = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
 		testhelpers.FlushRedis()
 
 		logger, _ := zap.NewDevelopment()
@@ -600,6 +498,8 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 			WorkoutType: WorkoutTypeAccessory,
 		})
 		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/0/"+sessionID+"/video.mp4")
+		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
 		setupGeminiTransport(analysisWithHighlights)
 
 		task := makeVideoAnalysisTask(VideoAnalysisPayload{
@@ -617,6 +517,8 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 	It("persists a COMPLETED AnalysisResult with parsed highlight segments", func() {
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: "sess-happy-001", ProfileID: profileID, WorkoutType: WorkoutTypeAccessory})
 		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-happy-001/chunk_001.mp4")
+		merged := fmt.Sprintf("videos/%d/sess-happy-001/merged.mp4", profileID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
 		transport := setupGeminiTransport(analysisWithHighlights)
 
 		task := makeVideoAnalysisTask(VideoAnalysisPayload{
@@ -671,6 +573,8 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: "sess-profile-001", ProfileID: profile.ID, WorkoutType: WorkoutTypeAccessory})
 
 		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-profile-001/chunk_001.mp4")
+		merged := fmt.Sprintf("videos/%d/sess-profile-001/merged.mp4", profile.ID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
 		transport := setupGeminiTransport(analysisWithHighlights)
 
 		task := makeVideoAnalysisTask(VideoAnalysisPayload{
@@ -689,72 +593,11 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		Expect(result.ProfileID).To(Equal(profile.ID))
 	})
 
-	It("enqueues an injury:analysis follow-up task with parsed focus timestamps", func() {
-		testhelpers.CreateSession(dbConn, &db.Session{SessionID: "sess-injury-001", ProfileID: profileID, WorkoutType: WorkoutTypeAccessory})
-		analysisWithInjury := analysisWithHighlights + "\n```injury_timestamps\n" +
-			`[{"start":"0:32","end":"0:45","reason":"무릎 내전 관찰"}]` + "\n```"
-
-		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-injury-001/chunk_001.mp4")
-		transport := setupGeminiTransport(analysisWithInjury)
-
-		task := makeVideoAnalysisTask(VideoAnalysisPayload{
-			SessionID:   "sess-injury-001",
-			FilePath:    "gs://test-bucket/videos/sess-injury-001/chunk_001.mp4",
-			ProfileID:   profileID,
-			Injuries:    []string{"Knee"},
-			WorkoutType: WorkoutTypeAccessory,
-		})
-
-		Expect(w.HandleVideoAnalysisTask(context.Background(), task)).To(Succeed())
-		Expect(transport.Verify()).To(Succeed())
-
-		// Give asynq a moment to flush to Redis, then inspect.
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(3))
-		var injuryTask *asynq.TaskInfo
-		var taskTypes []string
-		for _, info := range pending {
-			taskTypes = append(taskTypes, info.Type)
-			if info.Type == TypeInjuryAnalysis {
-				injuryTask = info
-			}
-		}
-		Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeGenerateHardSub, TypeAnalysisEnrichment))
-		Expect(injuryTask).NotTo(BeNil())
-
-		var injPayload InjuryAnalysisPayload
-		Expect(json.Unmarshal(injuryTask.Payload, &injPayload)).To(Succeed())
-		Expect(injPayload.SessionID).To(Equal("sess-injury-001"))
-		Expect(injPayload.Injuries).To(Equal([]string{"Knee"}))
-		Expect(injPayload.FocusTimestamps).To(ContainSubstring("0:32"))
-	})
-
-	It("does NOT enqueue an injury task when there are no injuries", func() {
-		testhelpers.CreateSession(dbConn, &db.Session{SessionID: "sess-no-injury-001", ProfileID: profileID, WorkoutType: WorkoutTypeAccessory})
-		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-no-injury-001/chunk_001.mp4")
-		transport := setupGeminiTransport(analysisWithHighlights)
-
-		task := makeVideoAnalysisTask(VideoAnalysisPayload{
-			SessionID:   "sess-no-injury-001",
-			FilePath:    "gs://test-bucket/videos/sess-no-injury-001/chunk_001.mp4",
-			ProfileID:   profileID,
-			WorkoutType: WorkoutTypeAccessory,
-		})
-
-		Expect(w.HandleVideoAnalysisTask(context.Background(), task)).To(Succeed())
-		Expect(transport.Verify()).To(Succeed())
-
-		// Hardsub is enqueued, but no injury follow-up is created.
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(2))
-		Expect([]string{pending[0].Type, pending[1].Type}).To(ConsistOf(TypeGenerateHardSub, TypeAnalysisEnrichment))
-	})
-
-	It("returns an error and saves no record when Gemini returns empty analysis", func() {
+	It("returns an error and saves FAILED record when Gemini returns empty analysis", func() {
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: "sess-empty-001", ProfileID: profileID, WorkoutType: WorkoutTypeAccessory})
 		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-empty-001/chunk.mp4")
+		merged := fmt.Sprintf("videos/%d/sess-empty-001/merged.mp4", profileID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
 
 		transport := testhelpers.NewMockTransport()
 		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
@@ -788,7 +631,19 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		transport.New(geminiBaseURL).
 			Get("/v1beta/files/mock-file").
 			Reply(http.StatusOK).
-			JSON(map[string]any{"name": "files/mock-file", "state": "ACTIVE"})
+			JSON(map[string]any{"name": "files/mock-file", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "45s"}})
+
+		transport.New(geminiBaseURL).
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			MatchBodyContains("Output JSON Schema").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": "[]"}},
+					},
+				}},
+			})
 
 		// ...but generateContent returns no candidates
 		transport.New(geminiBaseURL).
@@ -796,7 +651,7 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 			Reply(http.StatusOK).
 			JSON(map[string]any{"candidates": []map[string]any{}})
 
-		// Since geminiFile IS set, the defer deleteFile runs.
+		// Since geminiFile IS set, the defer deleteFile runs on failure.
 		transport.New(geminiBaseURL).
 			Delete("/v1beta/files/mock-file").
 			Reply(http.StatusOK).
@@ -813,49 +668,9 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(transport.Verify()).To(Succeed())
 
-		var count int64
-		dbConn.Model(&db.AnalysisResult{}).Where("session_id = ?", "sess-empty-001").Count(&count)
-		Expect(count).To(BeZero())
-	})
-	It("preserves independent legacy observations when the separate final assessment fails validation", func() {
-		if !hasFfmpeg() {
-			Skip("ffmpeg not found in PATH")
-		}
-		const sessionID = "COOLDOWN-20261013-01JLEGACYPROGRESSTEST00000"
-		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeCooldown})
-		videoBytes, err := os.ReadFile(createTinyMP4(GinkgoT()))
-		Expect(err).NotTo(HaveOccurred())
-		source := "gs://test-bucket/videos/" + sessionID + "/video.mp4"
-		testhelpers.MockGCSDownloadWithBody(storageTransport, source, videoBytes)
-		observations := "현재 영상의 동작 관찰\n```workout_observations\n" + `{"intervals":[{"start_secs":0,"end_secs":1,"activity":"exercise","movement":"Air Squat","target_confirmed":true,"rep_events":[{"movement":"Air Squat","unit":"reps","start_secs":0.1,"end_secs":0.3,"complete":true,"evidence":"visible complete squat"}],"form_observations":[{"start_secs":0.1,"end_secs":0.3,"evidence":"controlled initial squat"},{"start_secs":0.7,"end_secs":0.9,"evidence":"controlled later squat"}],"rom_observations":[],"pace_observations":[]}],"unassessed":[]}` + "\n```"
-		transport := setupGeminiTransport(observations)
-		for _, expectation := range transport.Expectations {
-			if expectation.Optional {
-				expectation.MatchBodyContains("분석 대상 WOD")
-			}
-		}
-		transport.New(geminiBaseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("workout_progress").Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"form":"invalid score"}`}}}}}})
-		task := makeVideoAnalysisTask(VideoAnalysisPayload{SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeCooldown})
-		Expect(w.HandleVideoAnalysisTask(context.Background(), task)).To(Succeed())
-		Expect(transport.Verify()).To(Succeed())
 		var result db.AnalysisResult
-		Expect(dbConn.Where("session_id = ? AND profile_id = ?", sessionID, profileID).First(&result).Error).To(Succeed())
-		Expect(result.Status).To(Equal("COMPLETED"))
-		Expect(result.SessionScore).To(Equal("{}"))
-		progress, err := workoutprogress.Decode(result.WorkoutProgress)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(progress.Intervals).To(HaveLen(1))
-		Expect(progress.Intervals[0].RepEvents).To(HaveLen(1))
-		Expect(progress.Intervals[0].FormObservations).To(HaveLen(2))
-		Expect(progress.MediaSourceID).To(HavePrefix("media-sha256:"))
-		for _, request := range transport.Requests() {
-			if strings.Contains(request.URL, gemini.ModelCarbon4+":generateContent") {
-				Expect(string(request.Body)).To(ContainSubstring("workout_observations"))
-				Expect(string(request.Body)).NotTo(ContainSubstring("개인 종목 혼동 참고"))
-				Expect(string(request.Body)).NotTo(ContainSubstring("세션 전체 구조화 피로 근거"))
-				Expect(string(request.Body)).NotTo(ContainSubstring("```score"))
-			}
-		}
+		Expect(dbConn.Where("session_id = ?", "sess-empty-001").First(&result).Error).To(Succeed())
+		Expect(result.Status).To(Equal("FAILED"))
 	})
 
 	It("skips retry and returns SkipRetry when file path is not a GCS URI", func() {
@@ -867,55 +682,9 @@ var _ = Describe("HandleVideoAnalysisTask", func() {
 		err := w.HandleVideoAnalysisTask(context.Background(), task)
 		Expect(err).To(MatchError(ContainSubstring("invalid file path")))
 	})
-
-	It("rejects legacy analysis videos longer than 90 minutes before calling Gemini while ensuring merged.mp4 playback", func() {
-		if !hasFfmpeg() {
-			Skip("ffmpeg not found in PATH")
-		}
-		Expect(maxAnalysisVideoDuration).To(Equal(90 * time.Minute))
-
-		const sessionID = "COOLDOWN-20261029-01JLEGACYOVERLONG000000000"
-		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeCooldown})
-
-		overlongBytes := createDurationMP4Bytes(GinkgoT(), 5460) // 91 minutes (> 90m)
-		source := fmt.Sprintf("gs://test-bucket/videos/%d/%s/upload.mp4", profileID, sessionID)
-		mergedObject := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
-
-		testhelpers.MockGCSDownloadWithBody(storageTransport, source, overlongBytes)
-		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", mergedObject, []string{})
-		testhelpers.MockGCSUpload(storageTransport, "test-bucket", "merged")
-
-		geminiTransport := testhelpers.NewMockTransport()
-		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:     geminiAPIKey,
-			BaseURL:    geminiBaseURL,
-			HTTPClient: &http.Client{Transport: geminiTransport},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		w.GeminiClient = realClient
-
-		task := makeVideoAnalysisTask(VideoAnalysisPayload{
-			SessionID:   sessionID,
-			ProfileID:   profileID,
-			FilePath:    source,
-			WorkoutType: WorkoutTypeCooldown,
-		})
-
-		err = w.HandleVideoAnalysisTask(context.Background(), task)
-		Expect(err).To(HaveOccurred())
-		Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
-		Expect(geminiTransport.Requests()).To(BeEmpty(), "overlong legacy video must not invoke Gemini")
-		Expect(storageTransport.Verify()).To(Succeed())
-
-		var result db.AnalysisResult
-		Expect(dbConn.Where("session_id = ? AND profile_id = ?", sessionID, profileID).First(&result).Error).To(Succeed())
-		Expect(result.Status).To(Equal("FAILED"))
-		Expect(result.Output).To(Equal(videoTooLongUserMessage))
-		Expect([]string(result.AvailableVideos)).To(Equal([]string{"merged"}))
-	})
 })
 
-var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
+var _ = Describe("HandleVideoAnalysisTask (TwoPass)", func() {
 	var (
 		geminiBaseURL    = "https://generativelanguage.googleapis.com"
 		geminiAPIKey     = "test-api-key"
@@ -1127,7 +896,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 			GeminiClient:  nil,
 			QueueClient:   queueClient,
 			BucketName:    "test-bucket",
-			UseCache:      true,
 			MediaRunner:   media.NewRunner(true, zap.NewNop()),
 			logger:        zap.NewNop(),
 		}
@@ -1190,7 +958,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 	})
 
 	It("persists COMPLETED result using chunk-based segments (no injuries)", func() {
-		w.UseCache = false // WOD still requires the independent two-pass observer.
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: "sess-twopass-001", ProfileID: profileID, WorkoutType: WorkoutTypeWOD, WODEvaluationVersion: 0})
 		seedChunks("sess-twopass-001", profileID)
 		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-twopass-001/merged.mp4")
@@ -1287,9 +1054,8 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 		Expect(injPayload.GeminiFileName).To(Equal("files/mock-two-pass"))
 		Expect(injPayload.FocusTimestamps).To(ContainSubstring("0:32"))
 	})
-	It("routes warmup through independent observations without cache and scores only in text final assessment", func() {
+	It("routes warmup through independent observations and scores only in text final assessment", func() {
 		const sessionID = "WARMUP-20261013-01JFORCEDOBSERVATIONTEST00"
-		w.UseCache = false
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWarmup})
 		seedChunks(sessionID, profileID)
 		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
@@ -1314,7 +1080,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 	})
 	It("keeps version-one WOD onset and complete coverage across skipped non-exercise gaps in the production final assessment", func() {
 		const sessionID = "WOD-20261013-01JV1PROGRESSONSETTEST00000"
-		w.UseCache = false
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWOD, WODEvaluationVersion: 1})
 		seedChunks(sessionID, profileID)
 		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
@@ -1489,7 +1254,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 	It("routes WARMUP Pass 2 segments to gemini-4-hydrogen at default 2 FPS", func() {
 		const sessionID = "WARMUP-20261201-01JWARMUPDEFAULTFPS00000"
-		w.UseCache = false
 		w.WarmupPass2FPS = 0
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWarmup})
 		seedChunks(sessionID, profileID)
@@ -1565,7 +1329,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 	It("honors configured WarmupPass2FPS for WARMUP Pass 2 segments", func() {
 		const sessionID = "WARMUP-20261201-01JWARMUPCUSTOMFPS000000"
-		w.UseCache = false
 		w.WarmupPass2FPS = 1.0
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWarmup})
 		seedChunks(sessionID, profileID)
@@ -1640,7 +1403,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 	It("keeps WOD Pass 2 segments on gemini-4-carbon at 5 FPS even when WarmupPass2FPS is configured", func() {
 		const sessionID = "WOD-20261201-01JWODKEEP5FPS0000000000"
-		w.UseCache = false
 		w.WarmupPass2FPS = 2.0
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWOD})
 		seedChunks(sessionID, profileID)
@@ -1680,7 +1442,6 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 
 	It("applies adaptive FPS per WOD Pass 2 segment (2 FPS for Row, 5 FPS for Snatch) on gemini-4-carbon", func() {
 		const sessionID = "WOD-20261202-01JWODADAPTIVEFPS0000000"
-		w.UseCache = false
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWOD})
 
 		s0, e0 := 0.0, 45.0

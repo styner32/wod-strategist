@@ -39,7 +39,6 @@ func populateHistorySummariesAndHighlights(
 	database *gorm.DB,
 	profileID uint,
 	results []db.AnalysisResult,
-	useSummaryCache bool,
 ) (historySummaryMetrics, error) {
 	var metrics historySummaryMetrics
 	if database == nil || len(results) == 0 {
@@ -80,7 +79,7 @@ func populateHistorySummariesAndHighlights(
 	uncachedSessions := make([]sessionWithID, 0, len(activeSessions))
 	for _, item := range activeSessions {
 		sess := item.Session
-		if useSummaryCache && sess != nil && sess.ActivitySummaryCacheVersion == activity.SummaryCacheVersion {
+		if sess != nil && sess.ActivitySummaryCacheVersion == activity.SummaryCacheVersion {
 			if cached, valid := activity.DecodeValidCachedSummary(item.Session.ActivitySummary); valid {
 				summaryBySession[item.ID] = cached
 				metrics.SummaryCacheHits++
@@ -267,7 +266,7 @@ func (ctl *Controller) GetHistory(c *gin.Context) {
 			return
 		}
 	}
-	summaryMetrics, err := populateHistorySummariesAndHighlights(ctx, ctl.db, uint(pid), results, ctl.historySummaryCacheEnabled)
+	summaryMetrics, err := populateHistorySummariesAndHighlights(ctx, ctl.db, uint(pid), results)
 	if err != nil {
 		logger.Log.Error("failed to populate history summaries and highlights", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch history"})

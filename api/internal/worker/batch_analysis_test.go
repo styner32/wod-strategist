@@ -257,12 +257,9 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
-			w.UseCache = false
 			w.GeminiBatchEnabled = true
 			w.GeminiBatchTimeout = 5 * time.Second
 			w.WarmupPass2FPS = 2.0
-			w.ActivityCountingEnabled = true
-			w.TrackingContinuityEnabled = true
 			w.MediaRunner = media.NewRunner(true, zap.NewNop())
 			w.activityReviewSleep = func(context.Context, time.Duration) error { return nil }
 

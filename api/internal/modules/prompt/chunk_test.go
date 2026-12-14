@@ -82,23 +82,10 @@ var _ = Describe("BuildChunkAnalysis", func() {
 		Expect(minimal).NotTo(ContainSubstring("## 청크 심박수 참고값"))
 	})
 
-	It("controls target_person fallback, live observation prompts, and tracking prompt ordering", func() {
-		legacyTarget := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
-			TrackingContinuityEnabled: false,
-			CaptureFeedbackEnabled:    false,
-			ActivityCountingEnabled:   false,
-		})
-		Expect(legacyTarget).To(ContainSubstring(prompt.TargetPersonPrompt))
-		Expect(legacyTarget).NotTo(ContainSubstring(prompt.CaptureAssessmentPrompt))
-		Expect(legacyTarget).NotTo(ContainSubstring(prompt.MovementObservationPrompt))
-
+	It("always appends live observation prompts and places tracking prompt last", func() {
 		liveTracking := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
-			TrackingContinuityEnabled: true,
-			CaptureFeedbackEnabled:    true,
-			ActivityCountingEnabled:   true,
-			TrackingPrompt:            "\nTRACKING_TAIL",
+			TrackingPrompt: "\nTRACKING_TAIL",
 		})
-		Expect(liveTracking).NotTo(ContainSubstring(prompt.TargetPersonPrompt))
 		Expect(liveTracking).To(ContainSubstring(prompt.ObservedSignalsPrompt))
 		Expect(liveTracking).To(ContainSubstring(prompt.IndependentSegmentPolicyPrompt))
 		Expect(liveTracking).To(ContainSubstring(prompt.ObservationOnlyOutputCheckPrompt))
@@ -118,10 +105,7 @@ var _ = Describe("BuildChunkAnalysis", func() {
 	Describe("structured JSON output instructions", func() {
 		It("describes unified JSON fields instead of legacy bracket tags and markdown code fences", func() {
 			out := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
-				WorkoutType:               "wod",
-				TrackingContinuityEnabled: false,
-				CaptureFeedbackEnabled:    true,
-				ActivityCountingEnabled:   true,
+				WorkoutType: "wod",
 			})
 
 			Expect(out).To(ContainSubstring("has_exercise"))

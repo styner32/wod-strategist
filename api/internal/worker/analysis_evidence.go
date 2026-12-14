@@ -48,10 +48,6 @@ func hasSegmentTravelingPolicyContext(p VideoAnalysisPayload, seg Segment) bool 
 	return false
 }
 
-func hasLegacyTravelingPolicyContext(p VideoAnalysisPayload) bool {
-	return movement.HasTravelingPolicyContext(p.Movements, p.WODDescription)
-}
-
 func hasActivityBatchTravelingPolicyContext(session db.Session, rows []db.ChunkAnalysisResult, indices []int) bool {
 	sessionHasTraveling := movement.HasTravelingPolicyContext(movementHintsFromDocument(session.MovementHints), session.WODDescription)
 	for _, idx := range indices {

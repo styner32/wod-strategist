@@ -22,7 +22,7 @@ type trackingReferenceRef struct {
 // loadTrackingReferences lists chunk reference images on the merged-media
 // timeline. Chunks without verified media offsets are never used.
 func (w *Worker) loadTrackingReferences(ctx context.Context, sessionID string, profileID uint) []trackingReferenceRef {
-	if !w.TrackingContinuityEnabled || w.DB == nil {
+	if w.DB == nil {
 		return nil
 	}
 	var rows []db.ChunkAnalysisResult

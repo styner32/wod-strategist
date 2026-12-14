@@ -151,10 +151,9 @@ var _ = Describe("recognition review helpers", func() {
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
 		w := &Worker{
-			StorageClient:             storageClient,
-			BucketName:                "test-bucket",
-			TrackingContinuityEnabled: true,
-			logger:                    zap.NewNop(),
+			StorageClient: storageClient,
+			BucketName:    "test-bucket",
+			logger:        zap.NewNop(),
 		}
 		anchorObj := "videos/1/WOD-TEST/tracking/100.jpg"
 		restObj := "videos/1/WOD-TEST/tracking/101.jpg"

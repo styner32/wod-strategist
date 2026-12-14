@@ -15,7 +15,6 @@ export function UploadPage() {
   const [workoutType, setWorkoutType] = useState('wod');
   const [wodDescription, setWodDescription] = useState('');
   const [targetAppearance, setTargetAppearance] = useState('');
-  const [pipelineMode, setPipelineMode] = useState('compare');
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState('');
@@ -84,7 +83,6 @@ export function UploadPage() {
         movements: [],
         injuries: [],
         wod_description: wodDescription || undefined,
-        pipeline_mode: pipelineMode,
         ...(targetAppearance.trim() ? { appearance_hints: targetAppearance.trim() } : {}),
       });
 
@@ -235,23 +233,6 @@ export function UploadPage() {
             placeholder="e.g. Black t-shirt, grey shorts, red shoes, knee sleeves"
             className="w-full bg-bg-secondary border border-border rounded-lg px-3 py-2.5 text-text-primary placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
           />
-        </div>
-
-        {/* Pipeline Mode */}
-        <div>
-          <label htmlFor="upload-pipeline-mode" className="block text-sm font-medium text-text-secondary mb-1.5">
-            Pipeline Mode (Analysis Version)
-          </label>
-          <select
-            id="upload-pipeline-mode"
-            value={pipelineMode}
-            onChange={(e) => setPipelineMode(e.target.value)}
-            className="w-full bg-bg-secondary border border-border rounded-lg px-3 py-2.5 text-text-primary focus:outline-none focus:ring-2 focus:ring-accent/50"
-          >
-            <option value="compare">Compare (Legacy & Optimized in parallel)</option>
-            <option value="optimized">Optimized (Two-Pass + Pro model)</option>
-            <option value="legacy">Legacy (Single-Pass)</option>
-          </select>
         </div>
 
         {/* Progress bar */}

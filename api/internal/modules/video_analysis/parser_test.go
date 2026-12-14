@@ -241,40 +241,40 @@ var _ = Describe("ParseChunkResponse", func() {
 	})
 
 	Describe("capture_assessment and movement_observations", func() {
-		It("strips live blocks from Output even when capture feedback and activity counting are disabled", func() {
+		It("strips live blocks from Output while always decoding capture_assessment and movement_observations", func() {
 			raw := "[NO_EXERCISE]\n휴식 중입니다.\n```CAPTURE_ASSESSMENT\n" +
 				`{"state":"needs_adjustment","issue":"dark","evidence":"body silhouette indistinct","advice":{"ko":"조명을 밝혀주세요","en":"Improve lighting"}}` +
 				"\n```\n```movement_observations\n" +
 				`{"version":1,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}` +
 				"\n```"
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				DurationSecs:            10,
-				CaptureFeedbackEnabled:  false,
-				ActivityCountingEnabled: false,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{DurationSecs: 10})
 			Expect(parsed.Output).To(Equal("휴식 중입니다."))
-			Expect(parsed.CaptureAssessment).To(BeNil())
-			Expect(parsed.MovementObservations).To(BeNil())
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca.State).To(Equal("needs_adjustment"))
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs.ActivityState).To(Equal("rest"))
 			Expect(parsed.ObservedSignals).To(Equal("{}"))
 			Expect(parsed.TargetCues).To(Equal("{}"))
 		})
 
-		It("handles CaptureFeedbackEnabled missing, good, valid needs_adjustment, and invalid needs_adjustment cases", func() {
-			missing := ParseChunkResponse("코칭 텍스트", ParseChunkOptions{CaptureFeedbackEnabled: true})
+		It("handles missing, good, valid needs_adjustment, and invalid needs_adjustment capture_assessment cases", func() {
+			missing := ParseChunkResponse("코칭 텍스트", ParseChunkOptions{})
 			var ca activity.CaptureAssessment
 			Expect(json.Unmarshal(missing.CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca.State).To(Equal("unknown"))
 
 			goodRaw := "```capture_assessment\n" + `{"state":"good","issue":"dark","evidence":"extra"}` + "\n```"
-			good := ParseChunkResponse(goodRaw, ParseChunkOptions{CaptureFeedbackEnabled: true})
+			good := ParseChunkResponse(goodRaw, ParseChunkOptions{})
 			Expect(json.Unmarshal(good.CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca).To(Equal(activity.CaptureAssessment{State: "good"}))
 
 			validRaw := "[NO_EXERCISE]\n```CAPTURE_ASSESSMENT\n" +
 				`{"state":"needs_adjustment","issue":"dark","evidence":"body silhouette indistinct","advice":{"ko":"조명을 밝혀주세요","en":"Improve lighting"}}` +
 				"\n```"
-			valid := ParseChunkResponse(validRaw, ParseChunkOptions{CaptureFeedbackEnabled: true})
+			valid := ParseChunkResponse(validRaw, ParseChunkOptions{})
 			Expect(valid.Output).To(BeEmpty())
 			Expect(json.Unmarshal(valid.CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca.State).To(Equal("needs_adjustment"))
@@ -284,30 +284,27 @@ var _ = Describe("ParseChunkResponse", func() {
 			invalidIssue := "```capture_assessment\n" +
 				`{"state":"needs_adjustment","issue":"blurry","evidence":"out of focus","advice":{"ko":"초점","en":"Focus"}}` +
 				"\n```"
-			Expect(json.Unmarshal(ParseChunkResponse(invalidIssue, ParseChunkOptions{CaptureFeedbackEnabled: true}).CaptureAssessment, &ca)).To(Succeed())
+			Expect(json.Unmarshal(ParseChunkResponse(invalidIssue, ParseChunkOptions{}).CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca.State).To(Equal("unknown"))
 
 			tooLongAdvice := "```capture_assessment\n" +
 				`{"state":"needs_adjustment","issue":"dark","evidence":"dark room","advice":{"ko":"` + strings.Repeat("가", 241) + `","en":"Improve lighting"}}` +
 				"\n```"
-			Expect(json.Unmarshal(ParseChunkResponse(tooLongAdvice, ParseChunkOptions{CaptureFeedbackEnabled: true}).CaptureAssessment, &ca)).To(Succeed())
+			Expect(json.Unmarshal(ParseChunkResponse(tooLongAdvice, ParseChunkOptions{}).CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca.State).To(Equal("unknown"))
 
 			tooLongEnglish := "```capture_assessment\n" +
 				`{"state":"needs_adjustment","issue":"dark","evidence":"dark room","advice":{"ko":"조명 개선","en":"` + strings.Repeat("a", 401) + `"}}` +
 				"\n```"
-			Expect(json.Unmarshal(ParseChunkResponse(tooLongEnglish, ParseChunkOptions{CaptureFeedbackEnabled: true}).CaptureAssessment, &ca)).To(Succeed())
+			Expect(json.Unmarshal(ParseChunkResponse(tooLongEnglish, ParseChunkOptions{}).CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca.State).To(Equal("unknown"))
 		})
 
-		It("handles ActivityCountingEnabled decoded events, missing observations, and conflicting_exercise_state", func() {
+		It("handles decoded events, missing observations, and conflicting_exercise_state", func() {
 			validRaw := "[EXERCISE: Air Squat]\n스쿼트 깊이가 좋습니다.\n```movement_observations\n" +
 				`{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"descends and returns"}],"unassessed":[]}` +
 				"\n```"
-			valid := ParseChunkResponse(validRaw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				ActivityCountingEnabled: true,
-			})
+			valid := ParseChunkResponse(validRaw, ParseChunkOptions{DurationSecs: 10.0})
 			var obs activity.Observations
 			Expect(json.Unmarshal(valid.MovementObservations, &obs)).To(Succeed())
 			Expect(obs.DurationSecs).To(Equal(10.0))
@@ -315,20 +312,14 @@ var _ = Describe("ParseChunkResponse", func() {
 			Expect(obs.Events).To(HaveLen(1))
 			Expect(obs.Events[0].Movement).To(Equal("Air Squat"))
 
-			missing := ParseChunkResponse("[EXERCISE: Air Squat]\n좋은 반복입니다.", ParseChunkOptions{
-				DurationSecs:            10.0,
-				ActivityCountingEnabled: true,
-			})
+			missing := ParseChunkResponse("[EXERCISE: Air Squat]\n좋은 반복입니다.", ParseChunkOptions{DurationSecs: 10.0})
 			Expect(json.Unmarshal(missing.MovementObservations, &obs)).To(Succeed())
 			Expect(obs).To(Equal(activity.Unknown(0, 10.0, "missing_observations")))
 
 			conflictingRaw := "[NO_EXERCISE]\n```movement_observations\n" +
 				`{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Air Squat","unit":"reps","start_secs":1.0,"end_secs":3.0,"complete":true,"evidence":"squat"}],"unassessed":[]}` +
 				"\n```"
-			conflicting := ParseChunkResponse(conflictingRaw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				ActivityCountingEnabled: true,
-			})
+			conflicting := ParseChunkResponse(conflictingRaw, ParseChunkOptions{DurationSecs: 10.0})
 			Expect(conflicting.ExerciseType).To(BeEmpty())
 			Expect(json.Unmarshal(conflicting.MovementObservations, &obs)).To(Succeed())
 			Expect(obs).To(Equal(activity.Unknown(0, 10.0, "conflicting_exercise_state")))
@@ -352,11 +343,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				`{"version":1,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Power Clean","unit":"reps","start_secs":1.0,"end_secs":3.5,"complete":true,"evidence":"clean catch above parallel"}],"unassessed":[]}` +
 				"\n```"
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				CaptureFeedbackEnabled:  true,
-				ActivityCountingEnabled: true,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{DurationSecs: 10.0})
 
 			Expect(parsed.ExerciseType).To(Equal("Power Clean"))
 			Expect(parsed.Output).To(Equal("바벨을 정강이 가까이 붙여서 2차 풀을 이어가세요."))
@@ -428,11 +415,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				}
 			}`
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				CaptureFeedbackEnabled:  true,
-				ActivityCountingEnabled: true,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{DurationSecs: 10.0})
 
 			Expect(parsed.ExerciseType).To(Equal("Power Clean"))
 			Expect(parsed.Output).To(Equal("바벨을 정강이 가까이 붙여서 2차 풀을 이어가세요."))
@@ -497,11 +480,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				}
 			}`
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				CaptureFeedbackEnabled:  true,
-				ActivityCountingEnabled: true,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{DurationSecs: 10.0})
 			Expect(parsed.ExerciseType).To(BeEmpty())
 			Expect(parsed.Output).To(BeEmpty())
 			Expect(parsed.ObservedSignals).To(Equal("{}"))
@@ -528,10 +507,7 @@ var _ = Describe("ParseChunkResponse", func() {
 					"unassessed": []
 				}
 			}`
-			conflicting := ParseChunkResponse(conflictingRaw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				ActivityCountingEnabled: true,
-			})
+			conflicting := ParseChunkResponse(conflictingRaw, ParseChunkOptions{DurationSecs: 10.0})
 			Expect(json.Unmarshal(conflicting.MovementObservations, &obs)).To(Succeed())
 			Expect(obs).To(Equal(activity.Unknown(0, 10.0, "conflicting_exercise_state")))
 		})
@@ -563,11 +539,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				"movement_observations": null
 			}`
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				CaptureFeedbackEnabled:  true,
-				ActivityCountingEnabled: true,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{DurationSecs: 10.0})
 
 			var signals map[string]any
 			Expect(json.Unmarshal([]byte(parsed.ObservedSignals), &signals)).To(Succeed())
@@ -595,7 +567,7 @@ var _ = Describe("ParseChunkResponse", func() {
 					"advice": {"ko": "` + strings.Repeat("가", 241) + `", "en": "Improve lighting"}
 				}
 			}`
-			Expect(json.Unmarshal(ParseChunkResponse(tooLongKO, ParseChunkOptions{CaptureFeedbackEnabled: true}).CaptureAssessment, &ca)).To(Succeed())
+			Expect(json.Unmarshal(ParseChunkResponse(tooLongKO, ParseChunkOptions{}).CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
 
 			var obs activity.Observations
@@ -603,7 +575,7 @@ var _ = Describe("ParseChunkResponse", func() {
 			Expect(obs).To(Equal(activity.Unknown(0, 10.0, "missing_observations")))
 		})
 
-		It("ignores capture_assessment and movement_observations when their feature flags are disabled and defaults missing target_person", func() {
+		It("parses capture_assessment and movement_observations while defaulting missing target_person", func() {
 			raw := `{
 				"has_exercise": true,
 				"exercise_type": "Deadlift",
@@ -619,17 +591,18 @@ var _ = Describe("ParseChunkResponse", func() {
 				}
 			}`
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				CaptureFeedbackEnabled:  false,
-				ActivityCountingEnabled: false,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{DurationSecs: 10.0})
 			Expect(parsed.ExerciseType).To(Equal("Deadlift"))
 			Expect(parsed.Output).To(Equal("등을 곧게 펴세요."))
 			Expect(parsed.TargetCues).To(Equal("{}"))
 			Expect(parsed.TargetConfidence).To(Equal(0.5))
-			Expect(parsed.CaptureAssessment).To(BeNil())
-			Expect(parsed.MovementObservations).To(BeNil())
+			var ca activity.CaptureAssessment
+			Expect(json.Unmarshal(parsed.CaptureAssessment, &ca)).To(Succeed())
+			Expect(ca).To(Equal(activity.CaptureAssessment{State: "good"}))
+			var obs activity.Observations
+			Expect(json.Unmarshal(parsed.MovementObservations, &obs)).To(Succeed())
+			Expect(obs.Events).To(HaveLen(1))
+			Expect(obs.Events[0].Movement).To(Equal("Deadlift"))
 		})
 
 		It("decodes nullable enum fields (frame_region and capture_assessment.issue) cleanly when null", func() {
@@ -652,9 +625,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				}
 			}`
 
-			parsed := ParseChunkResponse(raw, ParseChunkOptions{
-				CaptureFeedbackEnabled: true,
-			})
+			parsed := ParseChunkResponse(raw, ParseChunkOptions{})
 
 			var tp TargetPersonOutput
 			Expect(json.Unmarshal([]byte(parsed.TargetCues), &tp)).To(Succeed())
@@ -675,9 +646,7 @@ var _ = Describe("ParseChunkResponse", func() {
 					"advice": {"ko": "조명", "en": "Lighting"}
 				}
 			}`
-			parsedNeedsAdj := ParseChunkResponse(needsAdjNullIssue, ParseChunkOptions{
-				CaptureFeedbackEnabled: true,
-			})
+			parsedNeedsAdj := ParseChunkResponse(needsAdjNullIssue, ParseChunkOptions{})
 			Expect(json.Unmarshal(parsedNeedsAdj.CaptureAssessment, &ca)).To(Succeed())
 			Expect(ca).To(Equal(activity.CaptureAssessment{State: "unknown"}))
 		})
@@ -702,10 +671,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				}
 			}`
 
-			parsed, err := ParseChunkResponseStrict(raw, ParseChunkOptions{
-				DurationSecs:            10.0,
-				ActivityCountingEnabled: true,
-			})
+			parsed, err := ParseChunkResponseStrict(raw, ParseChunkOptions{DurationSecs: 10.0})
 			Expect(err).NotTo(HaveOccurred())
 
 			var obs activity.Observations
@@ -725,7 +691,7 @@ var _ = Describe("ParseChunkResponse", func() {
 				"[]",
 				"```json\nnull\n```",
 			} {
-				_, err := ParseChunkResponseStrict(bad, ParseChunkOptions{ActivityCountingEnabled: true})
+				_, err := ParseChunkResponseStrict(bad, ParseChunkOptions{})
 				Expect(err).To(MatchError(ErrMalformedStructuredChunkResponse), "input: %s", bad)
 			}
 

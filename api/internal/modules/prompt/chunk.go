@@ -8,7 +8,7 @@ import (
 	"github.com/wod-strategist/api/internal/movement"
 )
 
-// ChunkAnalysisInput holds pre-fetched domain data and feature switches required
+// ChunkAnalysisInput holds pre-fetched domain data required
 // to assemble a chunk analysis prompt without performing database queries.
 type ChunkAnalysisInput struct {
 	WorkoutType               string
@@ -20,9 +20,6 @@ type ChunkAnalysisInput struct {
 	AppearanceCues            []string
 	HeartRateBPM              int
 	HasPriorTravelingMovement bool
-	TrackingContinuityEnabled bool
-	CaptureFeedbackEnabled    bool
-	ActivityCountingEnabled   bool
 	TrackingPrompt            string
 }
 
@@ -332,18 +329,10 @@ func BuildChunkAnalysis(in ChunkAnalysisInput) string {
 	sb.WriteString(BuildHeartRateContext(in.HeartRateBPM))
 
 	sb.WriteString(ObservedSignalsPrompt)
-	if !in.TrackingContinuityEnabled {
-		sb.WriteString(TargetPersonPrompt)
-	}
 	sb.WriteString(IndependentSegmentPolicyPrompt)
 	sb.WriteString(ObservationOnlyOutputCheckPrompt)
-
-	if in.CaptureFeedbackEnabled {
-		sb.WriteString(CaptureAssessmentPrompt)
-	}
-	if in.ActivityCountingEnabled {
-		sb.WriteString(MovementObservationPrompt)
-	}
+	sb.WriteString(CaptureAssessmentPrompt)
+	sb.WriteString(MovementObservationPrompt)
 	sb.WriteString(in.TrackingPrompt)
 
 	return sb.String()

@@ -82,7 +82,6 @@ func AnalyzeChunkVideo(
 	sourceGeneration int64,
 	startSecs float64,
 	heartRateBPM int,
-	opts ChunkAnalysisOptions,
 ) (string, *float64, *gemini.TokenUsage, error) {
 	err := storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath)
 	if err != nil {
@@ -98,17 +97,16 @@ func AnalyzeChunkVideo(
 	}
 
 	trackingPrompt, trackingImages := BuildTrackingInputs(ctx, storageClient, priorChunks, TrackingInputParams{
-		Enabled:      opts.TrackingContinuityEnabled,
 		WorkoutType:  session.WorkoutType,
 		CaptureStart: startSecs,
 	})
 
 	chunkPrompt := prompt.BuildChunkAnalysis(
-		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, opts, trackingPrompt),
+		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, trackingPrompt),
 	)
 
 	callCtx := gemini.WithMaxOutputTokens(
-		gemini.WithResponseSchema(ctx, BuildChunkResponseSchema(opts)),
+		gemini.WithResponseSchema(ctx, BuildChunkResponseSchema()),
 		ChunkMaxOutputTokens,
 	)
 

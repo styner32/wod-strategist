@@ -414,7 +414,6 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 	})
 
 	It("preserves session metadata and updates activity summary when retry count reaches 3 with live analysis enabled", func() {
-		w.ActivityCountingEnabled = true
 		warmupSessionID := "WARMUP-20261124-" + ulid.Make().String()
 		testhelpers.CreateSession(dbConn, &db.Session{
 			SessionID:      warmupSessionID,
@@ -475,7 +474,6 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 	})
 
 	It("resumes a completed live chunk without re-invoking GCS or Gemini", func() {
-		w.ActivityCountingEnabled = true
 		const chunkURI = "gs://test-bucket/chunks/sess-resume-ws/chunk_001.mp4"
 		start, end := 0.0, 10.0
 		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{

@@ -35,7 +35,10 @@ func cloneSchemaKeys(keys []string) []string {
 	return append([]string(nil), keys...)
 }
 
-func BuildChunkResponseSchema(opts ChunkAnalysisOptions) *genai.Schema {
+// BuildBaseChunkResponseSchema builds the core structured response schema
+// without live-tracking boxes or capture/movement observations (used by
+// chunk debug re-analysis, whose prompt requests target_person: null).
+func BuildBaseChunkResponseSchema() *genai.Schema {
 	observedSignalKeys := []string{
 		"movement",
 		"activity_state",
@@ -51,7 +54,7 @@ func BuildChunkResponseSchema(opts ChunkAnalysisOptions) *genai.Schema {
 	targetPersonKeys := []string{"matched_cues", "ambiguous", "confidence"}
 	rootKeys := []string{"has_exercise", "exercise_type", "coaching_feedback", "observed_signals", "target_person"}
 
-	schema := &genai.Schema{
+	return &genai.Schema{
 		Type:             genai.TypeObject,
 		PropertyOrdering: cloneSchemaKeys(rootKeys),
 		Required:         cloneSchemaKeys(rootKeys),
@@ -90,59 +93,57 @@ func BuildChunkResponseSchema(opts ChunkAnalysisOptions) *genai.Schema {
 			},
 		},
 	}
+}
 
-	if opts.TrackingContinuityEnabled {
-		boxKeys := []string{"t", "box_2d"}
-		tp := schema.Properties["target_person"]
-		tp.Properties["boxes"] = &genai.Schema{
-			Type: genai.TypeArray,
-			Items: &genai.Schema{
-				Type:             genai.TypeObject,
-				PropertyOrdering: cloneSchemaKeys(boxKeys),
-				Required:         cloneSchemaKeys(boxKeys),
-				Properties: map[string]*genai.Schema{
-					"t":      {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(600.0)},
-					"box_2d": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(1000.0)}},
-				},
-			},
-		}
-		tp.Properties["frame_region"] = &genai.Schema{Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"left", "center", "right"}}
-		tp.Properties["station"] = &genai.Schema{Type: genai.TypeString}
-		tp.Required = append(tp.Required, "boxes", "frame_region", "station")
-		tp.PropertyOrdering = append(tp.PropertyOrdering, "boxes", "frame_region", "station")
-	}
+// BuildChunkResponseSchema builds the full structured Gemini response_schema
+// for live chunk analysis (including tracking boxes, capture assessment, and
+// movement observations).
+func BuildChunkResponseSchema() *genai.Schema {
+	schema := BuildBaseChunkResponseSchema()
 
-	if opts.CaptureFeedbackEnabled {
-		caKeys := []string{"state", "issue", "evidence", "advice"}
-		adviceKeys := []string{"ko", "en"}
-		schema.Properties["capture_assessment"] = &genai.Schema{
+	boxKeys := []string{"t", "box_2d"}
+	tp := schema.Properties["target_person"]
+	tp.Properties["boxes"] = &genai.Schema{
+		Type: genai.TypeArray,
+		Items: &genai.Schema{
 			Type:             genai.TypeObject,
-			PropertyOrdering: cloneSchemaKeys(caKeys),
-			Required:         cloneSchemaKeys(caKeys),
+			PropertyOrdering: cloneSchemaKeys(boxKeys),
+			Required:         cloneSchemaKeys(boxKeys),
 			Properties: map[string]*genai.Schema{
-				"state":    {Type: genai.TypeString, Enum: []string{"good", "needs_adjustment", "unknown"}},
-				"issue":    {Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"}},
-				"evidence": {Type: genai.TypeString},
-				"advice": {
-					Type:             genai.TypeObject,
-					PropertyOrdering: cloneSchemaKeys(adviceKeys),
-					Required:         cloneSchemaKeys(adviceKeys),
-					Properties: map[string]*genai.Schema{
-						"ko": {Type: genai.TypeString},
-						"en": {Type: genai.TypeString},
-					},
+				"t":      {Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(600.0)},
+				"box_2d": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeNumber, Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(1000.0)}},
+			},
+		},
+	}
+	tp.Properties["frame_region"] = &genai.Schema{Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"left", "center", "right"}}
+	tp.Properties["station"] = &genai.Schema{Type: genai.TypeString}
+	tp.Required = append(tp.Required, "boxes", "frame_region", "station")
+	tp.PropertyOrdering = append(tp.PropertyOrdering, "boxes", "frame_region", "station")
+
+	caKeys := []string{"state", "issue", "evidence", "advice"}
+	adviceKeys := []string{"ko", "en"}
+	schema.Properties["capture_assessment"] = &genai.Schema{
+		Type:             genai.TypeObject,
+		PropertyOrdering: cloneSchemaKeys(caKeys),
+		Required:         cloneSchemaKeys(caKeys),
+		Properties: map[string]*genai.Schema{
+			"state":    {Type: genai.TypeString, Enum: []string{"good", "needs_adjustment", "unknown"}},
+			"issue":    {Type: genai.TypeString, Nullable: genai.Ptr(true), Enum: []string{"tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"}},
+			"evidence": {Type: genai.TypeString},
+			"advice": {
+				Type:             genai.TypeObject,
+				PropertyOrdering: cloneSchemaKeys(adviceKeys),
+				Required:         cloneSchemaKeys(adviceKeys),
+				Properties: map[string]*genai.Schema{
+					"ko": {Type: genai.TypeString},
+					"en": {Type: genai.TypeString},
 				},
 			},
-		}
-		schema.Required = append(schema.Required, "capture_assessment")
-		schema.PropertyOrdering = append(schema.PropertyOrdering, "capture_assessment")
+		},
 	}
-
-	if opts.ActivityCountingEnabled {
-		schema.Properties["movement_observations"] = BuildMovementObservationsSchema(ChunkMaxTimestampSecs)
-		schema.Required = append(schema.Required, "movement_observations")
-		schema.PropertyOrdering = append(schema.PropertyOrdering, "movement_observations")
-	}
+	schema.Properties["movement_observations"] = BuildMovementObservationsSchema(ChunkMaxTimestampSecs)
+	schema.Required = append(schema.Required, "capture_assessment", "movement_observations")
+	schema.PropertyOrdering = append(schema.PropertyOrdering, "capture_assessment", "movement_observations")
 
 	return schema
 }

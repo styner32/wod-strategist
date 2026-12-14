@@ -87,7 +87,6 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 			Logger:         zap.NewNop(),
 		})
 		w := NewWorker(conn, storage, "test-bucket", client, routing, zap.NewNop())
-		w.ActivityCountingEnabled = true
 		return w
 	}
 
@@ -447,54 +446,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		Expect(reasonAfter).To(Equal(activity.ResumeReasonQueueTimeout))
 	})
 
-	It("protects a legacy review during its media read and releases it on failure", func() {
-		row := createChunkRow(0, 10)
-		p := ActivityReviewPayload{
-			SessionID: session.SessionID, ProfileID: profile.ID, Generation: 17, RunSeq: 1,
-			SourceVersion: activity.SourceVersion([]db.ChunkAnalysisResult{row}),
-			Object:        fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID),
-		}
-		queued := time.Now().UTC().Add(-time.Hour)
-		ledger := activity.ReviewWindowLedger{
-			SourceVersion: p.SourceVersion, MediaGeneration: p.Generation, ReviewVersion: activity.Version,
-			RunSeq: p.RunSeq, QueuedAt: &queued, EnqueueStatus: activity.ReviewEnqueueDispatched,
-		}
-		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
-		w := makeWorker(nil)
-		w.ActivityReviewWindowRetryEnabled = BoolPtr(false)
-		var inFlight db.Session
-		storageTransport.New(testhelpers.GCSBaseURL).Get("/test-bucket/" + p.Object).Reply(http.StatusNotFound)
-		var err error
-		w.StorageClient, err = testhelpers.NewStorageClient("test-bucket", roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if err := conn.First(&inFlight, session.ID).Error; err != nil {
-				return nil, err
-			}
-			return storageTransport.RoundTrip(r)
-		}))
-		Expect(err).NotTo(HaveOccurred())
-		task, err := NewActivityReviewTask(p, 0)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleActivityReviewTask(WithMaxRetry(context.Background(), 0), task)).To(HaveOccurred())
-		Expect(storageTransport.Verify()).To(Succeed())
-		var summary activity.Summary
-		Expect(json.Unmarshal(inFlight.ActivitySummary, &summary)).To(Succeed())
-		Expect(summary.ReviewState).To(Equal("running"))
-		running, ok := activity.ParseReviewLedger(inFlight.ActivityReviewAttempts)
-		Expect(ok).To(BeTrue())
-		Expect(running.StartedAt).NotTo(BeNil())
-		Expect(running.RunSeq).To(Equal(p.RunSeq))
-		can, _ := activity.EvaluateResume(&summary, inFlight.ActivityReviewAttempts, false, running.StartedAt.Add(5*time.Minute))
-		Expect(can).To(BeFalse())
-
-		Expect(conn.First(&session, session.ID).Error).To(Succeed())
-		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
-		Expect(summary.ReviewState).To(Equal("failed"))
-		can, reason := activity.EvaluateResume(&summary, session.ActivityReviewAttempts, false, time.Now().UTC())
-		Expect(can).To(BeTrue())
-		Expect(reason).To(Equal(activity.ResumeReasonExecutionFailed))
-	})
-
-	DescribeTable("drops stale RunSeq task deliveries before any GCS or Gemini work", func(windowRetry bool, taskSeq int) {
+	DescribeTable("drops stale RunSeq task deliveries before any GCS or Gemini work", func(taskSeq int) {
 		row := createChunkRow(0, 10)
 		srcVer := activity.SourceVersion([]db.ChunkAnalysisResult{row})
 		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
@@ -514,7 +466,6 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		Expect(conn.Model(&session).Update("activity_review_attempts", db.NullableJSONDocument(rawLedger)).Error).To(Succeed())
 
 		w := makeWorker(nil)
-		w.ActivityReviewWindowRetryEnabled = BoolPtr(windowRetry)
 		payload := ActivityReviewPayload{
 			SessionID:     session.SessionID,
 			ProfileID:     profile.ID,
@@ -544,35 +495,49 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		Expect(ok).To(BeTrue())
 		Expect(persisted.RunSeq).To(Equal(2))
 		Expect([]byte(session.ActivityReviewAttempts)).To(MatchJSON(rawLedger))
-	}, Entry("sequenced delivery", true, 1),
-		Entry("pre-migration delivery", true, 0),
-		Entry("pre-migration delivery with window retry disabled", false, 0),
+	}, Entry("sequenced delivery", 1),
+		Entry("pre-migration delivery", 0),
 	)
 
-	DescribeTable("accepts a pre-migration activity delivery for an unsequenced ledger", func(windowRetry bool) {
+	It("accepts a pre-migration activity delivery for an unsequenced ledger", func() {
 		row := createChunkRow(0, 10)
+		rows := []db.ChunkAnalysisResult{row}
 		payload := ActivityReviewPayload{
 			SessionID: session.SessionID, ProfileID: profile.ID,
-			SourceVersion: activity.SourceVersion([]db.ChunkAnalysisResult{row}),
+			SourceVersion: activity.SourceVersion(rows),
 			Generation:    1, Object: fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID),
+		}
+		var obs activity.Observations
+		Expect(json.Unmarshal(liveTestObservations(2, 4), &obs)).To(Succeed())
+		stored := activity.Build(rows, nil)
+		stored.ReviewState = "queued"
+		stored.MediaGeneration = "1"
+		stored.Reviews = []activity.ReviewedChunk{{ChunkID: row.ID, State: "completed", Observations: obs}}
+		slot := activity.ReviewWindowSlot{
+			Key: "last-window", State: "completed", ChunkIDs: []uint{row.ID}, Indices: []int{0},
+			Valid: true, CoreEnd: 10, WinEnd: 10, ReservedAttempts: activity.ReviewMaxWindowAttempts,
+			ChunkReviews: stored.Reviews,
 		}
 		ledger := activity.ReviewWindowLedger{
 			SourceVersion: payload.SourceVersion, MediaGeneration: payload.Generation, ReviewVersion: activity.Version,
+			Planned: true, Windows: []activity.ReviewWindowSlot{slot},
 		}
-		raw, err := json.Marshal(ledger)
+		rawSummary, err := json.Marshal(stored)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(conn.Model(&session).Update("activity_review_attempts", db.NullableJSONDocument(raw)).Error).To(Succeed())
+		rawLedger, err := json.Marshal(ledger)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conn.Model(&session).Updates(map[string]any{
+			"activity_summary": db.JSONDocument(rawSummary), "activity_review_attempts": db.NullableJSONDocument(rawLedger),
+		}).Error).To(Succeed())
+
 		task, err := NewActivityReviewTask(payload, 0)
 		Expect(err).NotTo(HaveOccurred())
-		w := makeWorker(nil)
-		w.ActivityReviewWindowRetryEnabled = BoolPtr(windowRetry)
-		w.ActivityCountingEnabled = false
-		Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+		Expect(makeWorker(nil).HandleActivityReviewTask(context.Background(), task)).To(Succeed())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary
 		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
-		Expect(summary.ReviewState).To(Equal("disabled"))
-	}, Entry("window retry enabled", true), Entry("window retry disabled", false))
+		Expect(summary.ReviewState).To(Equal("completed"))
+	})
 
 	It("keeps a matching legacy batch job active when reserving a sequenced run", func() {
 		row := createChunkRow(0, 10)

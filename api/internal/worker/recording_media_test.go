@@ -230,7 +230,6 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		run.MergedBytes = 1024
 		run.Intervals = recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 5460}})
 		Expect(database.Model(&run).Updates(map[string]any{"merged_object": run.MergedObject, "merged_generation": run.MergedGeneration, "merged_bytes": run.MergedBytes, "intervals": run.Intervals}).Error).To(Succeed())
-		w.ActivityCountingEnabled = true
 		transport := testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())

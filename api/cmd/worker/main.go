@@ -138,17 +138,8 @@ func main() {
 	}
 	w.QueueInspector = asynq.NewInspector(redisOpt)
 	defer w.QueueInspector.Close()
-	w.CaptureFeedbackEnabled = cfg.CaptureFeedbackEnabled
-	w.ContextualCoachingEnabled = cfg.ContextualCoachingEnabled
-	w.ActivityCountingEnabled = cfg.ActivityCountingEnabled
-	w.TrackingContinuityEnabled = cfg.TrackingContinuityEnabled
-	w.ActivityReviewWindowRetryEnabled = worker.BoolPtr(cfg.ActivityReviewWindowRetryEnabled)
-	w.Pass2RestFallbackSplitEnabled = worker.BoolPtr(cfg.Pass2RestFallbackSplitEnabled)
-	w.MediaCPUSlotsEnabled = worker.BoolPtr(cfg.MediaCPUSlotsEnabled)
-	w.MediaRunner = media.NewRunner(cfg.MediaCPUSlotsEnabled, logger.Log)
+	w.MediaRunner = media.NewRunner(true, logger.Log)
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
-	w.UseCache = cfg.UseCache
-	w.PipelineMode = worker.PipelineMode(cfg.PipelineMode)
 	w.WarmupPass2FPS = cfg.GeminiWarmupPass2FPS
 	w.ActivityReviewThinkingLevel = cfg.GeminiThinkingActivityReview
 	w.GeminiBatchEnabled = cfg.GeminiBatchEnabled

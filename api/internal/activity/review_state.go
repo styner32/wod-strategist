@@ -78,9 +78,6 @@ type ReviewWindowLedger struct {
 	BatchJobs         []ReviewBatchJob   `json:"batch_jobs,omitempty"`
 	PendingCancelJobs []string           `json:"pending_cancel_jobs,omitempty"`
 	BatchPollSeq      int                `json:"batch_poll_seq,omitempty"`
-
-	// The legacy worker has one task deadline and no per-window leases.
-	LegacyLeaseExpiresAt *time.Time `json:"legacy_lease_expires_at,omitempty"`
 }
 
 // ParseReviewLedger decodes sessions.activity_review_attempts JSONB.
@@ -158,15 +155,11 @@ func EvaluateResume(summary *Summary, rawAttempts db.NullableJSONDocument, isArc
 	}
 
 	if state == "running" {
-		if matchingLedger && parsed.LegacyLeaseExpiresAt != nil && now.Before(*parsed.LegacyLeaseExpiresAt) {
-			return false, ""
-		}
 		if matchingLedger && parsed.PollEnqueueStatus == ReviewEnqueueFailed {
 			return true, ResumeReasonPollEnqueueFailed
 		}
 		if matchingLedger {
-			// An explicit task deadline can be shorter than the general stall timeout.
-			hasExpiredLease := parsed.LegacyLeaseExpiresAt != nil
+			hasExpiredLease := false
 			hasFutureBackoff := false
 			for _, win := range parsed.Windows {
 				if win.State != "pending" {
@@ -187,13 +180,6 @@ func EvaluateResume(summary *Summary, rawAttempts db.NullableJSONDocument, isArc
 			}
 			if len(parsed.BatchJobs) > 0 {
 				return true, ResumeReasonPollStalled
-			}
-			// During rollout an older legacy worker can publish "running"
-			// with only the initial reservation as evidence of when it began.
-			if parsed.StartedAt == nil && parsed.LegacyLeaseExpiresAt == nil && parsed.QueuedAt != nil &&
-				!parsed.Planned && len(parsed.Windows) == 0 && parsed.NextPollAt == nil && parsed.PollEnqueueStatus == "" &&
-				now.Before(parsed.QueuedAt.Add(ReviewTaskTimeout)) {
-				return false, ""
 			}
 			if hasFutureBackoff && parsed.StartedAt != nil && now.Before(parsed.StartedAt.Add(ReviewRunningStaleAfter)) {
 				return false, ""

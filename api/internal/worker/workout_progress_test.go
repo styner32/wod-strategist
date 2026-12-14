@@ -125,7 +125,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 			{ID: "seg-2", Start: 260, End: 270, Activity: "exercise", Movement: "Clean and Jerk", ObservationRefs: []string{"seg-2"}, RepEvents: []activity.Observation{{Start: 262, End: 266, Movement: "Clean and Jerk", Unit: "reps", Complete: true, Evidence: "clean and jerk"}}},
 		}
 		gaps := []workoutprogress.Gap{{Start: 250, End: 260, Clock: "media", Reason: "unconfirmed_target_or_activity"}}
-		recoveredIntervals, recoveredGaps := mergeChunkFallbackObservationsWithOptions(existing, gaps, chunks, WorkoutTypeWOD, true)
+		recoveredIntervals, recoveredGaps := mergeChunkFallbackObservations(existing, gaps, chunks, WorkoutTypeWOD)
 		Expect(recoveredGaps).To(BeEmpty())
 		Expect(recoveredIntervals).To(HaveLen(3))
 		Expect(recoveredIntervals[1].ID).To(Equal("chunk-34221"))
@@ -164,14 +164,14 @@ var _ = Describe("Independent workout progress helpers", func() {
 				},
 			},
 		}
-		keptIntervals, _ := mergeChunkFallbackObservationsWithOptions(pass2Clean, nil, []db.ChunkAnalysisResult{conflictingChunk}, WorkoutTypeWOD, true)
+		keptIntervals, _ := mergeChunkFallbackObservations(pass2Clean, nil, []db.ChunkAnalysisResult{conflictingChunk}, WorkoutTypeWOD)
 		Expect(keptIntervals).To(HaveLen(1))
 		Expect(keptIntervals[0].Movement).To(Equal("Power Clean"))
 		Expect(keptIntervals[0].RepEvents).To(HaveLen(1), "conflicting Pass 1 movement must not inject extra reps or overwrite Pass 2 label")
 
 		compositeChunk := conflictingChunk
 		compositeChunk.MovementObservations = db.NullableJSONDocument(`{"version":1,"duration_secs":10,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Clean & Jerk","unit":"reps","start_secs":6.0,"end_secs":8.8,"complete":true,"evidence":"clean catch then overhead jerk"}],"unassessed":[]}`)
-		upgradedIntervals, _ := mergeChunkFallbackObservationsWithOptions(pass2Clean, nil, []db.ChunkAnalysisResult{compositeChunk}, WorkoutTypeWOD, true)
+		upgradedIntervals, _ := mergeChunkFallbackObservations(pass2Clean, nil, []db.ChunkAnalysisResult{compositeChunk}, WorkoutTypeWOD)
 		Expect(upgradedIntervals).To(HaveLen(1))
 		Expect(upgradedIntervals[0].Movement).To(Equal("Clean & Jerk"))
 		Expect(upgradedIntervals[0].RepEvents).To(HaveLen(2))

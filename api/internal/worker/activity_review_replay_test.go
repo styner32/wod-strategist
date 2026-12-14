@@ -251,7 +251,6 @@ var _ = Describe("handleActivityReviewTaskWindowRetry batch replay scheduling", 
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		w = NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
-		w.ActivityCountingEnabled = true
 		w.GeminiBatchEnabled = true
 		w.GeminiBatchTimeout = 5 * time.Minute
 		w.activityReviewBatchPollDelay = func(int) time.Duration { return 30 * time.Second }

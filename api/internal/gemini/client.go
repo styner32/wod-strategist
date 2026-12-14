@@ -998,6 +998,43 @@ func (c *Client) IndexVideo(ctx context.Context, fileURI, mimeType, prompt strin
 	return result, usage, nil
 }
 
+// AnalyzeUploadedVideo analyzes an already-uploaded full video using the
+// client's configured model without segment VideoMetadata bounds.
+func (c *Client) AnalyzeUploadedVideo(ctx context.Context, fileURI, mimeType, prompt string) (string, *TokenUsage, error) {
+	model := c.model
+	if model == "" {
+		model = defaultModel
+	}
+
+	genConfig := &genai.GenerateContentConfig{
+		MediaResolution: genai.MediaResolution(genai.MediaResolutionMedium),
+	}
+	thinkingLevel := thinkingLevelFromContext(ctx, c.thinkingLevel)
+	if strings.TrimSpace(thinkingLevel) == "" {
+		thinkingLevel = "HIGH"
+	}
+	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
+		genConfig.ThinkingConfig = tc
+	}
+
+	resp, usage, err := c.generateContent(ctx, model, []*genai.Content{{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}},
+			genai.NewPartFromText(prompt),
+		},
+	}}, genConfig)
+	if err != nil {
+		return "", usage, fmt.Errorf("failed to analyze uploaded video: %w", err)
+	}
+
+	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
+		return "", usage, fmt.Errorf("no content from video analysis")
+	}
+
+	return extractCandidateText(resp), usage, nil
+}
+
 // AnalyzeSegment performs deep biomechanical analysis on a specific time range
 // of the video using the default model with VideoMetadata to constrain attention.
 func (c *Client) AnalyzeSegment(ctx context.Context, fileURI, mimeType string, start, end time.Duration, prompt string) (string, *TokenUsage, error) {

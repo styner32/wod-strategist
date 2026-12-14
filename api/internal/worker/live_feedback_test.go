@@ -40,7 +40,7 @@ func liveTestRow(id uint, start, end float64) db.ChunkAnalysisResult {
 var _ = Describe("Live coaching evidence window", func() {
 	It("keeps differently cased capture metadata out of visible coaching", func() {
 		raw := "[NO_EXERCISE]\n```CAPTURE_ASSESSMENT\n" + `{"state":"needs_adjustment","issue":"dark","evidence":"body silhouette indistinct","advice":{"ko":"조명을 밝혀주세요","en":"Improve lighting"}}` + "\n```"
-		parsed := video_analysis.ParseChunkResponse(raw, video_analysis.ParseChunkOptions{CaptureFeedbackEnabled: true})
+		parsed := video_analysis.ParseChunkResponse(raw, video_analysis.ParseChunkOptions{})
 		Expect(string(parsed.CaptureAssessment)).To(ContainSubstring("Improve lighting"))
 		Expect(parsed.Output).To(BeEmpty())
 		Expect(strings.TrimSpace(liveBlocks.ReplaceAllString(raw, ""))).To(Equal("[NO_EXERCISE]"))
@@ -313,9 +313,6 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		Expect(err).NotTo(HaveOccurred())
 		queue = testhelpers.NewQueueClient()
 		w = NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
-		w.CaptureFeedbackEnabled = true
-		w.ActivityCountingEnabled = true
-		w.ContextualCoachingEnabled = true
 	})
 	AfterEach(func() { Expect(queue.Close()).To(Succeed()) })
 	mockGeneration := func(reply string) {
@@ -361,8 +358,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		Expect(storageTransport.Verify()).To(Succeed())
 	}, Entry("session-aware", true))
 
-	DescribeTable("adds bounded coaching after independent exercise observation without altering its evidence", func(enabled bool) {
-		w.ContextualCoachingEnabled = enabled
+	It("adds bounded coaching after independent exercise observation without altering its evidence", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg required")
 		}
@@ -380,20 +376,14 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		observations, err := json.Marshal(activity.Observations{DurationSecs: 1, Version: 1, TargetState: "identified", ActivityState: "exercise", Events: []activity.Observation{{Movement: "Air Squat", Unit: "reps", Start: 0.1, End: 0.7, Complete: true, Evidence: "descends and stands"}}, Unassessed: []activity.Interval{}})
 		Expect(err).NotTo(HaveOccurred())
 		mockGeneration("[EXERCISE: Air Squat]\n현재 구간의 자세 안내입니다.\n```target_person\n{\"matched_cues\":[\"target\"],\"ambiguous\":false,\"confidence\":0.9}\n```\n```movement_observations\n" + string(observations) + "\n```")
-		if enabled {
-			transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("current_observations").MatchBodyContains("PRIOR_ASSESSMENT_MUST_STAY_OUT").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": fmt.Sprintf(`{"text":{"ko":"최근 같은 동작과 연결한 안내입니다.","en":"A cue connected to the recent same movement."},"current_chunk_id":%d,"source_chunk_ids":[%d]}`, current.ID, prior.ID)}}}}}})
-		}
+		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("current_observations").MatchBodyContains("PRIOR_ASSESSMENT_MUST_STAY_OUT").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": fmt.Sprintf(`{"text":{"ko":"최근 같은 동작과 연결한 안내입니다.","en":"A cue connected to the recent same movement."},"current_chunk_id":%d,"source_chunk_ids":[%d]}`, current.ID, prior.ID)}}}}}})
 		payload, err := json.Marshal(VideoAnalysisPayload{SessionID: session.SessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 10, EndSecs: 11})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, payload))).To(Succeed())
 		var saved db.ChunkAnalysisResult
 		Expect(conn.Where("file_path = ?", uri).First(&saved).Error).To(Succeed())
 		Expect(saved.Output).To(ContainSubstring("현재 구간의 자세 안내"))
-		if enabled {
-			Expect(string(saved.ContextualCoaching)).To(ContainSubstring("최근 같은 동작과 연결한 안내"))
-		} else {
-			Expect(saved.ContextualCoaching).To(BeEmpty())
-		}
+		Expect(string(saved.ContextualCoaching)).To(ContainSubstring("최근 같은 동작과 연결한 안내"))
 		Expect(saved.MovementObservations).NotTo(BeEmpty())
 		Expect(string(saved.MovementObservations)).To(MatchJSON(string(observations)))
 		Expect(saved.TargetConfidence).To(BeNumerically(">", 0.5))
@@ -415,14 +405,10 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			}
 		}
 		Expect(videoCalls).To(Equal(1))
-		if enabled {
-			Expect(coachingCalls).To(Equal(1))
-		} else {
-			Expect(coachingCalls).To(BeZero())
-		}
+		Expect(coachingCalls).To(Equal(1))
 		Expect(transport.Verify()).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
-	}, Entry("session-aware enabled", true), Entry("session-aware disabled", false))
+	})
 
 	It("resumes saved observations for optional coaching and skips coaching already saved", func() {
 		prior, current := createRow(0, 10), createRow(10, 20)
@@ -1074,7 +1060,6 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 	})
 
 	It("attaches stored green-box TARGET tracking reference images and caches the session anchor across batches", func() {
-		w.TrackingContinuityEnabled = true
 		rows := []db.ChunkAnalysisResult{
 			createRow(0, 10),
 			createRow(10, 20),

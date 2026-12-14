@@ -197,17 +197,78 @@ var _ = Describe("HandleInjuryAnalysisTask", func() {
 		Expect(transport.Verify()).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(5))
 
-		// Verify injury output is on the same WOD row
+		// Verify injury output is on the same WOD row with merged segment bounds
 		var result db.AnalysisResult
 		Expect(dbConn.First(&result, wodResult.ID).Error).NotTo(HaveOccurred())
 		Expect(result.AnalysisType).To(Equal(db.AnalysisTypeWOD))
 		Expect(result.Output).To(Equal("WOD analysis output"))
-		Expect(result.InjuryOutput).To(Equal(injuryAnalysis))
+		Expect(result.InjuryOutput).To(ContainSubstring("0:32 ~ 0:45"))
+		Expect(result.InjuryOutput).To(ContainSubstring(injuryAnalysis))
 
 		// No separate injury_supplement row should exist
 		var count int64
 		dbConn.Model(&db.AnalysisResult{}).Where("session_id = ? AND analysis_type = ?", "sess-injury-001", db.AnalysisTypeInjurySupplement).Count(&count)
 		Expect(count).To(BeZero())
+	})
+
+	It("reuses an existing GeminiFileURI without downloading or deleting the file and merges nearby intervals", func() {
+		wodResult := &db.AnalysisResult{
+			SessionID:    "sess-injury-reuse-001",
+			ProfileID:    profileID,
+			AnalysisType: db.AnalysisTypeWOD,
+			Status:       "COMPLETED",
+			Output:       "WOD analysis output",
+		}
+		Expect(dbConn.Create(wodResult).Error).NotTo(HaveOccurred())
+
+		transport := testhelpers.NewMockTransport()
+		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:       geminiAPIKey,
+			BaseURL:      geminiBaseURL,
+			HTTPClient:   &http.Client{Transport: transport},
+			PollInterval: time.Millisecond,
+			Sleep:        func(time.Duration) {},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		w.GeminiClient = realClient
+
+		transport.New(geminiBaseURL).
+			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+			MatchBodyContains(`"startOffset":"10s"`).
+			MatchBodyContains(`"endOffset":"25s"`).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": injuryAnalysis}},
+					},
+				}},
+			})
+
+		payload := InjuryAnalysisPayload{
+			SessionID:       "sess-injury-reuse-001",
+			FilePath:        "gs://test-bucket/videos/sess-injury-reuse-001/merged.mp4",
+			Injuries:        []string{"Knee"},
+			ProfileID:       profileID,
+			FocusTimestamps: `[{"start":"0:10","end":"0:16","reason":"first"},{"start":"0:18","end":"0:25","reason":"second"}]`,
+			GeminiFileURI:   geminiBaseURL + "/files/preuploaded",
+			GeminiFileName:  "files/preuploaded",
+			GeminiMIMEType:  "video/mp4",
+		}
+		rawPayload, err := json.Marshal(payload)
+		Expect(err).NotTo(HaveOccurred())
+		task := asynq.NewTask(TypeInjuryAnalysis, rawPayload)
+
+		Expect(w.HandleInjuryAnalysisTask(context.Background(), task)).To(Succeed())
+		Expect(storageTransport.Requests()).To(BeEmpty())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(1))
+
+		var result db.AnalysisResult
+		Expect(dbConn.First(&result, wodResult.ID).Error).NotTo(HaveOccurred())
+		Expect(result.InjuryOutput).To(ContainSubstring("0:10 ~ 0:25"))
+		Expect(result.InjuryOutput).To(ContainSubstring(injuryAnalysis))
 	})
 
 	It("falls back to standalone row with ProfileID when no WOD row exists", func() {

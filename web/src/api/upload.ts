@@ -50,7 +50,6 @@ export const uploadApi = {
     movements: string[];
     injuries: string[];
     wod_description?: string;
-    pipeline_mode?: string;
     appearance_hints?: string;
   }) => api.post<UploadCompleteResponse>('/upload-complete', params),
 };

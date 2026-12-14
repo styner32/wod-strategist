@@ -46,39 +46,9 @@ const (
 
 	defaultWarmupPass2FPS = 2.0
 
-	PersonalProfilePrompt = `
-## 개인 프로필
-분석의 정확도를 높이기 위해 개인 정보를 참고해주세요.`
-
 	KnownInjuriesPrompt = `
 ## 알려진 부상 사항
 분석의 정확도를 높이기 위해 아래 부상 사항을 참고해주세요.`
-
-	AnalysisPrompt = `
-# 운동 영상 분석 요청
-
-## 언어 규칙
-- 모든 분석 결과는 **존댓말** (~요, ~세요, ~습니다)로 작성하세요. 반말(~해, ~다, ~함)을 절대 사용하지 마세요.
-
-## 분석 요청 사항
-당신은 운동 영상 관찰자입니다. 위 컨텍스트는 참고 정보이며 실제 수행 사실은 대상 인물의 현재 영상에서 직접 확인하세요.
-
-1. **동작·정렬·가동범위 관찰 (Movement & Posture Observations)**:
-   - 현재 구간에서 직접 보이는 자세, 좌우 위치와 가동범위를 시점과 함께 기록하세요. 촬영 각도로 확인되지 않으면 확인 불가로 남기세요.
-   - 현재 자세에서 평소 체형, 증상 또는 내부 상태를 추론하지 마세요.
-   - 영상에서 대상 인물에게 직접 확인되고 재검증된 종목의 표준 기술(Standard)과 비교해 주세요.
-
-2. **유지되는 동작과 위치 변화 (Maintained Motion & Position Changes)**:
-   - 반복 중 유지되는 바벨 궤적, 캐치 위치, 발 간격과 정렬을 기록하세요.
-   - 같은 현재 구간에서 직접 확인되는 위치 변화만 기술하고 근력·힘의 분담이나 변화 원인을 설명하지 마세요.
-
-3. **반복 시각과 정지 시간 (Repetition Timing & Pauses)**:
-   - 완료된 반복의 시작·완료 시각, 반복 사이 정지와 가동범위·정렬의 변화를 현재 구간의 **정확한 시점(분:초)**과 함께 기록하세요.
-   - 변화가 보이면 현상만 기술하세요. 피로 판정, 원인 설명 또는 수행 강도 평가는 하지 마세요.
-
-4. **개선 솔루션 (Actionable Feedback)**:
-   - 직접 보인 정렬·캐치·기구 위치에 대한 짧은 동작 큐를 제시하세요. 근거가 없으면 억지로 팁을 만들지 마세요.
-   - 운동 목표를 수행 사실이나 내부 상태의 근거로 사용하지 마세요.`
 
 	HighlightSelectionPrompt = `
 
@@ -198,26 +168,7 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return err
 	}
 
-	pMode := p.PipelineMode
-	if pMode == "" {
-		pMode = string(w.PipelineMode)
-	}
-	if pMode == "" && w.UseCache {
-		pMode = string(PipelineModeOptimized)
-	}
-
-	// New analyses need independent observations before final assessment. This
-	// does not opt historical WODs into version-1 onset/score eligibility.
-	if p.WorkoutType == WorkoutTypeWOD || p.WorkoutType == WorkoutTypeWarmup {
-		pMode = string(PipelineModeOptimized)
-	}
-	if pMode == string(PipelineModeOptimized) || pMode == string(PipelineModeCompare) {
-		w.logger.Info("Using two-pass analysis for video (optimized)", zap.String("session_id", p.SessionID), zap.String("mode", pMode))
-		return w.handleVideoAnalysisTwoPass(ctx, p)
-	}
-
-	w.logger.Info("Using legacy analysis for video", zap.String("session_id", p.SessionID), zap.String("mode", pMode))
-	return w.handleVideoAnalysisLegacy(ctx, p)
+	return w.handleVideoAnalysisTwoPass(ctx, p)
 }
 
 var legacySessionProfilePattern = regexp.MustCompile(`^P([1-9][0-9]*)-WOD-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$`)
@@ -1304,12 +1255,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			injPayload.GeminiFileName = upload.FileName
 			injPayload.GeminiMIMEType = upload.MIMEType
 
-			pMode := p.PipelineMode
-			if pMode == "" {
-				pMode = string(w.PipelineMode)
-			}
-			injPayload.PipelineMode = pMode
-
 			data, _ := json.Marshal(injPayload)
 			injuryTask = asynq.NewTask(TypeInjuryAnalysis, data)
 
@@ -1324,11 +1269,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		}
 	}
 
-	pMode := p.PipelineMode
-	if pMode == "" {
-		pMode = string(w.PipelineMode)
-	}
-	w.recordStageMetrics(p.SessionID, p.ProfileID, "video_analysis", pMode, apiCalls, 0, fileSizeBytes, time.Since(started))
+	w.recordStageMetrics(p.SessionID, p.ProfileID, "video_analysis", "optimized", apiCalls, 0, fileSizeBytes, time.Since(started))
 	return nil
 }
 
@@ -1833,267 +1774,6 @@ func filterSegmentsWithEnd(segments []Segment, videoDuration time.Duration) ([]S
 		return starts[valid[i].Start] < starts[valid[j].Start]
 	})
 	return valid, lastEnd.Seconds()
-}
-
-// handleVideoAnalysisLegacy is the original file-upload based path.
-func (w *Worker) handleVideoAnalysisLegacy(ctx context.Context, p VideoAnalysisPayload) error {
-	started := time.Now()
-	localFilePath, err := createTempFile("legacy-analysis", ".mp4")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := os.Remove(localFilePath); err != nil {
-			w.logger.Error("Failed to remove temp file", zap.Error(err))
-		}
-	}()
-
-	w.logger.Info("Downloading file from GCS", zap.String("uri", p.FilePath), zap.String("dest", localFilePath))
-	if err := w.downloadAnalysisInput(ctx, p, localFilePath); err != nil {
-		return fmt.Errorf("failed to download file from GCS: %w", err)
-	}
-
-	fi, _ := os.Stat(localFilePath)
-	var fileSizeBytes int64
-	if fi != nil {
-		fileSizeBytes = fi.Size()
-	}
-
-	videoDuration := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
-	w.logger.Info("Probed video duration", zap.Float64("duration_secs", videoDuration))
-
-	if videoDuration > maxAnalysisVideoDuration.Seconds() {
-		w.logger.Error("Video duration exceeds maximum analysis limit (legacy)",
-			zap.String("session_id", p.SessionID),
-			zap.Float64("duration_secs", videoDuration),
-			zap.Float64("max_duration_secs", maxAnalysisVideoDuration.Seconds()))
-
-		mergedAvailable := w.ensureMergedPlaybackVideo(ctx, p, localFilePath)
-		failedResult := &db.AnalysisResult{
-			SessionID:    p.SessionID,
-			ProfileID:    p.ProfileID,
-			Status:       "FAILED",
-			Output:       videoTooLongUserMessage,
-			AnalysisType: db.AnalysisTypeWOD,
-		}
-		if mergedAvailable {
-			failedResult.AvailableVideos = db.CommaStringArray{"merged"}
-		}
-		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if dbErr := w.persistVideoAnalysisFailed(persistCtx, p, failedResult); dbErr != nil {
-			w.logger.Error("Failed to persist legacy FAILED analysis result for overlong video",
-				zap.String("session_id", p.SessionID),
-				zap.Error(dbErr))
-			return fmt.Errorf("failed to persist FAILED analysis result for overlong video: %w", dbErr)
-		}
-		return fmt.Errorf("%w (%.1fs, max %s): %w",
-			errVideoTooLong, videoDuration, maxAnalysisVideoDuration, asynq.SkipRetry)
-	}
-
-	prompt := w.buildAnalysisPrompt(p, videoDuration)
-
-	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeVideo(ctx, localFilePath, prompt)
-
-	// Clean up Gemini file if it was uploaded
-	if geminiFile != "" {
-		defer func() {
-			if err := w.GeminiClient.DeleteFile(ctx, geminiFile); err != nil {
-				w.logger.Error("Failed to delete file from Gemini", zap.Error(err))
-			}
-		}()
-	}
-
-	// Save token usage regardless of analysis outcome
-	w.saveTokenUsage(p.SessionID, p.ProfileID, "video:legacy", usage)
-
-	// retry if analysis is empty
-	if analysis == "" {
-		w.logger.Warn("Analysis failed. Retrying...", zap.Error(err))
-		return fmt.Errorf("analysis is empty")
-	}
-
-	if err != nil {
-		if os.IsNotExist(err) {
-			w.logger.Error("File not found. Skipping analysis.", zap.Error(err))
-			return asynq.SkipRetry
-		}
-
-		w.logger.Error("Analysis failed", zap.Error(err))
-
-		failedResult := &db.AnalysisResult{
-			SessionID: p.SessionID,
-			Status:    "FAILED",
-			Output:    "An internal error occurred during analysis.",
-		}
-		failedResult.ProfileID = p.ProfileID
-		if dbErr := w.persistVideoAnalysisFailed(ctx, p, failedResult); dbErr != nil {
-			w.logger.Error("Failed to persist legacy FAILED analysis result",
-				zap.String("session_id", p.SessionID),
-				zap.Error(dbErr))
-		}
-
-		return err
-	}
-
-	// Parse and consolidate full-video highlight evidence using authoritative
-	// media bounds. Exact observation intervals remain inside padded events.
-	legacyCandidates := parseHighlightCandidates(analysis, highlightSource{
-		Index: -1, Start: 0, End: videoDuration, HasBounds: videoDuration > 0,
-	})
-	normalizedHighlights := consolidateHighlightCandidates(legacyCandidates, HighlightNormalizeOptions{
-		VideoEndSeconds: videoDuration,
-	})
-	highlightSegments := ""
-	if len(normalizedHighlights) > 0 {
-		highlightSegments = MarshalHighlightSegments(normalizedHighlights)
-	}
-
-	legacyNormalizedWorkout := ""
-	if (p.WorkoutType == "" || p.WorkoutType == WorkoutTypeWOD) && strings.TrimSpace(p.WODDescription) != "" {
-		legacyNormalizedWorkout = w.normalizeWorkout(ctx, p.SessionID, p.ProfileID, p.WODDescription, p.Movements)
-	}
-	// The full video is one independent observation window. A missing verified
-	// duration cannot establish event bounds, so it produces unavailable evidence.
-	var legacyIntervals []workoutprogress.Interval
-	var legacyGaps []workoutprogress.Gap
-	if videoDuration > 0 {
-		wholeVideo := Segment{Start: "0:00", End: fmt.Sprintf("%.9f", videoDuration), Type: "Full Video"}
-		legacyIntervals, legacyGaps = parseWorkoutObservations(analysis, wholeVideo, 0)
-	}
-	legacyProgress := w.buildWorkoutProgress(ctx, p, localFilePath, legacyIntervals, legacyGaps, videoDuration, legacyNormalizedWorkout)
-	legacyProgressJSON, encodeErr := json.Marshal(legacyProgress)
-	if encodeErr != nil {
-		return fmt.Errorf("encode legacy workout progress: %w", encodeErr)
-	}
-	legacyCalls := 1
-	legacySessionScore := w.assessWorkoutProgress(ctx, p, legacyProgress, "", func(task string, finalUsage *gemini.TokenUsage) {
-		legacyCalls++
-		w.saveTokenUsage(p.SessionID, p.ProfileID, task, finalUsage)
-	})
-	analysis += "\n\n```score\n" + legacySessionScore + "\n```"
-
-	legacyMobilityObs := sanitizeMobilityObservations(parseMobilityObservations(analysis))
-	legacyMobilityJSON := marshalMobilityObservations(legacyMobilityObs)
-	legacyStretchRecsJSON := w.recommendStretches(ctx, p.ProfileID, p.SessionID, legacyMobilityObs, p.Injuries)
-
-	result := &db.AnalysisResult{
-		SessionID:              p.SessionID,
-		Status:                 "COMPLETED",
-		Output:                 analysis,
-		AnalysisType:           db.AnalysisTypeWOD,
-		HighlightSegments:      highlightSegments,
-		WODDescription:         p.WODDescription,
-		SessionScore:           legacySessionScore,
-		WorkoutProgress:        db.NullableJSONDocument(legacyProgressJSON),
-		NormalizedWorkout:      legacyNormalizedWorkout,
-		MobilityObservations:   legacyMobilityJSON,
-		StretchRecommendations: legacyStretchRecsJSON,
-		AvailableVideos:        db.CommaStringArray{"merged"},
-	}
-	result.ProfileID = p.ProfileID
-	if err := w.persistVideoAnalysisCompleted(ctx, p, result); err != nil {
-		return fmt.Errorf("failed to persist completed legacy video analysis: %w", err)
-	}
-
-	w.logger.Info("Analysis completed", zap.String("session_id", p.SessionID), zap.String("analysis", analysis))
-
-	// Auto-enqueue hardsub generation now that the final analysis is available.
-	w.enqueueHardSub(p.SessionID, p.ProfileID, p.EnableTTS)
-
-	// Agentic follow-up: if injuries are present, enqueue injury-focused re-analysis
-	if len(p.Injuries) > 0 {
-		focusTimestamps := parseInjuryTimestamps(analysis)
-		injuryTask, taskErr := NewInjuryAnalysisTask(p.SessionID, p.FilePath, p.Injuries, p.ProfileID, focusTimestamps)
-		if taskErr != nil {
-			w.logger.Error("Failed to create injury analysis task", zap.Error(taskErr))
-		} else {
-			pMode := p.PipelineMode
-			if pMode == "" {
-				pMode = string(w.PipelineMode)
-			}
-			var injPayload InjuryAnalysisPayload
-			if err := json.Unmarshal(injuryTask.Payload(), &injPayload); err == nil {
-				injPayload.PipelineMode = pMode
-				if data, err := json.Marshal(injPayload); err == nil {
-					injuryTask = asynq.NewTask(injuryTask.Type(), data)
-				}
-			}
-
-			if _, enqErr := w.QueueClient.Enqueue(injuryTask); enqErr != nil {
-				w.logger.Error("Failed to enqueue injury analysis task", zap.Error(enqErr))
-			} else {
-				w.logger.Info("Injury analysis enqueued",
-					zap.String("session_id", p.SessionID),
-					zap.Strings("injuries", p.Injuries),
-					zap.String("focus_timestamps", focusTimestamps))
-			}
-		}
-	}
-
-	pMode := p.PipelineMode
-	if pMode == "" {
-		pMode = string(w.PipelineMode)
-	}
-	w.recordStageMetrics(p.SessionID, p.ProfileID, "video_analysis", pMode, legacyCalls, 0, fileSizeBytes, time.Since(started))
-	return nil
-}
-
-func (w *Worker) buildAnalysisPrompt(p VideoAnalysisPayload, videoDurationSecs float64) string {
-	prompt := analysisPromptFor(p.WorkoutType) + promptpkg.MovementEvidenceRulesPrompt + promptpkg.ObservationOnlyRulesPrompt + promptpkg.SpinalObservationRulesPrompt
-
-	if wod := promptpkg.BuildWODContext(p.WODDescription); wod != "" {
-		prompt += wod
-	}
-
-	// When injuries are present, add a section requesting structured injury timestamps
-	if len(p.Injuries) > 0 {
-		prompt += fmt.Sprintf("%s\n   - 부상 부위: %s", InjuryTimestampPrompt, strings.Join(p.Injuries, ", "))
-	}
-
-	// Always request highlight segments for short-form video generation
-	prompt += highlightSelectionPromptFor(p.WorkoutType)
-	prompt += MobilityOutputPrompt
-
-	prompt += promptpkg.BuildMovementHintsContext(promptpkg.NormalizeMovementHintsForWOD(p.Movements, p.WODDescription))
-
-	if len(p.Injuries) > 0 {
-		prompt += fmt.Sprintf("%s\n## 알려진 부상 사항: %s", KnownInjuriesPrompt, strings.Join(p.Injuries, ", "))
-	}
-
-	personalProfile := w.lookupProfileString(p.ProfileID)
-
-	w.logger.Info("Personal Profile", zap.Uint("profile_id", p.ProfileID), zap.String("personal_profile", personalProfile))
-
-	prompt += fmt.Sprintf("%s\n## 개인 프로필: %s", PersonalProfilePrompt, personalProfile)
-	prompt += w.buildTargetPersonContext(p.ProfileID, p.SessionID)
-
-	// Ground timestamps with actual video duration to prevent hallucinated timestamps.
-	if videoDurationSecs > 0 {
-		minutes := int(videoDurationSecs) / 60
-		seconds := int(videoDurationSecs) % 60
-		prompt += fmt.Sprintf(`
-
-## 중요: 타임스탬프 정확도 규칙
-- 이 영상의 총 재생 시간은 %d분 %d초입니다.
-- 모든 타임스탬프(핵심 구간, 하이라이트, 부상 관련)는 반드시 영상의 실제 장면과 정확히 일치해야 합니다.
-- 영상에 존재하지 않는 장면의 타임스탬프를 절대 생성하지 마세요.
-- 모든 타임스탬프는 0:00 ~ %d:%02d 범위 안에 있어야 합니다.
-- 타임스탬프를 추측하지 말고, 영상을 직접 확인하여 정확한 시점을 기록하세요.`, minutes, seconds, minutes, seconds)
-		prompt += fmt.Sprintf("\n- Independent observation window: full-video media seconds 0.000 through %.9f; never exceed the exact end.\n", videoDurationSecs)
-	}
-
-	prompt += independentSegmentPolicy
-	if IsRecoveryWorkoutType(p.WorkoutType) {
-		prompt += promptpkg.RecoveryChunkPolicyPrompt
-	}
-	if hasLegacyTravelingPolicyContext(p) {
-		prompt += promptpkg.TravelingMovementPolicyPrompt
-	}
-	prompt += workoutObservationPrompt
-	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
-
-	return prompt
 }
 
 // ParseHighlightSegments is the compatibility entrypoint used by admin reparse

@@ -189,19 +189,15 @@ var _ = Describe("drawTrackingBox", func() {
 })
 
 var _ = Describe("BuildTrackingInputs", func() {
-	It("returns empty when disabled, output-only on initial or empty chunks, and handoff when enabled with prior chunks", func() {
-		disabledPrompt, disabledImgs := BuildTrackingInputs(nil, nil, nil, TrackingInputParams{Enabled: false, CaptureStart: 10})
-		Expect(disabledPrompt).To(BeEmpty())
-		Expect(disabledImgs).To(BeNil())
-
+	It("returns output-only on initial or empty chunks, and handoff with prior chunks", func() {
 		firstPrompt, firstImgs := BuildTrackingInputs(nil, nil, []db.ChunkAnalysisResult{{ID: 1}}, TrackingInputParams{
-			Enabled: true, WorkoutType: "wod", CaptureStart: 0,
+			WorkoutType: "wod", CaptureStart: 0,
 		})
 		Expect(firstPrompt).To(Equal(TrackingOutputPrompt))
 		Expect(firstImgs).To(BeNil())
 
 		emptyPrompt, emptyImgs := BuildTrackingInputs(nil, nil, nil, TrackingInputParams{
-			Enabled: true, WorkoutType: "wod", CaptureStart: 10,
+			WorkoutType: "wod", CaptureStart: 10,
 		})
 		Expect(emptyPrompt).To(Equal(TrackingOutputPrompt))
 		Expect(emptyImgs).To(BeNil())
@@ -210,7 +206,7 @@ var _ = Describe("BuildTrackingInputs", func() {
 		promptStr, imgs := BuildTrackingInputs(nil, nil, []db.ChunkAnalysisResult{
 			{ID: 1, StartSecs: floatPtr(0), EndSecs: floatPtr(10), Status: "COMPLETED", ExerciseType: "Power Clean", TargetConfidence: 0.9, TargetCues: string(cues)},
 		}, TrackingInputParams{
-			Enabled: true, WorkoutType: "wod", CaptureStart: 10,
+			WorkoutType: "wod", CaptureStart: 10,
 		})
 		Expect(promptStr).To(HavePrefix(TrackingOutputPrompt))
 		Expect(promptStr).To(ContainSubstring(`"movement_hint":"Power Clean"`))
@@ -239,7 +235,7 @@ var _ = Describe("BuildTrackingInputs", func() {
 			TargetCues:       fmt.Sprintf(`{"matched_cues":["red shirt"],"ambiguous":false,"confidence":0.9,"station":"rower","reference_image":%q}`, activeObj),
 		}
 		promptStr, imgs := BuildTrackingInputs(context.Background(), store, []db.ChunkAnalysisResult{activeRow}, TrackingInputParams{
-			Enabled: true, WorkoutType: "wod", CaptureStart: 10,
+			WorkoutType: "wod", CaptureStart: 10,
 		})
 		Expect(imgs).To(HaveLen(1))
 		Expect(transport.Verify()).To(Succeed())
@@ -259,7 +255,7 @@ var _ = Describe("BuildTrackingInputs", func() {
 		}
 		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+activeObj, jpegBuf.Bytes())
 		withRestPrompt, withRestImgs := BuildTrackingInputs(context.Background(), store, []db.ChunkAnalysisResult{activeRow, restRow}, TrackingInputParams{
-			Enabled: true, WorkoutType: "wod", CaptureStart: 20,
+			WorkoutType: "wod", CaptureStart: 20,
 		})
 		Expect(withRestImgs).To(HaveLen(1))
 		Expect(transport.Verify()).To(Succeed())
@@ -271,25 +267,16 @@ var _ = Describe("BuildTrackingInputs", func() {
 
 	It("emits a single unified target_person instruction in prompt.BuildChunkAnalysis without forcing confidence 0.5", func() {
 		trackingPrompt, _ := BuildTrackingInputs(context.Background(), nil, nil, TrackingInputParams{
-			Enabled: true, WorkoutType: "wod", CaptureStart: 0,
+			WorkoutType: "wod", CaptureStart: 0,
 		})
 		fullPrompt := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
-			WorkoutType:               "wod",
-			TrackingContinuityEnabled: true,
-			TrackingPrompt:            trackingPrompt,
+			WorkoutType:    "wod",
+			TrackingPrompt: trackingPrompt,
 		})
 		Expect(fullPrompt).To(ContainSubstring(`"boxes"`))
 		Expect(fullPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
 		Expect(bytes.Count([]byte(fullPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
 		Expect(fullPrompt).NotTo(ContainSubstring("```target_person"))
-
-		disabledPrompt := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
-			WorkoutType:               "wod",
-			TrackingContinuityEnabled: false,
-		})
-		Expect(bytes.Count([]byte(disabledPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
-		Expect(disabledPrompt).NotTo(ContainSubstring("```target_person"))
-		Expect(disabledPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
 	})
 })
 
