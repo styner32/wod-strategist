@@ -173,4 +173,200 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 		canResume, _ := activity.EvaluateResume(&summary, updated.ActivityReviewAttempts, false, scheduled[0].NextProcessAt)
 		Expect(canResume).To(BeFalse())
 	})
+
+	It("dispatches the reserved poll for a running batch job when media download fails for a sibling sync retry", func() {
+		profile := testhelpers.CreateProfile(conn, &db.Profile{})
+		session := testhelpers.CreateSession(conn, &db.Session{
+			SessionID:   "WOD-20261201-01JACTRESERVEDPOLL00000000",
+			ProfileID:   profile.ID,
+			WorkoutType: WorkoutTypeWOD,
+		})
+
+		var rows []db.ChunkAnalysisResult
+		for _, start := range []float64{0, 10} {
+			row := liveTestRow(0, start, start+10)
+			row.ProfileID = profile.ID
+			row.SessionID = session.SessionID
+			row.FilePath = fmt.Sprintf(
+				"gs://test-bucket/videos/%d/%s/chunk_%g.mp4",
+				profile.ID,
+				session.SessionID,
+				start,
+			)
+			rows = append(rows, testhelpers.CreateChunkAnalysisResult(conn, &row))
+		}
+
+		p := ActivityReviewPayload{
+			ProfileID:     profile.ID,
+			SessionID:     session.SessionID,
+			SourceVersion: activity.SourceVersion(rows),
+			Generation:    1,
+			RunSeq:        1,
+			Object:        fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID),
+		}
+		submittedAt := time.Now().UTC()
+		ledger := activityReviewWindowLedger{
+			Planned:         true,
+			SourceVersion:   p.SourceVersion,
+			MediaGeneration: p.Generation,
+			ReviewVersion:   activity.Version,
+			RunSeq:          p.RunSeq,
+			Windows: []activityReviewWindowSlot{
+				{
+					Key:              "batch-a",
+					State:            "pending",
+					ChunkIDs:         []uint{rows[0].ID},
+					Indices:          []int{0},
+					WinStart:         0,
+					WinEnd:           10,
+					CoreStart:        0,
+					CoreEnd:          10,
+					Valid:            true,
+					ReservedAttempts: 1,
+					BatchJobName:     "batches/running-a",
+				},
+				{
+					Key:              "batch-b",
+					State:            "pending",
+					ChunkIDs:         []uint{rows[1].ID},
+					Indices:          []int{1},
+					WinStart:         10,
+					WinEnd:           20,
+					CoreStart:        10,
+					CoreEnd:          20,
+					Valid:            true,
+					ReservedAttempts: 1,
+					BatchJobName:     "batches/failed-b",
+				},
+			},
+			BatchJobs: []activityReviewBatchJob{
+				{
+					JobName:     "batches/running-a",
+					Model:       gemini.ModelHydrogen4,
+					WindowKeys:  []string{"batch-a"},
+					AttemptNums: []int{1},
+					SubmittedAt: submittedAt,
+				},
+				{
+					JobName:     "batches/failed-b",
+					Model:       gemini.ModelHydrogen4,
+					WindowKeys:  []string{"batch-b"},
+					AttemptNums: []int{1},
+					SubmittedAt: submittedAt,
+				},
+			},
+		}
+		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
+
+		const geminiBase = "https://generativelanguage.googleapis.com"
+		transport := testhelpers.NewMockTransport()
+		transport.New(geminiBase).
+			Get("/v1beta/batches/running-a").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/running-a",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_RUNNING",
+				},
+			})
+		transport.New(geminiBase).
+			Get("/v1beta/batches/failed-b").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/failed-b",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_FAILED",
+				},
+				"error": map[string]any{
+					"code":    500,
+					"message": "batch failed",
+				},
+			})
+		client, err := gemini.NewClientWithOptions(
+			context.Background(),
+			zap.NewNop(),
+			gemini.Options{
+				APIKey:     "test",
+				BaseURL:    geminiBase,
+				HTTPClient: &http.Client{Transport: transport},
+			},
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		storageTransport := testhelpers.NewMockTransport()
+		storageTransport.New(testhelpers.GCSBaseURL).
+			Get("/test-bucket/" + p.Object).
+			Reply(http.StatusForbidden).
+			BodyString("gcs read denied")
+		storage, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+
+		w := NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
+		w.ActivityCountingEnabled = true
+		w.GeminiBatchEnabled = true
+		w.GeminiBatchTimeout = 5 * time.Minute
+		w.activityReviewBatchPollDelay = func(int) time.Duration { return 30 * time.Second }
+
+		task, err := NewActivityReviewTask(p, 0)
+		Expect(err).NotTo(HaveOccurred())
+
+		err = w.HandleActivityReviewTask(WithMaxRetry(context.Background(), 0), task)
+		Expect(err).To(HaveOccurred())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+
+		scheduled, err := inspector.ListScheduledTasks("default")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(scheduled).To(HaveLen(1))
+
+		var updated db.Session
+		Expect(conn.First(&updated, session.ID).Error).To(Succeed())
+
+		var after activityReviewWindowLedger
+		Expect(json.Unmarshal(updated.ActivityReviewAttempts, &after)).To(Succeed())
+		Expect(after.BatchPollSeq).To(Equal(1))
+		Expect(after.PollEnqueueStatus).To(Equal(activity.ReviewEnqueueDispatched))
+		Expect(after.NextPollAt).To(HaveValue(BeTemporally("~", scheduled[0].NextProcessAt, time.Second)))
+		Expect(after.BatchJobs).To(HaveLen(1))
+		Expect(after.BatchJobs[0].JobName).To(Equal("batches/running-a"))
+		Expect(after.Windows[1].LeaseToken).To(BeEmpty())
+
+		var summary activity.Summary
+		Expect(json.Unmarshal(updated.ActivitySummary, &summary)).To(Succeed())
+		Expect(summary.ReviewState).To(Equal("running"))
+	})
+
+	It("does not treat a reserved poll as active when the session run has been superseded by a newer RunSeq", func() {
+		profile := testhelpers.CreateProfile(conn, &db.Profile{})
+		session := testhelpers.CreateSession(conn, &db.Session{
+			SessionID:   "WOD-20261201-01JACTRUNSEQSUPERSEDED00",
+			ProfileID:   profile.ID,
+			WorkoutType: WorkoutTypeWOD,
+		})
+
+		ledger := activityReviewWindowLedger{
+			Planned:           true,
+			SourceVersion:     "src-v1",
+			MediaGeneration:   1,
+			ReviewVersion:     activity.Version,
+			RunSeq:            2,
+			BatchPollSeq:      1,
+			PollEnqueueStatus: activity.ReviewEnqueueReserved,
+		}
+		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
+
+		w := &Worker{DB: conn, logger: zap.NewNop()}
+		superseded := activityReviewPayload{
+			ProfileID:     profile.ID,
+			SessionID:     session.SessionID,
+			SourceVersion: "src-v1",
+			Generation:    1,
+			RunSeq:        1,
+		}
+		current := superseded
+		current.RunSeq = 2
+
+		Expect(w.hasActiveReservedActivityReviewPoll(context.Background(), superseded, 1)).To(BeFalse())
+		Expect(w.hasActiveReservedActivityReviewPoll(context.Background(), current, 1)).To(BeTrue())
+	})
 })

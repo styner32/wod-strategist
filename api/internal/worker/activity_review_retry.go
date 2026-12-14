@@ -833,6 +833,23 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	if err != nil {
 		return err
 	}
+	// A poll checks every job and expired lease in this run. Dispatch only the
+	// earliest wakeup, using the latest committed reservation sequence.
+	var attemptedPollSeq int
+	dispatchPollWithCtx := func(dispatchCtx context.Context) error {
+		if pollSeq == 0 || attemptedPollSeq == pollSeq || w.QueueClient == nil {
+			return nil
+		}
+		attemptedPollSeq = pollSeq
+		if enqErr := w.enqueueActivityReviewBatchPoll(dispatchCtx, p, pollSeq, nextPollAt); enqErr != nil {
+			return fmt.Errorf("enqueue delayed activity review poll: %w", enqErr)
+		}
+		return nil
+	}
+	dispatchPoll := func() error {
+		return dispatchPollWithCtx(ctx)
+	}
+
 	releaseActiveLeasesOnAbort := !doneEarly
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -842,23 +859,19 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 		if taskErr != nil &&
 			!errors.Is(taskErr, db.ErrSessionWorkCancelled) &&
+			!errors.Is(taskErr, errActivitySourceSuperseded) &&
+			pollSeq > 0 &&
+			attemptedPollSeq != pollSeq &&
+			w.hasActiveReservedActivityReviewPoll(cleanupCtx, p, pollSeq) {
+			_ = dispatchPollWithCtx(cleanupCtx)
+		}
+		if taskErr != nil &&
+			!errors.Is(taskErr, db.ErrSessionWorkCancelled) &&
 			!errors.Is(taskErr, asynq.SkipRetry) &&
 			getRetryCount(ctx) >= getMaxRetry(ctx, 2) {
 			_ = w.recordActivityReviewExecutionFailure(cleanupCtx, p, workerToken, taskErr.Error())
 		}
 	}()
-
-	// A poll checks every job and expired lease in this run. Dispatch only the
-	// earliest wakeup, using the latest committed reservation sequence.
-	dispatchPoll := func() error {
-		if pollSeq == 0 || w.QueueClient == nil {
-			return nil
-		}
-		if enqErr := w.enqueueActivityReviewBatchPoll(ctx, p, pollSeq, nextPollAt); enqErr != nil {
-			return fmt.Errorf("enqueue delayed activity review poll: %w", enqErr)
-		}
-		return nil
-	}
 	hasPendingCancelToRetry := false
 	if len(pendingCancelJobsToDrain) > 0 {
 		if cancelErr := w.drainPendingCancelBatchJobs(ctx, p, pendingCancelJobsToDrain); cancelErr != nil {
@@ -2175,6 +2188,28 @@ func (w *Worker) recordActivityReviewPollEnqueueResult(ctx context.Context, p ac
 		}
 		return false, "", nil
 	})
+}
+
+func (w *Worker) hasActiveReservedActivityReviewPoll(ctx context.Context, p activityReviewPayload, pollSeq int) bool {
+	if w == nil || w.DB == nil || pollSeq <= 0 {
+		return false
+	}
+	var session db.Session
+	if err := w.DB.WithContext(ctx).
+		Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
+		First(&session).Error; err != nil {
+		return false
+	}
+	ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+	if !ok ||
+		ledger.SourceVersion != p.SourceVersion ||
+		ledger.MediaGeneration != p.Generation ||
+		ledger.ReviewVersion != activity.Version {
+		return false
+	}
+	return ledger.RunSeq == p.RunSeq &&
+		ledger.BatchPollSeq == pollSeq &&
+		ledger.PollEnqueueStatus == activity.ReviewEnqueueReserved
 }
 
 func (w *Worker) recordActivityReviewBatchSubmitted(ctx context.Context, p activityReviewPayload, workerToken string, job activityReviewBatchJob, nextPollAt time.Time) (int, error) {

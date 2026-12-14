@@ -99,11 +99,59 @@ type wodSegmentEvidence struct {
 
 const (
 	wodStartWindowHalfWidth      = 30 * time.Second
+	wodStartMaxWindowWidth       = 2 * wodStartWindowHalfWidth
 	wodStartMinPostCandidate     = 15 * time.Second
+	wodStartContinuationOverlap  = 10 * time.Second
 	wodStartQueryFPS             = 1.0
 	wodStartSegmentLeadTolerance = 1.0
 	maxWODStartAttempts          = 4
 )
+
+type wodStartProbe struct {
+	seg           Segment
+	candidateSecs float64
+	winStart      time.Duration
+	winEnd        time.Duration
+}
+
+func buildWODStartProbes(segments []Segment, videoDuration time.Duration, maxAttempts int) []wodStartProbe {
+	probes := make([]wodStartProbe, 0, maxAttempts)
+	for _, seg := range segments {
+		if len(probes) >= maxAttempts {
+			break
+		}
+		winStart, winEnd := wodStartCandidateWindow(seg, videoDuration)
+		probes = append(probes, wodStartProbe{
+			seg:           seg,
+			candidateSecs: convertToSeconds(seg.Start).Seconds(),
+			winStart:      winStart,
+			winEnd:        winEnd,
+		})
+
+		segEnd := convertToSeconds(seg.End)
+		if segEnd > videoDuration {
+			segEnd = videoDuration
+		}
+		for winEnd < segEnd && len(probes) < maxAttempts {
+			nextStart := winEnd - wodStartContinuationOverlap
+			if nextStart < 0 {
+				nextStart = 0
+			}
+			nextEnd := min(segEnd, nextStart+wodStartMaxWindowWidth)
+			if nextEnd <= winEnd {
+				break
+			}
+			probes = append(probes, wodStartProbe{
+				seg:           seg,
+				candidateSecs: winEnd.Seconds(),
+				winStart:      nextStart,
+				winEnd:        nextEnd,
+			})
+			winEnd = nextEnd
+		}
+	}
+	return probes
+}
 
 func wodStartCandidateWindow(seg Segment, videoDuration time.Duration) (time.Duration, time.Duration) {
 	candidate := convertToSeconds(seg.Start)
@@ -193,8 +241,8 @@ func (w *Worker) detectWODStart(
 		}
 	}
 
-	for i := 0; i < len(segments) && i < maxWODStartAttempts; i++ {
-		start, tryNext := w.probeWODStartCandidate(ctx, p, upload, segments, segments[i], end, out, observe...)
+	for _, probe := range buildWODStartProbes(segments, upload.VideoDuration, maxWODStartAttempts) {
+		start, tryNext := w.probeWODStartCandidate(ctx, p, upload, segments, probe, end, out, observe...)
 		if start.Status == "confirmed" || !tryNext {
 			return start
 		}
@@ -311,19 +359,18 @@ func (w *Worker) probeWODStartCandidate(
 	p VideoAnalysisPayload,
 	upload *gemini.UploadResult,
 	segments []Segment,
-	seg Segment,
+	probe wodStartProbe,
 	end float64,
 	fallback wodeval.Start,
 	observe ...func(string, *gemini.TokenUsage),
 ) (wodeval.Start, bool) {
-	winStart, winEnd := wodStartCandidateWindow(seg, upload.VideoDuration)
-	candidateSecs := convertToSeconds(seg.Start).Seconds()
+	winStart, winEnd := probe.winStart, probe.winEnd
 
 	prompt := fmt.Sprintf(`Locate the earliest actual WOD exercise onset of the target athlete in this original video (%f seconds). Before the WOD there is waiting/equipment setup, not warmup or practice. Review the preceding footage as well as exercise. Do not use background athletes, preparation, or a heart-rate rise alone as proof. Return JSON only: {"seconds":number_or_null,"target_confirmed":boolean,"preceding_activity":"rest_setup|exercise|unknown","evidence":"specific visible evidence"}. At video time zero a preceding interval is not required. If onset is ambiguous return null.`, upload.VideoDuration.Seconds())
-	prompt += w.wodStartPass1Context(ctx, p, seg, winStart, winEnd)
+	prompt += w.wodStartPass1Context(ctx, p, probe.seg, winStart, winEnd)
 	prompt += w.buildTargetPersonContext(p.ProfileID, p.SessionID)
 	prompt += promptpkg.BuildWODContext(p.WODDescription)
-	prompt += w.wodHRStartContextForCandidate(ctx, p, candidateSecs)
+	prompt += w.wodHRStartContextForCandidate(ctx, p, probe.candidateSecs)
 
 	queryCtx := gemini.WithThinkingLevel(
 		gemini.WithSegmentFPS(
