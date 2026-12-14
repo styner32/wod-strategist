@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -14,11 +15,95 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/workfence"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
-var _ = Describe("Activity review batch replay", func() {
+var _ = Describe("activityReviewPoll.recordReservation", func() {
+	DescribeTable("keeps the previous reservation if the next transaction fails",
+		func(candidate int) {
+			previous := activityReviewPoll{seq: 3, at: time.Now().UTC().Add(time.Minute)}
+			poll := previous
+			txErr := errors.New("transaction aborted")
+			Expect(poll.recordReservation(candidate, previous.at.Add(-time.Second), txErr)).To(MatchError(txErr))
+			Expect(poll).To(Equal(previous))
+		},
+		Entry("before changing the ledger", 0),
+		Entry("after incrementing the sequence but before commit", 4),
+	)
+
+	It("uses the new sequence and deadline together after commit", func() {
+		poll := activityReviewPoll{seq: 3, at: time.Now().UTC().Add(time.Minute)}
+		earlier := poll.at.Add(-time.Second)
+		Expect(poll.recordReservation(4, earlier, nil)).To(Succeed())
+		Expect(poll).To(Equal(activityReviewPoll{seq: 4, at: earlier}))
+	})
+})
+
+var _ = Describe("activityReviewPoll.shouldRecover", func() {
+	DescribeTable("only dispatches an unattempted reservation without a pending task retry",
+		func(retries, maxRetries int, taskErr error, want bool) {
+			ctx := WithRetryCount(WithMaxRetry(context.Background(), maxRetries), retries)
+			poll := activityReviewPoll{seq: 1}
+			Expect(poll.shouldRecover(ctx, taskErr)).To(Equal(want))
+		},
+		Entry("first Redis delivery", 0, 2, context.DeadlineExceeded, false),
+		Entry("remaining Redis retry", 1, 2, context.DeadlineExceeded, false),
+		Entry("last Redis delivery", 2, 2, context.DeadlineExceeded, true),
+		Entry("no retries configured", 0, 0, context.DeadlineExceeded, true),
+		Entry("skipped automatic retries", 0, 2, fmt.Errorf("terminal: %w", asynq.SkipRetry), true),
+		Entry("cancelled session", 0, 0, fmt.Errorf("guard: %w", db.ErrSessionWorkCancelled), false),
+		Entry("superseded source", 0, 0, errActivitySourceSuperseded, false),
+		Entry("successful task", 0, 0, nil, false),
+	)
+
+	It("does not recover a cancelled session when the task reports only context cancellation", func() {
+		ctx, cancel := context.WithCancelCause(WithMaxRetry(context.Background(), 0))
+		cancel(db.ErrSessionWorkCancelled)
+		poll := activityReviewPoll{seq: 1}
+		Expect(poll.shouldRecover(ctx, ctx.Err())).To(BeFalse())
+	})
+})
+
+var _ = Describe("dispatchActivityReviewPoll", Ordered, ContinueOnFailure, func() {
+	var w *Worker
+	BeforeAll(func() {
+		// A definitive queue rejection exercises Enqueue without any network calls.
+		w = &Worker{QueueClient: NewRoutingQueueClient(nil, nil, CloudTasksConfig{
+			EnabledTypes: []string{TypeActivityReview},
+		})}
+	})
+
+	It("allows recovery when the task deadline passes before the queue call", func() {
+		ctx, cancel := context.WithDeadline(WithMaxRetry(context.Background(), 0), time.Now().Add(-time.Second))
+		defer cancel()
+		poll := activityReviewPoll{seq: 1}
+		err := w.dispatchActivityReviewPoll(ctx, activityReviewPayload{}, &poll)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(poll.shouldRecover(ctx, err)).To(BeTrue())
+	})
+
+	It("never retries an actual enqueue rejection through recovery", func() {
+		ctx := WithMaxRetry(context.Background(), 0)
+		poll := activityReviewPoll{seq: 1}
+		err := w.dispatchActivityReviewPoll(ctx, activityReviewPayload{}, &poll)
+		Expect(err).To(MatchError(ErrCloudTasksConfigIncomplete))
+		Expect(poll.shouldRecover(ctx, err)).To(BeFalse())
+	})
+
+	It("honors the session fence even on a detached recovery context", func() {
+		ctx := workfence.WithGuard(context.Background(), func(context.Context) error {
+			return db.ErrSessionWorkCancelled
+		})
+		poll := activityReviewPoll{seq: 1}
+		err := w.dispatchActivityReviewPoll(context.WithoutCancel(ctx), activityReviewPayload{}, &poll)
+		Expect(errors.Is(err, db.ErrSessionWorkCancelled)).To(BeTrue())
+		Expect(poll.attempted).To(BeFalse())
+	})
+})
+
+var _ = Describe("activityReviewFallbackIndices", func() {
 	DescribeTable("queues only owned, still-bound windows for synchronous fallback once",
 		func(wholeJobFailed bool, want []int) {
 			job := activityReviewBatchJob{
@@ -50,7 +135,9 @@ var _ = Describe("Activity review batch replay", func() {
 		Entry("after a batch failure", true, []int{4, 5}),
 		Entry("after a successful poll with one retryable item", false, []int{4}),
 	)
+})
 
+var _ = Describe("reserveActivityReviewPoll", func() {
 	It("never reserves a deadline in the past after preparing other jobs", func() {
 		now := time.Now().UTC()
 		ledger := activityReviewWindowLedger{}
@@ -58,7 +145,9 @@ var _ = Describe("Activity review batch replay", func() {
 		Expect(ledger.PollEnqueueStatus).To(Equal(activity.ReviewEnqueueReserved))
 		Expect(ledger.NextPollAt).To(HaveValue(BeTemporally(">=", now)))
 	})
+})
 
+var _ = Describe("activityReviewPollDispatchTime", func() {
 	It("honors a later queue timestamp without shortening a future deadline", func() {
 		now := time.Now().UTC()
 		requested := now.Add(time.Minute)
@@ -70,11 +159,15 @@ var _ = Describe("Activity review batch replay", func() {
 	})
 })
 
-var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnFailure, func() {
+var _ = Describe("handleActivityReviewTaskWindowRetry batch replay scheduling", Ordered, ContinueOnFailure, func() {
+	const base = "https://generativelanguage.googleapis.com"
 	var (
-		conn      *gorm.DB
-		queue     *asynq.Client
-		inspector *asynq.Inspector
+		conn                        *gorm.DB
+		queue                       *asynq.Client
+		inspector                   *asynq.Inspector
+		w                           *Worker
+		transport, storageTransport *testhelpers.MockTransport
+		onStorageRead               func() error
 	)
 
 	BeforeAll(func() {
@@ -88,11 +181,36 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
 		DeferCleanup(inspector.Close)
+		transport = testhelpers.NewMockTransport()
+		storageTransport = testhelpers.NewMockTransport()
+		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:     "test",
+			BaseURL:    base,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		storage, err := testhelpers.NewStorageClient("test-bucket", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if onStorageRead != nil {
+				if err := onStorageRead(); err != nil {
+					return nil, err
+				}
+			}
+			return storageTransport.RoundTrip(r)
+		}))
+		Expect(err).NotTo(HaveOccurred())
+		w = NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
+		w.ActivityCountingEnabled = true
+		w.GeminiBatchEnabled = true
+		w.GeminiBatchTimeout = 5 * time.Minute
+		w.activityReviewBatchPollDelay = func(int) time.Duration { return 30 * time.Second }
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
 		testhelpers.FlushRedis()
+		transport.Reset()
+		storageTransport.Reset()
+		onStorageRead = nil
 	})
 
 	It("schedules one poll for a running job while a detached retry is in flight", func() {
@@ -127,22 +245,8 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 		}
 		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
 
-		const base = "https://generativelanguage.googleapis.com"
-		transport := testhelpers.NewMockTransport()
 		transport.New(base).Get("/v1beta/batches/current").Reply(http.StatusOK).
 			JSON(map[string]any{"name": "batches/current", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
-		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey: "test", BaseURL: base, HTTPClient: &http.Client{Transport: transport},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		storageTransport := testhelpers.NewMockTransport()
-		storage, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
-		Expect(err).NotTo(HaveOccurred())
-		w := NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
-		w.ActivityCountingEnabled = true
-		w.GeminiBatchEnabled = true
-		w.GeminiBatchTimeout = 5 * time.Minute
-		w.activityReviewBatchPollDelay = func(int) time.Duration { return 30 * time.Second }
 		task, err := NewActivityReviewTask(p, 2)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
@@ -174,7 +278,7 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 		Expect(canResume).To(BeFalse())
 	})
 
-	It("dispatches the reserved poll for a running batch job when media download fails for a sibling sync retry", func() {
+	prepareFailedDownload := func() (ActivityReviewPayload, db.Session) {
 		profile := testhelpers.CreateProfile(conn, &db.Profile{})
 		session := testhelpers.CreateSession(conn, &db.Session{
 			SessionID:   "WOD-20261201-01JACTRESERVEDPOLL00000000",
@@ -258,9 +362,7 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 		}
 		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
 
-		const geminiBase = "https://generativelanguage.googleapis.com"
-		transport := testhelpers.NewMockTransport()
-		transport.New(geminiBase).
+		transport.New(base).
 			Get("/v1beta/batches/running-a").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -269,7 +371,7 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 					"state": "JOB_STATE_RUNNING",
 				},
 			})
-		transport.New(geminiBase).
+		transport.New(base).
 			Get("/v1beta/batches/failed-b").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -282,31 +384,49 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 					"message": "batch failed",
 				},
 			})
-		client, err := gemini.NewClientWithOptions(
-			context.Background(),
-			zap.NewNop(),
-			gemini.Options{
-				APIKey:     "test",
-				BaseURL:    geminiBase,
-				HTTPClient: &http.Client{Transport: transport},
-			},
-		)
-		Expect(err).NotTo(HaveOccurred())
-
-		storageTransport := testhelpers.NewMockTransport()
 		storageTransport.New(testhelpers.GCSBaseURL).
 			Get("/test-bucket/" + p.Object).
 			Reply(http.StatusForbidden).
 			BodyString("gcs read denied")
-		storage, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
+		return p, session
+	}
+
+	It("leaves recovery to the next Redis delivery when retries remain", func() {
+		p, _ := prepareFailedDownload()
+		task, err := NewActivityReviewTask(p, 2)
 		Expect(err).NotTo(HaveOccurred())
+		ctx := WithRetryCount(WithMaxRetry(context.Background(), 2), 1)
+		Expect(w.HandleActivityReviewTask(ctx, task)).To(HaveOccurred())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		scheduled, err := inspector.ListScheduledTasks("default")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(scheduled).To(BeEmpty())
+	})
 
-		w := NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
-		w.ActivityCountingEnabled = true
-		w.GeminiBatchEnabled = true
-		w.GeminiBatchTimeout = 5 * time.Minute
-		w.activityReviewBatchPollDelay = func(int) time.Duration { return 30 * time.Second }
+	It("cancels the remote job when the recovery guard discovers a stopped session", func() {
+		p, session := prepareFailedDownload()
+		analysis := testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{
+			SessionID: session.SessionID,
+			ProfileID: session.ProfileID,
+			Status:    "COMPLETED",
+		})
+		onStorageRead = func() error {
+			return conn.Model(&analysis).Update("automatic_processing_cancelled_at", time.Now().UTC()).Error
+		}
+		transport.New(base).Post("/v1beta/batches/running-a:cancel").Reply(http.StatusOK).JSON(map[string]any{})
+		task, err := NewActivityReviewTask(p, 0)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleActivityReviewTask(WithMaxRetry(context.Background(), 0), task)).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		scheduled, err := inspector.ListScheduledTasks("default")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(scheduled).To(BeEmpty())
+	})
 
+	It("dispatches the reserved poll for a running batch job when media download fails for a sibling sync retry", func() {
+		p, session := prepareFailedDownload()
 		task, err := NewActivityReviewTask(p, 0)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -355,7 +475,6 @@ var _ = Describe("Activity review batch replay scheduling", Ordered, ContinueOnF
 		}
 		Expect(conn.Model(&session).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
 
-		w := &Worker{DB: conn, logger: zap.NewNop()}
 		superseded := activityReviewPayload{
 			ProfileID:     profile.ID,
 			SessionID:     session.SessionID,

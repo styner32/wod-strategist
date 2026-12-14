@@ -536,6 +536,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 		Context("bounded query window and prompt context", func() {
 			It("accepts a valid onset at video time zero without requiring preceding rest_setup", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 0,
 					"target_confirmed": true,
 					"preceding_activity": "unknown",
@@ -558,6 +559,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("queries 0s..30s with MediaResolutionLow, 1 FPS, and LOW thinking for a 0-second candidate", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 0,
 					"target_confirmed": true,
 					"preceding_activity": "unknown",
@@ -582,6 +584,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("queries candidate +/-30s (60s max) for a late-start candidate without HR context", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 489,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -651,6 +654,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 				})
 
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 489,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -680,6 +684,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("extends the window end to at least candidate+15s when the first segment is shorter than 15s", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 486,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -710,6 +715,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("stops as unresolved after one query when target_confirmed is false", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 65,
 					"target_confirmed": false,
 					"preceding_activity": "rest_setup",
@@ -732,6 +738,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("stops as unresolved after one query when preceding_activity is already exercise", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 65,
 					"target_confirmed": true,
 					"preceding_activity": "exercise",
@@ -755,6 +762,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 			It("rejects an onset timestamp outside the inspected video window even if covered by another segment", func() {
 				// Attempt 0 inspects [30s, 80s]; model hallucinates 245s (which belongs to segments[1]).
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 245,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -778,6 +786,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 		Context("segment boundary lead tolerance", func() {
 			queryReportedStart := func(segs []Segment, reportedSecs float64) wodeval.Start {
 				replyJSON := fmt.Sprintf(`{
+					"decision": "onset_confirmed",
 					"seconds": %.2f,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -849,6 +858,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("rejects a lead-clamped onset moved from 0s to a positive timestamp without preceding rest_setup", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 0,
 					"target_confirmed": true,
 					"preceding_activity": "unknown",
@@ -875,12 +885,14 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 			It("advances to the next candidate segment and confirms onset", func() {
 				// 12/11 bug: segments[0] has background athlete only (seconds: null) -> advances to segments[1].
 				mockGeminiTextSuccess(transport, `{
+					"decision": "no_target_exercise",
 					"seconds": null,
 					"target_confirmed": false,
 					"preceding_activity": "rest_setup",
 					"evidence": "background athlete only"
 				}`)
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 184,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -911,6 +923,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 			It("caps probing at 4 attempts across 5 candidate segments", func() {
 				for i := 0; i < 4; i++ {
 					mockGeminiTextSuccess(transport, `{
+						"decision": "no_target_exercise",
 						"seconds": null,
 						"target_confirmed": false,
 						"preceding_activity": "rest_setup",
@@ -941,12 +954,14 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 		Context("when a candidate segment is longer than the initial 60s window", func() {
 			It("inspects the remaining tail of segments[0] and confirms onset before advancing to segments[1]", func() {
 				mockGeminiTextSuccess(transport, `{
+					"decision": "no_target_exercise",
 					"seconds": null,
 					"target_confirmed": false,
 					"preceding_activity": "rest_setup",
 					"evidence": "background athlete only"
 				}`)
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 95,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -981,6 +996,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 			It("advances to segments[1] only after inspecting the full span of segments[0]", func() {
 				for i := 0; i < 3; i++ {
 					mockGeminiTextSuccess(transport, `{
+						"decision": "no_target_exercise",
 						"seconds": null,
 						"target_confirmed": false,
 						"preceding_activity": "rest_setup",
@@ -988,6 +1004,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 					}`)
 				}
 				mockGeminiTextSuccess(transport, `{
+					"decision": "onset_confirmed",
 					"seconds": 243,
 					"target_confirmed": true,
 					"preceding_activity": "rest_setup",
@@ -1019,6 +1036,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 			It("stops as unresolved at the 4-attempt cap without advancing to segments[1] while segments[0] still has uninspected footage", func() {
 				for i := 0; i < 4; i++ {
 					mockGeminiTextSuccess(transport, `{
+						"decision": "no_target_exercise",
 						"seconds": null,
 						"target_confirmed": false,
 						"preceding_activity": "rest_setup",
@@ -1036,6 +1054,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 									"parts": []any{
 										map[string]any{
 											"text": `{
+												"decision": "onset_confirmed",
 												"seconds": 365,
 												"target_confirmed": true,
 												"preceding_activity": "rest_setup",
@@ -1092,6 +1111,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 									"parts": []any{
 										map[string]any{
 											"text": `{
+												"decision": "onset_confirmed",
 												"seconds": 243,
 												"target_confirmed": true,
 												"preceding_activity": "rest_setup",
@@ -1120,6 +1140,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("stops as unresolved and preserves the first segment when target is already mid-set with seconds null", func() {
 				expectUnresolvedWithoutAdvancing(`{
+					"decision": "ambiguous",
 					"seconds": null,
 					"target_confirmed": true,
 					"preceding_activity": "exercise",
@@ -1137,6 +1158,7 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 
 			It("stops as unresolved and preserves the first segment when seconds is null without evidence", func() {
 				expectUnresolvedWithoutAdvancing(`{
+					"decision": "no_target_exercise",
 					"seconds": null,
 					"target_confirmed": false,
 					"preceding_activity": "rest_setup",

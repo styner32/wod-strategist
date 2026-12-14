@@ -13,6 +13,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/movement"
 	"github.com/wod-strategist/api/internal/sensor"
 	"github.com/wod-strategist/api/internal/timeline"
@@ -116,38 +117,37 @@ type wodStartProbe struct {
 
 func buildWODStartProbes(segments []Segment, videoDuration time.Duration, maxAttempts int) []wodStartProbe {
 	probes := make([]wodStartProbe, 0, maxAttempts)
+	// filterSegments sorts by start time. A later probe is reached only if
+	// every earlier window was verified to contain no target exercise.
+	var coveredUntil time.Duration
 	for _, seg := range segments {
 		if len(probes) >= maxAttempts {
 			break
 		}
-		winStart, winEnd := wodStartCandidateWindow(seg, videoDuration)
-		probes = append(probes, wodStartProbe{
-			seg:           seg,
-			candidateSecs: convertToSeconds(seg.Start).Seconds(),
-			winStart:      winStart,
-			winEnd:        winEnd,
-		})
-
-		segEnd := convertToSeconds(seg.End)
-		if segEnd > videoDuration {
-			segEnd = videoDuration
+		segEnd := min(convertToSeconds(seg.End), videoDuration)
+		if segEnd <= coveredUntil {
+			continue
 		}
-		for winEnd < segEnd && len(probes) < maxAttempts {
-			nextStart := winEnd - wodStartContinuationOverlap
-			if nextStart < 0 {
-				nextStart = 0
-			}
-			nextEnd := min(segEnd, nextStart+wodStartMaxWindowWidth)
-			if nextEnd <= winEnd {
-				break
-			}
+		winStart, winEnd := wodStartCandidateWindow(seg, videoDuration)
+		if winEnd > coveredUntil {
 			probes = append(probes, wodStartProbe{
 				seg:           seg,
-				candidateSecs: winEnd.Seconds(),
+				candidateSecs: convertToSeconds(seg.Start).Seconds(),
+				winStart:      winStart,
+				winEnd:        winEnd,
+			})
+			coveredUntil = winEnd
+		}
+		for coveredUntil < segEnd && len(probes) < maxAttempts {
+			nextStart := max(0, coveredUntil-wodStartContinuationOverlap)
+			nextEnd := min(segEnd, nextStart+wodStartMaxWindowWidth)
+			probes = append(probes, wodStartProbe{
+				seg:           seg,
+				candidateSecs: coveredUntil.Seconds(),
 				winStart:      nextStart,
 				winEnd:        nextEnd,
 			})
-			winEnd = nextEnd
+			coveredUntil = nextEnd
 		}
 	}
 	return probes
@@ -182,20 +182,19 @@ func wodStartCandidateWindow(seg Segment, videoDuration time.Duration) (time.Dur
 	return winStart, winEnd
 }
 
-func (w *Worker) wodStartPass1Context(ctx context.Context, p VideoAnalysisPayload, seg Segment, winStart, winEnd time.Duration) string {
+func (w *Worker) wodStartPass1Context(ctx context.Context, p VideoAnalysisPayload, probe wodStartProbe) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf(
 		"\nPass 1 candidate segment: movement=%q start=%s end=%s. You are inspecting only original video seconds %.1f to %.1f; report \"seconds\" in absolute original-video seconds.",
-		seg.Type, seg.Start, seg.End, winStart.Seconds(), winEnd.Seconds(),
+		probe.seg.Type, probe.seg.Start, probe.seg.End, probe.winStart.Seconds(), probe.winEnd.Seconds(),
 	))
 	if w.DB == nil || strings.TrimSpace(p.SessionID) == "" {
 		return sb.String()
 	}
-	candidateSecs := convertToSeconds(seg.Start).Seconds()
 	var prior db.ChunkAnalysisResult
 	err := w.DB.WithContext(ctx).
 		Where("session_id = ? AND profile_id = ? AND status = ? AND media_end_secs IS NOT NULL AND media_end_secs <= ?",
-			p.SessionID, p.ProfileID, "COMPLETED", candidateSecs+0.5).
+			p.SessionID, p.ProfileID, "COMPLETED", probe.candidateSecs+0.5).
 		Order("media_end_secs DESC, id DESC").
 		First(&prior).Error
 	if err == nil {
@@ -203,7 +202,7 @@ func (w *Worker) wodStartPass1Context(ctx context.Context, p VideoAnalysisPayloa
 		if label == "" {
 			label = "unspecified"
 		}
-		sb.WriteString(fmt.Sprintf("\nImmediately preceding Pass 1 chunk label (context only, not proof): %q.", label))
+		sb.WriteString(fmt.Sprintf("\nPass 1 chunk label before %.1fs (context only, not proof): %q.", probe.candidateSecs, label))
 	}
 	return sb.String()
 }
@@ -366,8 +365,12 @@ func (w *Worker) probeWODStartCandidate(
 ) (wodeval.Start, bool) {
 	winStart, winEnd := probe.winStart, probe.winEnd
 
-	prompt := fmt.Sprintf(`Locate the earliest actual WOD exercise onset of the target athlete in this original video (%f seconds). Before the WOD there is waiting/equipment setup, not warmup or practice. Review the preceding footage as well as exercise. Do not use background athletes, preparation, or a heart-rate rise alone as proof. Return JSON only: {"seconds":number_or_null,"target_confirmed":boolean,"preceding_activity":"rest_setup|exercise|unknown","evidence":"specific visible evidence"}. At video time zero a preceding interval is not required. If onset is ambiguous return null.`, upload.VideoDuration.Seconds())
-	prompt += w.wodStartPass1Context(ctx, p, probe.seg, winStart, winEnd)
+	prompt := fmt.Sprintf(`Locate the earliest actual WOD exercise onset of the target athlete in this original video (%f seconds). Review the entire supplied window, including waiting and equipment setup. Do not count warmup or practice as WOD onset. Do not use background athletes, preparation, or a heart-rate rise alone as proof.
+Choose exactly one decision and give specific visible evidence:
+- onset_confirmed: the identified target visibly starts exercise after rest_setup. Set target_confirmed=true and give absolute seconds. Only at video time zero may preceding_activity be unknown.
+- no_target_exercise: the entire window clearly shows only rest/setup or unrelated athletes, with no possible target exercise. Set seconds=null, target_confirmed=false and preceding_activity=rest_setup.
+- ambiguous: identity is uncertain, the athlete is occluded or already exercising, or the onset is unclear. Set seconds=null. Never treat uncertainty as absence.`, upload.VideoDuration.Seconds())
+	prompt += w.wodStartPass1Context(ctx, p, probe)
 	prompt += w.buildTargetPersonContext(p.ProfileID, p.SessionID)
 	prompt += promptpkg.BuildWODContext(p.WODDescription)
 	prompt += w.wodHRStartContextForCandidate(ctx, p, probe.candidateSecs)
@@ -382,6 +385,8 @@ func (w *Worker) probeWODStartCandidate(
 		),
 		"LOW",
 	)
+	queryCtx = gemini.WithResponseSchema(queryCtx, wodStartResponseSchema(upload.VideoDuration.Seconds()))
+	queryCtx = gemini.WithMaxOutputTokens(queryCtx, video_analysis.ChunkMaxOutputTokens)
 	text, usage, err := w.GeminiClient.QueryVideoFlash(queryCtx, upload.FileURI, upload.MIMEType, prompt)
 	if len(observe) > 0 {
 		observe[0]("video:wod-start", usage)
@@ -396,26 +401,23 @@ func (w *Worker) probeWODStartCandidate(
 	return applyWODStartResponse(text, segments, winStart, winEnd, maxEnd, fallback)
 }
 
-type wodStartAIResponse struct {
-	Seconds   *float64 `json:"seconds"`
-	Target    *bool    `json:"target_confirmed"`
-	Preceding string   `json:"preceding_activity"`
-	Evidence  string   `json:"evidence"`
-}
-
-// isWellFormed rejects "{}", "null", or responses without visible evidence.
-func (r wodStartAIResponse) isWellFormed() bool {
-	return r.Target != nil && strings.TrimSpace(r.Evidence) != ""
-}
-
-// confirmsNoTargetInWindow is true only when the model explicitly observed
-// no target exercise in this window (e.g., background athlete only).
-func (r wodStartAIResponse) confirmsNoTargetInWindow() bool {
-	return r.Seconds == nil && !*r.Target && r.Preceding != "exercise"
-}
-
-func (r wodStartAIResponse) hasValidPreceding(ts float64) bool {
-	return ts == 0 || r.Preceding == "rest_setup"
+func wodStartResponseSchema(videoSecs float64) *genai.Schema {
+	keys := []string{"decision", "seconds", "target_confirmed", "preceding_activity", "evidence"}
+	return &genai.Schema{
+		Type:             genai.TypeObject,
+		Required:         keys,
+		PropertyOrdering: append([]string(nil), keys...),
+		Properties: map[string]*genai.Schema{
+			"decision": {Type: genai.TypeString, Enum: []string{"onset_confirmed", "no_target_exercise", "ambiguous"}},
+			"seconds": {
+				Type: genai.TypeNumber, Nullable: genai.Ptr(true),
+				Minimum: genai.Ptr(0.0), Maximum: genai.Ptr(videoSecs),
+			},
+			"target_confirmed":   {Type: genai.TypeBoolean},
+			"preceding_activity": {Type: genai.TypeString, Enum: []string{"rest_setup", "exercise", "unknown"}},
+			"evidence":           {Type: genai.TypeString},
+		},
+	}
 }
 
 func applyWODStartResponse(
@@ -425,32 +427,37 @@ func applyWODStartResponse(
 	maxEnd float64,
 	fallback wodeval.Start,
 ) (wodeval.Start, bool) {
-	var res wodStartAIResponse
-	if json.Unmarshal([]byte(stripJSONFence(text)), &res) != nil || !res.isWellFormed() {
+	var res struct {
+		Decision  string          `json:"decision"`
+		Seconds   json.RawMessage `json:"seconds"` // An omitted key must never count as an explicit null.
+		Target    *bool           `json:"target_confirmed"`
+		Preceding string          `json:"preceding_activity"`
+		Evidence  string          `json:"evidence"`
+	}
+	if json.Unmarshal([]byte(stripJSONFence(text)), &res) != nil || res.Target == nil || strings.TrimSpace(res.Evidence) == "" {
 		return fallback, false
 	}
 
-	// 1) No onset timestamp: advance only when visible evidence confirms the target isn't exercising here.
-	if res.Seconds == nil {
-		return fallback, res.confirmsNoTargetInWindow()
+	if string(res.Seconds) == "null" {
+		advance := res.Decision == "no_target_exercise" && !*res.Target && res.Preceding == "rest_setup"
+		return fallback, advance
 	}
-
-	// 2) Candidate timestamp present: require confirmed target, inspected window bounds, and rest/setup.
-	if !*res.Target {
+	var seconds float64
+	if res.Decision != "onset_confirmed" || !*res.Target || json.Unmarshal(res.Seconds, &seconds) != nil {
 		return fallback, false
 	}
 	upperBound := min(maxEnd, winEnd.Seconds())
 	inWindow := func(ts float64) bool {
 		return !math.IsNaN(ts) && !math.IsInf(ts, 0) &&
 			ts >= 0 && ts >= winStart.Seconds() && ts < upperBound &&
-			res.hasValidPreceding(ts)
+			(res.Preceding == "rest_setup" || (ts == 0 && res.Preceding == "unknown"))
 	}
 
-	// 3) Validate both the raw AI timestamp and any segment-clamped onset against the same bounds.
-	if !inWindow(*res.Seconds) {
+	// Validate both the raw AI timestamp and any segment-clamped onset against the same bounds.
+	if !inWindow(seconds) {
 		return fallback, false
 	}
-	if resolved, ok := resolveWODStartInSegments(*res.Seconds, segments); ok && inWindow(resolved) {
+	if resolved, ok := resolveWODStartInSegments(seconds, segments); ok && inWindow(resolved) {
 		fallback.Seconds = &resolved
 		fallback.Status = "confirmed"
 		fallback.Evidence = res.Evidence

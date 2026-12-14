@@ -209,11 +209,27 @@ var _ = Describe("parseLeadingBlackTrimSecs", func() {
 			"frame=   11 fps=0.0 q=-0.0 Lsize=N/A time=00:00:00.35",
 			0.0,
 		),
-		Entry("Android 1-frame offset black flash (frame 1..3)",
+		Entry("Android 30fps black flash after one bright frame",
 			"[blackdetect @ 0x1] black_start:0.0333333 black_end:0.133333 black_duration:0.1",
 			0.132333,
 		),
-		Entry("black flash starting at 0.04s 1-frame tolerance boundary",
+		Entry("Android 24fps black flash after one bright frame",
+			"[blackdetect @ 0x1] black_start:0.0416667 black_end:0.166667 black_duration:0.125",
+			0.165667,
+		),
+		Entry("one 24fps frame rounded to millisecond precision",
+			"[blackdetect @ 0x1] black_start:0.042 black_end:0.167 black_duration:0.125",
+			0.166,
+		),
+		Entry("a flash starting beyond the 24fps tolerance is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.043 black_end:0.168 black_duration:0.125",
+			0.0,
+		),
+		Entry("a 24fps flash ending after 200ms is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.0416667 black_end:0.208333 black_duration:0.166667",
+			0.0,
+		),
+		Entry("black flash starting at 0.04s",
 			"[blackdetect @ 0x1] black_start:0.04 black_end:0.14 black_duration:0.1",
 			0.139,
 		),
@@ -431,7 +447,7 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		Expect(string(bdOut)).NotTo(ContainSubstring("black_start:"))
 	})
 
-	It("strips an Android 1-frame-offset leading black flash (frame 1..3) across a chunk seam", func() {
+	DescribeTable("strips an Android 1-frame-offset leading black flash across a chunk seam", func(fps int) {
 		if !hasFfmpeg() {
 			Skip("ffmpeg not installed, skipping")
 		}
@@ -441,9 +457,10 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 
 		tmpDir := GinkgoT().TempDir()
 
+		white := fmt.Sprintf("color=c=white:size=406x720:rate=%d", fps)
 		chunk0 := filepath.Join(tmpDir, "chunk_000.mp4")
 		out0, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
-			"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=2.0",
+			"-f", "lavfi", "-i", white+":d=2.0",
 			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:d=2.0",
 			"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
 			"-video_track_timescale", "15360",
@@ -452,16 +469,13 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		).CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out0))
 
-		// Chunk 1 reproduces the Android artifact (Tick=1/15360):
-		// bright frame 0 followed by 3 black frames (0.0333s..0.1333s) and 2.0s bright video.
+		// One bright frame, three black frames, then exactly two seconds of bright video.
+		blackEnd := 4.0 / float64(fps)
 		chunk1 := filepath.Join(tmpDir, "chunk_001.mp4")
 		out1, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
-			"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=0.033333",
-			"-f", "lavfi", "-i", "color=c=black:size=406x720:rate=30:d=0.10",
-			"-f", "lavfi", "-i", "color=c=white:size=406x720:rate=30:d=2.0",
-			"-f", "lavfi", "-i", "sine=frequency=660:sample_rate=44100:d=2.133333",
-			"-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
-			"-map", "[v]", "-map", "3:a",
+			"-f", "lavfi", "-i", white,
+			"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=660:sample_rate=44100:d=%.6f", 2+blackEnd),
+			"-vf", fmt.Sprintf("trim=end_frame=%d,drawbox=color=black:t=fill:enable='between(n,1,3)'", 2*fps+4),
 			"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
 			"-video_track_timescale", "15360",
 			"-c:a", "aac", "-ar", "44100", "-ac", "2",
@@ -475,7 +489,7 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		Expect(err).NotTo(HaveOccurred())
 		trim1, err := probeLeadingBlackTrimSecs(ctx, chunk1, profile1, timeline1)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(trim1).To(BeNumerically("~", 0.1323, 0.005))
+		Expect(trim1).To(BeNumerically("~", blackEnd-0.001, 0.0005))
 
 		mergedPath := filepath.Join(tmpDir, "merged.mp4")
 		intervals, _, mergeErr := prepareAndConcatChunksForTest(
@@ -496,7 +510,10 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		).CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(bdOut))
 		Expect(string(bdOut)).NotTo(ContainSubstring("black_start:"))
-	})
+	},
+		Entry("at 24fps", 24),
+		Entry("at 30fps", 30),
+	)
 
 	DescribeTable("canonicalizes native mobile timescales before concat when only later chunks need black trimming",
 		func(sourceTimescale int) {

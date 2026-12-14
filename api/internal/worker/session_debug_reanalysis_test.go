@@ -47,7 +47,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			MatchBodyContains(`"fileUri":"` + fileURI + `"`).
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
-				"content": map[string]any{"parts": []map[string]any{{"text": `{"seconds":0,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"immediate start"}`}}},
+				"content": map[string]any{"parts": []map[string]any{{"text": immediateWODStartReply}}},
 			}},
 		})
 		analysisText := `교정 라벨을 영상에서 다시 확인했습니다.
@@ -274,7 +274,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
-				"content": map[string]any{"parts": []map[string]any{{"text": `{"seconds":0,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"immediate start"}`}}},
+				"content": map[string]any{"parts": []map[string]any{{"text": immediateWODStartReply}}},
 			}},
 		})
 		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelNeon4 + ":generateContent").Reply(http.StatusOK).
@@ -392,7 +392,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
-				"content": map[string]any{"parts": []map[string]any{{"text": `{"seconds":0,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"immediate start"}`}}},
+				"content": map[string]any{"parts": []map[string]any{{"text": immediateWODStartReply}}},
 			}},
 			"usageMetadata": map[string]any{"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
 		})
@@ -537,7 +537,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
-				"content": map[string]any{"parts": []map[string]any{{"text": `{"seconds":0,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"immediate start"}`}}},
+				"content": map[string]any{"parts": []map[string]any{{"text": immediateWODStartReply}}},
 			}},
 		})
 		boxJumpOutput := "박스 점프가 확인됩니다.\n" +

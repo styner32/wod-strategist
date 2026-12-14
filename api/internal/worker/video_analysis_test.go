@@ -1000,7 +1000,14 @@ var _ = Describe("HandleVideoAnalysisTask (UseCache / TwoPass)", func() {
 			return "\n```wod_evidence\n" + string(raw) + "\n```"
 		}
 		if len(newWOD) > 0 && newWOD[0] {
-			transport.New(geminiBaseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("Locate the earliest actual WOD exercise onset").Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"seconds":0,"target_confirmed":true,"preceding_activity":"rest_setup","evidence":"target begins the first visible exercise at video time zero"}`}}}}}})
+			transport.New(geminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains("Locate the earliest actual WOD exercise onset").
+				Reply(http.StatusOK).JSON(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{"parts": []map[string]any{{"text": immediateWODStartReply}}},
+				}},
+			})
 		}
 
 		// Segment 1 (Snatch) analysis — 45..50s walking gap is bisected at 47.5s for rest-boundary spillover context.
