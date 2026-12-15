@@ -10,6 +10,31 @@ import (
 	"go.uber.org/zap"
 )
 
+var _ = Describe("buildActivityReviewWindowPrompt", func() {
+	It("counts a connected Clean & Jerk once in both live and review observations", func() {
+		live := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD})
+		review := buildActivityReviewWindowPrompt(db.Session{}, nil, activityReviewWindowSlot{}, "", "")
+		for _, prompt := range []string{live, review} {
+			Expect(prompt).To(ContainSubstring("'Clean & Jerk' 한 건으로 기록"))
+			Expect(prompt).To(ContainSubstring("독립된 클린과 저크는 합치지 마세요"))
+		}
+	})
+
+	It("passes only canonical Clean & Jerk candidates without the prescription", func() {
+		session := db.Session{
+			WODDescription: "Grace\nFor Time:\n30 Clean and Jerks (135/95 lb)",
+			MovementHints:  db.JSONDocument(`["Clean and Jerk", "C&J", "Deadlift", "30 Clean and Jerks"]`),
+		}
+		slot := activityReviewWindowSlot{WinEnd: 40, CoreEnd: 30}
+		prompt := buildActivityReviewWindowPrompt(session, nil, slot, "", "")
+		hint := promptpkg.BuildMovementHintsContext([]string{"Clean & Jerk"})
+		Expect(prompt).To(ContainSubstring(hint))
+		Expect(strings.Replace(prompt, hint, "", 1)).To(Equal(
+			buildActivityReviewWindowPrompt(db.Session{}, nil, slot, "", ""),
+		))
+	})
+})
+
 var _ = Describe("Observation-only prompt boundaries", func() {
 	var w *Worker
 

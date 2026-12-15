@@ -229,19 +229,27 @@ func (w *Worker) sleepActivityReview(ctx context.Context, d time.Duration) error
 	}
 }
 
-func activityReviewRetryDelay(attempt int, err error) time.Duration {
-	if retryAfter, ok := gemini.RetryAfterDuration(err); ok && retryAfter > 0 {
-		if retryAfter > activityReviewMaxRetryAfter {
-			return activityReviewMaxRetryAfter
+// A zero delay ends the window. Both batch and individual attempts use this budget.
+func activityReviewRetryDelay(ctx context.Context, stage string, attempt int, err error) time.Duration {
+	if ctx.Err() != nil || attempt >= activityReviewMaxWindowAttempts {
+		return 0
+	}
+	if stage == "parse" {
+		if attempt >= activityReviewMaxParseAttempts {
+			return 0
 		}
-		return retryAfter
+		return activityReviewParseRetryDelay
 	}
-	switch attempt {
-	case 1:
+	if !isRetryableActivityReviewAIError(ctx, err) {
+		return 0
+	}
+	if retryAfter, ok := gemini.RetryAfterDuration(err); ok && retryAfter > 0 {
+		return min(retryAfter, activityReviewMaxRetryAfter)
+	}
+	if attempt == 1 {
 		return 5 * time.Second
-	default:
-		return 15 * time.Second
 	}
+	return 15 * time.Second
 }
 
 func activityReviewResponseSchema() *genai.Schema {
@@ -253,13 +261,6 @@ func withActivityReviewStructuredOutput(ctx context.Context) context.Context {
 		gemini.WithResponseSchema(ctx, activityReviewResponseSchema()),
 		video_analysis.ActivityReviewMaxOutputTokens,
 	)
-}
-
-func isRetryableActivityReviewParseAttempt(parentCtx context.Context, attemptNum int) bool {
-	if parentCtx != nil && parentCtx.Err() != nil {
-		return false
-	}
-	return attemptNum < activityReviewMaxParseAttempts && attemptNum < activityReviewMaxWindowAttempts
 }
 
 func truncateActivityReviewRawSnippet(raw string, maxRunes int) string {
@@ -1085,19 +1086,22 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	trackingRefs := w.loadTrackingReferences(ctx, p.SessionID, p.ProfileID)
 	trackingCache := make(map[string][]byte, len(trackingRefs))
 
-	type preparedWindowInputs struct {
-		slot           activityReviewWindowSlot
-		trackingPrompt string
-		trackingImages [][]byte
-		preparedSheets []FrameGridSheet
-	}
-	workItems := make([]preparedWindowInputs, 0, len(claimedIndices))
-	fallbackItems := make([]preparedWindowInputs, 0, len(claimedIndices))
+	workItems := make([]activityReviewWindowInput, 0, len(claimedIndices))
+	fallbackItems := make([]activityReviewWindowInput, 0, len(claimedIndices))
 	for _, slotIdx := range claimedIndices {
 		slot := ledger.Windows[slotIdx]
-		wi := preparedWindowInputs{slot: slot}
-		if slot.Valid && slot.WinEnd <= duration+0.001 {
-			wi.trackingPrompt, wi.trackingImages = w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
+		wi := activityReviewWindowInput{
+			slot:     slot,
+			inBounds: slot.Valid && slot.WinEnd <= duration+0.001,
+		}
+		if wi.inBounds {
+			trackingPrompt, images := w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
+			wi.prompt = buildActivityReviewWindowPrompt(session, rows, slot, target, trackingPrompt)
+			wi.start = time.Duration(slot.WinStart * float64(time.Second))
+			wi.end = time.Duration(slot.WinEnd * float64(time.Second))
+			wi.gridOpts = resolveFrameGridOptionsForDuration(wi.end-wi.start, w.activityReviewFrameGridOptions())
+			wi.gridOpts.ReferenceImages = images
+			wi.gridEligible = localProbed && frameGridEligible(wi.end-wi.start, wi.gridOpts)
 		}
 		if slot.SyncOnly {
 			fallbackItems = append(fallbackItems, wi)
@@ -1108,30 +1112,25 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	batchClient, batchEnabled := w.frameGridBatchClient()
 	if batchEnabled && localProbed && len(workItems) > 0 {
 		useAsyncBatch := w.QueueClient != nil
+		lease := activityReviewLeaseDuration
+		if !useAsyncBatch {
+			lease += w.geminiBatchTimeout()
+		}
 		type batchPreparedItem struct {
-			wi            preparedWindowInputs
-			prompt        string
-			images        [][]byte
-			thinkingLevel string
-			rawBytes      int
+			input    activityReviewWindowInput
+			request  gemini.BatchFrameGridRequest
+			rawBytes int
 		}
 		now := time.Now().UTC()
+		reviewSchema := activityReviewResponseSchema()
 		batchReady := make([]batchPreparedItem, 0, len(workItems))
 		for _, wi := range workItems {
-			if !wi.slot.Valid || wi.slot.WinEnd > duration+0.001 || (wi.slot.NextAttemptAt != nil && wi.slot.NextAttemptAt.After(now)) {
-				fallbackItems = append(fallbackItems, wi)
-				continue
-			}
-			segStart := time.Duration(wi.slot.WinStart * float64(time.Second))
-			segEnd := time.Duration(wi.slot.WinEnd * float64(time.Second))
-			gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, w.activityReviewFrameGridOptions())
-			gridOpts.ReferenceImages = wi.trackingImages
-			if !frameGridEligible(segEnd-segStart, gridOpts) {
+			if !wi.gridEligible || (wi.slot.NextAttemptAt != nil && wi.slot.NextAttemptAt.After(now)) {
 				fallbackItems = append(fallbackItems, wi)
 				continue
 			}
 			sheets, _, _, extErr := ExtractFrameGridsForInterval(
-				withWorkerMediaRuntime(ctx, w), localPath, segStart, segEnd, gridOpts,
+				withWorkerMediaRuntime(ctx, w), localPath, wi.start, wi.end, wi.gridOpts,
 			)
 			if extErr != nil {
 				var firstChunkID uint
@@ -1146,23 +1145,24 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				fallbackItems = append(fallbackItems, wi)
 				continue
 			}
-			wi.preparedSheets = sheets
-			basePrompt := buildActivityReviewWindowPrompt(session, rows, wi.slot, target, wi.trackingPrompt)
-			images, fullPrompt := buildPreparedFrameGridPayload(sheets, basePrompt, gridOpts)
-			rawBytes := len(fullPrompt)
-			for _, img := range images {
-				rawBytes += len(img)
-			}
+			wi.sheets = sheets
+			images, fullPrompt := buildPreparedFrameGridPayload(sheets, wi.prompt, wi.gridOpts)
+			rawBytes := pass2WindowInlineRawBytes(fullPrompt, images)
 			if rawBytes > activityReviewBatchMaxSingleRawBytes {
 				fallbackItems = append(fallbackItems, wi)
 				continue
 			}
 			batchReady = append(batchReady, batchPreparedItem{
-				wi:            wi,
-				prompt:        fullPrompt,
-				images:        images,
-				thinkingLevel: normalizeFrameGridOptions(gridOpts).ThinkingLevel,
-				rawBytes:      rawBytes,
+				input:    wi,
+				rawBytes: rawBytes,
+				request: gemini.BatchFrameGridRequest{
+					Images:          images,
+					MIMEType:        "image/jpeg",
+					Prompt:          fullPrompt,
+					ThinkingLevel:   wi.gridOpts.ThinkingLevel,
+					ResponseSchema:  reviewSchema,
+					MaxOutputTokens: video_analysis.ActivityReviewMaxOutputTokens,
+				},
 			})
 		}
 
@@ -1171,47 +1171,28 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			if err := checkSessionWork(ctx); err != nil {
 				return err
 			}
-			type reservedBatchItem struct {
-				item       batchPreparedItem
-				attemptNum int
-			}
-			reserved := make([]reservedBatchItem, 0, len(indices))
-			lease := activityReviewLeaseDuration
-			if !useAsyncBatch {
-				lease += w.geminiBatchTimeout()
-			}
+			// Batch responses are positional. Only reserved windows get a request.
+			reqs := make([]gemini.BatchFrameGridRequest, 0, len(indices))
+			winKeys := make([]string, 0, len(indices))
+			attemptNums := make([]int, 0, len(indices))
+			reserved := make([]activityReviewWindowInput, 0, len(indices))
 			for _, idx := range indices {
 				item := batchReady[idx]
-				attemptNum, reserveErr := w.reserveActivityReviewWindowAttemptWithLease(ctx, p, item.wi.slot.Key, workerToken, lease)
+				key := item.input.slot.Key
+				attemptNum, reserveErr := w.reserveActivityReviewWindowAttemptWithLease(ctx, p, key, workerToken, lease)
 				if reserveErr != nil {
 					if errors.Is(reserveErr, errActivityWindowExhausted) || errors.Is(reserveErr, errActivityWindowLeaseLost) || errors.Is(reserveErr, errActivitySourceSuperseded) {
 						continue
 					}
 					return reserveErr
 				}
-				reserved = append(reserved, reservedBatchItem{item: item, attemptNum: attemptNum})
+				reqs = append(reqs, item.request)
+				winKeys = append(winKeys, key)
+				attemptNums = append(attemptNums, attemptNum)
+				reserved = append(reserved, item.input)
 			}
 			if len(reserved) == 0 {
 				continue
-			}
-
-			reqs := make([]gemini.BatchFrameGridRequest, 0, len(reserved))
-			winKeys := make([]string, 0, len(reserved))
-			attemptNums := make([]int, 0, len(reserved))
-			byKey := make(map[string]preparedWindowInputs, len(reserved))
-			reviewSchema := activityReviewResponseSchema()
-			for _, r := range reserved {
-				reqs = append(reqs, gemini.BatchFrameGridRequest{
-					Images:          r.item.images,
-					MIMEType:        "image/jpeg",
-					Prompt:          r.item.prompt,
-					ThinkingLevel:   r.item.thinkingLevel,
-					ResponseSchema:  reviewSchema,
-					MaxOutputTokens: video_analysis.ActivityReviewMaxOutputTokens,
-				})
-				winKeys = append(winKeys, r.item.wi.slot.Key)
-				attemptNums = append(attemptNums, r.attemptNum)
-				byKey[r.item.wi.slot.Key] = r.item.wi
 			}
 
 			var batchResults []gemini.BatchSegmentResult
@@ -1280,19 +1261,18 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				if syncErr := w.markActivityReviewWindowsSyncOnly(ctx, p, workerToken, winKeys); syncErr != nil && !errors.Is(syncErr, errActivitySourceSuperseded) {
 					return syncErr
 				}
-				for _, r := range reserved {
-					fallbackItems = append(fallbackItems, r.item.wi)
-				}
+				fallbackItems = append(fallbackItems, reserved...)
 				continue
 			}
 			retryNextAt, applyErr := w.applyActivityReviewBatchResults(ctx, p, rows, slotsByKey, workerToken, "", winKeys, attemptNums, batchResults)
 			if applyErr != nil {
 				return applyErr
 			}
-			for wk, nextAt := range retryNextAt {
-				wi := byKey[wk]
-				wi.slot.NextAttemptAt = &nextAt
-				fallbackItems = append(fallbackItems, wi)
+			for _, wi := range reserved {
+				if nextAt, retry := retryNextAt[wi.slot.Key]; retry {
+					wi.slot.NextAttemptAt = &nextAt
+					fallbackItems = append(fallbackItems, wi)
+				}
 			}
 		}
 	} else {
@@ -1306,33 +1286,17 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 	}
 	sem := make(chan struct{}, maxConcurrentSegmentAnalyses)
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		fatalErr error
+		wg         sync.WaitGroup
+		firstError sync.Once
+		fatalErr   error
 	)
-	recordFatal := func(e error) {
-		if e == nil || errors.Is(e, errActivitySourceSuperseded) || errors.Is(e, errActivityWindowLeaseLost) {
-			return
-		}
-		errMu.Lock()
-		if fatalErr == nil {
-			fatalErr = e
-		}
-		errMu.Unlock()
-	}
-
-	for _, item := range fallbackItems {
-		wg.Add(1)
-		go func(wi preparedWindowInputs) {
-			defer wg.Done()
-			if err := w.executeActivityReviewWindowWithRetry(
-				ctx, p, session, rows, localPath, duration, localProbed,
-				ensureUploaded, target, wi.slot, wi.trackingPrompt, wi.trackingImages,
-				wi.preparedSheets, workerToken, sem,
-			); err != nil {
-				recordFatal(err)
+	for _, wi := range fallbackItems {
+		wg.Go(func() {
+			err := w.executeActivityReviewWindowWithRetry(ctx, p, rows, localPath, ensureUploaded, wi, workerToken, sem)
+			if err != nil && !errors.Is(err, errActivitySourceSuperseded) && !errors.Is(err, errActivityWindowLeaseLost) {
+				firstError.Do(func() { fatalErr = err })
 			}
-		}(item)
+		})
 	}
 	wg.Wait()
 
@@ -1376,6 +1340,13 @@ func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysis
 	if hasActivityBatchTravelingPolicyContext(session, rows, slot.Indices) {
 		batchPolicy = promptpkg.TravelingMovementPolicyPrompt
 	}
+	var hints []string
+	for _, raw := range movementHintsFromDocument(session.MovementHints) {
+		if name := activity.CanonicalMovement(raw); strings.HasSuffix(name, "Clean & Jerk") {
+			hints = appendUniqueFold(hints, name)
+		}
+	}
+	batchPolicy += promptpkg.BuildMovementHintsContext(hints)
 	return promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt + fmt.Sprintf(
 		"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
 		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
@@ -1406,44 +1377,33 @@ func parseAndOwnActivityReviewWindow(raw string, slot activityReviewWindowSlot, 
 	return chunkReviews, nil
 }
 
+// Batch submission and synchronous retries use the same media interval and prompt.
+type activityReviewWindowInput struct {
+	slot         activityReviewWindowSlot
+	inBounds     bool
+	start, end   time.Duration
+	prompt       string
+	gridOpts     FrameGridOptions
+	gridEligible bool
+	sheets       []FrameGridSheet
+}
+
 func (w *Worker) executeActivityReviewWindowWithRetry(
 	ctx context.Context,
 	p activityReviewPayload,
-	session db.Session,
 	rows []db.ChunkAnalysisResult,
 	localPath string,
-	duration float64,
-	localProbed bool,
 	ensureUploaded func(context.Context) (*gemini.UploadResult, error),
-	target string,
-	slot activityReviewWindowSlot,
-	trackingPrompt string,
-	trackingImages [][]byte,
-	preExtractedSheets []FrameGridSheet,
+	wi activityReviewWindowInput,
 	workerToken string,
 	sem chan struct{},
 ) error {
-	if !slot.Valid || slot.WinEnd > duration+0.001 {
+	slot := wi.slot
+	if !wi.inBounds {
 		return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, "out_of_bounds", "invalid or out-of-bounds activity review window")
 	}
 
-	prompt := buildActivityReviewWindowPrompt(session, rows, slot, target, trackingPrompt)
-
-	segStart := time.Duration(slot.WinStart * float64(time.Second))
-	segEnd := time.Duration(slot.WinEnd * float64(time.Second))
-	gridOpts := resolveFrameGridOptionsForDuration(segEnd-segStart, w.activityReviewFrameGridOptions())
-	gridOpts.ReferenceImages = trackingImages
-
-	var (
-		preparedSheets   []FrameGridSheet
-		framesReady      bool
-		useVideoFallback bool
-		firstChunkID     uint
-	)
-	if len(preExtractedSheets) > 0 {
-		preparedSheets = preExtractedSheets
-		framesReady = true
-	}
+	var firstChunkID uint
 	if len(slot.ChunkIDs) > 0 {
 		firstChunkID = slot.ChunkIDs[0]
 	}
@@ -1456,6 +1416,8 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		}
 	}
 
+	// After the first attempt, reuse either the extracted sheets or the video fallback.
+	prepared := len(wi.sheets) > 0
 	for {
 		if err := checkSessionWork(ctx); err != nil {
 			return err
@@ -1469,40 +1431,26 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		}
 		semWait := time.Since(waitStart)
 
-		var (
-			slotWait   time.Duration
-			extractDur time.Duration
-			reusedPrep bool
-		)
-
-		if !framesReady && !useVideoFallback {
-			if localProbed && frameGridEligible(segEnd-segStart, gridOpts) {
-				sheets, mediaWait, extDur, extErr := ExtractFrameGridsForInterval(
-					withWorkerMediaRuntime(ctx, w), localPath, segStart, segEnd, gridOpts,
-				)
-				slotWait = mediaWait
-				extractDur = extDur
-				if extErr != nil {
-					w.logger.Warn("frame grid extraction failed for activity review window; falling back to video segment analysis",
-						zap.String("session_id", p.SessionID),
-						zap.String("window_key", slot.Key),
-						zap.Uint("chunk_id", firstChunkID),
-						zap.Float64("win_start", slot.WinStart),
-						zap.Float64("win_end", slot.WinEnd),
-						zap.Int64("wait_ms", (semWait+slotWait).Milliseconds()),
-						zap.Int64("extract_ms", extractDur.Milliseconds()),
-						zap.Error(extErr))
-					useVideoFallback = true
-				} else {
-					preparedSheets = sheets
-					framesReady = true
-				}
-			} else {
-				useVideoFallback = true
+		var slotWait, extractDur time.Duration
+		reusedPrep := prepared
+		if !prepared && wi.gridEligible {
+			var extErr error
+			wi.sheets, slotWait, extractDur, extErr = ExtractFrameGridsForInterval(
+				withWorkerMediaRuntime(ctx, w), localPath, wi.start, wi.end, wi.gridOpts,
+			)
+			if extErr != nil {
+				w.logger.Warn("frame grid extraction failed for activity review window; falling back to video segment analysis",
+					zap.String("session_id", p.SessionID),
+					zap.String("window_key", slot.Key),
+					zap.Uint("chunk_id", firstChunkID),
+					zap.Float64("win_start", slot.WinStart),
+					zap.Float64("win_end", slot.WinEnd),
+					zap.Int64("wait_ms", (semWait+slotWait).Milliseconds()),
+					zap.Int64("extract_ms", extractDur.Milliseconds()),
+					zap.Error(extErr))
 			}
-		} else {
-			reusedPrep = true
 		}
+		prepared = true
 
 		totalWaitMs := (semWait + slotWait).Milliseconds()
 		extractMs := extractDur.Milliseconds()
@@ -1522,28 +1470,19 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		callCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
 		structuredCtx := withActivityReviewStructuredOutput(callCtx)
 		var (
-			raw     string
-			usage   *gemini.TokenUsage
-			callErr error
+			raw        string
+			usage      *gemini.TokenUsage
+			attemptErr error
 		)
-		if framesReady {
-			raw, usage, callErr = w.AnalyzePreparedFrameGrids(structuredCtx, preparedSheets, prompt, gemini.ModelHydrogen4, gridOpts)
+		if len(wi.sheets) > 0 {
+			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, wi.gridOpts)
+		} else if up, upErr := ensureUploaded(callCtx); upErr != nil {
+			attemptErr = upErr
 		} else {
-			up, upErr := ensureUploaded(callCtx)
-			if upErr != nil {
-				callErr = upErr
-			} else {
-				segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
-				if len(trackingImages) > 0 {
-					raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, trackingImages,
-					)
-				} else {
-					raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModel(
-						segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
-					)
-				}
-			}
+			segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
+			raw, usage, attemptErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
+				segCtx, up.FileURI, up.MIMEType, wi.start, wi.end, wi.prompt, gemini.ModelHydrogen4, wi.gridOpts.ReferenceImages,
+			)
 		}
 		cancel()
 		aiMs := time.Since(aiStart).Milliseconds()
@@ -1552,104 +1491,17 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, slot.Key, attemptNum)
 		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey, usage)
 
-		if callErr != nil {
-			if err := checkSessionWork(ctx); err != nil {
-				return err
-			}
-			retryable := isRetryableActivityReviewAIError(ctx, callErr) && attemptNum < activityReviewMaxWindowAttempts
-			delay := time.Duration(0)
-			if retryable {
-				delay = activityReviewRetryDelay(attemptNum, callErr)
-			}
-			w.logger.Warn("activity review window attempt failed",
-				zap.String("session_id", p.SessionID),
-				zap.String("window_key", slot.Key),
-				zap.Uint("chunk_id", firstChunkID),
-				zap.Int("batch_chunks", len(slot.Indices)),
-				zap.Float64("win_start", slot.WinStart),
-				zap.Float64("win_end", slot.WinEnd),
-				zap.Float64("core_start", slot.CoreStart),
-				zap.Float64("core_end", slot.CoreEnd),
-				zap.String("stage", "ai_call"),
-				zap.Int("attempt", attemptNum),
-				zap.Int("max_attempts", activityReviewMaxWindowAttempts),
-				zap.Bool("retryable", retryable),
-				zap.Bool("reused_frames", reusedPrep),
-				zap.Int64("wait_ms", totalWaitMs),
-				zap.Int64("extract_ms", extractMs),
-				zap.Int64("ai_ms", aiMs),
-				zap.Int64("parse_ms", 0),
-				zap.Int64("backoff_ms", delay.Milliseconds()),
-				zap.Error(callErr),
-			)
-			if !retryable {
-				return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, "ai_call", callErr.Error())
-			}
-			nextAt := time.Now().UTC().Add(delay)
-			if err := w.recordActivityReviewWindowBackoff(ctx, p, slot.Key, workerToken, "ai_call", callErr.Error(), nextAt); err != nil {
-				if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
-					return nil
-				}
-				return err
-			}
-			if err := w.sleepActivityReview(ctx, delay); err != nil {
-				return err
-			}
-			continue
+		stage := "ai_call"
+		var chunkReviews []activity.ReviewedChunk
+		var parseMs int64
+		if attemptErr == nil {
+			stage = "parse"
+			parseStart := time.Now()
+			chunkReviews, attemptErr = parseAndOwnActivityReviewWindow(raw, slot, rows)
+			parseMs = time.Since(parseStart).Milliseconds()
 		}
 
-		parseStart := time.Now()
-		chunkReviews, parseErr := parseAndOwnActivityReviewWindow(raw, slot, rows)
-		parseMs := time.Since(parseStart).Milliseconds()
-		if parseErr != nil {
-			if err := checkSessionWork(ctx); err != nil {
-				return err
-			}
-			retryable := isRetryableActivityReviewParseAttempt(ctx, attemptNum)
-			delay := time.Duration(0)
-			if retryable {
-				delay = activityReviewParseRetryDelay
-			}
-			w.logger.Warn("activity review window attempt failed",
-				zap.String("session_id", p.SessionID),
-				zap.String("window_key", slot.Key),
-				zap.Uint("chunk_id", firstChunkID),
-				zap.Int("batch_chunks", len(slot.Indices)),
-				zap.Float64("win_start", slot.WinStart),
-				zap.Float64("win_end", slot.WinEnd),
-				zap.Float64("core_start", slot.CoreStart),
-				zap.Float64("core_end", slot.CoreEnd),
-				zap.String("stage", "parse"),
-				zap.Int("attempt", attemptNum),
-				zap.Int("max_attempts", activityReviewMaxWindowAttempts),
-				zap.Bool("retryable", retryable),
-				zap.Bool("reused_frames", reusedPrep),
-				zap.Int64("wait_ms", totalWaitMs),
-				zap.Int64("extract_ms", extractMs),
-				zap.Int64("ai_ms", aiMs),
-				zap.Int64("parse_ms", parseMs),
-				zap.Int64("backoff_ms", delay.Milliseconds()),
-				zap.Int("raw_len", len(raw)),
-				zap.String("raw_snippet", truncateActivityReviewRawSnippet(raw, activityReviewRawSnippetMaxRunes)),
-				zap.Error(parseErr),
-			)
-			if !retryable {
-				return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, "parse", parseErr.Error())
-			}
-			nextAt := time.Now().UTC().Add(delay)
-			if err := w.recordActivityReviewWindowBackoff(ctx, p, slot.Key, workerToken, "parse", parseErr.Error(), nextAt); err != nil {
-				if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
-					return nil
-				}
-				return err
-			}
-			if err := w.sleepActivityReview(ctx, delay); err != nil {
-				return err
-			}
-			continue
-		}
-
-		w.logger.Info("activity review window",
+		fields := []zap.Field{
 			zap.String("session_id", p.SessionID),
 			zap.String("window_key", slot.Key),
 			zap.Uint("chunk_id", firstChunkID),
@@ -1664,16 +1516,42 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 			zap.Int64("extract_ms", extractMs),
 			zap.Int64("ai_ms", aiMs),
 			zap.Int64("parse_ms", parseMs),
-			zap.Bool("failed", false),
+		}
+		if attemptErr == nil {
+			w.logger.Info("activity review window", append(fields, zap.Bool("failed", false))...)
+			return w.saveActivityReviewWindowSuccess(ctx, p, slot.Key, workerToken, chunkReviews)
+		}
+		if err := checkSessionWork(ctx); err != nil {
+			return err
+		}
+		delay := activityReviewRetryDelay(ctx, stage, attemptNum, attemptErr)
+		fields = append(fields,
+			zap.String("stage", stage),
+			zap.Int("max_attempts", activityReviewMaxWindowAttempts),
+			zap.Bool("retryable", delay > 0),
+			zap.Int64("backoff_ms", delay.Milliseconds()),
+			zap.Error(attemptErr),
 		)
-
-		if err := w.saveActivityReviewWindowSuccess(ctx, p, slot.Key, workerToken, chunkReviews); err != nil {
+		if stage == "parse" {
+			fields = append(fields,
+				zap.Int("raw_len", len(raw)),
+				zap.String("raw_snippet", truncateActivityReviewRawSnippet(raw, activityReviewRawSnippetMaxRunes)),
+			)
+		}
+		w.logger.Warn("activity review window attempt failed", fields...)
+		if delay == 0 {
+			return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, stage, attemptErr.Error())
+		}
+		nextAt := time.Now().UTC().Add(delay)
+		if err := w.recordActivityReviewWindowBackoff(ctx, p, slot.Key, workerToken, stage, attemptErr.Error(), nextAt); err != nil {
 			if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
 				return nil
 			}
 			return err
 		}
-		return nil
+		if err := w.sleepActivityReview(ctx, delay); err != nil {
+			return err
+		}
 	}
 }
 
@@ -1819,7 +1697,7 @@ func (w *Worker) saveActivityReviewWindowSuccess(
 	windowKey, workerToken string,
 	chunkReviews []activity.ReviewedChunk,
 ) error {
-	return w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, stored *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
+	err := w.updateActivityReviewLedgerTx(ctx, p, func(_ *gorm.DB, _ *db.Session, _ []db.ChunkAnalysisResult, stored *activity.Summary, ledger *activityReviewWindowLedger) (bool, string, error) {
 		slot := findActivityReviewWindowByKey(ledger, windowKey)
 		if slot == nil || slot.State != "pending" || slot.LeaseToken != workerToken {
 			return false, "", errActivityWindowLeaseLost
@@ -1839,6 +1717,10 @@ func (w *Worker) saveActivityReviewWindowSuccess(
 		}
 		return true, state, nil
 	})
+	if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
+		return nil
+	}
+	return err
 }
 
 func (w *Worker) markActivityReviewWindowFailed(
@@ -2577,72 +2459,53 @@ func (w *Worker) applyActivityReviewBatchResults(
 		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, windowKey, attemptNum)
 		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review:batch", reqKey, res.Usage)
 
-		var firstChunkID uint
-		if len(slot.ChunkIDs) > 0 {
-			firstChunkID = slot.ChunkIDs[0]
-		}
-		if res.Err != nil {
-			if err := checkSessionWork(ctx); err != nil {
-				return nil, err
-			}
-			retryable := isRetryableActivityReviewAIError(ctx, res.Err) && attemptNum < activityReviewMaxWindowAttempts
-			if !retryable {
-				if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, "ai_call", res.Err.Error()); err != nil {
+		stage, attemptErr := "ai_call", res.Err
+		if attemptErr == nil {
+			stage = "parse"
+			var chunkReviews []activity.ReviewedChunk
+			chunkReviews, attemptErr = parseAndOwnActivityReviewWindow(res.Analysis, slot, rows)
+			if attemptErr == nil {
+				if err := w.saveActivityReviewWindowSuccess(ctx, p, windowKey, workerToken, chunkReviews); err != nil {
 					return nil, err
 				}
 				continue
 			}
-			delay := activityReviewRetryDelay(attemptNum, res.Err)
-			nextAt := time.Now().UTC().Add(delay)
-			if err := w.recordActivityReviewWindowBackoff(ctx, p, windowKey, workerToken, "ai_call", res.Err.Error(), nextAt); err != nil {
-				if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
-					continue
-				}
-				return nil, err
-			}
-			retryNextAt[windowKey] = nextAt
-			continue
 		}
-
-		chunkReviews, parseErr := parseAndOwnActivityReviewWindow(res.Analysis, slot, rows)
-		if parseErr != nil {
-			if err := checkSessionWork(ctx); err != nil {
-				return nil, err
+		if err := checkSessionWork(ctx); err != nil {
+			return nil, err
+		}
+		delay := activityReviewRetryDelay(ctx, stage, attemptNum, attemptErr)
+		if stage == "parse" {
+			var firstChunkID uint
+			if len(slot.ChunkIDs) > 0 {
+				firstChunkID = slot.ChunkIDs[0]
 			}
-			retryable := isRetryableActivityReviewParseAttempt(ctx, attemptNum)
 			w.logger.Warn("activity review batch window attempt failed",
 				zap.String("session_id", p.SessionID),
 				zap.String("window_key", windowKey),
 				zap.Uint("chunk_id", firstChunkID),
-				zap.String("stage", "parse"),
+				zap.String("stage", stage),
 				zap.Int("attempt", attemptNum),
 				zap.Int("max_attempts", activityReviewMaxWindowAttempts),
-				zap.Bool("retryable", retryable),
+				zap.Bool("retryable", delay > 0),
 				zap.Int("raw_len", len(res.Analysis)),
 				zap.String("raw_snippet", truncateActivityReviewRawSnippet(res.Analysis, activityReviewRawSnippetMaxRunes)),
-				zap.Error(parseErr))
-			if !retryable {
-				if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, "parse", parseErr.Error()); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			nextAt := time.Now().UTC().Add(activityReviewParseRetryDelay)
-			if err := w.recordActivityReviewWindowBackoff(ctx, p, windowKey, workerToken, "parse", parseErr.Error(), nextAt); err != nil {
-				if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
-					continue
-				}
+				zap.Error(attemptErr))
+		}
+		if delay == 0 {
+			if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, stage, attemptErr.Error()); err != nil {
 				return nil, err
 			}
-			retryNextAt[windowKey] = nextAt
 			continue
 		}
-		if err := w.saveActivityReviewWindowSuccess(ctx, p, windowKey, workerToken, chunkReviews); err != nil {
+		nextAt := time.Now().UTC().Add(delay)
+		if err := w.recordActivityReviewWindowBackoff(ctx, p, windowKey, workerToken, stage, attemptErr.Error(), nextAt); err != nil {
 			if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
 				continue
 			}
 			return nil, err
 		}
+		retryNextAt[windowKey] = nextAt
 	}
 	return retryNextAt, nil
 }
