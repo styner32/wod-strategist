@@ -56,6 +56,25 @@ func (w pass2Window) core() Segment {
 	return core
 }
 
+func (w pass2Window) clipBounds() (float64, float64) {
+	if w.ClipEnd > w.ClipStart {
+		return w.ClipStart.Seconds(), w.ClipEnd.Seconds()
+	}
+	start, startOK := parseSegmentTimestamp(w.Seg.Start)
+	end, endOK := parseSegmentTimestamp(w.Seg.End)
+	if !startOK || !endOK {
+		return 0, 0
+	}
+	return start.Seconds(), end.Seconds()
+}
+
+func (w pass2Window) coreBounds() (float64, float64) {
+	if w.CoreEnd > w.CoreStart {
+		return w.CoreStart, w.CoreEnd
+	}
+	return w.clipBounds()
+}
+
 // The pause check is anchored at the edge being extended.
 func touchesWithoutPause(edge, other float64, hardBoundaries []float64) bool {
 	const tolerance = 0.05
@@ -463,14 +482,16 @@ type pass2Results struct {
 }
 
 func (r *pass2Results) addWindow(index int, win pass2Window, text string, newWOD bool) {
-	intervals, gaps := parseWorkoutObservations(text, win.Seg, index)
+	clipStart, clipEnd := win.clipBounds()
+	coreStart, coreEnd := win.coreBounds()
+	intervals, gaps := parseWorkoutObservationsInBounds(text, clipStart, clipEnd, index)
 	intervals, gaps = ownWindowObservations(intervals, gaps, win)
 	r.intervals = append(r.intervals, intervals...)
 	r.gaps = append(r.gaps, gaps...)
 	r.highlights = append(r.highlights, parseHighlightCandidates(text, highlightSource{
 		Index:           index,
-		Start:           win.ClipStart.Seconds(),
-		End:             win.ClipEnd.Seconds(),
+		Start:           clipStart,
+		End:             clipEnd,
 		Movement:        win.Seg.Type,
 		HasBounds:       true,
 		HardGapBoundary: !win.Split,
@@ -484,11 +505,11 @@ func (r *pass2Results) addWindow(index int, win pass2Window, text string, newWOD
 	fmt.Fprintf(&r.output, "\n\n---\n## 세그먼트 %d: %s (%s ~ %s)\n\n", index+1, header.Type, header.Start, header.End)
 	r.output.WriteString(text)
 
-	if !newWOD || isFullyObservedRestWindow(core, intervals, gaps) {
+	if !newWOD || isFullyObservedRestWindowInBounds(coreStart, coreEnd, intervals, gaps) {
 		return
 	}
 	// Only a missing block permits fallback. An invalid block leaves coverage incomplete.
-	evidence, ok := decodeWODEvidenceList(text, win.Seg)
+	evidence, ok := decodeWODEvidenceListInBounds(text, clipStart, clipEnd)
 	if ok {
 		evidence = clipWODEvidence(evidence, win)
 		ok = len(evidence) > 0
@@ -516,7 +537,14 @@ const wodEvidenceFence = "```wod_evidence"
 // object or an array, so one continuous bout can carry several movements.
 // The bool is false when no valid evidence exists.
 func decodeWODEvidenceList(text string, seg Segment) ([]wodSegmentEvidence, bool) {
-	lo, hi := convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()
+	return decodeWODEvidenceListInBounds(
+		text,
+		convertToSeconds(seg.Start).Seconds(),
+		convertToSeconds(seg.End).Seconds(),
+	)
+}
+
+func decodeWODEvidenceListInBounds(text string, lo, hi float64) ([]wodSegmentEvidence, bool) {
 	valid := []wodSegmentEvidence{}
 	rest := text
 	for {

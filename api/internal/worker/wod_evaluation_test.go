@@ -38,6 +38,21 @@ var _ = Describe("trimWODSegments", func() {
 		Expect(convertToSeconds(got[0].Start).Seconds()).To(Equal(15.0))
 		Expect(got[1].Start).To(Equal("00:30"))
 	})
+
+	It("drops segments with malformed timestamps while preserving valid 0:00 segments", func() {
+		seconds := 0.0
+		segments := []Segment{
+			{Start: "00:00", End: "00:10", Type: "Burpee"},
+			{Start: "bad", End: "00:20", Type: "Air Squat"},
+			{Start: "00:20", End: "bad", Type: "Pull-up"},
+		}
+
+		got := trimWODSegments(
+			segments,
+			wodeval.Start{Seconds: &seconds, Status: "confirmed"},
+		)
+		Expect(got).To(Equal([]Segment{{Start: "00:00", End: "00:10", Type: "Burpee"}}))
+	})
 })
 
 var _ = Describe("decodeWODEvidenceList", func() {

@@ -34,7 +34,14 @@ type workoutObservationInterval struct {
 func parseWorkoutObservations(text string, seg Segment, index int) ([]workoutprogress.Interval, []workoutprogress.Gap) {
 	start, e1 := parseTimestampToSeconds(seg.Start)
 	end, e2 := parseTimestampToSeconds(seg.End)
-	if e1 != nil || e2 != nil || !activity.ValidInterval(start, end) {
+	if e1 != nil || e2 != nil {
+		return nil, nil
+	}
+	return parseWorkoutObservationsInBounds(text, start, end, index)
+}
+
+func parseWorkoutObservationsInBounds(text string, start, end float64, index int) ([]workoutprogress.Interval, []workoutprogress.Gap) {
+	if !activity.ValidInterval(start, end) {
 		return nil, nil
 	}
 	unknown := func(reason string) ([]workoutprogress.Interval, []workoutprogress.Gap) {

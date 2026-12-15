@@ -27,16 +27,15 @@ type mergedInterval struct {
 func toIntervals(entries []FocusEntry) []mergedInterval {
 	intervals := make([]mergedInterval, 0, len(entries))
 	for _, e := range entries {
-		start := convertToSeconds(e.Start).Seconds()
-		end := convertToSeconds(e.End).Seconds()
-
-		if end <= start {
+		start, startOK := parseSegmentTimestamp(e.Start)
+		end, endOK := parseSegmentTimestamp(e.End)
+		if !startOK || !endOK || end <= start {
 			continue
 		}
 
 		intervals = append(intervals, mergedInterval{
-			StartSecs: start,
-			EndSecs:   end,
+			StartSecs: start.Seconds(),
+			EndSecs:   end.Seconds(),
 			Reasons:   []string{e.Reason},
 		})
 	}

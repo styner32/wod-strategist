@@ -326,7 +326,12 @@ func skippedNonExerciseGaps(skipped, selected []Segment) []workoutprogress.Gap {
 	}
 	selectedTimes := segmentTimes(selected)
 	for _, seg := range skipped {
-		pieces := [][2]float64{{convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()}}
+		segStart, startOK := parseSegmentTimestamp(seg.Start)
+		segEnd, endOK := parseSegmentTimestamp(seg.End)
+		if !startOK || !endOK || segEnd <= segStart {
+			continue
+		}
+		pieces := [][2]float64{{segStart.Seconds(), segEnd.Seconds()}}
 		for _, sel := range selectedTimes {
 			start, end := sel.start.Seconds(), sel.end.Seconds()
 			next := make([][2]float64, 0, len(pieces)+1)

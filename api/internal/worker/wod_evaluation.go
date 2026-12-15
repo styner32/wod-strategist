@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"time"
 
@@ -136,22 +135,26 @@ type wodStartProbe struct {
 }
 
 func buildWODStartProbes(segments []Segment, videoDuration time.Duration, maxAttempts int) []wodStartProbe {
+	return buildWODStartProbesFromTimed(toTimedSegments(segments), videoDuration, maxAttempts)
+}
+
+func buildWODStartProbesFromTimed(segments []timedSegment, videoDuration time.Duration, maxAttempts int) []wodStartProbe {
 	probes := make([]wodStartProbe, 0, maxAttempts)
-	// filterSegments sorts by start time. A later probe is reached only if
+	// filterTimedSegments sorts by start time. A later probe is reached only if
 	// every earlier window was verified to contain no target exercise.
 	var coveredUntil time.Duration
-	for _, seg := range segments {
+	for _, ts := range segments {
 		if len(probes) >= maxAttempts {
 			break
 		}
-		segEnd := min(convertToSeconds(seg.End), videoDuration)
+		segEnd := min(ts.end, videoDuration)
 		if segEnd <= coveredUntil {
 			continue
 		}
-		candidate := convertToSeconds(seg.Start)
+		candidate := ts.start
 		lookAhead := max(wodStartMinPostCandidate, min(segEnd-candidate, wodStartWindowHalfWidth))
 		probe := wodStartProbe{
-			seg:           seg,
+			seg:           ts.seg,
 			candidateSecs: candidate.Seconds(),
 			winStart:      max(0, candidate-wodStartWindowHalfWidth),
 			winEnd:        min(videoDuration, candidate+lookAhead),
@@ -209,8 +212,8 @@ func (w *Worker) detectWODStart(
 		return out
 	}
 
-	segments, end := filterSegmentsWithEnd(segments, upload.VideoDuration)
-	if len(segments) == 0 {
+	timed, end := filterTimedSegments(segments, upload.VideoDuration)
+	if len(timed) == 0 {
 		return out
 	}
 
@@ -223,13 +226,13 @@ func (w *Worker) detectWODStart(
 
 	// when request is empty, try to load a reusable WOD start
 	if len(request) == 0 {
-		if saved, ok := w.loadReusableWODStart(ctx, p, segments, end); ok {
+		if saved, ok := w.loadReusableWODStart(ctx, p, timed, end); ok {
 			return saved
 		}
 	}
 
-	for _, probe := range buildWODStartProbes(segments, upload.VideoDuration, maxWODStartAttempts) {
-		start, tryNext := w.probeWODStartCandidate(ctx, p, upload, segments, probe, end, out, observe...)
+	for _, probe := range buildWODStartProbesFromTimed(timed, upload.VideoDuration, maxWODStartAttempts) {
+		start, tryNext := w.probeWODStartCandidate(ctx, p, upload, timed, probe, end, out, observe...)
 		if !tryNext {
 			return start
 		}
@@ -243,10 +246,12 @@ func trimWODSegments(segments []Segment, start wodeval.Start) []Segment {
 	}
 	out := []Segment{}
 	for _, seg := range segments {
-		if convertToSeconds(seg.End).Seconds() <= *start.Seconds {
+		segStart, startOK := parseSegmentTimestamp(seg.Start)
+		segEnd, endOK := parseSegmentTimestamp(seg.End)
+		if !startOK || !endOK || segEnd.Seconds() <= *start.Seconds {
 			continue
 		}
-		if convertToSeconds(seg.Start).Seconds() < *start.Seconds {
+		if segStart.Seconds() < *start.Seconds {
 			seg.Start = formatSegmentTimestamp(*start.Seconds)
 		}
 		out = append(out, seg)
@@ -291,7 +296,7 @@ func manualWODStart(request []byte, end float64, fallback wodeval.Start) wodeval
 func (w *Worker) loadReusableWODStart(
 	ctx context.Context,
 	p VideoAnalysisPayload,
-	segments []Segment,
+	segments []timedSegment,
 	end float64,
 ) (wodeval.Start, bool) {
 	if w.DB == nil {
@@ -314,7 +319,7 @@ func (w *Worker) loadReusableWODStart(
 	}
 
 	if s.WODStart.Source != "manual" {
-		if _, ok := resolveWODStartInSegments(sec, segments, 0); !ok {
+		if _, ok := resolveWODStartInTimedSegments(sec, segments, 0); !ok {
 			return wodeval.Start{}, false
 		}
 	}
@@ -328,7 +333,7 @@ func (w *Worker) probeWODStartCandidate(
 	ctx context.Context,
 	p VideoAnalysisPayload,
 	upload *gemini.UploadResult,
-	segments []Segment,
+	segments []timedSegment,
 	probe wodStartProbe,
 	end float64,
 	fallback wodeval.Start,
@@ -363,7 +368,7 @@ Choose exactly one decision and give specific visible evidence:
 	}
 
 	maxEnd := min(end, upload.VideoDuration.Seconds())
-	return applyWODStartResponse(text, segments, winStart, winEnd, maxEnd, fallback)
+	return applyWODStartResponseTimed(text, segments, winStart, winEnd, maxEnd, fallback)
 }
 
 func wodStartResponseSchema(videoSecs float64) *genai.Schema {
@@ -388,6 +393,16 @@ func wodStartResponseSchema(videoSecs float64) *genai.Schema {
 func applyWODStartResponse(
 	text string,
 	segments []Segment,
+	winStart, winEnd time.Duration,
+	maxEnd float64,
+	fallback wodeval.Start,
+) (wodeval.Start, bool) {
+	return applyWODStartResponseTimed(text, toTimedSegments(segments), winStart, winEnd, maxEnd, fallback)
+}
+
+func applyWODStartResponseTimed(
+	text string,
+	segments []timedSegment,
 	winStart, winEnd time.Duration,
 	maxEnd float64,
 	fallback wodeval.Start,
@@ -422,7 +437,7 @@ func applyWODStartResponse(
 	if !inWindow(seconds) {
 		return fallback, false
 	}
-	if resolved, ok := resolveWODStartInSegments(seconds, segments, wodStartSegmentLeadTolerance); ok && inWindow(resolved) {
+	if resolved, ok := resolveWODStartInTimedSegments(seconds, segments, wodStartSegmentLeadTolerance); ok && inWindow(resolved) {
 		fallback.Seconds = &resolved
 		fallback.Status = "confirmed"
 		fallback.Evidence = res.Evidence
@@ -432,13 +447,13 @@ func applyWODStartResponse(
 
 // Segments are sorted. The first future start is the only possible correction,
 // and only a fresh AI observation is allowed to lead the segment.
-func resolveWODStartInSegments(seconds float64, segments []Segment, lead float64) (float64, bool) {
-	for _, seg := range segments {
-		start := convertToSeconds(seg.Start).Seconds()
+func resolveWODStartInTimedSegments(seconds float64, segments []timedSegment, lead float64) (float64, bool) {
+	for _, ts := range segments {
+		start := ts.start.Seconds()
 		if seconds < start {
 			return start, seconds >= start-lead
 		}
-		if seconds < convertToSeconds(seg.End).Seconds() {
+		if seconds < ts.end.Seconds() {
 			return seconds, true
 		}
 	}
@@ -616,9 +631,7 @@ func (w *Worker) wodClockChunks(ctx context.Context, p VideoAnalysisPayload) []d
 	if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC").Find(&chunks).Error != nil {
 		return nil
 	}
-	return slices.DeleteFunc(chunks, func(c db.ChunkAnalysisResult) bool {
-		return !debugMediaIntervalValid(c.MediaStartSecs, c.MediaEndSecs) || c.StartSecs == nil || c.EndSecs == nil || *c.EndSecs <= *c.StartSecs
-	})
+	return progressChunksByMediaTime(chunks)
 }
 
 // At a pause, the end belongs to the preceding chunk and the start to the next.

@@ -818,7 +818,12 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	wodContext := promptpkg.BuildWODContext(p.WODDescription)
 
 	for _, seg := range omittedSegments {
-		pass2.gaps = append(pass2.gaps, workoutprogress.Gap{Start: convertToSeconds(seg.Start).Seconds(), End: convertToSeconds(seg.End).Seconds(), Clock: "media", Reason: "segment_budget_omitted"})
+		start, startOK := parseSegmentTimestamp(seg.Start)
+		end, endOK := parseSegmentTimestamp(seg.End)
+		if !startOK || !endOK || end <= start {
+			continue
+		}
+		pass2.gaps = append(pass2.gaps, workoutprogress.Gap{Start: start.Seconds(), End: end.Seconds(), Clock: "media", Reason: "segment_budget_omitted"})
 	}
 	pass2.gaps = append(pass2.gaps, skippedNonExerciseGaps(skippedSegments, indexedSegments)...)
 	type segmentAnalysisResult struct {
@@ -1292,10 +1297,18 @@ func omittedIndexedSegments(indexed, selected []Segment) []Segment {
 // Rest is complete coverage only when the current-window observer directly
 // identifies the target through the entire window. Missing evidence is unknown.
 func isFullyObservedRestWindow(seg Segment, intervals []workoutprogress.Interval, gaps []workoutprogress.Gap) bool {
+	return isFullyObservedRestWindowInBounds(
+		convertToSeconds(seg.Start).Seconds(),
+		convertToSeconds(seg.End).Seconds(),
+		intervals,
+		gaps,
+	)
+}
+
+func isFullyObservedRestWindowInBounds(start, end float64, intervals []workoutprogress.Interval, gaps []workoutprogress.Gap) bool {
 	if len(intervals) == 0 || len(gaps) > 0 {
 		return false
 	}
-	start, end := convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()
 	cursor := start
 	for _, in := range intervals {
 		if in.Activity != "rest" || math.Abs(in.Start-cursor) > 0.01 {
@@ -1339,7 +1352,7 @@ func preserveWarmupTrajectories(all, selected []Segment, budget int) []Segment {
 		if len(matching) == 0 {
 			continue
 		}
-		sort.SliceStable(matching, func(i, j int) bool { return convertToSeconds(matching[i].Start) < convertToSeconds(matching[j].Start) })
+		sortSegmentsByStart(matching)
 		needed := 1
 		if len(matching) > 1 {
 			needed = 2
@@ -1352,7 +1365,7 @@ func preserveWarmupTrajectories(all, selected []Segment, budget int) []Segment {
 	for _, seg := range selected {
 		add(seg)
 	}
-	sort.SliceStable(result, func(i, j int) bool { return convertToSeconds(result[i].Start) < convertToSeconds(result[j].Start) })
+	sortSegmentsByStart(result)
 	return result
 }
 
@@ -1705,6 +1718,35 @@ func parseTriagedSegments(output string, allSegments []Segment, maxSegs int) []S
 
 type segmentBounds struct{ start, end time.Duration }
 
+type timedSegment struct {
+	seg   Segment
+	start time.Duration
+	end   time.Duration
+}
+
+func toTimedSegments(segments []Segment) []timedSegment {
+	out := make([]timedSegment, len(segments))
+	for i, seg := range segments {
+		out[i] = timedSegment{
+			seg:   seg,
+			start: convertToSeconds(seg.Start),
+			end:   convertToSeconds(seg.End),
+		}
+	}
+	return out
+}
+
+func sortSegmentsByStart(segments []Segment) {
+	if len(segments) <= 1 {
+		return
+	}
+	entries := toTimedSegments(segments)
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].start < entries[j].start })
+	for i, entry := range entries {
+		segments[i] = entry.seg
+	}
+}
+
 // Keep the original timestamps for prompts and cache keys.
 func segmentTimes(segments []Segment) []segmentBounds {
 	times := make([]segmentBounds, len(segments))
@@ -1757,21 +1799,28 @@ func filterSegments(segments []Segment, videoDuration time.Duration) []Segment {
 }
 
 func filterSegmentsWithEnd(segments []Segment, videoDuration time.Duration) ([]Segment, float64) {
-	var valid []Segment
+	timed, end := filterTimedSegments(segments, videoDuration)
+	valid := make([]Segment, len(timed))
+	for i, entry := range timed {
+		valid[i] = entry.seg
+	}
+	return valid, end
+}
+
+func filterTimedSegments(segments []Segment, videoDuration time.Duration) ([]timedSegment, float64) {
+	valid := make([]timedSegment, 0, len(segments))
 	var lastEnd time.Duration
-	starts := make(map[string]time.Duration, len(segments))
 	for _, seg := range segments {
 		start, startOK := parseSegmentTimestamp(seg.Start)
 		end, endOK := parseSegmentTimestamp(seg.End)
 		if !startOK || !endOK || start < 0 || start >= videoDuration || end <= start || end > videoDuration+5*time.Second {
 			continue
 		}
-		starts[seg.Start] = start
-		valid = append(valid, seg)
+		valid = append(valid, timedSegment{seg: seg, start: start, end: end})
 		lastEnd = max(lastEnd, end)
 	}
 	sort.SliceStable(valid, func(i, j int) bool {
-		return starts[valid[i].Start] < starts[valid[j].Start]
+		return valid[i].start < valid[j].start
 	})
 	return valid, lastEnd.Seconds()
 }

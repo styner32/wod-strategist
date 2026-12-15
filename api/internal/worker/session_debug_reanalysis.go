@@ -984,60 +984,23 @@ func (w *Worker) prepareSessionDebugGeminiFile(ctx context.Context, run *db.Sess
 		}
 		w.logger.Warn("could not probe cached session debug source; uploading a fresh Files object", zap.Uint("run_id", run.ID), zap.Error(err))
 	}
-	localPath, err := createTempFile("session-debug-reanalysis", ".mp4")
+	file, uploadBytes, err := w.uploadDebugGeminiSource(ctx, "session-debug-reanalysis", "session debug source", run.SourceGCSURI, true)
 	if err != nil {
-		return reusableGeminiFile{}, 0, err
+		return reusableGeminiFile{}, uploadBytes, err
 	}
-	if err := w.StorageClient.DownloadFile(ctx, run.SourceGCSURI, localPath); err != nil {
-		_ = os.Remove(localPath)
-		return reusableGeminiFile{}, 0, fmt.Errorf("download session debug source: %w", err)
-	}
-	var uploadBytes int64
-	if info, err := os.Stat(localPath); err == nil {
-		uploadBytes = info.Size()
-	}
-	upload, err := w.GeminiClient.UploadVideo(ctx, localPath)
-	if err != nil {
-		_ = os.Remove(localPath)
-		if upload != nil && upload.FileName != "" {
-			if deleteErr := w.GeminiClient.DeleteFile(context.Background(), upload.FileName); deleteErr != nil {
-				w.logger.Warn("failed to clean up incomplete session debug upload", zap.Error(deleteErr))
-			}
-		}
-		return reusableGeminiFile{}, uploadBytes, fmt.Errorf("upload session debug source: %w", err)
-	}
-	if upload.VideoDuration <= 0 {
-		if seconds := w.MediaRunner.ProbeVideoDuration(ctx, localPath); seconds > 0 {
-			upload.VideoDuration = secondsDuration(seconds)
-		}
-	}
-	expires := time.Now().UTC().Add(geminiFileCacheTTL)
 	_ = w.DB.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
-		"gemini_file_uri": upload.FileURI, "gemini_file_name": upload.FileName,
-		"gemini_mime_type": upload.MIMEType, "gemini_file_expires_at": expires,
+		"gemini_file_uri": file.URI, "gemini_file_name": file.Name,
+		"gemini_mime_type": file.MIMEType, "gemini_file_expires_at": *file.Expires,
 	}).Error
-	return keepLocalForFrameGrids(reusableGeminiFile{
-		URI: upload.FileURI, Name: upload.FileName, MIMEType: upload.MIMEType,
-		Expires: &expires, Duration: upload.VideoDuration, LocalPath: localPath,
-	}), uploadBytes, nil
+	return keepLocalForFrameGrids(file), uploadBytes, nil
 }
 
 func (w *Worker) findReusableSessionDebugGeminiFile(ctx context.Context, run *db.SessionReanalysisRun) reusableGeminiFile {
 	cutoff := time.Now().UTC().Add(time.Minute)
-	if run.GeminiFileURI != "" && run.GeminiFileName != "" && run.GeminiFileExpiresAt != nil && run.GeminiFileExpiresAt.After(cutoff) && w.geminiFileStillExists(ctx, run.GeminiFileName) {
-		return reusableGeminiFile{URI: run.GeminiFileURI, Name: run.GeminiFileName, MIMEType: run.GeminiMIMEType, Expires: run.GeminiFileExpiresAt}
+	if file, ok := w.reusableGeminiFileIfValid(ctx, run.GeminiFileURI, run.GeminiFileName, run.GeminiMIMEType, run.GeminiFileExpiresAt, cutoff); ok {
+		return file
 	}
-	var previous db.SessionReanalysisRun
-	if err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND source_gcs_uri = ? AND id <> ? AND gemini_file_uri <> '' AND gemini_file_name <> '' AND gemini_file_expires_at > ?",
-		run.ProfileID, run.SessionID, run.SourceGCSURI, run.ID, cutoff).Order("created_at DESC").First(&previous).Error; err == nil && w.geminiFileStillExists(ctx, previous.GeminiFileName) {
-		return reusableGeminiFile{URI: previous.GeminiFileURI, Name: previous.GeminiFileName, MIMEType: previous.GeminiMIMEType, Expires: previous.GeminiFileExpiresAt}
-	}
-	var chunk db.ChunkReanalysisRun
-	if err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND source_gcs_uri = ? AND gemini_file_uri <> '' AND gemini_file_name <> '' AND gemini_file_expires_at > ?",
-		run.ProfileID, run.SessionID, run.SourceGCSURI, cutoff).Order("created_at DESC").First(&chunk).Error; err == nil && w.geminiFileStillExists(ctx, chunk.GeminiFileName) {
-		return reusableGeminiFile{URI: chunk.GeminiFileURI, Name: chunk.GeminiFileName, MIMEType: chunk.GeminiMIMEType, Expires: chunk.GeminiFileExpiresAt}
-	}
-	return reusableGeminiFile{}
+	return w.findReusableDebugGeminiFile(ctx, run.SessionID, run.ProfileID, run.SourceGCSURI, 0, run.ID, true, cutoff)
 }
 
 func (w *Worker) downloadAndProbeSessionDebugSource(ctx context.Context, sourceURI string) (time.Duration, string, error) {

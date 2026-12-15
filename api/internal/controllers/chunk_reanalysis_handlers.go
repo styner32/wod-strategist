@@ -7,21 +7,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -249,11 +246,7 @@ func (ctl *Controller) createOrReuseChunkReanalysisRun(
 	createErr := ctl.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Serialize quota and cross-mode active-run checks with whole-session
 		// re-analysis creation for this profile.
-		var lockedProfile db.Profile
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&lockedProfile, target.ProfileID).Error; err != nil {
-			return err
-		}
-		if err := lockActiveSession(tx, target.SessionID, target.ProfileID); err != nil {
+		if err := lockReanalysisProfileAndSession(tx, target.SessionID, target.ProfileID); err != nil {
 			return err
 		}
 
@@ -267,11 +260,8 @@ func (ctl *Controller) createOrReuseChunkReanalysisRun(
 			return nil
 		}
 
-		var count int64
-		if err := tx.Model(&db.SessionReanalysisRun{}).
-			Where("session_id = ? AND profile_id = ? AND status IN ?", target.SessionID, target.ProfileID,
-				[]string{db.SessionReanalysisStatusQueued, db.SessionReanalysisStatusRunning}).
-			Count(&count).Error; err != nil {
+		count, err := countActiveSessionReanalyses(tx, target.SessionID, target.ProfileID)
+		if err != nil {
 			return err
 		}
 		if count > 0 {
@@ -286,9 +276,8 @@ func (ctl *Controller) createOrReuseChunkReanalysisRun(
 		if count > 0 {
 			return errChunkReanalysisActive
 		}
-		if err := tx.Model(&db.ChunkReanalysisRun{}).
-			Where("profile_id = ? AND created_at >= ?", target.ProfileID, time.Now().Add(-chunkReanalysisWindow)).
-			Count(&count).Error; err != nil {
+		count, err = countRecentReanalyses(tx, &db.ChunkReanalysisRun{}, target.ProfileID, chunkReanalysisWindow)
+		if err != nil {
 			return err
 		}
 		if count >= chunkReanalysisDailyQuota {
@@ -614,50 +603,6 @@ func (ctl *Controller) resolveChunkPlaybackSource(ctx context.Context, target *c
 	return objectName, db.ChunkReanalysisSourceChunk, &start, nil, nil
 }
 
-func (ctl *Controller) listSessionVideoObjects(ctx context.Context, profileID uint, sessionID string) ([]string, error) {
-	newPrefix := fmt.Sprintf("videos/%d/%s/", profileID, sessionID)
-	objects, err := ctl.storageClient.ListObjects(ctx, newPrefix)
-	if err != nil {
-		return nil, err
-	}
-	if selectSessionVideoObject(objects, true) != "" {
-		return objects, nil
-	}
-	return ctl.storageClient.ListObjects(ctx, "videos/"+sessionID+"_")
-}
-
-func selectSessionVideoObject(objects []string, preferAnalysis bool) string {
-	best := ""
-	bestScore := 0
-	for _, object := range objects {
-		base := strings.ToLower(filepath.Base(object))
-		score := 0
-		switch {
-		case base == "analysis.mp4":
-			if preferAnalysis {
-				score = 110
-			} else {
-				score = 80
-			}
-		case base == "merged.mp4":
-			if preferAnalysis {
-				score = 100
-			} else {
-				score = 110
-			}
-		case strings.Contains(base, "_merged_") && strings.HasSuffix(base, ".mp4"):
-			score = 95
-		case strings.Contains(base, "_encoded") && strings.HasSuffix(base, ".mp4"):
-			score = 70
-		}
-		if score > bestScore {
-			best = object
-			bestScore = score
-		}
-	}
-	return best
-}
-
 func validMediaInterval(start, end *float64) bool {
 	return start != nil && end != nil && *start >= 0 && *end > *start
 }
@@ -718,80 +663,42 @@ func chunkReanalysisRunResponse(run db.ChunkReanalysisRun) ChunkReanalysisRunRes
 // enqueue the same task after a server crash. A task-ID conflict means the
 // queue already has that exact task.
 func (ctl *Controller) ensureChunkReanalysisTask(ctx context.Context, run *db.ChunkReanalysisRun) error {
-	if run.Status != db.ChunkReanalysisStatusQueued {
-		return nil
-	}
-	if run.TaskID == "" {
-		candidate := uuid.NewString()
-		result := ctl.db.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).
-			Where("id = ? AND task_id = ''", run.ID).Update("task_id", candidate)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected > 0 {
-			run.TaskID = candidate
-		} else if err := ctl.db.WithContext(ctx).Select("task_id", "status").First(run, run.ID).Error; err != nil {
-			return err
-		}
-		if run.Status != db.ChunkReanalysisStatusQueued {
-			return nil
-		}
-	}
-
-	task, err := worker.NewChunkDebugReanalysisTask(run.ID)
-	if err != nil {
-		return err
-	}
-	_, err = ctl.queueClient.Enqueue(task,
-		asynq.TaskID(run.TaskID),
-		asynq.MaxRetry(chunkReanalysisTaskMaxTry),
-		asynq.Timeout(chunkReanalysisTaskTimeout))
-	if errors.Is(err, asynq.ErrTaskIDConflict) {
-		return nil
-	}
-	return err
+	return ctl.ensureQueuedReanalysisTask(
+		ctx,
+		&db.ChunkReanalysisRun{},
+		run.ID,
+		&run.Status,
+		&run.TaskID,
+		db.ChunkReanalysisStatusQueued,
+		worker.NewChunkDebugReanalysisTask,
+		chunkReanalysisTaskMaxTry,
+		chunkReanalysisTaskTimeout,
+	)
 }
 
 func (ctl *Controller) markReanalysisEnqueueFailed(ctx context.Context, runID uint) {
-	now := time.Now().UTC()
-	_ = ctl.db.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).Where("id = ? AND status = ?", runID, "QUEUED").Updates(map[string]any{
-		"status":       db.ChunkReanalysisStatusFailed,
-		"safe_error":   "The re-analysis task could not be queued.",
-		"completed_at": now,
-	}).Error
+	ctl.markQueuedReanalysisEnqueueFailed(
+		ctx,
+		&db.ChunkReanalysisRun{},
+		runID,
+		"QUEUED",
+		db.ChunkReanalysisStatusFailed,
+		"The re-analysis task could not be queued.",
+	)
 }
 
 func isChunkReanalysisUniqueConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "23505") || strings.Contains(message, "duplicate key") ||
-		strings.Contains(message, "idx_chunk_reanalysis_runs_one_active_per_chunk")
+	return isUniqueConstraintConflict(err, "idx_chunk_reanalysis_runs_one_active_per_chunk")
 }
 
 func decodeCreateChunkReanalysisRequest(reader io.Reader) (CreateChunkReanalysisRequest, error) {
-	var request CreateChunkReanalysisRequest
-	decoder := json.NewDecoder(io.LimitReader(reader, 4<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return CreateChunkReanalysisRequest{}, err
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return CreateChunkReanalysisRequest{}, errors.New("request body must contain one JSON object")
-	}
-	return request, nil
+	return decodeStrictJSONObject[CreateChunkReanalysisRequest](reader, 4<<10)
 }
 
 func decodeCreateBatchChunkReanalysisRequest(reader io.Reader) (CreateBatchChunkReanalysisRequest, error) {
-	var request CreateBatchChunkReanalysisRequest
-	decoder := json.NewDecoder(io.LimitReader(reader, 16<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
+	request, err := decodeStrictJSONObject[CreateBatchChunkReanalysisRequest](reader, 16<<10)
+	if err != nil {
 		return CreateBatchChunkReanalysisRequest{}, err
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return CreateBatchChunkReanalysisRequest{}, errors.New("request body must contain one JSON object")
 	}
 	if len(request.ChunkIDs) == 0 {
 		return CreateBatchChunkReanalysisRequest{}, errors.New("chunk_ids are required")
