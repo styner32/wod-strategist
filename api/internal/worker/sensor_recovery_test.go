@@ -40,9 +40,7 @@ var _ = Describe("SensorRecovery", func() {
 	)
 
 	BeforeEach(func() {
-		var err error
-		dbConn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		dbConn = worker.EnsureWorkerTestDB()
 		testhelpers.CleanupDB(dbConn)
 
 		birthYear := 1990

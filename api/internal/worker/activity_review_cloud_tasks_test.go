@@ -41,16 +41,11 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 	)
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		conn = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
 		DeferCleanup(inspector.Close)
-		sqlDB, err := conn.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
 	})
 
 	BeforeEach(func() {

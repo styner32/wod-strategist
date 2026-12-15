@@ -48,13 +48,11 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		transport.New(base).Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").MatchBodyContains(`"thinkingLevel":"MEDIUM"`).MatchBodyContains(`"maxOutputTokens":12288`).MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).MatchBodyContains(`"fileUri":"https://example.test/shared"`).Reply(200).Header("Content-Type", "text/event-stream").Body([]byte("data: " + string(body) + "\n\n"))
 	}
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		conn = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 	})
-	AfterAll(func() { _ = queue.Close(); _ = inspector.Close(); sql, _ := conn.DB(); _ = sql.Close() })
+	AfterAll(func() { _ = queue.Close(); _ = inspector.Close() })
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
 		testhelpers.FlushRedis()

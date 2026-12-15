@@ -95,9 +95,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg/ffprobe are required for exact source duration tests")
 		}
-		var err error
-		database, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database = ensureWorkerTestDB()
 		testhelpers.CleanupDB(database)
 		storageTransport = testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)

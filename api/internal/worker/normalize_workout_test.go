@@ -130,12 +130,9 @@ var _ = Describe("normalize workout", func() {
 
 	It("forwards token usage to the optional observe callback when normalizing workout", func() {
 		transport := testhelpers.NewMockTransport()
-		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:     "test-api-key",
-			BaseURL:    "https://normalize-workout.test",
-			HTTPClient: &http.Client{Transport: transport},
+		client := newTestGeminiClient(transport, func(opts *gemini.Options) {
+			opts.BaseURL = "https://normalize-workout.test"
 		})
-		Expect(err).NotTo(HaveOccurred())
 
 		transport.New("https://normalize-workout.test").
 			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
@@ -171,8 +168,7 @@ var _ = Describe("normalize workout", func() {
 	})
 
 	It("reuses existing NormalizedWorkout from analysis_results without calling Gemini when WODDescription is unchanged", func() {
-		conn, err := testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		conn := ensureWorkerTestDB()
 		testhelpers.CleanupDB(conn)
 		profile := testhelpers.CreateProfile(conn, &db.Profile{})
 		session := testhelpers.CreateSession(conn, &db.Session{
@@ -191,12 +187,9 @@ var _ = Describe("normalize workout", func() {
 		})
 
 		transport := testhelpers.NewMockTransport()
-		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:     "test-api-key",
-			BaseURL:    "https://normalize-workout.test",
-			HTTPClient: &http.Client{Transport: transport},
+		client := newTestGeminiClient(transport, func(opts *gemini.Options) {
+			opts.BaseURL = "https://normalize-workout.test"
 		})
-		Expect(err).NotTo(HaveOccurred())
 
 		w := &Worker{DB: conn, GeminiClient: client, logger: zap.NewNop()}
 		calledObserve := false

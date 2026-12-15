@@ -71,16 +71,11 @@ var _ = Describe("Recording media small pipeline integration", Ordered, func() {
 	var inspector *asynq.Inspector
 
 	BeforeAll(func() {
-		var err error
-		database, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
 		DeferCleanup(inspector.Close)
-		sqlDB, err := database.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)

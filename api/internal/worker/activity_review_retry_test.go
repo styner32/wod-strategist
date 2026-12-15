@@ -84,17 +84,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 	const base = "https://generativelanguage.googleapis.com"
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	AfterAll(func() {
-		if conn != nil {
-			sqlDB, err := conn.DB()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(sqlDB.Close()).To(Succeed())
-		}
+		conn = ensureWorkerTestDB()
 	})
 
 	newTestWorker := func(rt http.RoundTripper) *Worker {

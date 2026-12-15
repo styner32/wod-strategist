@@ -79,23 +79,12 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 	)
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-		sqlDB, err := conn.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
+		conn = ensureWorkerTestDB()
 
 		transport = testhelpers.NewMockTransport()
-		client, err := gemini.NewClientWithOptions(
-			context.Background(),
-			zap.NewNop(),
-			gemini.Options{
-				APIKey:     "test",
-				HTTPClient: &http.Client{Transport: transport},
-			},
-		)
-		Expect(err).NotTo(HaveOccurred())
+		client := newTestGeminiClient(transport, func(opts *gemini.Options) {
+			opts.APIKey = "test"
+		})
 
 		w = &Worker{
 			DB:           conn,

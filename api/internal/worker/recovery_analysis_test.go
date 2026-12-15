@@ -23,9 +23,7 @@ var _ = Describe("Recovery Workout Analysis & Stretch Recommendations", func() {
 	)
 
 	BeforeEach(func() {
-		var err error
-		dbConn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		dbConn = ensureWorkerTestDB()
 		testhelpers.CleanupDB(dbConn)
 
 		w = &Worker{

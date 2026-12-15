@@ -69,8 +69,7 @@ var _ = Describe("server-split media mapping", func() {
 	})
 
 	It("persists the source-video-relative interval separately from capture timestamps", func() {
-		database, err := testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database := ensureWorkerTestDB()
 		testhelpers.CleanupDB(database)
 		profile := testhelpers.CreateProfile(database, &db.Profile{})
 		w := &Worker{DB: database, logger: zap.NewNop()}
@@ -102,8 +101,7 @@ var _ = Describe("server-split media mapping", func() {
 	})
 
 	It("deduplicates repeated saveChunkResultWithContext writes", func() {
-		database, err := testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database := ensureWorkerTestDB()
 		testhelpers.CleanupDB(database)
 		profile := testhelpers.CreateProfile(database, &db.Profile{})
 		w := &Worker{DB: database, logger: zap.NewNop()}
@@ -144,8 +142,7 @@ var _ = Describe("analyzeChunkInline", func() {
 			apiKey  = "test-api-key"
 		)
 
-		database, err := testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database := ensureWorkerTestDB()
 		testhelpers.CleanupDB(database)
 
 		profile := testhelpers.CreateProfile(database, &db.Profile{Name: "Split Athlete"})

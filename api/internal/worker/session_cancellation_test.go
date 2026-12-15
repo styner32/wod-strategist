@@ -206,12 +206,7 @@ var _ = Describe("Archived session processing fence", Ordered, func() {
 	var analysis db.AnalysisResult
 	const sid = "WOD-20261029-01JARCHIVECANCELLATION0000"
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-		sql, err := conn.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sql.Close)
+		conn = ensureWorkerTestDB()
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)

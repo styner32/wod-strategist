@@ -21,6 +21,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
@@ -28,406 +29,487 @@ import (
 	"gorm.io/gorm"
 )
 
-var _ = Describe("Batch API integration", func() {
-	Describe("partitionActivityReviewBatchItems", func() {
-		It("splits indices respecting both maxRawBytes and maxItems", func() {
-			sizes := []int{3_000_000, 3_000_000, 3_000_000, 9_500_000, 1_000_000, 1_000_000, 1_000_000}
-			groups := partitionActivityReviewBatchItems(len(sizes), func(i int) int { return sizes[i] }, 8*1024*1024, 2)
-			Expect(groups).To(Equal([][]int{
-				{0, 1},
-				{2},
-				{3},
-				{4, 5},
-				{6},
-			}))
-		})
-
-		It("packs two 5 MiB windows into one sub-batch and splits three 5 MiB windows under activityReviewBatchMaxRawBytes", func() {
-			twoFiveMiB := []int{5 * 1024 * 1024, 5 * 1024 * 1024}
-			Expect(partitionActivityReviewBatchItems(len(twoFiveMiB), func(i int) int { return twoFiveMiB[i] }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)).To(Equal([][]int{
-				{0, 1},
-			}))
-
-			threeFiveMiB := []int{5 * 1024 * 1024, 5 * 1024 * 1024, 5 * 1024 * 1024}
-			Expect(partitionActivityReviewBatchItems(len(threeFiveMiB), func(i int) int { return threeFiveMiB[i] }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)).To(Equal([][]int{
-				{0, 1},
-				{2},
-			}))
-		})
-
-		It("returns nil when item count is non-positive", func() {
-			Expect(partitionActivityReviewBatchItems(0, func(int) int { return 1 }, 100, 10)).To(BeNil())
-		})
+var _ = Describe("partitionActivityReviewBatchItems", func() {
+	It("splits indices respecting both maxRawBytes and maxItems", func() {
+		sizes := []int{3_000_000, 3_000_000, 3_000_000, 9_500_000, 1_000_000, 1_000_000, 1_000_000}
+		groups := partitionActivityReviewBatchItems(len(sizes), func(i int) int { return sizes[i] }, 8*1024*1024, 2)
+		Expect(groups).To(Equal([][]int{
+			{0, 1},
+			{2},
+			{3},
+			{4, 5},
+			{6},
+		}))
 	})
 
-	Describe("partitionInlineBatchIndices", func() {
-		It("splits sub-batches by maxRawBytes and maxItems while routing oversized items to sync", func() {
-			sizes := []int{5_000_000, 15_000_000, 5_000_000, 9_500_000, 1_000_000, 1_000_000, 1_000_000}
-			batches, oversized := partitionInlineBatchIndices(sizes, 8*1024*1024, 14*1024*1024, 2)
-			Expect(oversized).To(Equal([]int{1}))
-			Expect(batches).To(Equal([][]int{
-				{0},
-				{2},
-				{3},
-				{4, 5},
-				{6},
-			}))
-		})
+	It("packs two 5 MiB windows into one sub-batch and splits three 5 MiB windows under activityReviewBatchMaxRawBytes", func() {
+		twoFiveMiB := []int{5 * 1024 * 1024, 5 * 1024 * 1024}
+		Expect(partitionActivityReviewBatchItems(len(twoFiveMiB), func(i int) int { return twoFiveMiB[i] }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)).To(Equal([][]int{
+			{0, 1},
+		}))
 
-		It("returns nil batches when every item exceeds maxSingleRawBytes", func() {
-			batches, oversized := partitionInlineBatchIndices([]int{16_000_000, 15_000_000}, 8*1024*1024, 14*1024*1024, 10)
-			Expect(batches).To(BeNil())
-			Expect(oversized).To(Equal([]int{0, 1}))
-		})
+		threeFiveMiB := []int{5 * 1024 * 1024, 5 * 1024 * 1024, 5 * 1024 * 1024}
+		Expect(partitionActivityReviewBatchItems(len(threeFiveMiB), func(i int) int { return threeFiveMiB[i] }, activityReviewBatchMaxRawBytes, activityReviewBatchMaxItems)).To(Equal([][]int{
+			{0, 1},
+			{2},
+		}))
 	})
 
-	Describe("Batch API task gating and timeout", func() {
-		It("gates segment and frame-grid batch clients per task and preserves gating through scopedSessionWorker", func() {
-			client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey: "test-key",
-			})
-			Expect(err).NotTo(HaveOccurred())
+	It("returns nil when item count is non-positive", func() {
+		Expect(partitionActivityReviewBatchItems(0, func(int) int { return 1 }, 100, 10)).To(BeNil())
+	})
+})
 
-			baseWorker := &Worker{
-				GeminiClient:       client,
-				GeminiBatchEnabled: true,
-			}
-			_, segOK := baseWorker.segmentBatchClient()
-			_, fgOK := baseWorker.frameGridBatchClient()
-			Expect(segOK).To(BeTrue())
-			Expect(fgOK).To(BeTrue())
-
-			// Master switch disabled -> both off regardless of allow-list.
-			disabledWorker := &Worker{
-				GeminiClient:            client,
-				GeminiBatchEnabled:      false,
-				GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskVideoSegment: true, GeminiBatchTaskActivityReview: true},
-			}
-			_, segOK = disabledWorker.segmentBatchClient()
-			_, fgOK = disabledWorker.frameGridBatchClient()
-			Expect(segOK).To(BeFalse())
-			Expect(fgOK).To(BeFalse())
-
-			// Only video:segment enabled (preserved across scopedSessionWorker).
-			segOnlyWorker := (&Worker{
-				GeminiClient:            client,
-				GeminiBatchEnabled:      true,
-				GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskVideoSegment: true},
-			}).scopedSessionWorker(context.Background())
-			_, segOK = segOnlyWorker.segmentBatchClient()
-			_, fgOK = segOnlyWorker.frameGridBatchClient()
-			Expect(segOK).To(BeTrue())
-			Expect(fgOK).To(BeFalse())
-
-			// Only activity:review enabled (preserved across scopedSessionWorker).
-			actOnlyWorker := (&Worker{
-				GeminiClient:            client,
-				GeminiBatchEnabled:      true,
-				GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskActivityReview: true},
-			}).scopedSessionWorker(context.Background())
-			_, segOK = actOnlyWorker.segmentBatchClient()
-			_, fgOK = actOnlyWorker.frameGridBatchClient()
-			Expect(segOK).To(BeFalse())
-			Expect(fgOK).To(BeTrue())
-
-			// Empty non-nil map ("none") -> both disabled.
-			noneWorker := &Worker{
-				GeminiClient:            client,
-				GeminiBatchEnabled:      true,
-				GeminiBatchEnabledTasks: map[string]bool{},
-			}
-			_, segOK = noneWorker.segmentBatchClient()
-			_, fgOK = noneWorker.frameGridBatchClient()
-			Expect(segOK).To(BeFalse())
-			Expect(fgOK).To(BeFalse())
-		})
-
-		It("defaults geminiBatchTimeout to 20m and honours explicit positive durations", func() {
-			Expect((&Worker{}).geminiBatchTimeout()).To(Equal(20 * time.Minute))
-			Expect((&Worker{GeminiBatchTimeout: 10 * time.Minute}).geminiBatchTimeout()).To(Equal(10 * time.Minute))
-		})
-
-		It("caps Pass 2 batch timeout with fallback headroom and splits across remaining groups", func() {
-			ctx15m, cancel15 := context.WithTimeout(context.Background(), 15*time.Minute)
-			defer cancel15()
-			d, ok := pass2BatchTimeout(ctx15m, 20*time.Minute, 1)
-			Expect(ok).To(BeTrue())
-			Expect(d).To(BeNumerically(">", 4*time.Minute))
-			Expect(d).To(BeNumerically("<=", 5*time.Minute))
-
-			dSplit, ok := pass2BatchTimeout(ctx15m, 20*time.Minute, 2)
-			Expect(ok).To(BeTrue())
-			Expect(dSplit).To(BeNumerically("<=", 2*time.Minute+31*time.Second))
-
-			ctx9m, cancel9 := context.WithTimeout(context.Background(), 9*time.Minute)
-			defer cancel9()
-			_, ok = pass2BatchTimeout(ctx9m, 20*time.Minute, 1)
-			Expect(ok).To(BeFalse())
-		})
-
-		It("packs 12 small Pass 2 segments into one batch under videoSegmentBatchMaxItems and computes remaining parallel waves", func() {
-			Expect(videoSegmentBatchMaxItems).To(Equal(25))
-			Expect(maxConcurrentPass2Batches).To(Equal(4))
-
-			sizes := make([]int, 12)
-			for i := range sizes {
-				sizes[i] = 200 * 1024
-			}
-			batches, oversized := partitionInlineBatchIndices(
-				sizes,
-				videoSegmentBatchMaxRawBytes,
-				videoSegmentBatchMaxSingleRawBytes,
-				videoSegmentBatchMaxItems,
-			)
-			Expect(oversized).To(BeEmpty())
-			Expect(batches).To(HaveLen(1))
-			Expect(batches[0]).To(HaveLen(12))
-
-			for idx := 0; idx < 4; idx++ {
-				Expect(pass2BatchRemainingWaves(idx, 4, 4)).To(Equal(1))
-			}
-			Expect(pass2BatchRemainingWaves(0, 5, 4)).To(Equal(2))
-			Expect(pass2BatchRemainingWaves(3, 5, 4)).To(Equal(2))
-			Expect(pass2BatchRemainingWaves(4, 5, 4)).To(Equal(1))
-
-			Expect(pass2BatchRemainingWaves(0, 9, 4)).To(Equal(3))
-			Expect(pass2BatchRemainingWaves(4, 9, 4)).To(Equal(2))
-			Expect(pass2BatchRemainingWaves(8, 9, 4)).To(Equal(1))
-		})
-
-		It("classifies transient BatchItemError gRPC codes as retryable and non-transient ones as fatal", func() {
-			ctx := context.Background()
-			Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 8, Message: "resource exhausted"})).To(BeTrue())
-			Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 14, Message: "unavailable"})).To(BeTrue())
-			Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 10, Message: "aborted"})).To(BeTrue())
-			Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 4, Message: "deadline exceeded"})).To(BeTrue())
-			Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 3, Message: "invalid argument"})).To(BeFalse())
-			Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 12, Message: "unimplemented"})).To(BeFalse())
-		})
-
-		It("treats only 404/410 and nil as terminal batch cancel errors and retains 403/401/400/409/429/5xx", func() {
-			Expect(isTerminalBatchCancelError(nil)).To(BeTrue())
-			Expect(isTerminalBatchCancelError(genai.APIError{Code: http.StatusNotFound, Message: "not found"})).To(BeTrue())
-			Expect(isTerminalBatchCancelError(genai.APIError{Code: http.StatusGone, Message: "gone"})).To(BeTrue())
-
-			for _, code := range []int{
-				http.StatusBadRequest,
-				http.StatusUnauthorized,
-				http.StatusForbidden,
-				http.StatusRequestTimeout,
-				http.StatusConflict,
-				http.StatusTooManyRequests,
-				http.StatusInternalServerError,
-				http.StatusServiceUnavailable,
-			} {
-				Expect(isTerminalBatchCancelError(genai.APIError{Code: code, Message: "err"})).To(BeFalse(), "expected HTTP %d not to be treated as terminal cancel", code)
-			}
-			Expect(isTerminalBatchCancelError(errors.New("network dial failure"))).To(BeFalse())
-		})
+var _ = Describe("partitionInlineBatchIndices", func() {
+	It("splits sub-batches by maxRawBytes and maxItems while routing oversized items to sync", func() {
+		sizes := []int{5_000_000, 15_000_000, 5_000_000, 9_500_000, 1_000_000, 1_000_000, 1_000_000}
+		batches, oversized := partitionInlineBatchIndices(sizes, 8*1024*1024, 14*1024*1024, 2)
+		Expect(oversized).To(Equal([]int{1}))
+		Expect(batches).To(Equal([][]int{
+			{0},
+			{2},
+			{3},
+			{4, 5},
+			{6},
+		}))
 	})
 
-	Describe("Pass 2 and Activity Review Batch execution", func() {
-		const geminiBaseURL = "https://generativelanguage.googleapis.com"
-		const geminiAPIKey = "test-api-key"
+	It("returns nil batches when every item exceeds maxSingleRawBytes", func() {
+		batches, oversized := partitionInlineBatchIndices([]int{16_000_000, 15_000_000}, 8*1024*1024, 14*1024*1024, 10)
+		Expect(batches).To(BeNil())
+		Expect(oversized).To(Equal([]int{0, 1}))
+	})
+})
 
-		var (
-			dbOnce           sync.Once
-			dbConn           *gorm.DB
-			storageTransport *testhelpers.MockTransport
-			queueClient      *asynq.Client
-			inspector        *asynq.Inspector
-			w                *Worker
-			profile          db.Profile
+var _ = Describe("Batch API task gating and timeout", func() {
+	It("gates segment and frame-grid batch clients per task and preserves gating through scopedSessionWorker", func() {
+		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey: "test-key",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		baseWorker := &Worker{
+			GeminiClient:       client,
+			GeminiBatchEnabled: true,
+		}
+		_, segOK := baseWorker.segmentBatchClient()
+		_, fgOK := baseWorker.frameGridBatchClient()
+		Expect(segOK).To(BeTrue())
+		Expect(fgOK).To(BeTrue())
+
+		// Master switch disabled -> both off regardless of allow-list.
+		disabledWorker := &Worker{
+			GeminiClient:            client,
+			GeminiBatchEnabled:      false,
+			GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskVideoSegment: true, GeminiBatchTaskActivityReview: true},
+		}
+		_, segOK = disabledWorker.segmentBatchClient()
+		_, fgOK = disabledWorker.frameGridBatchClient()
+		Expect(segOK).To(BeFalse())
+		Expect(fgOK).To(BeFalse())
+
+		// Only video:segment enabled (preserved across scopedSessionWorker).
+		segOnlyWorker := (&Worker{
+			GeminiClient:            client,
+			GeminiBatchEnabled:      true,
+			GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskVideoSegment: true},
+		}).scopedSessionWorker(context.Background())
+		_, segOK = segOnlyWorker.segmentBatchClient()
+		_, fgOK = segOnlyWorker.frameGridBatchClient()
+		Expect(segOK).To(BeTrue())
+		Expect(fgOK).To(BeFalse())
+
+		// Only activity:review enabled (preserved across scopedSessionWorker).
+		actOnlyWorker := (&Worker{
+			GeminiClient:            client,
+			GeminiBatchEnabled:      true,
+			GeminiBatchEnabledTasks: map[string]bool{GeminiBatchTaskActivityReview: true},
+		}).scopedSessionWorker(context.Background())
+		_, segOK = actOnlyWorker.segmentBatchClient()
+		_, fgOK = actOnlyWorker.frameGridBatchClient()
+		Expect(segOK).To(BeFalse())
+		Expect(fgOK).To(BeTrue())
+
+		// Empty non-nil map ("none") -> both disabled.
+		noneWorker := &Worker{
+			GeminiClient:            client,
+			GeminiBatchEnabled:      true,
+			GeminiBatchEnabledTasks: map[string]bool{},
+		}
+		_, segOK = noneWorker.segmentBatchClient()
+		_, fgOK = noneWorker.frameGridBatchClient()
+		Expect(segOK).To(BeFalse())
+		Expect(fgOK).To(BeFalse())
+	})
+
+	It("defaults geminiBatchTimeout to 20m and honours explicit positive durations", func() {
+		Expect((&Worker{}).geminiBatchTimeout()).To(Equal(20 * time.Minute))
+		Expect((&Worker{GeminiBatchTimeout: 10 * time.Minute}).geminiBatchTimeout()).To(Equal(10 * time.Minute))
+	})
+
+	It("caps Pass 2 batch timeout with fallback headroom and splits across remaining groups", func() {
+		ctx15m, cancel15 := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel15()
+		d, ok := pass2BatchTimeout(ctx15m, 20*time.Minute, 1)
+		Expect(ok).To(BeTrue())
+		Expect(d).To(BeNumerically(">", 4*time.Minute))
+		Expect(d).To(BeNumerically("<=", 5*time.Minute))
+
+		dSplit, ok := pass2BatchTimeout(ctx15m, 20*time.Minute, 2)
+		Expect(ok).To(BeTrue())
+		Expect(dSplit).To(BeNumerically("<=", 2*time.Minute+31*time.Second))
+
+		ctx9m, cancel9 := context.WithTimeout(context.Background(), 9*time.Minute)
+		defer cancel9()
+		_, ok = pass2BatchTimeout(ctx9m, 20*time.Minute, 1)
+		Expect(ok).To(BeFalse())
+	})
+
+	It("packs 12 small Pass 2 segments into one batch under videoSegmentBatchMaxItems and computes remaining parallel waves", func() {
+		Expect(videoSegmentBatchMaxItems).To(Equal(25))
+		Expect(maxConcurrentPass2Batches).To(Equal(4))
+
+		sizes := make([]int, 12)
+		for i := range sizes {
+			sizes[i] = 200 * 1024
+		}
+		batches, oversized := partitionInlineBatchIndices(
+			sizes,
+			videoSegmentBatchMaxRawBytes,
+			videoSegmentBatchMaxSingleRawBytes,
+			videoSegmentBatchMaxItems,
 		)
+		Expect(oversized).To(BeEmpty())
+		Expect(batches).To(HaveLen(1))
+		Expect(batches[0]).To(HaveLen(12))
 
-		BeforeEach(func() {
-			dbOnce.Do(func() {
-				var err error
-				dbConn, err = testhelpers.InitDB()
-				Expect(err).NotTo(HaveOccurred())
-			})
-			testhelpers.CleanupDB(dbConn)
+		for idx := 0; idx < 4; idx++ {
+			Expect(pass2BatchRemainingWaves(idx, 4, 4)).To(Equal(1))
+		}
+		Expect(pass2BatchRemainingWaves(0, 5, 4)).To(Equal(2))
+		Expect(pass2BatchRemainingWaves(3, 5, 4)).To(Equal(2))
+		Expect(pass2BatchRemainingWaves(4, 5, 4)).To(Equal(1))
 
-			queueClient = testhelpers.NewQueueClient()
-			inspector = testhelpers.NewQueueInspector()
-			testhelpers.FlushRedis()
+		Expect(pass2BatchRemainingWaves(0, 9, 4)).To(Equal(3))
+		Expect(pass2BatchRemainingWaves(4, 9, 4)).To(Equal(2))
+		Expect(pass2BatchRemainingWaves(8, 9, 4)).To(Equal(1))
+	})
 
-			storageTransport = testhelpers.NewMockTransport()
-			storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
-			Expect(err).NotTo(HaveOccurred())
+	It("classifies transient BatchItemError gRPC codes as retryable and non-transient ones as fatal", func() {
+		ctx := context.Background()
+		Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 8, Message: "resource exhausted"})).To(BeTrue())
+		Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 14, Message: "unavailable"})).To(BeTrue())
+		Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 10, Message: "aborted"})).To(BeTrue())
+		Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 4, Message: "deadline exceeded"})).To(BeTrue())
+		Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 3, Message: "invalid argument"})).To(BeFalse())
+		Expect(isRetryableActivityReviewAIError(ctx, &gemini.BatchItemError{Index: 0, Code: 12, Message: "unimplemented"})).To(BeFalse())
+	})
 
-			w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
-			w.GeminiBatchEnabled = true
-			w.GeminiBatchTimeout = 5 * time.Second
-			w.WarmupPass2FPS = 2.0
-			w.MediaRunner = media.NewRunner(true, zap.NewNop())
-			w.activityReviewSleep = func(context.Context, time.Duration) error { return nil }
+	It("treats only 404/410 and nil as terminal batch cancel errors and retains 403/401/400/409/429/5xx", func() {
+		Expect(isTerminalBatchCancelError(nil)).To(BeTrue())
+		Expect(isTerminalBatchCancelError(genai.APIError{Code: http.StatusNotFound, Message: "not found"})).To(BeTrue())
+		Expect(isTerminalBatchCancelError(genai.APIError{Code: http.StatusGone, Message: "gone"})).To(BeTrue())
 
-			profile = testhelpers.CreateProfile(dbConn, &db.Profile{Name: "Batch Athlete"})
+		for _, code := range []int{
+			http.StatusBadRequest,
+			http.StatusUnauthorized,
+			http.StatusForbidden,
+			http.StatusRequestTimeout,
+			http.StatusConflict,
+			http.StatusTooManyRequests,
+			http.StatusInternalServerError,
+			http.StatusServiceUnavailable,
+		} {
+			Expect(isTerminalBatchCancelError(genai.APIError{Code: code, Message: "err"})).To(BeFalse(), "expected HTTP %d not to be treated as terminal cancel", code)
+		}
+		Expect(isTerminalBatchCancelError(errors.New("network dial failure"))).To(BeFalse())
+	})
+})
+
+var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailure, func() {
+	var (
+		dbConn           *gorm.DB
+		storageTransport *testhelpers.MockTransport
+		storageClient    *storage.Client
+		queueClient      *asynq.Client
+		inspector        *asynq.Inspector
+		w                *Worker
+		profile          db.Profile
+	)
+
+	BeforeAll(func() {
+		var err error
+		dbConn = ensureWorkerTestDB()
+		storageTransport = testhelpers.NewMockTransport()
+		storageClient, err = testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+		queueClient = testhelpers.NewQueueClient()
+		inspector = testhelpers.NewQueueInspector()
+	})
+
+	AfterAll(func() {
+		if queueClient != nil {
+			Expect(queueClient.Close()).To(Succeed())
+		}
+		if inspector != nil {
+			Expect(inspector.Close()).To(Succeed())
+		}
+	})
+
+	BeforeEach(func() {
+		testhelpers.CleanupDB(dbConn)
+		testhelpers.FlushRedis()
+		storageTransport.Reset()
+
+		w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
+		w.GeminiBatchEnabled = true
+		w.GeminiBatchTimeout = 5 * time.Second
+		w.WarmupPass2FPS = 2.0
+		w.MediaRunner = media.NewRunner(true, zap.NewNop())
+		w.activityReviewSleep = func(context.Context, time.Duration) error { return nil }
+
+		profile = testhelpers.CreateProfile(dbConn, &db.Profile{Name: "Batch Athlete"})
+	})
+
+	attachGeminiClient := func(rt http.RoundTripper) {
+		w.GeminiClient = newTestGeminiClient(rt)
+	}
+
+	seedPass2Chunks := func(sessionID string) {
+		s0, e0 := 0.0, 45.0
+		rStart, rMid, rEnd := 45.0, 47.5, 50.0
+		s1, e1 := 50.0, 90.0
+
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:       sessionID,
+			ProfileID:       profile.ID,
+			FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_0.mp4",
+			Status:          "COMPLETED",
+			ExerciseType:    "Snatch",
+			Output:          "good snatch",
+			ObservedSignals: `{"movement":"Snatch","activity_state":"exercise","fatigue_visually_established":false}`,
+			StartSecs:       &s0,
+			EndSecs:         &e0,
+			MediaStartSecs:  &s0,
+			MediaEndSecs:    &e0,
 		})
-
-		AfterEach(func() {
-			if queueClient != nil {
-				Expect(queueClient.Close()).To(Succeed())
-			}
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:       sessionID,
+			ProfileID:       profile.ID,
+			FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_0.mp4",
+			Status:          "COMPLETED",
+			ExerciseType:    "Walking",
+			ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
+			StartSecs:       &rStart,
+			EndSecs:         &rMid,
+			MediaStartSecs:  &rStart,
+			MediaEndSecs:    &rMid,
 		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:       sessionID,
+			ProfileID:       profile.ID,
+			FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_1.mp4",
+			Status:          "COMPLETED",
+			ExerciseType:    "Walking",
+			ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
+			StartSecs:       &rMid,
+			EndSecs:         &rEnd,
+			MediaStartSecs:  &rMid,
+			MediaEndSecs:    &rEnd,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:       sessionID,
+			ProfileID:       profile.ID,
+			FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_1.mp4",
+			Status:          "COMPLETED",
+			ExerciseType:    "Pull-up",
+			Output:          "good pull-up",
+			ObservedSignals: `{"movement":"Pull-up","activity_state":"exercise","fatigue_visually_established":false}`,
+			StartSecs:       &s1,
+			EndSecs:         &e1,
+			MediaStartSecs:  &s1,
+			MediaEndSecs:    &e1,
+		})
+	}
 
-		attachGeminiClient := func(rt http.RoundTripper) {
-			client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey:       geminiAPIKey,
-				BaseURL:      geminiBaseURL,
-				HTTPClient:   &http.Client{Transport: rt},
-				PollInterval: time.Millisecond,
-				Sleep:        func(time.Duration) {},
-			})
-			Expect(err).NotTo(HaveOccurred())
-			w.GeminiClient = client
-		}
+	mockFileUploadAndSource := func(sessionID string) {
+		source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
+		testhelpers.MockGCSDownload(storageTransport, source)
+		merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, sessionID)
+		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
+	}
 
-		seedPass2Chunks := func(sessionID string) {
-			s0, e0 := 0.0, 45.0
-			rStart, rMid, rEnd := 45.0, 47.5, 50.0
-			s1, e1 := 50.0, 90.0
+	mockGeminiUpload := func(transport *testhelpers.MockTransport) {
+		mockGeminiFileUpload(transport, "files/mock-batch-video", "90s")
+	}
 
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:       sessionID,
-				ProfileID:       profile.ID,
-				FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_0.mp4",
-				Status:          "COMPLETED",
-				ExerciseType:    "Snatch",
-				Output:          "good snatch",
-				ObservedSignals: `{"movement":"Snatch","activity_state":"exercise","fatigue_visually_established":false}`,
-				StartSecs:       &s0,
-				EndSecs:         &e0,
-				MediaStartSecs:  &s0,
-				MediaEndSecs:    &e0,
-			})
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:       sessionID,
-				ProfileID:       profile.ID,
-				FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_0.mp4",
-				Status:          "COMPLETED",
-				ExerciseType:    "Walking",
-				ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
-				StartSecs:       &rStart,
-				EndSecs:         &rMid,
-				MediaStartSecs:  &rStart,
-				MediaEndSecs:    &rMid,
-			})
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:       sessionID,
-				ProfileID:       profile.ID,
-				FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_1.mp4",
-				Status:          "COMPLETED",
-				ExerciseType:    "Walking",
-				ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
-				StartSecs:       &rMid,
-				EndSecs:         &rEnd,
-				MediaStartSecs:  &rMid,
-				MediaEndSecs:    &rEnd,
-			})
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:       sessionID,
-				ProfileID:       profile.ID,
-				FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_1.mp4",
-				Status:          "COMPLETED",
-				ExerciseType:    "Pull-up",
-				Output:          "good pull-up",
-				ObservedSignals: `{"movement":"Pull-up","activity_state":"exercise","fatigue_visually_established":false}`,
-				StartSecs:       &s1,
-				EndSecs:         &e1,
-				MediaStartSecs:  &s1,
-				MediaEndSecs:    &e1,
-			})
-		}
-
-		mockFileUploadAndSource := func(sessionID string) {
-			source := "gs://test-bucket/videos/" + sessionID + "/merged.mp4"
-			testhelpers.MockGCSDownload(storageTransport, source)
-			merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, sessionID)
-			testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
-		}
-
-		mockGeminiUpload := func(transport *testhelpers.MockTransport) {
-			transport.New(geminiBaseURL).
-				Post("/upload/v1beta/files").
-				Reply(http.StatusOK).
-				Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").
-				JSON(map[string]any{})
-
-			transport.New(geminiBaseURL).
-				Post("/upload-session").
-				Reply(http.StatusOK).
-				Header("X-Goog-Upload-Status", "final").
-				JSON(map[string]any{
-					"file": map[string]any{
-						"name": "files/mock-batch-video",
-						"uri":  geminiBaseURL + "/files/mock-batch-video",
-					},
-				})
-
-			transport.New(geminiBaseURL).
-				Get("/v1beta/files/mock-batch-video").
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"name":          "files/mock-batch-video",
-					"state":         "ACTIVE",
-					"videoMetadata": map[string]string{"videoDuration": "90s"},
-				})
-		}
-
-		observationText := func(movement string, start, end float64) string {
-			in := workoutObservationInterval{
-				Interval: workoutprogress.Interval{
-					Start:    start,
-					End:      end,
-					Activity: "exercise",
-					Movement: movement,
-					RepEvents: []activity.Observation{{
-						Movement: movement, Unit: "reps", Start: start + 1, End: start + 2, Complete: true, Evidence: "clear rep",
-					}},
-					FormObservations: []workoutprogress.Observation{
-						{Start: start + 1, End: start + 2, Evidence: "early control"},
-						{Start: end - 3, End: end - 1, Evidence: "late control"},
-					},
-					ROMObservations:  []workoutprogress.Observation{},
-					PaceObservations: []workoutprogress.Observation{},
+	observationText := func(movement string, start, end float64) string {
+		in := workoutObservationInterval{
+			Interval: workoutprogress.Interval{
+				Start:    start,
+				End:      end,
+				Activity: "exercise",
+				Movement: movement,
+				RepEvents: []activity.Observation{{
+					Movement: movement, Unit: "reps", Start: start + 1, End: start + 2, Complete: true, Evidence: "clear rep",
+				}},
+				FormObservations: []workoutprogress.Observation{
+					{Start: start + 1, End: start + 2, Evidence: "early control"},
+					{Start: end - 3, End: end - 1, Evidence: "late control"},
 				},
-				TargetConfirmed: true,
-			}
-			raw, err := json.Marshal(map[string]any{
-				"intervals":  []workoutObservationInterval{in},
-				"unassessed": []workoutprogress.Gap{},
+				ROMObservations:  []workoutprogress.Observation{},
+				PaceObservations: []workoutprogress.Observation{},
+			},
+			TargetConfirmed: true,
+		}
+		raw, err := json.Marshal(map[string]any{
+			"intervals":  []workoutObservationInterval{in},
+			"unassessed": []workoutprogress.Gap{},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		return "Good segment\n```workout_observations\n" + string(raw) + "\n```"
+	}
+
+	mockFinalAssessment := func(transport *testhelpers.MockTransport) {
+		mockGeminiGenerateContent(
+			transport,
+			gemini.ModelHydrogen4,
+			`{"overall":85,"form":85,"intensity":80,"consistency":85,"movements":{"Power Snatch":{"form":85,"intensity":80},"Pull-up":{"form":85,"intensity":80}},"summary":"batch final summary"}`,
+		).MatchBodyContains("workout_progress")
+	}
+
+	makeVideoTask := func(sessionID, workoutType string) *asynq.Task {
+		payload, err := json.Marshal(VideoAnalysisPayload{
+			SessionID:   sessionID,
+			ProfileID:   profile.ID,
+			FilePath:    "gs://test-bucket/videos/" + sessionID + "/merged.mp4",
+			WorkoutType: workoutType,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		return asynq.NewTask(TypeVideoAnalysis, payload)
+	}
+
+	seedPass2ChunksWithTracking := func(sessionID, ref0Obj, ref1Obj string) {
+		s0, e0 := 0.0, 45.0
+		rStart, rMid, rEnd := 45.0, 47.5, 50.0
+		s1, e1 := 50.0, 90.0
+
+		cues0, err := json.Marshal(map[string]any{
+			"matched_cues":    []string{"black tee"},
+			"ambiguous":       false,
+			"confidence":      0.95,
+			"station":         "left floor",
+			"frame_region":    "left",
+			"reference_image": ref0Obj,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		cues1, err := json.Marshal(map[string]any{
+			"matched_cues":    []string{"black tee"},
+			"ambiguous":       false,
+			"confidence":      0.95,
+			"station":         "rig",
+			"frame_region":    "right",
+			"reference_image": ref1Obj,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:        sessionID,
+			ProfileID:        profile.ID,
+			FilePath:         "gs://test-bucket/videos/" + sessionID + "/chunk_0.mp4",
+			Status:           "COMPLETED",
+			ExerciseType:     "Snatch",
+			Output:           "good snatch",
+			ObservedSignals:  `{"movement":"Snatch","activity_state":"exercise","fatigue_visually_established":false}`,
+			TargetConfidence: 0.95,
+			TargetCues:       string(cues0),
+			StartSecs:        &s0,
+			EndSecs:          &e0,
+			MediaStartSecs:   &s0,
+			MediaEndSecs:     &e0,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:       sessionID,
+			ProfileID:       profile.ID,
+			FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_0.mp4",
+			Status:          "COMPLETED",
+			ExerciseType:    "Walking",
+			ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
+			StartSecs:       &rStart,
+			EndSecs:         &rMid,
+			MediaStartSecs:  &rStart,
+			MediaEndSecs:    &rMid,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:       sessionID,
+			ProfileID:       profile.ID,
+			FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_1.mp4",
+			Status:          "COMPLETED",
+			ExerciseType:    "Walking",
+			ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
+			StartSecs:       &rMid,
+			EndSecs:         &rEnd,
+			MediaStartSecs:  &rMid,
+			MediaEndSecs:    &rEnd,
+		})
+		testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:        sessionID,
+			ProfileID:        profile.ID,
+			FilePath:         "gs://test-bucket/videos/" + sessionID + "/chunk_1.mp4",
+			Status:           "COMPLETED",
+			ExerciseType:     "Pull-up",
+			Output:           "good pull-up",
+			ObservedSignals:  `{"movement":"Pull-up","activity_state":"exercise","fatigue_visually_established":false}`,
+			TargetConfidence: 0.95,
+			TargetCues:       string(cues1),
+			StartSecs:        &s1,
+			EndSecs:          &e1,
+			MediaStartSecs:   &s1,
+			MediaEndSecs:     &e1,
+		})
+	}
+
+	prepareParallelPass2 := func(sessionID string) *testhelpers.MockTransport {
+		ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
+		ref1Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_1.jpg", profile.ID, sessionID)
+		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
+		seedPass2ChunksWithTracking(sessionID, ref0Obj, ref1Obj)
+		mockFileUploadAndSource(sessionID)
+
+		ref0Bytes := bytes.Repeat([]byte{0xFF}, 4*1024*1024+512*1024)
+		ref1Bytes := bytes.Repeat([]byte{0xEE}, 4*1024*1024+512*1024)
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref1Obj, ref1Bytes)
+		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
+
+		transport := testhelpers.NewMockTransport()
+		mockGeminiUpload(transport)
+		transport.New(testGeminiBaseURL).
+			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+			MatchBodyContains(`"startOffset":"0s"`).
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"name": "batches/parallel-0",
+				"metadata": map[string]any{
+					"state": "JOB_STATE_SUCCEEDED",
+					"output": map[string]any{
+						"inlinedResponses": map[string]any{
+							"inlinedResponses": []any{
+								map[string]any{
+									"response": map[string]any{
+										"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
+										"usageMetadata": map[string]any{"promptTokenCount": 510, "candidatesTokenCount": 90, "totalTokenCount": 600},
+									},
+								},
+							},
+						},
+					},
+				},
 			})
-			Expect(err).NotTo(HaveOccurred())
-			return "Good segment\n```workout_observations\n" + string(raw) + "\n```"
-		}
+		return transport
+	}
 
-		mockFinalAssessment := func(transport *testhelpers.MockTransport) {
-			transport.New(geminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-				MatchBodyContains("workout_progress").
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"candidates": []any{map[string]any{
-						"content": map[string]any{"parts": []any{map[string]string{
-							"text": `{"overall":85,"form":85,"intensity":80,"consistency":85,"movements":{"Power Snatch":{"form":85,"intensity":80},"Pull-up":{"form":85,"intensity":80}},"summary":"batch final summary"}`,
-						}}},
-					}},
-				})
-		}
-
-		makeVideoTask := func(sessionID, workoutType string) *asynq.Task {
-			payload, err := json.Marshal(VideoAnalysisPayload{
-				SessionID:   sessionID,
-				ProfileID:   profile.ID,
-				FilePath:    "gs://test-bucket/videos/" + sessionID + "/merged.mp4",
-				WorkoutType: workoutType,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			return asynq.NewTask(TypeVideoAnalysis, payload)
-		}
-
+	Context("single-batch and fallback routing", func() {
 		It("routes Warmup Pass 2 through Batch API at 2 FPS with Hydrogen and records video:segment:batch", func() {
 			const sessionID = "WARMUP-20261201-01JBATCHWARMUPTEST0000000"
 			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
@@ -436,7 +518,7 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"fps":2`).
 				Reply(http.StatusOK).
@@ -488,12 +570,12 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelCarbon4 + ":batchGenerateContent").
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "batch backend down"}})
 
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelCarbon4 + ":generateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
@@ -501,7 +583,7 @@ var _ = Describe("Batch API integration", func() {
 					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
 					"usageMetadata": map[string]any{"promptTokenCount": 300, "candidatesTokenCount": 50, "totalTokenCount": 350},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelCarbon4 + ":generateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -524,86 +606,46 @@ var _ = Describe("Batch API integration", func() {
 			Expect(syncUsages).To(HaveLen(2))
 		})
 
-		seedPass2ChunksWithTracking := func(sessionID, ref0Obj, ref1Obj string) {
-			s0, e0 := 0.0, 45.0
-			rStart, rMid, rEnd := 45.0, 47.5, 50.0
-			s1, e1 := 50.0, 90.0
+		It("skips Pass 2 batch directly to synchronous analysis when remaining parent deadline is within fallback headroom", func() {
+			const sessionID = "WARMUP-20261201-01JBATCHHEADROOMTEST0000"
+			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
+			seedPass2Chunks(sessionID)
+			mockFileUploadAndSource(sessionID)
 
-			cues0, err := json.Marshal(map[string]any{
-				"matched_cues":    []string{"black tee"},
-				"ambiguous":       false,
-				"confidence":      0.95,
-				"station":         "left floor",
-				"frame_region":    "left",
-				"reference_image": ref0Obj,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			cues1, err := json.Marshal(map[string]any{
-				"matched_cues":    []string{"black tee"},
-				"ambiguous":       false,
-				"confidence":      0.95,
-				"station":         "rig",
-				"frame_region":    "right",
-				"reference_image": ref1Obj,
-			})
-			Expect(err).NotTo(HaveOccurred())
+			transport := testhelpers.NewMockTransport()
+			mockGeminiUpload(transport)
+			// Only :generateContent expectations are registered; calling :batchGenerateContent would fail Verify/RoundTrip.
+			transport.New(testGeminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains(`"startOffset":"0s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
+					"usageMetadata": map[string]any{"promptTokenCount": 310, "candidatesTokenCount": 50, "totalTokenCount": 360},
+				})
+			transport.New(testGeminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains(`"startOffset":"47.500s"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Pull-up", 50, 90)}}}}},
+					"usageMetadata": map[string]any{"promptTokenCount": 320, "candidatesTokenCount": 55, "totalTokenCount": 375},
+				})
+			mockFinalAssessment(transport)
+			attachGeminiClient(transport)
 
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:        sessionID,
-				ProfileID:        profile.ID,
-				FilePath:         "gs://test-bucket/videos/" + sessionID + "/chunk_0.mp4",
-				Status:           "COMPLETED",
-				ExerciseType:     "Snatch",
-				Output:           "good snatch",
-				ObservedSignals:  `{"movement":"Snatch","activity_state":"exercise","fatigue_visually_established":false}`,
-				TargetConfidence: 0.95,
-				TargetCues:       string(cues0),
-				StartSecs:        &s0,
-				EndSecs:          &e0,
-				MediaStartSecs:   &s0,
-				MediaEndSecs:     &e0,
-			})
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:       sessionID,
-				ProfileID:       profile.ID,
-				FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_0.mp4",
-				Status:          "COMPLETED",
-				ExerciseType:    "Walking",
-				ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
-				StartSecs:       &rStart,
-				EndSecs:         &rMid,
-				MediaStartSecs:  &rStart,
-				MediaEndSecs:    &rMid,
-			})
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:       sessionID,
-				ProfileID:       profile.ID,
-				FilePath:        "gs://test-bucket/videos/" + sessionID + "/chunk_walk_1.mp4",
-				Status:          "COMPLETED",
-				ExerciseType:    "Walking",
-				ObservedSignals: `{"movement":"Walking","activity_state":"walking"}`,
-				StartSecs:       &rMid,
-				EndSecs:         &rEnd,
-				MediaStartSecs:  &rMid,
-				MediaEndSecs:    &rEnd,
-			})
-			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				SessionID:        sessionID,
-				ProfileID:        profile.ID,
-				FilePath:         "gs://test-bucket/videos/" + sessionID + "/chunk_1.mp4",
-				Status:           "COMPLETED",
-				ExerciseType:     "Pull-up",
-				Output:           "good pull-up",
-				ObservedSignals:  `{"movement":"Pull-up","activity_state":"exercise","fatigue_visually_established":false}`,
-				TargetConfidence: 0.95,
-				TargetCues:       string(cues1),
-				StartSecs:        &s1,
-				EndSecs:          &e1,
-				MediaStartSecs:   &s1,
-				MediaEndSecs:     &e1,
-			})
-		}
+			shortCtx, cancel := context.WithTimeout(context.Background(), 9*time.Minute)
+			defer cancel()
+			Expect(w.HandleVideoAnalysisTask(shortCtx, makeVideoTask(sessionID, WorkoutTypeWarmup))).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
 
+			var syncUsages []db.TokenUsage
+			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment").Find(&syncUsages).Error).To(Succeed())
+			Expect(syncUsages).To(HaveLen(2))
+		})
+	})
+
+	Context("multi-batch chunking and parallel execution", func() {
 		It("chunks Pass 2 batch requests when tracking reference images exceed 8 MiB raw", func() {
 			const sessionID = "WARMUP-20261201-01JBATCHPASS2CHUNKED00"
 			ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
@@ -621,7 +663,7 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
@@ -643,7 +685,7 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -681,50 +723,10 @@ var _ = Describe("Batch API integration", func() {
 			Expect(batchUsages).To(HaveLen(2))
 		})
 
-		prepareParallelPass2 := func(sessionID string) *testhelpers.MockTransport {
-			ref0Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_0.jpg", profile.ID, sessionID)
-			ref1Obj := fmt.Sprintf("videos/%d/%s/tracking/ref_1.jpg", profile.ID, sessionID)
-			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
-			seedPass2ChunksWithTracking(sessionID, ref0Obj, ref1Obj)
-			mockFileUploadAndSource(sessionID)
-
-			ref0Bytes := bytes.Repeat([]byte{0xFF}, 4*1024*1024+512*1024)
-			ref1Bytes := bytes.Repeat([]byte{0xEE}, 4*1024*1024+512*1024)
-			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
-			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref1Obj, ref1Bytes)
-			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+ref0Obj, ref0Bytes)
-
-			transport := testhelpers.NewMockTransport()
-			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
-				MatchBodyContains(`"startOffset":"0s"`).
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"name": "batches/parallel-0",
-					"metadata": map[string]any{
-						"state": "JOB_STATE_SUCCEEDED",
-						"output": map[string]any{
-							"inlinedResponses": map[string]any{
-								"inlinedResponses": []any{
-									map[string]any{
-										"response": map[string]any{
-											"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
-											"usageMetadata": map[string]any{"promptTokenCount": 510, "candidatesTokenCount": 90, "totalTokenCount": 600},
-										},
-									},
-								},
-							},
-						},
-					},
-				})
-			return transport
-		}
-
 		It("submits and polls multiple Pass 2 sub-batches concurrently", func() {
 			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARALLEL000"
 			transport := prepareParallelPass2(sessionID)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -782,7 +784,7 @@ var _ = Describe("Batch API integration", func() {
 		It("records a completed Pass 2 sub-batch exactly once before its sibling is cancelled", func() {
 			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARTIAL00000"
 			transport := prepareParallelPass2(sessionID)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -790,8 +792,8 @@ var _ = Describe("Batch API integration", func() {
 					"name":     "batches/pending",
 					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
 				})
-			transport.New(geminiBaseURL).Post("/v1beta/batches/pending:cancel").Reply(http.StatusOK).JSON(map[string]any{})
-			transport.New(geminiBaseURL).Delete("/v1beta/files/mock-batch-video").Reply(http.StatusOK).JSON(map[string]any{})
+			transport.New(testGeminiBaseURL).Post("/v1beta/batches/pending:cancel").Reply(http.StatusOK).JSON(map[string]any{})
+			mockGeminiFileDelete(transport, "files/mock-batch-video")
 			polling := make(chan struct{})
 			var pollOnce sync.Once
 			attachGeminiClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -850,7 +852,7 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
@@ -872,12 +874,12 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "sub-batch 1 failed"}})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -921,7 +923,7 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
@@ -929,7 +931,7 @@ var _ = Describe("Batch API integration", func() {
 					"name":     "batches/cancel-par-0",
 					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -937,7 +939,7 @@ var _ = Describe("Batch API integration", func() {
 					"name":     "batches/cancel-par-1",
 					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/cancel-par-0").
 				SetOptional().
 				Reply(http.StatusOK).
@@ -945,7 +947,7 @@ var _ = Describe("Batch API integration", func() {
 					"name":     "batches/cancel-par-0",
 					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/cancel-par-1").
 				SetOptional().
 				Reply(http.StatusOK).
@@ -953,18 +955,15 @@ var _ = Describe("Batch API integration", func() {
 					"name":     "batches/cancel-par-1",
 					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/cancel-par-0:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/cancel-par-1:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
-			transport.New(geminiBaseURL).
-				Delete("/v1beta/files/mock-batch-video").
-				Reply(http.StatusOK).
-				JSON(map[string]any{})
+			mockGeminiFileDelete(transport, "files/mock-batch-video")
 
 			runCtx, cancelRun := context.WithCancel(context.Background())
 			defer cancelRun()
@@ -1028,7 +1027,7 @@ var _ = Describe("Batch API integration", func() {
 
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
@@ -1050,7 +1049,7 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
@@ -1077,57 +1076,109 @@ var _ = Describe("Batch API integration", func() {
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment").Find(&syncUsages).Error).To(Succeed())
 			Expect(syncUsages).To(HaveLen(1))
 		})
+	})
+})
 
-		seedActivityReviewSession := func(sessionID string) ([]db.ChunkAnalysisResult, string, string) {
-			sess := testhelpers.CreateSession(dbConn, &db.Session{
-				SessionID:   sessionID,
-				ProfileID:   profile.ID,
-				WorkoutType: "wod",
-				Status:      db.SessionStatusStarted,
-			})
-			refObject := fmt.Sprintf("videos/%d/%s/tracking/ref_10.jpg", profile.ID, sess.SessionID)
-			refURI := "gs://test-bucket/" + refObject
-			cuesJSON, err := json.Marshal(map[string]any{
-				"matched_cues":    []string{"black tee"},
-				"ambiguous":       false,
-				"confidence":      0.95,
-				"station":         "center floor",
-				"frame_region":    "center",
-				"reference_image": refObject,
-			})
-			Expect(err).NotTo(HaveOccurred())
+var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFailure, func() {
+	var (
+		dbConn           *gorm.DB
+		storageTransport *testhelpers.MockTransport
+		storageClient    *storage.Client
+		queueClient      *asynq.Client
+		inspector        *asynq.Inspector
+		w                *Worker
+		profile          db.Profile
+	)
 
-			s0, e0 := 0.0, 15.0
-			obs0, err := json.Marshal(activity.Observations{
-				Version:       1,
-				DurationSecs:  15,
-				TargetState:   "identified",
-				ActivityState: "exercise",
-				Events: []activity.Observation{
-					{Movement: "Air Squat", Unit: "reps", Start: 2, End: 5, Complete: true, Evidence: "live rep"},
-				},
-				Unassessed: []activity.Interval{},
-			})
-			Expect(err).NotTo(HaveOccurred())
-			c0 := testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
-				ProfileID:            profile.ID,
-				SessionID:            sess.SessionID,
-				FilePath:             fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_0.mp4", profile.ID, sess.SessionID),
-				Status:               "COMPLETED",
-				ExerciseType:         "Air Squat",
-				ObservedSignals:      "{}",
-				TargetConfidence:     0.95,
-				TargetCues:           string(cuesJSON),
-				StartSecs:            &s0,
-				EndSecs:              &e0,
-				MediaStartSecs:       &s0,
-				MediaEndSecs:         &e0,
-				MovementObservations: obs0,
-			})
-			rows := activity.CanonicalChunks([]db.ChunkAnalysisResult{c0})
-			return rows, fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, sess.SessionID), refURI
+	BeforeAll(func() {
+		var err error
+		dbConn = ensureWorkerTestDB()
+		storageTransport = testhelpers.NewMockTransport()
+		storageClient, err = testhelpers.NewStorageClient("test-bucket", storageTransport)
+		Expect(err).NotTo(HaveOccurred())
+		queueClient = testhelpers.NewQueueClient()
+		inspector = testhelpers.NewQueueInspector()
+	})
+
+	AfterAll(func() {
+		if queueClient != nil {
+			Expect(queueClient.Close()).To(Succeed())
 		}
+		if inspector != nil {
+			Expect(inspector.Close()).To(Succeed())
+		}
+	})
 
+	BeforeEach(func() {
+		testhelpers.CleanupDB(dbConn)
+		testhelpers.FlushRedis()
+		storageTransport.Reset()
+
+		w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
+		w.GeminiBatchEnabled = true
+		w.GeminiBatchTimeout = 5 * time.Second
+		w.WarmupPass2FPS = 2.0
+		w.MediaRunner = media.NewRunner(true, zap.NewNop())
+		w.activityReviewSleep = func(context.Context, time.Duration) error { return nil }
+
+		profile = testhelpers.CreateProfile(dbConn, &db.Profile{Name: "Batch Athlete"})
+	})
+
+	attachGeminiClient := func(rt http.RoundTripper) {
+		w.GeminiClient = newTestGeminiClient(rt)
+	}
+
+	seedActivityReviewSession := func(sessionID string) ([]db.ChunkAnalysisResult, string, string) {
+		sess := testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID:   sessionID,
+			ProfileID:   profile.ID,
+			WorkoutType: "wod",
+			Status:      db.SessionStatusStarted,
+		})
+		refObject := fmt.Sprintf("videos/%d/%s/tracking/ref_10.jpg", profile.ID, sess.SessionID)
+		refURI := "gs://test-bucket/" + refObject
+		cuesJSON, err := json.Marshal(map[string]any{
+			"matched_cues":    []string{"black tee"},
+			"ambiguous":       false,
+			"confidence":      0.95,
+			"station":         "center floor",
+			"frame_region":    "center",
+			"reference_image": refObject,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		s0, e0 := 0.0, 15.0
+		obs0, err := json.Marshal(activity.Observations{
+			Version:       1,
+			DurationSecs:  15,
+			TargetState:   "identified",
+			ActivityState: "exercise",
+			Events: []activity.Observation{
+				{Movement: "Air Squat", Unit: "reps", Start: 2, End: 5, Complete: true, Evidence: "live rep"},
+			},
+			Unassessed: []activity.Interval{},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		c0 := testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			ProfileID:            profile.ID,
+			SessionID:            sess.SessionID,
+			FilePath:             fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_0.mp4", profile.ID, sess.SessionID),
+			Status:               "COMPLETED",
+			ExerciseType:         "Air Squat",
+			ObservedSignals:      "{}",
+			TargetConfidence:     0.95,
+			TargetCues:           string(cuesJSON),
+			StartSecs:            &s0,
+			EndSecs:              &e0,
+			MediaStartSecs:       &s0,
+			MediaEndSecs:         &e0,
+			MovementObservations: obs0,
+		})
+		rows := activity.CanonicalChunks([]db.ChunkAnalysisResult{c0})
+		return rows, fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, sess.SessionID), refURI
+	}
+
+	Context("submission, polling, and sync fallback", func() {
 		It("completes activity review via Batch API and records activity:review:batch", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
@@ -1152,7 +1203,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			transport := testhelpers.NewMockTransport()
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -1222,12 +1273,12 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			transport := testhelpers.NewMockTransport()
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "batch failed"}})
 
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -1274,7 +1325,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -1315,7 +1366,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Turn 2 (Poll #1 - still running): zero GCS downloads, reschedules poll #2.
 			pollTransport1 := testhelpers.NewMockTransport()
-			pollTransport1.New(geminiBaseURL).
+			pollTransport1.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-async-1").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1357,7 +1408,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			pollTransport2 := testhelpers.NewMockTransport()
-			pollTransport2.New(geminiBaseURL).
+			pollTransport2.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-async-1").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1411,7 +1462,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1462,7 +1513,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			timeoutTransport := testhelpers.NewMockTransport()
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-timeout-1").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1471,11 +1522,11 @@ var _ = Describe("Batch API integration", func() {
 						"state": "JOB_STATE_RUNNING",
 					},
 				})
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-timeout-1:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -1514,7 +1565,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1552,7 +1603,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			pollTransport := testhelpers.NewMockTransport()
-			pollTransport.New(geminiBaseURL).
+			pollTransport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-drain-1").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1588,44 +1639,6 @@ var _ = Describe("Batch API integration", func() {
 			Expect(usages).To(HaveLen(1))
 		})
 
-		It("skips Pass 2 batch directly to synchronous analysis when remaining parent deadline is within fallback headroom", func() {
-			const sessionID = "WARMUP-20261201-01JBATCHHEADROOMTEST0000"
-			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
-			seedPass2Chunks(sessionID)
-			mockFileUploadAndSource(sessionID)
-
-			transport := testhelpers.NewMockTransport()
-			mockGeminiUpload(transport)
-			// Only :generateContent expectations are registered; calling :batchGenerateContent would fail Verify/RoundTrip.
-			transport.New(geminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-				MatchBodyContains(`"startOffset":"0s"`).
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Power Snatch", 0, 45)}}}}},
-					"usageMetadata": map[string]any{"promptTokenCount": 310, "candidatesTokenCount": 50, "totalTokenCount": 360},
-				})
-			transport.New(geminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-				MatchBodyContains(`"startOffset":"47.500s"`).
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": observationText("Pull-up", 50, 90)}}}}},
-					"usageMetadata": map[string]any{"promptTokenCount": 320, "candidatesTokenCount": 55, "totalTokenCount": 375},
-				})
-			mockFinalAssessment(transport)
-			attachGeminiClient(transport)
-
-			shortCtx, cancel := context.WithTimeout(context.Background(), 9*time.Minute)
-			defer cancel()
-			Expect(w.HandleVideoAnalysisTask(shortCtx, makeVideoTask(sessionID, WorkoutTypeWarmup))).To(Succeed())
-			Expect(transport.Verify()).To(Succeed())
-
-			var syncUsages []db.TokenUsage
-			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment").Find(&syncUsages).Error).To(Succeed())
-			Expect(syncUsages).To(HaveLen(2))
-		})
-
 		It("retries a transient per-item BatchItemError synchronously instead of permanently failing on attempt 1", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
@@ -1649,7 +1662,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			transport := testhelpers.NewMockTransport()
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1670,7 +1683,7 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -1697,6 +1710,93 @@ var _ = Describe("Batch API integration", func() {
 			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"count": 1`))
 		})
 
+		It("falls back immediately to synchronous execution when PollBatchJob returns non-retryable 404", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg not found in PATH")
+			}
+			const sessionID = "WOD-20261201-01JACTPOLL404FALLBACK00"
+			rows, mergedObject, refURI := seedActivityReviewSession(sessionID)
+			w.GeminiBatchTimeout = 5 * time.Minute
+			w.activityReviewBatchPollDelay = func(int) time.Duration { return time.Minute }
+
+			mp4Bytes := createRealTestMP4Bytes(GinkgoT(), 16)
+			refBytes := createTinyTestJPEGBytes()
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
+
+			submitTransport := testhelpers.NewMockTransport()
+			submitTransport.New(testGeminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name": "batches/act-missing-404",
+					"metadata": map[string]any{
+						"state": "JOB_STATE_RUNNING",
+					},
+				})
+			attachGeminiClient(submitTransport)
+
+			payload, err := json.Marshal(activityReviewPayload{
+				SessionID:     sessionID,
+				ProfileID:     profile.ID,
+				SourceVersion: activity.SourceVersion(rows),
+				Object:        mergedObject,
+				Generation:    1,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(submitTransport.Verify()).To(Succeed())
+
+			// Turn 2: Poll returns 404 Not Found -> no :cancel, immediate GCS download + sync :generateContent.
+			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
+			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
+
+			winDoc, err := json.Marshal(activity.Observations{
+				Version:       1,
+				DurationSecs:  15,
+				TargetState:   "identified",
+				ActivityState: "exercise",
+				Events: []activity.Observation{
+					{Movement: "Air Squat", Unit: "reps", Start: 2, End: 4, Complete: true, Evidence: "404 immediate fallback rep"},
+				},
+				Unassessed: []activity.Interval{},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			fallbackTransport := testhelpers.NewMockTransport()
+			fallbackTransport.New(testGeminiBaseURL).
+				Get("/v1beta/batches/act-missing-404").
+				Reply(http.StatusNotFound).
+				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "batch job not found"}})
+			fallbackTransport.New(testGeminiBaseURL).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				MatchBodyContains("(0.000000, 15.000000]").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movement_observations\n" + string(winDoc) + "\n```"}}}}},
+					"usageMetadata": map[string]any{"promptTokenCount": 610, "candidatesTokenCount": 70, "totalTokenCount": 680},
+				})
+			attachGeminiClient(fallbackTransport)
+
+			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(fallbackTransport.Verify()).To(Succeed())
+			Expect(storageTransport.Verify()).To(Succeed())
+
+			var done db.Session
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&done).Error).To(Succeed())
+			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"review_state": "completed"`))
+			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"count": 1`))
+			var doneLedger activityReviewWindowLedger
+			Expect(json.Unmarshal(done.ActivityReviewAttempts, &doneLedger)).To(Succeed())
+			Expect(doneLedger.BatchJobs).To(BeEmpty())
+
+			var syncUsages []db.TokenUsage
+			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "activity:review").Find(&syncUsages).Error).To(Succeed())
+			Expect(syncUsages).To(HaveLen(1))
+		})
+	})
+
+	Context("lease coordination and archive or generation cancellation", func() {
 		It("reschedules a delayed ProcessIn poll when an external worker holds the batch poll lease", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
@@ -1710,7 +1810,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1780,7 +1880,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1813,7 +1913,7 @@ var _ = Describe("Batch API integration", func() {
 			})
 
 			cancelTransport := testhelpers.NewMockTransport()
-			cancelTransport.New(geminiBaseURL).
+			cancelTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-archived-1:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
@@ -1884,91 +1984,6 @@ var _ = Describe("Batch API integration", func() {
 			Expect(scheduled[0].NextProcessAt).To(BeTemporally(">=", extExp.Add(-time.Second)))
 		})
 
-		It("falls back immediately to synchronous execution when PollBatchJob returns non-retryable 404", func() {
-			if !hasFfmpeg() {
-				Skip("ffmpeg not found in PATH")
-			}
-			const sessionID = "WOD-20261201-01JACTPOLL404FALLBACK00"
-			rows, mergedObject, refURI := seedActivityReviewSession(sessionID)
-			w.GeminiBatchTimeout = 5 * time.Minute
-			w.activityReviewBatchPollDelay = func(int) time.Duration { return time.Minute }
-
-			mp4Bytes := createRealTestMP4Bytes(GinkgoT(), 16)
-			refBytes := createTinyTestJPEGBytes()
-			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
-			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
-
-			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"name": "batches/act-missing-404",
-					"metadata": map[string]any{
-						"state": "JOB_STATE_RUNNING",
-					},
-				})
-			attachGeminiClient(submitTransport)
-
-			payload, err := json.Marshal(activityReviewPayload{
-				SessionID:     sessionID,
-				ProfileID:     profile.ID,
-				SourceVersion: activity.SourceVersion(rows),
-				Object:        mergedObject,
-				Generation:    1,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
-			Expect(submitTransport.Verify()).To(Succeed())
-
-			// Turn 2: Poll returns 404 Not Found -> no :cancel, immediate GCS download + sync :generateContent.
-			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
-			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
-
-			winDoc, err := json.Marshal(activity.Observations{
-				Version:       1,
-				DurationSecs:  15,
-				TargetState:   "identified",
-				ActivityState: "exercise",
-				Events: []activity.Observation{
-					{Movement: "Air Squat", Unit: "reps", Start: 2, End: 4, Complete: true, Evidence: "404 immediate fallback rep"},
-				},
-				Unassessed: []activity.Interval{},
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			fallbackTransport := testhelpers.NewMockTransport()
-			fallbackTransport.New(geminiBaseURL).
-				Get("/v1beta/batches/act-missing-404").
-				Reply(http.StatusNotFound).
-				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "batch job not found"}})
-			fallbackTransport.New(geminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
-				MatchBodyContains("(0.000000, 15.000000]").
-				Reply(http.StatusOK).
-				JSON(map[string]any{
-					"candidates":    []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movement_observations\n" + string(winDoc) + "\n```"}}}}},
-					"usageMetadata": map[string]any{"promptTokenCount": 610, "candidatesTokenCount": 70, "totalTokenCount": 680},
-				})
-			attachGeminiClient(fallbackTransport)
-
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
-			Expect(fallbackTransport.Verify()).To(Succeed())
-			Expect(storageTransport.Verify()).To(Succeed())
-
-			var done db.Session
-			Expect(dbConn.Where("session_id = ?", sessionID).First(&done).Error).To(Succeed())
-			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"review_state": "completed"`))
-			Expect(string(done.ActivitySummary)).To(ContainSubstring(`"count": 1`))
-			var doneLedger activityReviewWindowLedger
-			Expect(json.Unmarshal(done.ActivityReviewAttempts, &doneLedger)).To(Succeed())
-			Expect(doneLedger.BatchJobs).To(BeEmpty())
-
-			var syncUsages []db.TokenUsage
-			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "activity:review").Find(&syncUsages).Error).To(Succeed())
-			Expect(syncUsages).To(HaveLen(1))
-		})
-
 		It("cancels obsolete generation batch jobs when merged.mp4 generation is replaced", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
@@ -1984,7 +1999,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			gen1Transport := testhelpers.NewMockTransport()
-			gen1Transport.New(geminiBaseURL).
+			gen1Transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2011,11 +2026,11 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			gen2Transport := testhelpers.NewMockTransport()
-			gen2Transport.New(geminiBaseURL).
+			gen2Transport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-gen1-1:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
-			gen2Transport.New(geminiBaseURL).
+			gen2Transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2059,7 +2074,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2091,7 +2106,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Retry 1: Cancel returns 503 -> HandleActivityReviewTask returns error and retains job ID in ledger.
 			failCancelTransport := testhelpers.NewMockTransport()
-			failCancelTransport.New(geminiBaseURL).
+			failCancelTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-archive-retry-1:cancel").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel unavailable"}})
@@ -2109,7 +2124,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Retry 2: Cancel succeeds -> returns nil and clears batch_jobs from ledger.
 			okCancelTransport := testhelpers.NewMockTransport()
-			okCancelTransport.New(geminiBaseURL).
+			okCancelTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-archive-retry-1:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
@@ -2203,7 +2218,7 @@ var _ = Describe("Batch API integration", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 			transport := testhelpers.NewMockTransport()
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 10.000000]").
 				Reply(http.StatusOK).
@@ -2240,7 +2255,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Turn 1: Submit async batch.
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-to-sync-1", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
@@ -2263,11 +2278,11 @@ var _ = Describe("Batch API integration", func() {
 				return context.Canceled
 			}
 			poll404Transport := testhelpers.NewMockTransport()
-			poll404Transport.New(geminiBaseURL).
+			poll404Transport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-to-sync-1").
 				Reply(http.StatusNotFound).
 				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
-			poll404Transport.New(geminiBaseURL).
+			poll404Transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "transient sync error"}})
@@ -2300,7 +2315,7 @@ var _ = Describe("Batch API integration", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 			restartTransport := testhelpers.NewMockTransport()
-			restartTransport.New(geminiBaseURL).
+			restartTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -2334,7 +2349,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			gen1Transport := testhelpers.NewMockTransport()
-			gen1Transport.New(geminiBaseURL).
+			gen1Transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-gen1-durable", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
@@ -2353,11 +2368,11 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			gen2SubmitTransport := testhelpers.NewMockTransport()
-			gen2SubmitTransport.New(geminiBaseURL).
+			gen2SubmitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-gen1-durable:cancel").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel unavailable"}})
-			gen2SubmitTransport.New(geminiBaseURL).
+			gen2SubmitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-gen2-durable", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
@@ -2395,11 +2410,11 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			okTransport := testhelpers.NewMockTransport()
-			okTransport.New(geminiBaseURL).
+			okTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-gen1-durable:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
-			okTransport.New(geminiBaseURL).
+			okTransport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-gen2-durable").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2435,7 +2450,9 @@ var _ = Describe("Batch API integration", func() {
 			Expect(doneLedger.PendingCancelJobs).To(BeEmpty())
 			Expect(doneLedger.BatchJobs).To(BeEmpty())
 		})
+	})
 
+	Context("cancel cleanup retry and structured parse recovery", func() {
 		It("retains batch job ID when timeout cancel fails, completes review synchronously, and cancels on delayed cleanup poll", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
@@ -2450,7 +2467,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2502,7 +2519,7 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			timeoutTransport := testhelpers.NewMockTransport()
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-timeout-cancel-durable").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2511,11 +2528,11 @@ var _ = Describe("Batch API integration", func() {
 						"state": "JOB_STATE_RUNNING",
 					},
 				})
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-timeout-cancel-durable:cancel").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel transiently unavailable"}})
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -2545,7 +2562,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Turn 3 (delayed cleanup poll): retries :cancel (200) with zero media downloads and clears PendingCancelJobs.
 			cleanupTransport := testhelpers.NewMockTransport()
-			cleanupTransport.New(geminiBaseURL).
+			cleanupTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-timeout-cancel-durable:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
@@ -2577,7 +2594,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-cancel-403", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
@@ -2605,7 +2622,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Retry 1: Cancel returns 403 Forbidden -> MUST NOT treat remote job as ended; returns error and retains ID.
 			forbiddenTransport := testhelpers.NewMockTransport()
-			forbiddenTransport.New(geminiBaseURL).
+			forbiddenTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-cancel-403:cancel").
 				Reply(http.StatusForbidden).
 				JSON(map[string]any{"error": map[string]any{"code": 403, "message": "permission denied", "status": "PERMISSION_DENIED"}})
@@ -2623,7 +2640,7 @@ var _ = Describe("Batch API integration", func() {
 
 			// Retry 2: Cancel returns 404 Not Found -> remote job no longer exists -> clears batch_jobs and succeeds.
 			notFoundTransport := testhelpers.NewMockTransport()
-			notFoundTransport.New(geminiBaseURL).
+			notFoundTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-cancel-403:cancel").
 				Reply(http.StatusNotFound).
 				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "not found", "status": "NOT_FOUND"}})
@@ -2654,7 +2671,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 
 			submitTransport := testhelpers.NewMockTransport()
-			submitTransport.New(geminiBaseURL).
+			submitTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-cleanup-enq-fail", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
@@ -2707,15 +2724,15 @@ var _ = Describe("Batch API integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			timeoutTransport := testhelpers.NewMockTransport()
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-cleanup-enq-fail").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-cleanup-enq-fail", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-cleanup-enq-fail:cancel").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel unavailable"}})
-			timeoutTransport.New(geminiBaseURL).
+			timeoutTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -2742,7 +2759,7 @@ var _ = Describe("Batch API integration", func() {
 			// Restore healthy QueueClient and run Asynq retry: doneEarly cleanup drains PendingCancelJobs with zero media downloads.
 			w.QueueClient = origQueue
 			cleanupTransport := testhelpers.NewMockTransport()
-			cleanupTransport.New(geminiBaseURL).
+			cleanupTransport.New(testGeminiBaseURL).
 				Post("/v1beta/batches/act-cleanup-enq-fail:cancel").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
@@ -2776,7 +2793,7 @@ var _ = Describe("Batch API integration", func() {
 
 			var batchCreateBody []byte
 			submitBase := testhelpers.NewMockTransport()
-			submitBase.New(geminiBaseURL).
+			submitBase.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -2850,7 +2867,7 @@ var _ = Describe("Batch API integration", func() {
 
 			var syncRetryBody []byte
 			pollBase := testhelpers.NewMockTransport()
-			pollBase.New(geminiBaseURL).
+			pollBase.New(testGeminiBaseURL).
 				Get("/v1beta/batches/act-parse-retry-1").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2874,7 +2891,7 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
-			pollBase.New(geminiBaseURL).
+			pollBase.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -2926,7 +2943,7 @@ var _ = Describe("Batch API integration", func() {
 			testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, createTinyTestJPEGBytes())
 
 			transport := testhelpers.NewMockTransport()
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
@@ -2951,7 +2968,7 @@ var _ = Describe("Batch API integration", func() {
 						},
 					},
 				})
-			transport.New(geminiBaseURL).
+			transport.New(testGeminiBaseURL).
 				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).

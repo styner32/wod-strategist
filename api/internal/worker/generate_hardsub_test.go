@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -124,8 +123,7 @@ var _ = Describe("runFFmpegMixAudio media integrity", func() {
 var _ = Describe("HandleGenerateHardSubTask media integrity", func() {
 	It("publishes the complete silent-source video when TTS ends early", func() {
 		requireAdjacentMediaTools()
-		conn, err := testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		conn := ensureWorkerTestDB()
 		testhelpers.CleanupDB(conn)
 		profile := testhelpers.CreateProfile(conn, &db.Profile{})
 		const sessionID = "sess-hardsub-media"
@@ -142,13 +140,8 @@ var _ = Describe("HandleGenerateHardSubTask media integrity", func() {
 		testhelpers.MockGCSDownloadWithBody(transport, fmt.Sprintf("gs://test-bucket/videos/%d/%s/merged.mp4", profile.ID, sessionID), sourceBytes)
 		testhelpers.MockGCSUpload(transport, "test-bucket", "hardsubbed")
 		geminiTransport := testhelpers.NewMockTransport()
-		const baseURL = "https://generativelanguage.googleapis.com"
-		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey: "test-api-key", BaseURL: baseURL, HTTPClient: &http.Client{Transport: geminiTransport},
-			PollInterval: time.Millisecond, Sleep: func(time.Duration) {},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelFlashTTS31Preview + ":generateContent").
+		client := newTestGeminiClient(geminiTransport)
+		geminiTransport.New(testGeminiBaseURL).Post("/v1beta/models/" + gemini.ModelFlashTTS31Preview + ":generateContent").
 			Reply(http.StatusOK).JSON(map[string]any{"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]any{{
 			"inlineData": map[string]any{"mimeType": "audio/L16;codec=pcm;rate=24000", "data": base64.StdEncoding.EncodeToString(make([]byte, 12000))},
 		}}}}}})

@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -236,7 +235,6 @@ var _ = Describe("recognition review helpers", func() {
 var _ = Describe("HandleRecognitionReviewTask", func() {
 	const base = "https://recognition.test"
 	var conn *gorm.DB
-	var once sync.Once
 	var w *Worker
 	var geminiTransport, storageTransport *testhelpers.MockTransport
 	var profile db.Profile
@@ -247,7 +245,7 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 	var snapshot recognitionreview.Snapshot
 
 	BeforeEach(func() {
-		once.Do(func() { var err error; conn, err = testhelpers.InitDB(); Expect(err).NotTo(HaveOccurred()) })
+		conn = ensureWorkerTestDB()
 		testhelpers.CleanupDB(conn)
 		geminiTransport = testhelpers.NewMockTransport()
 		storageTransport = testhelpers.NewMockTransport()

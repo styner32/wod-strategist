@@ -223,12 +223,7 @@ var _ = Describe("handleActivityReviewTaskWindowRetry batch replay scheduling", 
 	)
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-		sqlDB, err := conn.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
+		conn = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)

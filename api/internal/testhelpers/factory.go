@@ -25,7 +25,7 @@ var loadTestEnvOnce sync.Once
 
 func loadTestEnv() {
 	loadTestEnvOnce.Do(func() {
-		_ = godotenv.Load("../../.env.test")
+		_ = LoadTestEnv()
 	})
 }
 

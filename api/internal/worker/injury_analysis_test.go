@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"time"
 
 	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
@@ -88,66 +87,19 @@ var _ = Describe("HandleInjuryAnalysisTask", func() {
 
 	setupGeminiTransport := func(generateContentText string) *testhelpers.MockTransport {
 		transport := testhelpers.NewMockTransport()
-		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:       geminiAPIKey,
-			BaseURL:      geminiBaseURL,
-			HTTPClient:   &http.Client{Transport: transport},
-			PollInterval: time.Millisecond,
-			Sleep:        func(time.Duration) {},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		w.GeminiClient = realClient
+		w.GeminiClient = newTestGeminiClient(transport)
 
-		transport.New(geminiBaseURL).
-			Post("/upload/v1beta/files").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			Reply(http.StatusOK).
-			Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").
-			JSON(map[string]any{})
-
-		transport.New(geminiBaseURL).
-			Post("/upload-session").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			Reply(http.StatusOK).
-			Header("X-Goog-Upload-Status", "final").
-			JSON(map[string]any{
-				"file": map[string]any{
-					"name": "files/mock-injury",
-					"uri":  geminiBaseURL + "/files/mock-injury",
-				},
-			})
-
-		transport.New(geminiBaseURL).
-			Get("/v1beta/files/mock-injury").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			Reply(http.StatusOK).
-			JSON(map[string]any{"name": "files/mock-injury", "state": "ACTIVE"})
-
-		transport.New(geminiBaseURL).
-			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			Reply(http.StatusOK).
-			JSON(map[string]any{
-				"candidates": []map[string]any{{
-					"content": map[string]any{
-						"parts": []map[string]any{{"text": generateContentText}},
-					},
-				}},
-			})
-
-		transport.New(geminiBaseURL).
-			Delete("/v1beta/files/mock-injury").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
-			Reply(http.StatusOK).
-			JSON(map[string]any{})
+		mockGeminiFileUpload(transport, "files/mock-injury", "")
+		mockGeminiGenerateContent(transport, gemini.ModelCarbon4, generateContentText).
+			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey)
+		mockGeminiFileDelete(transport, "files/mock-injury").
+			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey)
 
 		return transport
 	}
 
 	BeforeEach(func() {
-		var err error
-		dbConn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		dbConn = ensureWorkerTestDB()
 		testhelpers.CleanupDB(dbConn)
 
 		storageTransport = testhelpers.NewMockTransport()
@@ -222,29 +174,12 @@ var _ = Describe("HandleInjuryAnalysisTask", func() {
 		Expect(dbConn.Create(wodResult).Error).NotTo(HaveOccurred())
 
 		transport := testhelpers.NewMockTransport()
-		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:       geminiAPIKey,
-			BaseURL:      geminiBaseURL,
-			HTTPClient:   &http.Client{Transport: transport},
-			PollInterval: time.Millisecond,
-			Sleep:        func(time.Duration) {},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		w.GeminiClient = realClient
+		w.GeminiClient = newTestGeminiClient(transport)
 
-		transport.New(geminiBaseURL).
-			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
-			MatchHeader("X-Goog-Api-Key", geminiAPIKey).
+		mockGeminiGenerateContent(transport, gemini.ModelCarbon4, injuryAnalysis).
+			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey).
 			MatchBodyContains(`"startOffset":"10s"`).
-			MatchBodyContains(`"endOffset":"25s"`).
-			Reply(http.StatusOK).
-			JSON(map[string]any{
-				"candidates": []map[string]any{{
-					"content": map[string]any{
-						"parts": []map[string]any{{"text": injuryAnalysis}},
-					},
-				}},
-			})
+			MatchBodyContains(`"endOffset":"25s"`)
 
 		payload := InjuryAnalysisPayload{
 			SessionID:       "sess-injury-reuse-001",
@@ -313,48 +248,17 @@ var _ = Describe("HandleInjuryAnalysisTask", func() {
 		testhelpers.MockGCSDownload(storageTransport, "gs://test-bucket/videos/sess-injury-empty-001/full.mp4")
 
 		transport := testhelpers.NewMockTransport()
-		realClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:       geminiAPIKey,
-			BaseURL:      geminiBaseURL,
-			HTTPClient:   &http.Client{Transport: transport},
-			PollInterval: time.Millisecond,
-			Sleep:        func(time.Duration) {},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		w.GeminiClient = realClient
+		w.GeminiClient = newTestGeminiClient(transport)
 
-		transport.New(geminiBaseURL).
-			Post("/upload/v1beta/files").
-			Reply(http.StatusOK).
-			Header("X-Goog-Upload-Url", geminiBaseURL+"/upload-session").
-			JSON(map[string]any{})
+		mockGeminiFileUpload(transport, "files/mock-injury", "")
 
-		transport.New(geminiBaseURL).
-			Post("/upload-session").
-			Reply(http.StatusOK).
-			Header("X-Goog-Upload-Status", "final").
-			JSON(map[string]any{
-				"file": map[string]any{
-					"name": "files/mock-injury",
-					"uri":  geminiBaseURL + "/files/mock-injury",
-				},
-			})
-
-		transport.New(geminiBaseURL).
-			Get("/v1beta/files/mock-injury").
-			Reply(http.StatusOK).
-			JSON(map[string]any{"name": "files/mock-injury", "state": "ACTIVE"})
-
-		transport.New(geminiBaseURL).
+		transport.New(testGeminiBaseURL).
 			Post("/v1beta/models/" + gemini.ModelCarbon4 + ":generateContent").
 			Reply(http.StatusOK).
 			JSON(map[string]any{"candidates": []map[string]any{}})
 
 		// geminiFile IS set so defer delete runs
-		transport.New(geminiBaseURL).
-			Delete("/v1beta/files/mock-injury").
-			Reply(http.StatusOK).
-			JSON(map[string]any{})
+		mockGeminiFileDelete(transport, "files/mock-injury")
 
 		task, err := NewInjuryAnalysisTask(
 			"sess-injury-empty-001",
