@@ -491,6 +491,7 @@ func (r *pass2Results) addWindow(index int, win pass2Window, text string, newWOD
 	evidence, ok := decodeWODEvidenceList(text, win.Seg)
 	if ok {
 		evidence = clipWODEvidence(evidence, win)
+		ok = len(evidence) > 0
 	} else if !strings.Contains(text, wodEvidenceFence) {
 		evidence, ok = wodEvidenceFromObservedIntervals(intervals)
 	}
@@ -568,6 +569,11 @@ func clipWODEvidence(items []wodSegmentEvidence, w pass2Window) []wodSegmentEvid
 	for _, e := range items {
 		s, en := math.Max(e.StartSecs, lo), math.Min(e.EndSecs, hi)
 		if en > s {
+			// Free text describes the whole clip, including reps owned by a
+			// neighbor. The timed form and pace observations live in progress.
+			if s != e.StartSecs || en != e.EndSecs {
+				e.Form, e.Pace = nil, nil
+			}
 			e.StartSecs, e.EndSecs = s, en
 			out = append(out, e)
 		}

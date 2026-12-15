@@ -149,6 +149,15 @@ They do not estimate physiological recovery and never update `workout_progress`.
 
 ## Assessment, reanalysis and release
 
+When clipping a split `wod_evidence` block to its core, discard its whole-clip
+form and pace prose. Timed observations remain in `workout_progress`.
+WOD scoring and both summary stages use `observed_totals` from validated events.
+Count reps by completion in `(start, end]` and clip timed work to the confirmed
+WOD window. With `observed_totals_complete=false` the total remains unknown.
+Version-1 summaries with countable events omit raw segment text and the previous
+score summary to avoid counting overlap twice. Legacy summaries and sessions
+without countable evidence retain the original analysis.
+
 Coverage completeness (`progressCoverageComplete`) is judged only inside the assessed span: every attempted window, including failed and `segment_budget_omitted` ones, but not `not_analyzed` or `skipped_non_exercise` media. Version-1 WODs end the span at the last validated `wod_evidence` end. Count-only reasons (`no_countable_evidence`, `incomplete_cycle`), capture-clock `recording_gap` and media-clock `skipped_non_exercise` (verified media that chunk analysis or a saved correction explicitly classified as walking/rest/setup) keep coverage complete. Interior `not_analyzed` (media nobody classified or observed) and `unverified_capture_mapping` do not; only edge `not_analyzed` outside the span is exempt. Synthetic between-set observation windows (`addBetweenObservationWindows`) are no longer inserted in `video_analysis.go` or `session_debug_reanalysis.go`, and `maxSegmentsForDuration` truncation is removed from `session_debug_reanalysis.go` so every exercise and `Unknown` segment is analyzed. A malformed model entry voids only its clamped claimed bounds; an unlocatable entry still voids the whole window.
 
 Segment responses also contain time-bounded direct form/ROM/pace observations. Final WOD scoring uses all evidence; warmup scoring treats controlled progressive ROM expansion positively. Spinal/pelvic observations must be visible and movement-specific; abdominal pressure or muscle activation cannot be established from video alone.

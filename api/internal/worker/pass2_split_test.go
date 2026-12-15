@@ -1,11 +1,115 @@
 package worker
 
 import (
+	"context"
+	"encoding/json"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
+
+var _ = Describe("clipWODEvidence", func() {
+	w := pass2Window{Seg: Segment{Start: "2:35", End: "5:00"}, CoreStart: 160, CoreEnd: 300, Split: true, SplitLeft: true}
+
+	It("keeps owned bounds without importing the neighbor's count into WOD synthesis", func() {
+		items := []wodSegmentEvidence{
+			{Movement: "Clean & Jerk", TargetConfirmed: true, StartSecs: 155, EndSecs: 300,
+				Form: []string{"13 catches"}, Pace: []string{"총 13회"}},
+		}
+		clipped := clipWODEvidence(items, w)
+		Expect(clipped).To(Equal([]wodSegmentEvidence{
+			{Movement: "Clean & Jerk", TargetConfirmed: true, StartSecs: 160, EndSecs: 300},
+		}))
+		Expect(items[0].Pace).To(Equal([]string{"총 13회"}))
+
+		reps := make([]activity.Observation, 12)
+		for i := range reps {
+			start := 170 + float64(i)*10
+			reps[i] = activity.Observation{Movement: "Clean & Jerk", Unit: "reps", Start: start, End: start + 2, Complete: true, Evidence: "lockout"}
+		}
+		progress := workoutprogress.Build([]workoutprogress.Interval{{
+			Start: 160, End: 300, Activity: "exercise", Movement: "Clean & Jerk", RepEvents: reps,
+			FormObservations: []workoutprogress.Observation{{Start: 170, End: 172, Evidence: "level bar"}},
+		}}, nil, "video")
+		transport := testhelpers.NewMockTransport()
+		mockGeminiTextSuccess(transport, `{"summary":"ok"}`)
+		worker := &Worker{GeminiClient: newTestGeminiClient(transport)}
+		start := wodeval.Start{Status: "confirmed", Seconds: &w.CoreStart}
+		worker.synthesizeWODWithProgress(context.Background(), VideoAnalysisPayload{}, start, clipped, true, progress, "")
+		Expect(transport.Verify()).To(Succeed())
+		body := string(transport.Requests()[0].Body)
+		Expect(body).NotTo(ContainSubstring("총 13회"))
+		Expect(body).NotTo(ContainSubstring("13 catches"))
+		Expect(body).To(ContainSubstring("level bar"))
+		Expect(body).To(ContainSubstring(`\"count\":12`))
+		Expect(body).To(ContainSubstring(`\"observed_totals_complete\":true`))
+	})
+
+	It("keeps form and pace for evidence wholly inside the core", func() {
+		items := []wodSegmentEvidence{{StartSecs: 160, EndSecs: 220, Form: []string{"stable"}, Pace: []string{"steady"}}}
+		Expect(clipWODEvidence(items, w)).To(Equal(items))
+	})
+
+	It("does not mark a window complete on overlap-only evidence", func() {
+		results := pass2Results{wodComplete: true}
+		text := wodEvidenceFence + "\n" + `{"target_confirmed":true,"movement":"Clean & Jerk","start_secs":156.8,"end_secs":158.6}` + "\n```"
+		results.addWindow(1, w, text, true)
+		Expect(results.wodEvidence).To(BeEmpty())
+		Expect(results.wodComplete).To(BeFalse())
+	})
+})
+
+var _ = Describe("analysisSummaryInput", func() {
+	It("keeps owned events and highlight evidence without replaying raw segment or old score counts", func() {
+		progress := workoutprogress.Build([]workoutprogress.Interval{{
+			Start: 125, End: 131, Activity: "exercise", Movement: "Clean & Jerk",
+			RepEvents: []activity.Observation{
+				{Movement: "Clean & Jerk", Unit: "reps", Start: 126.4, End: 130.6, Complete: true, Evidence: "overhead lockout"},
+			},
+		}}, nil, "video")
+		raw, err := json.Marshal(progress)
+		Expect(err).NotTo(HaveOccurred())
+		a := db.AnalysisResult{
+			WorkoutProgress: raw, Output: "총 13회\n" + wodEvidenceFence + "\n{}\n```",
+			SessionScore: `{"evaluation_version":1,"overall":77,"summary":"13회와 12회 불일치"}`,
+		}
+		agentic := AgenticHighlights{RunID: "current", Items: []AgenticHighlight{
+			{Status: "completed", Result: &AgenticObservation{DirectObservation: "bar tilted"}},
+		}}
+		input := analysisSummaryInput(a, WorkoutTypeWOD, AnalysisSummary{Stage: "agentic", AgenticRunID: "current"}, agentic)
+		Expect(input["observed_totals"]).To(Equal([]activity.Total{{Movement: "Clean & Jerk", Unit: "reps", Count: 1}}))
+		Expect(input["observed_totals_complete"]).To(BeFalse())
+		data, err := json.Marshal(input)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(data)).NotTo(ContainSubstring("13회"))
+		Expect(string(data)).To(ContainSubstring("overhead lockout"))
+		Expect(string(data)).To(ContainSubstring("bar tilted"))
+		Expect(string(data)).To(ContainSubstring(`"overall":77`))
+	})
+
+	DescribeTable("keeps original analysis when structured evidence cannot replace it",
+		func(score string, intervals []workoutprogress.Interval) {
+			raw, err := json.Marshal(workoutprogress.Build(intervals, nil, "video"))
+			Expect(err).NotTo(HaveOccurred())
+			a := db.AnalysisResult{Output: "legacy evidence", SessionScore: score, WorkoutProgress: raw}
+			input := analysisSummaryInput(a, WorkoutTypeWOD, AnalysisSummary{}, AgenticHighlights{})
+			Expect(input["original_analysis"]).To(Equal(a.Output))
+			Expect(input).NotTo(HaveKey("observed_totals"))
+		},
+		Entry("only rest", `{"evaluation_version":1}`, []workoutprogress.Interval{{Start: 0, End: 10, Activity: "rest"}}),
+		Entry("legacy score", `{}`, []workoutprogress.Interval{{
+			Start: 0, End: 10, Activity: "exercise", Movement: "Power Clean",
+			RepEvents: []activity.Observation{
+				{Movement: "Power Clean", Unit: "reps", Start: 1, End: 3, Complete: true, Evidence: "catch"},
+			},
+		}}),
+	)
+})
 
 var _ = Describe("Pass 2 continuous windows", func() {
 	It("observes a continuous bout up to 150 seconds in one call", func() {
