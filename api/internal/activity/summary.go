@@ -43,6 +43,7 @@ type Summary struct {
 	ReviewVersion   int             `json:"review_version"`
 	ReviewState     string          `json:"review_state"`
 	CoverageScope   string          `json:"coverage_scope"`
+	TotalsSource    string          `json:"totals_source,omitempty"` // Response only. Review evidence stays chunk-based.
 	Movements       []Total         `json:"movements"`
 	Unassessed      []Gap           `json:"unassessed"`
 	Reviews         []ReviewedChunk `json:"reviews"`

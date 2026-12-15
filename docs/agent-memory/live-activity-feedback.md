@@ -114,6 +114,17 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
 
 ## Review lifecycle
 
+- For a continuous floor-to-rack-to-jerk cycle, both observers count one
+  `Clean & Jerk` at lockout. Review can use canonical Clean & Jerk names from
+  `sessions.movement_hints` as candidates. Prescription counts are excluded.
+- `GET /history` and `GET /sessions/:session_id/activity-summary` may return
+  `totals_source="workout_progress"` for an available, completed WOD with a
+  confirmed version-1 score window, `evidence_status="complete"`, and countable
+  events in every exercise interval. In-window gaps other than media
+  `skipped_non_exercise`, capture gaps or unknown activity prevent replacement.
+  Only response `movements` uses those totals. Cached summaries, `source_version`,
+  review state, gaps and manual resume still refer to the original chunks.
+  Refresh the GET after resume and after full analysis completes.
 - Merge dispatches `activity:review` before full analysis. Enqueue failure is
   propagated after attempting the independent full-analysis dispatch. Review
   uses the original merged video's pinned GCS generation, not an analysis proxy.

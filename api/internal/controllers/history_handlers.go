@@ -152,6 +152,7 @@ func populateHistorySummariesAndHighlights(
 		sessionID := results[i].TrimmedSessionID()
 		if summary, ok := summaryBySession[sessionID]; ok {
 			summaryCopy := summary
+			applyWODActivityTotals(&summaryCopy, results[i].Session(), &results[i])
 			results[i].ActivitySummary = &summaryCopy
 		}
 		if _, ok := seenHighlight[sessionID]; ok && results[i].IsCompleted() && results[i].AnalysisType == db.AnalysisTypeWOD {
