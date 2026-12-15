@@ -182,7 +182,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, "gs://test-bucket/missing.mp4", 42, 0, 0, ChunkAnalysisOptions{})
+		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, "gs://test-bucket/missing.mp4", 42, 0, 0)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("failed to download chunk file from GCS"))
 		Expect(storageTransport.Verify()).To(Succeed())
@@ -204,7 +204,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-		analysis, motionScore, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 7, 0, 145, ChunkAnalysisOptions{})
+		analysis, motionScore, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 7, 0, 145)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(analysis).To(ContainSubstring("Air Squat"))
 		Expect(motionScore).To(BeNil())
@@ -234,7 +234,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 			gemClient := newTestChunkGeminiClient(geminiTransport)
 			localPath := filepath.Join(GinkgoT().TempDir(), "chunk.mp4")
 
-			_, _, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 0, 0, 0, ChunkAnalysisOptions{})
+			_, _, usage, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 0, 0, 0)
 			Expect(errors.Is(err, ErrChunkAnalysisEmpty)).To(BeTrue())
 			Expect(usage).NotTo(BeNil())
 			Expect(storageTransport.Verify()).To(Succeed())
@@ -281,9 +281,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_010.mp4")
 
-		analysis, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
-			TrackingContinuityEnabled: true,
-		})
+		analysis, _, _, err := AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, chunkURI, 11, 10.0, 0)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(analysis).To(ContainSubstring("Deadlift"))
 		Expect(storageTransport.Verify()).To(Succeed())
@@ -298,42 +296,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		Expect(inline["data"]).To(Equal(base64.StdEncoding.EncodeToString([]byte("jpeg-ref-bytes"))))
 	})
 
-	It("attaches the default structured response schema to the Gemini context", func() {
-		gcsURI := "gs://test-bucket/videos/chunk_schema_default.mp4"
-		storageTransport := testhelpers.NewMockTransport()
-		storageTransport.New(testhelpers.GCSBaseURL).
-			Get("/test-bucket/videos/chunk_schema_default.mp4?generation=1").
-			Reply(http.StatusOK).
-			BodyString("not-a-real-mp4")
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
-		Expect(err).NotTo(HaveOccurred())
-
-		geminiTransport := testhelpers.NewMockTransport()
-		mockChunkGeminiFlow(geminiTransport, "gemini-chunk-schema", `{"has_exercise":true,"exercise_type":"Air Squat","coaching_feedback":"좋습니다."}`, 50)
-		gemClient := newTestChunkGeminiClient(geminiTransport)
-		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_schema.mp4")
-
-		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, gcsURI, 1, 0, 0, ChunkAnalysisOptions{})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(storageTransport.Verify()).To(Succeed())
-		Expect(geminiTransport.Verify()).To(Succeed())
-
-		reqBody := decodeLastGenerateContentBody(geminiTransport)
-		genCfg := reqBody["generationConfig"].(map[string]any)
-		Expect(genCfg["responseMimeType"]).To(Equal("application/json"))
-		Expect(genCfg["maxOutputTokens"]).To(BeNumerically("==", ChunkMaxOutputTokens))
-		schema := genCfg["responseSchema"].(map[string]any)
-		props := schema["properties"].(map[string]any)
-		Expect(props).To(HaveKey("has_exercise"))
-		Expect(props).To(HaveKey("observed_signals"))
-		Expect(props).To(HaveKey("target_person"))
-		Expect(props).NotTo(HaveKey("capture_assessment"))
-		Expect(props).NotTo(HaveKey("movement_observations"))
-		targetProps := props["target_person"].(map[string]any)["properties"].(map[string]any)
-		Expect(targetProps).NotTo(HaveKey("boxes"))
-	})
-
-	It("attaches feature-gated response schema sections and reference images to AnalyzeChunkVideo when options are enabled", func() {
+	It("attaches full live structured response schema and reference images to AnalyzeChunkVideo", func() {
 		refObj := "videos/1/s/tracking/ref_schema_0.jpg"
 		cuesRaw, err := json.Marshal(TargetPersonOutput{
 			MatchedCues:    []string{"black hoodie"},
@@ -372,11 +335,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		gemClient := newTestChunkGeminiClient(geminiTransport)
 		localPath := filepath.Join(GinkgoT().TempDir(), "chunk_010_schema.mp4")
 
-		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, chunkURI, 11, 10.0, 0, ChunkAnalysisOptions{
-			TrackingContinuityEnabled: true,
-			CaptureFeedbackEnabled:    true,
-			ActivityCountingEnabled:   true,
-		})
+		_, _, _, err = AnalyzeChunkVideo(ctx, database, runner, storageClient, gemClient, &profile, &sess, localPath, chunkURI, 11, 10.0, 0)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
@@ -422,11 +381,6 @@ var _ = Describe("buildChunkPromptInput", func() {
 			sess,
 			[]db.ChunkAnalysisResult{{ID: 1, ExerciseType: "Walking Lunge"}},
 			162,
-			ChunkAnalysisOptions{
-				TrackingContinuityEnabled: true,
-				CaptureFeedbackEnabled:    true,
-				ActivityCountingEnabled:   true,
-			},
 			"\nTRACKING",
 		)
 

@@ -38,6 +38,21 @@ var _ = Describe("trimWODSegments", func() {
 		Expect(convertToSeconds(got[0].Start).Seconds()).To(Equal(15.0))
 		Expect(got[1].Start).To(Equal("00:30"))
 	})
+
+	It("drops segments with malformed timestamps while preserving valid 0:00 segments", func() {
+		seconds := 0.0
+		segments := []Segment{
+			{Start: "00:00", End: "00:10", Type: "Burpee"},
+			{Start: "bad", End: "00:20", Type: "Air Squat"},
+			{Start: "00:20", End: "bad", Type: "Pull-up"},
+		}
+
+		got := trimWODSegments(
+			segments,
+			wodeval.Start{Seconds: &seconds, Status: "confirmed"},
+		)
+		Expect(got).To(Equal([]Segment{{Start: "00:00", End: "00:10", Type: "Burpee"}}))
+	})
 })
 
 var _ = Describe("decodeWODEvidenceList", func() {
@@ -79,23 +94,12 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 	)
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-		sqlDB, err := conn.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
+		conn = ensureWorkerTestDB()
 
 		transport = testhelpers.NewMockTransport()
-		client, err := gemini.NewClientWithOptions(
-			context.Background(),
-			zap.NewNop(),
-			gemini.Options{
-				APIKey:     "test",
-				HTTPClient: &http.Client{Transport: transport},
-			},
-		)
-		Expect(err).NotTo(HaveOccurred())
+		client := newTestGeminiClient(transport, func(opts *gemini.Options) {
+			opts.APIKey = "test"
+		})
 
 		w = &Worker{
 			DB:           conn,
@@ -615,15 +619,15 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 					ProfileID:   profile.ID,
 					WorkoutType: "wod",
 				})
-				chunkStart, chunkEnd := 450.0, 600.0
+				// Capture 488s is halfway through the chunk, at media 485s.
 				testhelpers.CreateChunkAnalysisResult(conn, &db.ChunkAnalysisResult{
 					SessionID:      session.SessionID,
 					ProfileID:      profile.ID,
 					Status:         "COMPLETED",
-					StartSecs:      &chunkStart,
-					EndSecs:        &chunkEnd,
-					MediaStartSecs: &chunkStart,
-					MediaEndSecs:   &chunkEnd,
+					StartSecs:      ptr(450.0),
+					EndSecs:        ptr(526.0),
+					MediaStartSecs: ptr(450.0),
+					MediaEndSecs:   ptr(520.0),
 				})
 				testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{
 					SessionID:     session.SessionID,
@@ -648,7 +652,8 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 						},
 						"points": [
 							{"start_ms": 460000, "heart_rate_bpm": {"status": "valid", "value": 112}},
-							{"start_ms": 488000, "heart_rate_bpm": {"status": "valid", "value": 146}}
+							{"start_ms": 488000, "heart_rate_bpm": {"status": "valid", "value": 146}},
+							{"start_ms": 526000, "heart_rate_bpm": {"status": "valid", "value": 159}}
 						]
 					}`),
 				})
@@ -679,7 +684,8 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 				Expect(transport.Verify()).To(Succeed())
 
 				wire := expectBoundedLowResWindow(transport.Requests()[0].Body, "455s", "515s")
-				Expect(wire.Prompt).To(ContainSubstring(`"bpm":146`))
+				Expect(wire.Prompt).To(ContainSubstring(`{"seconds":485,"bpm":146}`))
+				Expect(wire.Prompt).NotTo(ContainSubstring(`"bpm":159`), "HR samples at capture end are outside the chunk")
 			})
 
 			It("extends the window end to at least candidate+15s when the first segment is shorter than 15s", func() {

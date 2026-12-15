@@ -123,7 +123,6 @@ function pureJsSha256(ascii: string): string {
     const w = words.slice(j, (j += 16));
     const oldHash = hash.slice(0);
     for (i = 0; i < 64; i++) {
-      const i2 = i + j;
       const w15 = w[i - 15],
         w2 = w[i - 2];
       const a = hash[0],
@@ -717,20 +716,3 @@ export function stopPeriodicSensorUpload(): void {
     periodicTimer = null;
   }
 }
-
-/**
- * Object export to match legacy interface and allow inspection in tests.
- */
-export const sensorUploadQueue = {
-  subDir: SUB_DIR,
-  logTag: "📡 Sensor telemetry",
-  enqueueUpload: enqueueSensorUpload,
-  flushPendingUploads: flushSensorUploads,
-  startPeriodic: startPeriodicSensorUpload,
-  stopPeriodic: stopPeriodicSensorUpload,
-  loadQueue,
-  saveQueue,
-  uploadOne: async (entry: SensorQueueEntry): Promise<boolean> => {
-    return processOneEntry(entry);
-  },
-};

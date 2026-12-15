@@ -1138,6 +1138,31 @@ export function getContiguousExerciseSpan(
   };
 }
 
+type SelectionSpan = { interval?: WorkoutProgressInterval; start: number; end: number };
+
+function selectionCaptureCovered(spans: SelectionSpan[], gaps: WorkoutProgressGap[]): boolean {
+  const hasCapture = spans.some(({ interval }) => interval?.capture_start_secs != null || interval?.capture_end_secs != null);
+  if (!hasCapture) return !gaps.some(gap => gap.clock === "capture");
+
+  let previousEnd: number | undefined;
+  for (const { interval: row, start, end } of spans) {
+    if (row?.capture_start_secs == null || row.capture_end_secs == null) return false;
+    const captureStart = row.capture_start_secs, captureEnd = row.capture_end_secs;
+    if (!Number.isFinite(captureStart) || !Number.isFinite(captureEnd) || captureStart < 0 || captureEnd <= captureStart) return false;
+    if (gaps.some(gap => gap.clock === "capture" && captureStart < gap.end_secs && captureEnd > gap.start_secs)) return false;
+
+    // A duration mismatch leaves only the original endpoints verifiable.
+    const whole = start === row.start_secs && end === row.end_secs;
+    if (!whole && Math.abs(captureEnd - captureStart - (row.end_secs - row.start_secs)) > 0.01) return false;
+    const mappedStart = start === row.start_secs ? captureStart : captureStart + start - row.start_secs;
+    const mappedEnd = end === row.end_secs ? captureEnd : captureStart + end - row.start_secs;
+    if (!Number.isFinite(mappedStart) || !Number.isFinite(mappedEnd) || mappedStart < 0 || mappedEnd <= mappedStart) return false;
+    if (previousEnd != null && Math.abs(mappedStart - previousEnd) > 0.01) return false;
+    previousEnd = mappedEnd;
+  }
+  return true;
+}
+
 /** A time window may include observed rests; a set may span contiguous exercise intervals across 10s segment boundaries. */
 export function performanceSelectionCovered(interval: WorkoutProgressInterval, start: number, end: number, measurement: PerformanceMeasurement, progress?: WorkoutProgress): boolean {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= interval.end_secs || end <= interval.start_secs || end <= start || interval.activity !== "exercise" || !interval.movement?.trim()) return false;
@@ -1258,23 +1283,12 @@ export function performanceSelectionCovered(interval: WorkoutProgressInterval, s
   }
   if (!progress) return true;
   if (progress.unassessed.some(gap => gap.clock === "media" && start < gap.end_secs && end > gap.start_secs && !COUNT_ONLY_REASONS.has(gap.reason))) return false;
-  if (spans.some(row => (row.capture_start_secs != null) !== (row.capture_end_secs != null))) return false;
-  const mapped = spans.map(row => row.capture_start_secs != null && row.capture_end_secs != null);
-  if (mapped.some(Boolean) && !mapped.every(Boolean)) return false;
-  if (!mapped.some(Boolean)) return !progress.unassessed.some(gap => gap.clock === "capture");
-  let previousCaptureEnd: number | undefined;
-  for (const row of spans) {
-    const captureStart = row.capture_start_secs!, captureEnd = row.capture_end_secs!;
-    if (!Number.isFinite(captureStart) || !Number.isFinite(captureEnd) || captureStart < 0 || captureEnd <= captureStart) return false;
-    if (Math.abs((captureEnd - captureStart) - (row.end_secs - row.start_secs)) > 0.01 && (start > row.start_secs || end < row.end_secs)) return false;
-    if (progress.unassessed.some(gap => gap.clock === "capture" && captureStart < gap.end_secs && captureEnd > gap.start_secs)) return false;
-    const spanStart = Math.max(start, row.start_secs), spanEnd = Math.min(end, row.end_secs);
-    const mappedStart = spanStart === row.start_secs ? captureStart : captureStart + spanStart - row.start_secs;
-    const mappedEnd = spanEnd === row.end_secs ? captureEnd : captureStart + spanEnd - row.start_secs;
-    if (!Number.isFinite(mappedStart) || !Number.isFinite(mappedEnd) || mappedEnd <= mappedStart || (previousCaptureEnd != null && Math.abs(mappedStart - previousCaptureEnd) > 0.01)) return false;
-    previousCaptureEnd = mappedEnd;
-  }
-  return true;
+  const selected = spans.map(row => ({
+    interval: row,
+    start: Math.max(start, row.start_secs),
+    end: Math.min(end, row.end_secs),
+  }));
+  return selectionCaptureCovered(selected, progress.unassessed);
 }
 
 export function restSelectionCovered(
@@ -1302,7 +1316,7 @@ export function restSelectionCovered(
     }
     return cursor >= to - 1e-6;
   };
-  const spans: { interval?: WorkoutProgressInterval; start: number; end: number }[] = [];
+  const spans: SelectionSpan[] = [];
   let cursor = start;
   for (const row of source.intervals) {
     if (row.end_secs <= cursor || row.start_secs >= end) continue;
@@ -1319,25 +1333,7 @@ export function restSelectionCovered(
     if (!gapCovered(cursor, end)) return false;
     spans.push({ start: cursor, end });
   }
-  if (spans.length === 0) return false;
-  const mapped = spans.map(span => span.interval?.capture_start_secs != null || span.interval?.capture_end_secs != null);
-  if (!mapped.some(Boolean)) return !source.unassessed.some(gap => gap.clock === "capture");
-  if (!mapped.every(Boolean)) return false;
-  let previousEnd: number | undefined;
-  for (const span of spans) {
-    const row = span.interval!;
-    const captureStart = row.capture_start_secs, captureEnd = row.capture_end_secs;
-    if (captureStart == null || captureEnd == null || !Number.isFinite(captureStart) || !Number.isFinite(captureEnd) || captureStart < 0 || captureEnd <= captureStart) return false;
-    const whole = span.start === row.start_secs && span.end === row.end_secs;
-    if (!whole && Math.abs(captureEnd - captureStart - (row.end_secs - row.start_secs)) > 0.01) return false;
-    const mappedStart = span.start === row.start_secs ? captureStart : captureStart + span.start - row.start_secs;
-    const mappedEnd = span.end === row.end_secs ? captureEnd : captureStart + span.end - row.start_secs;
-    if (!Number.isFinite(mappedStart) || !Number.isFinite(mappedEnd) || mappedStart < 0 || mappedEnd <= mappedStart) return false;
-    if (source.unassessed.some(gap => gap.clock === "capture" && captureStart < gap.end_secs && captureEnd > gap.start_secs)) return false;
-    if (previousEnd != null && Math.abs(mappedStart - previousEnd) > 0.01) return false;
-    previousEnd = mappedEnd;
-  }
-  return true;
+  return spans.length > 0 && selectionCaptureCovered(spans, source.unassessed);
 }
 
 function resolveTargetInterval(

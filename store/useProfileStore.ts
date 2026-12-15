@@ -8,7 +8,6 @@ import {
   type ProfileResponse,
   type CreateProfileRequest,
   type UpdateProfileRequest,
-  type AppearanceInput,
 } from "@/features/wod/api";
 
 // ==========================================
@@ -119,7 +118,7 @@ async function loadActiveId(): Promise<number | null> {
 // Store
 // ==========================================
 
-export const useProfileStore = create<ProfileState>((set, get) => ({
+export const useProfileStore = create<ProfileState>((set) => ({
   isLoaded: false,
   profiles: [],
   activeProfileId: null,
@@ -208,34 +207,6 @@ export function useActiveProfile(): Profile | null {
     if (s.activeProfileId === null) return null;
     return s.profiles.find((p) => p.id === s.activeProfileId) ?? null;
   });
-}
-
-/** Returns a short summary string like "M · 1990 · 178cm · 85kg" or null if no active profile */
-export function useProfileSummary(): string | null {
-  return useProfileStore((s) => {
-    if (s.activeProfileId === null) return null;
-    const profile = s.profiles.find((p) => p.id === s.activeProfileId);
-    if (!profile) return null;
-
-    const parts: string[] = [];
-    if (profile.gender)
-      parts.push(
-        profile.gender === "male"
-          ? "M"
-          : profile.gender === "female"
-            ? "F"
-            : "O"
-      );
-    if (profile.birthYear) parts.push(String(profile.birthYear));
-    if (profile.heightCm) parts.push(`${profile.heightCm}cm`);
-    if (profile.weightKg) parts.push(`${profile.weightKg}kg`);
-    return parts.length > 0 ? parts.join(" · ") : null;
-  });
-}
-
-/** Returns true if a profile is currently selected */
-export function useIsProfileComplete(): boolean {
-  return useProfileStore((s) => s.activeProfileId !== null);
 }
 
 /** Returns the backend profile ID, or undefined if not yet selected */

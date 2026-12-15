@@ -11,8 +11,8 @@ import (
 )
 
 var _ = Describe("BuildChunkResponseSchema", func() {
-	It("builds the minimal core schema with required fields and omits disabled feature sections", func() {
-		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{})
+	It("builds BuildBaseChunkResponseSchema with the core fields and without live tracking boxes or observation blocks", func() {
+		schema := BuildBaseChunkResponseSchema()
 		Expect(schema).NotTo(BeNil())
 		Expect(schema.Type).To(Equal(genai.TypeObject))
 		Expect(schema.Required).To(ConsistOf("has_exercise", "exercise_type", "coaching_feedback", "observed_signals", "target_person"))
@@ -62,8 +62,10 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		Expect(schema.Properties).NotTo(HaveKey("movement_observations"))
 	})
 
-	It("adds tracking box, frame_region, and station properties when TrackingContinuityEnabled is true", func() {
-		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{TrackingContinuityEnabled: true})
+	It("includes tracking box, frame_region, station, capture_assessment, and movement_observations unconditionally", func() {
+		schema := BuildChunkResponseSchema()
+		Expect(schema.Required).To(ContainElements("capture_assessment", "movement_observations"))
+
 		tp := schema.Properties["target_person"]
 		Expect(tp).NotTo(BeNil())
 		Expect(tp.Properties).To(HaveKey("boxes"))
@@ -85,76 +87,36 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 
 		Expect(tp.Properties).To(HaveKey("station"))
 		Expect(tp.Properties["station"].Type).To(Equal(genai.TypeString))
-	})
 
-	It("includes capture_assessment schema only when CaptureFeedbackEnabled is true", func() {
-		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{CaptureFeedbackEnabled: true})
-		Expect(schema.Required).To(ContainElement("capture_assessment"))
 		ca := schema.Properties["capture_assessment"]
 		Expect(ca).NotTo(BeNil())
 		Expect(ca.Type).To(Equal(genai.TypeObject))
 		Expect(ca.Nullable).To(BeNil())
 		Expect(ca.Required).To(ConsistOf("state", "issue", "evidence", "advice"))
 		Expect(ca.PropertyOrdering).To(Equal([]string{"state", "issue", "evidence", "advice"}))
-
-		Expect(ca.Properties["state"]).NotTo(BeNil())
 		Expect(ca.Properties["state"].Enum).To(ConsistOf("good", "needs_adjustment", "unknown"))
-		Expect(ca.Properties["issue"]).NotTo(BeNil())
 		Expect(ca.Properties["issue"].Nullable).NotTo(BeNil())
 		Expect(*ca.Properties["issue"].Nullable).To(BeTrue())
 		Expect(ca.Properties["issue"].Enum).To(ConsistOf("tilt", "viewpoint", "framing", "occlusion", "dark", "backlight"))
-		Expect(ca.Properties["evidence"]).NotTo(BeNil())
-		Expect(ca.Properties["evidence"].Type).To(Equal(genai.TypeString))
-
 		advice := ca.Properties["advice"]
 		Expect(advice).NotTo(BeNil())
-		Expect(advice.Properties["ko"]).NotTo(BeNil())
 		Expect(advice.Properties["ko"].Type).To(Equal(genai.TypeString))
-		Expect(advice.Properties["en"]).NotTo(BeNil())
 		Expect(advice.Properties["en"].Type).To(Equal(genai.TypeString))
-	})
 
-	It("includes movement_observations schema only when ActivityCountingEnabled is true", func() {
-		schema := BuildChunkResponseSchema(ChunkAnalysisOptions{ActivityCountingEnabled: true})
-		Expect(schema.Required).To(ContainElement("movement_observations"))
 		mo := schema.Properties["movement_observations"]
 		Expect(mo).NotTo(BeNil())
 		Expect(mo.Type).To(Equal(genai.TypeObject))
 		Expect(mo.Nullable).To(BeNil())
 		Expect(mo.Required).To(ConsistOf("target_state", "activity_state", "events", "unassessed"))
 		Expect(mo.PropertyOrdering).To(Equal([]string{"target_state", "activity_state", "events", "unassessed"}))
-
 		Expect(mo.Properties).NotTo(HaveKey("version"))
-		Expect(mo.Properties["target_state"]).NotTo(BeNil())
 		Expect(mo.Properties["target_state"].Enum).To(ConsistOf("identified", "ambiguous", "not_visible", "unknown"))
-		Expect(mo.Properties["activity_state"]).NotTo(BeNil())
 		Expect(mo.Properties["activity_state"].Enum).To(ConsistOf("exercise", "rest", "unknown"))
-
-		events := mo.Properties["events"]
-		Expect(events).NotTo(BeNil())
-		Expect(events.Type).To(Equal(genai.TypeArray))
-		Expect(events.Items).NotTo(BeNil())
-		Expect(events.Items.Properties).To(HaveKey("movement"))
-		Expect(events.Items.Properties).To(HaveKey("unit"))
-		Expect(events.Items.Properties["unit"].Enum).To(ConsistOf("reps", "seconds"))
-		Expect(events.Items.Properties).To(HaveKey("start_secs"))
-		Expect(events.Items.Properties).To(HaveKey("end_secs"))
-		Expect(events.Items.Properties).To(HaveKey("complete"))
-		Expect(events.Items.Properties).To(HaveKey("evidence"))
-
-		unassessed := mo.Properties["unassessed"]
-		Expect(unassessed).NotTo(BeNil())
-		Expect(unassessed.Type).To(Equal(genai.TypeArray))
-		Expect(unassessed.Items).NotTo(BeNil())
-		Expect(unassessed.Items.Properties).To(HaveKey("start_secs"))
-		Expect(unassessed.Items.Properties).To(HaveKey("end_secs"))
-		Expect(unassessed.Items.Properties).To(HaveKey("reason"))
-		Expect(unassessed.Items.Properties).To(HaveKey("movement"))
-		Expect(unassessed.Items.Properties["movement"].Nullable).NotTo(BeNil())
-		Expect(*unassessed.Items.Properties["movement"].Nullable).To(BeTrue())
+		Expect(mo.Properties["events"].Items.Properties["unit"].Enum).To(ConsistOf("reps", "seconds"))
+		Expect(*mo.Properties["unassessed"].Items.Properties["movement"].Nullable).To(BeTrue())
 	})
 
-	It("satisfies all Gemini response_schema invariants under every feature flag combination", func() {
+	It("satisfies all Gemini response_schema invariants for base and full schemas", func() {
 		var assertValidGeminiSchema func(path string, s *genai.Schema)
 		assertValidGeminiSchema = func(path string, s *genai.Schema) {
 			if s == nil {
@@ -187,28 +149,12 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 			}
 		}
 
-		for _, opts := range []ChunkAnalysisOptions{
-			{},
-			{TrackingContinuityEnabled: true},
-			{CaptureFeedbackEnabled: true},
-			{ActivityCountingEnabled: true},
-			{
-				TrackingContinuityEnabled: true,
-				CaptureFeedbackEnabled:    true,
-				ActivityCountingEnabled:   true,
-				ContextualCoachingEnabled: true,
-			},
-		} {
-			assertValidGeminiSchema("root", BuildChunkResponseSchema(opts))
-		}
+		assertValidGeminiSchema("base", BuildBaseChunkResponseSchema())
+		assertValidGeminiSchema("root", BuildChunkResponseSchema())
 	})
 
 	It("keeps BuildChunkResponseSchema top-level keys aligned with structuredChunkResponse JSON tags", func() {
-		full := BuildChunkResponseSchema(ChunkAnalysisOptions{
-			TrackingContinuityEnabled: true,
-			CaptureFeedbackEnabled:    true,
-			ActivityCountingEnabled:   true,
-		})
+		full := BuildChunkResponseSchema()
 
 		schemaKeys := make([]string, 0, len(full.Properties))
 		for key := range full.Properties {

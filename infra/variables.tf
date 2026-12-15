@@ -136,12 +136,6 @@ variable "admin_cidr" {
   default     = "49.172.61.41/32"
 }
 
-variable "pipeline_mode" {
-  description = "The pipeline mode for video analysis (legacy, optimized, compare)"
-  type        = string
-  default     = "legacy"
-}
-
 variable "enable_chunk_reanalysis" {
   description = "Enable exact-interval chunk re-analysis features (default false for safety and quota control)"
   type        = bool
@@ -152,30 +146,6 @@ variable "enable_session_reanalysis" {
   description = "Enable session re-analysis features (default false for safety and quota control)"
   type        = bool
   default     = false
-}
-
-variable "enable_capture_feedback" {
-  description = "Enable capture environment feedback for new mobile recordings"
-  type        = bool
-  default     = false
-}
-
-variable "enable_contextual_coaching" {
-  description = "Enable additional coaching requests using the previous 60 seconds of observations"
-  type        = bool
-  default     = true
-}
-
-variable "enable_activity_counting" {
-  description = "Enable provisional activity totals and post-recording video count review"
-  type        = bool
-  default     = true
-}
-
-variable "enable_tracking_continuity" {
-  description = "Enable chunk target bounding-box recording and marked reference-image tracking continuity"
-  type        = bool
-  default     = true
 }
 
 variable "enable_agentic_highlights" {

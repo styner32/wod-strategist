@@ -84,17 +84,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 	const base = "https://generativelanguage.googleapis.com"
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-	})
-
-	AfterAll(func() {
-		if conn != nil {
-			sqlDB, err := conn.DB()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(sqlDB.Close()).To(Succeed())
-		}
+		conn = ensureWorkerTestDB()
 	})
 
 	newTestWorker := func(rt http.RoundTripper) *Worker {
@@ -111,8 +101,6 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
 		workerInstance := NewWorker(conn, storageClient, "test-bucket", client, queue, zap.New(core))
-		workerInstance.ActivityCountingEnabled = true
-		workerInstance.TrackingContinuityEnabled = true
 		workerInstance.activityReviewSleep = func(_ context.Context, d time.Duration) error {
 			backoffMu.Lock()
 			observedBackoffs = append(observedBackoffs, d)

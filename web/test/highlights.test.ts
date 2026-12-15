@@ -1,13 +1,19 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
-import { HighlightEventCard } from '../src/history/components/HighlightEventCard';
+import { AnalysisOverview } from '../src/history/components/AnalysisOverview';
 import {
   formatHighlightTimestamp,
   getHighlightSeekTime,
   parseHighlightSegments,
   parseHighlightTimestamp,
 } from '../src/history/highlights';
+
+jest.mock('../src/history/components/AnalysisMarkdown', () => ({
+  AnalysisMarkdown: ({ text }: { text: string }) => text,
+  AnalysisOriginal: () => null,
+}));
 
 describe('highlight parsing', () => {
   it('normalizes canonical highlights and fractional timestamps', () => {
@@ -178,73 +184,42 @@ describe('highlight parsing', () => {
     expect(getHighlightSeekTime(30, 20)).toBe(20);
     expect(getHighlightSeekTime(12.5, undefined, 2)).toBe(12.5);
   });
+});
 
-  it('renders one mixed parent card with a key tag and exact observations', () => {
-    const [highlight] = parseHighlightSegments([{
-      version: 2,
-      start: '12:24.6',
-      end: '12:29.6',
-      type: 'mixed_form',
-      movement: 'Deadlift',
-      reason: 'Mixed evidence',
-      tags: ['key_moment'],
+it('renders each highlight once in the analysis overview with its exact observations', () => {
+  const highlights = [
+    {
+      version: 2, start: 20, end: 25, type: 'key_moment', movement: 'Clean', tags: ['key_moment'],
       observations: [
-        {
-          start: '12:25',
-          end: '12:26.4',
-          type: 'positive_form',
-          reason: 'Balanced setup.',
-        },
-        {
-          start: '12:27',
-          end: '12:27.2',
-          type: 'form_issue',
-          reason: 'Hips rise early.',
-          confidence: 0.86,
-        },
+        { start: 21, end: 22, type: 'technique_event', reason: 'Bar transition' },
       ],
-    }]);
+    },
+    {
+      version: 2, start: '12:24.6', end: '12:29.6', type: 'mixed_form', movement: 'Deadlift',
+      observations: [
+        { start: '12:25', end: '12:26.4', type: 'positive_form', reason: 'Balanced setup.' },
+        { start: '12:27', end: '12:27.2', type: 'form_issue', reason: 'Hips rise early.' },
+      ],
+    },
+  ];
+  const client = new QueryClient();
+  const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(AnalysisOverview, {
+      analysis: {
+        id: 1, session_id: 'session', profile_id: 1, status: 'COMPLETED', workout_type: 'WOD',
+        output: '{}', highlight_segments: JSON.stringify(highlights),
+        created_at: '', updated_at: '', archived_at: null,
+      },
+      seek: jest.fn(), seekHighlight: jest.fn(), canSeek: true,
+    }),
+  ));
+  client.clear();
 
-    const markup = renderToStaticMarkup(createElement(HighlightEventCard, {
-      highlight,
-      isActive: false,
-      disabled: false,
-      onSelect: () => undefined,
-    }));
-
-    expect(markup.match(/<button/g)).toHaveLength(1);
-    expect(markup).toContain('Mixed form');
-    expect(markup).toContain('data-highlight-tag="key_moment"');
-    expect(markup).toContain('Balanced setup.');
-    expect(markup).toContain('Hips rise early.');
-    expect(markup).toContain('12:27–12:27.2');
-    expect(markup).toContain('86% confidence');
-  });
-
-  it('does not render a duplicate key tag for a standalone key event', () => {
-    const [highlight] = parseHighlightSegments([{
-      version: 2,
-      start: 20,
-      end: 25,
-      type: 'key_moment',
-      movement: 'Clean',
-      tags: ['key_moment'],
-      observations: [{
-        start: 21,
-        end: 22,
-        type: 'technique_event',
-        reason: 'Bar transition',
-      }],
-    }]);
-
-    const markup = renderToStaticMarkup(createElement(HighlightEventCard, {
-      highlight,
-      isActive: false,
-      disabled: false,
-      onSelect: () => undefined,
-    }));
-
-    expect(markup).not.toContain('data-highlight-tag="key_moment"');
-    expect(markup).toContain('Bar transition');
-  });
+  expect(markup.match(/<article/g)).toHaveLength(2);
+  expect(markup.match(/주요 장면/g)).toHaveLength(1);
+  expect(markup).toContain('Bar transition');
+  expect(markup).toContain('복합 관찰');
+  expect(markup).toContain('Balanced setup.');
+  expect(markup).toContain('Hips rise early.');
+  expect(markup).toContain('12:27–12:27.2');
 });

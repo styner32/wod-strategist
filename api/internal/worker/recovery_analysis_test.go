@@ -23,9 +23,7 @@ var _ = Describe("Recovery Workout Analysis & Stretch Recommendations", func() {
 	)
 
 	BeforeEach(func() {
-		var err error
-		dbConn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		dbConn = ensureWorkerTestDB()
 		testhelpers.CleanupDB(dbConn)
 
 		w = &Worker{
@@ -76,7 +74,7 @@ var _ = Describe("Recovery Workout Analysis & Stretch Recommendations", func() {
 				WorkoutType: WorkoutTypeWarmup,
 				SessionID:   "sess-warmup",
 				ProfileID:   profileID,
-			}, Segment{Start: "0:00", End: "0:30", Type: "Pigeon Pose"}, "", "", true)
+			}, Segment{Start: "0:00", End: "0:30", Type: "Pigeon Pose"}, "")
 
 			Expect(warmupPrompt).To(ContainSubstring("Warmup & Cooldown Coaching Policy"))
 			Expect(warmupPrompt).To(ContainSubstring("독립 구간 관찰"))
@@ -87,7 +85,7 @@ var _ = Describe("Recovery Workout Analysis & Stretch Recommendations", func() {
 				WorkoutType: WorkoutTypeWOD,
 				SessionID:   "sess-wod",
 				ProfileID:   profileID,
-			}, Segment{Start: "0:00", End: "0:30", Type: "Snatch"}, "", "", true)
+			}, Segment{Start: "0:00", End: "0:30", Type: "Snatch"}, "")
 
 			Expect(wodPrompt).To(ContainSubstring("# 운동 영상 분석 요청"))
 			Expect(wodPrompt).To(ContainSubstring("workout_observations"))

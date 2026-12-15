@@ -41,6 +41,21 @@ var _ = Describe("filterSegments", func() {
 })
 
 var _ = Describe("buildWODStartProbes", func() {
+	DescribeTable("bounds the first window around the candidate",
+		func(seg Segment, duration, from, to time.Duration) {
+			probes := buildWODStartProbes([]Segment{seg}, duration, 1)
+			Expect(probes).To(HaveLen(1))
+			Expect(probes[0].winStart).To(Equal(from))
+			Expect(probes[0].winEnd).To(Equal(to))
+		},
+		Entry("short set near the start", Segment{Start: "0:03", End: "0:08"},
+			time.Minute, time.Duration(0), 18*time.Second),
+		Entry("set ending between 15 and 30 seconds after onset", Segment{Start: "0:40", End: "1:02"},
+			2*time.Minute, 10*time.Second, 62*time.Second),
+		Entry("video ends before the minimum lookahead", Segment{Start: "0:55", End: "1:02"},
+			time.Minute, 25*time.Second, time.Minute),
+	)
+
 	It("spends the fourth request on a new candidate after covering a nested segment", func() {
 		probes := buildWODStartProbes([]Segment{
 			{Start: "01:00", End: "02:30"},

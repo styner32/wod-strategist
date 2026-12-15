@@ -153,12 +153,6 @@ func FlushRedis() {
 	g.Expect(err).NotTo(g.HaveOccurred(), "FlushRedis: failed to restore asynq queue registry")
 }
 
-// CleanupQueue flushes the dedicated test Redis DB so all queues, tasks, and
-// uniqueness/lock keys are cleared before each test.
-func CleanupQueue(_ *asynq.Inspector) {
-	FlushRedis()
-}
-
 func CleanupQueueWithInspector(inspector *asynq.Inspector) {
 	queues, err := inspector.Queues()
 	g.Expect(err).NotTo(g.HaveOccurred(), "CleanupQueue: failed to list queues")

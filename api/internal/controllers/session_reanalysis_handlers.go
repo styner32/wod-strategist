@@ -8,14 +8,12 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/timeline"
@@ -110,16 +108,19 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 		}
 	}
 
-	var existing db.SessionReanalysisRun
-	err = ctl.db.WithContext(c.Request.Context()).
-		Where("profile_id = ? AND client_request_id = ?", profileID, req.ClientRequestID).
-		First(&existing).Error
-	if err == nil {
-		if existing.SessionID != sessionID || !wodStartRequestsEqual(existing.WODStartRequest, wodStartRequestDocument(req.WODStartSecs)) {
-			c.JSON(http.StatusConflict, gin.H{"error": "client_request_id was already used for another session"})
-			return
-		}
-		if err := ctl.ensureSessionReanalysisTask(c.Request.Context(), &existing); err != nil {
+	wodStartRequest := wodStartRequestDocument(req.WODStartSecs)
+	existing, err := findSessionReanalysisRun(c.Request.Context(), ctl.db, sessionID, profileID, req.ClientRequestID, wodStartRequest)
+	if errors.Is(err, errSessionReanalysisKeyConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": "client_request_id was already used for another session"})
+		return
+	}
+	if err != nil {
+		logger.Log.Error("failed to check session re-analysis idempotency", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create session re-analysis"})
+		return
+	}
+	if existing != nil {
+		if err := ctl.ensureSessionReanalysisTask(c.Request.Context(), existing); err != nil {
 			logger.Log.Error("failed to recover idempotent session re-analysis task", zap.Uint("run_id", existing.ID), zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue session re-analysis"})
 			return
@@ -127,11 +128,6 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 		c.JSON(http.StatusAccepted, CreateSessionReanalysisResponse{
 			RunID: existing.ID, TaskID: existing.TaskID, Status: existing.Status,
 		})
-		return
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		logger.Log.Error("failed to check session re-analysis idempotency", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create session re-analysis"})
 		return
 	}
 
@@ -144,14 +140,11 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 	if !readiness.VideoAvailable || sourceURI == "" {
 		// Preserve idempotency if another request committed between the initial
 		// lookup and object listing.
-		if lookupErr := ctl.db.WithContext(c.Request.Context()).
-			Where("profile_id = ? AND client_request_id = ?", profileID, req.ClientRequestID).
-			First(&existing).Error; lookupErr == nil {
-			if existing.SessionID != sessionID || !wodStartRequestsEqual(existing.WODStartRequest, wodStartRequestDocument(req.WODStartSecs)) {
-				c.JSON(http.StatusConflict, gin.H{"error": "client_request_id was already used for another session"})
-				return
-			}
-			if err := ctl.ensureSessionReanalysisTask(c.Request.Context(), &existing); err != nil {
+		if existing, lookupErr := findSessionReanalysisRun(c.Request.Context(), ctl.db, sessionID, profileID, req.ClientRequestID, wodStartRequest); errors.Is(lookupErr, errSessionReanalysisKeyConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": "client_request_id was already used for another session"})
+			return
+		} else if lookupErr == nil && existing != nil {
+			if err := ctl.ensureSessionReanalysisTask(c.Request.Context(), existing); err != nil {
 				logger.Log.Error("failed to recover idempotent session re-analysis task", zap.Uint("run_id", existing.ID), zap.Error(err))
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue session re-analysis"})
 				return
@@ -189,7 +182,7 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 		SourceContextSnapshot:    db.JSONDocument(`{}`),
 		OriginalAnalysisSnapshot: originalSnapshot,
 		SessionScore:             `{}`,
-		WODStartRequest:          wodStartRequestDocument(req.WODStartSecs),
+		WODStartRequest:          wodStartRequest,
 		Model:                    strings.TrimSpace(req.Model),
 		WODDescription:           wodDescription,
 	}
@@ -198,47 +191,36 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 		// Serialize quota and active-run checks across every session for this
 		// profile. Without this lock, concurrent requests for different sessions
 		// can both observe four recent runs and exceed the rolling quota.
-		var lockedProfile db.Profile
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&lockedProfile, profileID).Error; err != nil {
-			return err
-		}
-		if err := lockActiveSession(tx, sessionID, profileID); err != nil {
+		if err := lockReanalysisProfileAndSession(tx, sessionID, profileID); err != nil {
 			return err
 		}
 
-		var concurrent db.SessionReanalysisRun
-		err := tx.Where("profile_id = ? AND client_request_id = ?", profileID, req.ClientRequestID).First(&concurrent).Error
-		if err == nil {
-			if concurrent.SessionID != sessionID || !wodStartRequestsEqual(concurrent.WODStartRequest, run.WODStartRequest) {
-				return errSessionReanalysisKeyConflict
-			}
-			run = concurrent
+		concurrent, err := findSessionReanalysisRun(c.Request.Context(), tx, sessionID, profileID, req.ClientRequestID, wodStartRequest)
+		if err != nil {
+			return err
+		}
+		if concurrent != nil {
+			run = *concurrent
 			idempotentExisting = true
 			return nil
 		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
 
-		var count int64
-		if err := tx.Model(&db.ChunkReanalysisRun{}).
-			Where("session_id = ? AND profile_id = ? AND status IN ?", sessionID, profileID,
-				[]string{db.ChunkReanalysisStatusQueued, db.ChunkReanalysisStatusRunning}).Count(&count).Error; err != nil {
+		count, err := countActiveChunkReanalyses(tx, sessionID, profileID)
+		if err != nil {
 			return err
 		}
 		if count > 0 {
 			return errSessionReanalysisChunkActive
 		}
-		if err := tx.Model(&db.SessionReanalysisRun{}).
-			Where("session_id = ? AND profile_id = ? AND status IN ?", sessionID, profileID,
-				[]string{db.SessionReanalysisStatusQueued, db.SessionReanalysisStatusRunning}).Count(&count).Error; err != nil {
+		count, err = countActiveSessionReanalyses(tx, sessionID, profileID)
+		if err != nil {
 			return err
 		}
 		if count > 0 {
 			return errSessionReanalysisActive
 		}
-		if err := tx.Model(&db.SessionReanalysisRun{}).
-			Where("profile_id = ? AND created_at >= ?", profileID, time.Now().Add(-sessionReanalysisWindow)).Count(&count).Error; err != nil {
+		count, err = countRecentReanalyses(tx, &db.SessionReanalysisRun{}, profileID, sessionReanalysisWindow)
+		if err != nil {
 			return err
 		}
 		if count >= ctl.sessionReanalysisQuota() {
@@ -575,15 +557,14 @@ func (ctl *Controller) ApplySessionReanalysis(c *gin.Context) {
 
 func (ctl *Controller) loadSessionReanalysisReadiness(ctx context.Context, sessionID string, profileID uint) (SessionReanalysisReadinessResponse, string, error) {
 	readiness := SessionReanalysisReadinessResponse{}
-	if err := ctl.db.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).
-		Where("session_id = ? AND profile_id = ? AND status IN ?", sessionID, profileID,
-			[]string{db.ChunkReanalysisStatusQueued, db.ChunkReanalysisStatusRunning}).
-		Count(&readiness.ActiveChunkRuns).Error; err != nil {
+	var err error
+	readiness.ActiveChunkRuns, err = countActiveChunkReanalyses(ctl.db.WithContext(ctx), sessionID, profileID)
+	if err != nil {
 		return readiness, "", err
 	}
 
 	var active db.SessionReanalysisRun
-	err := ctl.db.WithContext(ctx).
+	err = ctl.db.WithContext(ctx).
 		Where("session_id = ? AND profile_id = ? AND status IN ?", sessionID, profileID,
 			[]string{db.SessionReanalysisStatusQueued, db.SessionReanalysisStatusRunning}).
 		Order("created_at DESC").First(&active).Error
@@ -593,10 +574,8 @@ func (ctl *Controller) loadSessionReanalysisReadiness(ctx context.Context, sessi
 		return readiness, "", err
 	}
 
-	var recentCount int64
-	if err := ctl.db.WithContext(ctx).Model(&db.SessionReanalysisRun{}).
-		Where("profile_id = ? AND created_at >= ?", profileID, time.Now().Add(-sessionReanalysisWindow)).
-		Count(&recentCount).Error; err != nil {
+	recentCount, err := countRecentReanalyses(ctl.db.WithContext(ctx), &db.SessionReanalysisRun{}, profileID, sessionReanalysisWindow)
+	if err != nil {
 		return readiness, "", err
 	}
 
@@ -628,44 +607,11 @@ func (ctl *Controller) loadSessionReanalysisReadiness(ctx context.Context, sessi
 }
 
 func (ctl *Controller) listSessionReanalysisVideoObjects(ctx context.Context, profileID uint, sessionID string) ([]string, error) {
-	objects, err := ctl.storageClient.ListObjects(ctx, fmt.Sprintf("videos/%d/%s/", profileID, sessionID))
-	if err != nil {
-		return nil, err
-	}
-	if selectSessionReanalysisVideoObject(objects) != "" {
-		return objects, nil
-	}
-	legacy, err := ctl.storageClient.ListObjects(ctx, "videos/"+sessionID+"_")
-	if err != nil {
-		return nil, err
-	}
-	return append(objects, legacy...), nil
+	return ctl.listSessionVideoObjects(ctx, profileID, sessionID)
 }
 
-// selectSessionReanalysisVideoObject only accepts known whole-session assets.
-// A random mobile chunk filename is not distinguishable by prefix alone, so
-// arbitrary MP4s and derived hardsubs/highlights must never be a fallback.
 func selectSessionReanalysisVideoObject(objects []string) string {
-	best := ""
-	bestScore := 0
-	for _, object := range objects {
-		base := strings.ToLower(filepath.Base(object))
-		score := 0
-		switch {
-		case base == "analysis.mp4":
-			score = 40
-		case base == "merged.mp4":
-			score = 30
-		case strings.Contains(base, "_merged_") && strings.HasSuffix(base, ".mp4"):
-			score = 20
-		case strings.Contains(base, "_encoded") && strings.HasSuffix(base, ".mp4"):
-			score = 10
-		}
-		if score > bestScore {
-			best, bestScore = object, score
-		}
-	}
-	return best
+	return selectSessionVideoObject(objects, true)
 }
 
 func (ctl *Controller) captureOriginalSessionAnalysis(ctx context.Context, sessionID string, profileID uint) (db.JSONDocument, error) {
@@ -760,73 +706,65 @@ func progressSnapshotStale(snapshot db.JSONDocument, current db.NullableJSONDocu
 	return previous.Version != now.Version || previous.SourceVersion == "" || previous.SourceVersion != now.SourceVersion
 }
 
+func findSessionReanalysisRun(
+	ctx context.Context,
+	tx *gorm.DB,
+	sessionID string,
+	profileID uint,
+	clientRequestID string,
+	wodStartRequest db.NullableJSONDocument,
+) (*db.SessionReanalysisRun, error) {
+	var existing db.SessionReanalysisRun
+	err := tx.WithContext(ctx).
+		Where("profile_id = ? AND client_request_id = ?", profileID, clientRequestID).
+		First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if existing.SessionID != sessionID || !wodStartRequestsEqual(existing.WODStartRequest, wodStartRequest) {
+		return nil, errSessionReanalysisKeyConflict
+	}
+	return &existing, nil
+}
+
 // ensureSessionReanalysisTask makes a queued run recoverable through the
 // endpoint's idempotency key. The stable task ID is persisted before enqueue;
 // retrying the request either restores a missing task or observes the exact
 // task already present in Asynq.
 func (ctl *Controller) ensureSessionReanalysisTask(ctx context.Context, run *db.SessionReanalysisRun) error {
-	if run.Status != db.SessionReanalysisStatusQueued {
-		return nil
-	}
-	if run.TaskID == "" {
-		candidate := uuid.NewString()
-		result := ctl.db.WithContext(ctx).Model(&db.SessionReanalysisRun{}).
-			Where("id = ? AND task_id = ''", run.ID).Update("task_id", candidate)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected > 0 {
-			run.TaskID = candidate
-		} else if err := ctl.db.WithContext(ctx).Select("task_id", "status").First(run, run.ID).Error; err != nil {
-			return err
-		}
-		if run.Status != db.SessionReanalysisStatusQueued {
-			return nil
-		}
-	}
-
-	task, err := worker.NewSessionDebugReanalysisTask(run.ID)
-	if err != nil {
-		return err
-	}
-	_, err = ctl.queueClient.Enqueue(task,
-		asynq.TaskID(run.TaskID),
-		asynq.MaxRetry(sessionReanalysisTaskMaxTry),
-		asynq.Timeout(sessionReanalysisTaskTimeout))
-	if errors.Is(err, asynq.ErrTaskIDConflict) {
-		return nil
-	}
-	return err
+	return ctl.ensureQueuedReanalysisTask(
+		ctx,
+		&db.SessionReanalysisRun{},
+		run.ID,
+		&run.Status,
+		&run.TaskID,
+		db.SessionReanalysisStatusQueued,
+		worker.NewSessionDebugReanalysisTask,
+		sessionReanalysisTaskMaxTry,
+		sessionReanalysisTaskTimeout,
+	)
 }
 
 func (ctl *Controller) markSessionReanalysisEnqueueFailed(ctx context.Context, runID uint) {
-	now := time.Now().UTC()
-	_ = ctl.db.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("id = ? AND status = ?", runID, "QUEUED").Updates(map[string]any{
-		"status": db.SessionReanalysisStatusFailed, "safe_error": "The session re-analysis task could not be queued.",
-		"completed_at": now,
-	}).Error
+	ctl.markQueuedReanalysisEnqueueFailed(
+		ctx,
+		&db.SessionReanalysisRun{},
+		runID,
+		"QUEUED",
+		db.SessionReanalysisStatusFailed,
+		"The session re-analysis task could not be queued.",
+	)
 }
 
 func isSessionReanalysisUniqueConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "23505") || strings.Contains(message, "duplicate key") ||
-		strings.Contains(message, "idx_session_reanalysis_runs_one_active_per_session")
+	return isUniqueConstraintConflict(err, "idx_session_reanalysis_runs_one_active_per_session")
 }
 
 func decodeCreateSessionReanalysisRequest(reader io.Reader) (CreateSessionReanalysisRequest, error) {
-	var request CreateSessionReanalysisRequest
-	decoder := json.NewDecoder(io.LimitReader(reader, 4<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return CreateSessionReanalysisRequest{}, err
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return CreateSessionReanalysisRequest{}, errors.New("request body must contain one JSON object")
-	}
-	return request, nil
+	return decodeStrictJSONObject[CreateSessionReanalysisRequest](reader, 4<<10)
 }
 
 var errWODCandidateStale = errors.New("WOD re-analysis source changed")

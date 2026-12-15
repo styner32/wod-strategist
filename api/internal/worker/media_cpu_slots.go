@@ -29,7 +29,7 @@ type mediaRuntimeConfig struct {
 
 func withWorkerMediaRuntime(ctx context.Context, w *Worker) context.Context {
 	runner := w.effectiveMediaRunner()
-	enabled := w.mediaCPUSlotsEnabled() && runner.Enabled()
+	enabled := runner.Enabled()
 	cfg := mediaRuntimeConfig{
 		runner:  runner,
 		enabled: enabled,

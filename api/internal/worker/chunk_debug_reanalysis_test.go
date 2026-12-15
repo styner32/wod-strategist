@@ -228,15 +228,9 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 	)
 
 	newGeminiClient := func() {
-		var err error
-		w.GeminiClient, err = gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:       geminiAPIKey,
-			BaseURL:      geminiBaseURL,
-			HTTPClient:   &http.Client{Transport: geminiTransport},
-			PollInterval: time.Millisecond,
-			Sleep:        func(time.Duration) {},
+		w.GeminiClient = newTestGeminiClient(geminiTransport, func(opts *gemini.Options) {
+			opts.BaseURL = geminiBaseURL
 		})
-		Expect(err).NotTo(HaveOccurred())
 	}
 
 	expectSegmentAnalysis := func(fileURI string) {
@@ -286,9 +280,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 	}
 
 	BeforeEach(func() {
-		var err error
-		dbConn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		dbConn = ensureWorkerTestDB()
 		testhelpers.CleanupDB(dbConn)
 
 		storageTransport = testhelpers.NewMockTransport()

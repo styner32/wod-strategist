@@ -127,10 +127,6 @@ resource "google_cloud_run_v2_service" "worker_http" {
         value = google_storage_bucket.uploads.name
       }
       env {
-        name  = "GEMINI_USE_CACHE"
-        value = true
-      }
-      env {
         name  = "GEMINI_MODEL"
         value = var.gemini_model
       }
@@ -171,28 +167,8 @@ resource "google_cloud_run_v2_service" "worker_http" {
         value = var.gemini_batch_timeout
       }
       env {
-        name  = "ENABLE_CAPTURE_FEEDBACK"
-        value = tostring(var.enable_capture_feedback)
-      }
-      env {
-        name  = "ENABLE_CONTEXTUAL_COACHING"
-        value = tostring(var.enable_contextual_coaching)
-      }
-      env {
         name  = "ENABLE_AGENTIC_HIGHLIGHTS"
         value = tostring(var.enable_agentic_highlights)
-      }
-      env {
-        name  = "ENABLE_ACTIVITY_COUNTING"
-        value = tostring(var.enable_activity_counting)
-      }
-      env {
-        name  = "ENABLE_TRACKING_CONTINUITY"
-        value = tostring(var.enable_tracking_continuity)
-      }
-      env {
-        name  = "PIPELINE_MODE"
-        value = var.pipeline_mode
       }
     }
   }

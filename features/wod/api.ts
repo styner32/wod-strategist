@@ -326,10 +326,6 @@ export async function createProfile(
   });
 }
 
-export async function getProfile(id: number): Promise<ProfileResponse> {
-  return apiClient<ProfileResponse>(`/profiles/${id}`);
-}
-
 export async function listProfiles(
   includeArchived = false,
 ): Promise<ProfileResponse[]> {
@@ -349,12 +345,6 @@ export async function updateProfile(
 
 export async function archiveProfile(id: number): Promise<void> {
   return apiClient(`/profiles/${id}/archive`, {
-    method: "POST",
-  });
-}
-
-export async function unarchiveProfile(id: number): Promise<void> {
-  return apiClient(`/profiles/${id}/unarchive`, {
     method: "POST",
   });
 }
@@ -465,14 +455,6 @@ export interface CompleteSensorUploadResponse {
   retryable: boolean;
 }
 
-export interface SensorStatusResponse {
-  request_id: string;
-  version: string;
-  state: string;
-  last_error_code?: string | null;
-  retryable: boolean;
-}
-
 export async function prepareSensorUpload(
   sessionId: string,
   req: PrepareSensorUploadRequest,
@@ -496,16 +478,6 @@ export async function completeSensorUpload(
       method: "POST",
       bodyPayload: req,
     },
-  );
-}
-
-export async function getSensorStatus(
-  sessionId: string,
-  profileId: number,
-): Promise<SensorStatusResponse> {
-  const params = new URLSearchParams({ profile_id: String(profileId) });
-  return apiClient<SensorStatusResponse>(
-    `/sessions/${sessionId}/sensor-status?${params.toString()}`,
   );
 }
 
@@ -1146,7 +1118,7 @@ export async function generateHardSub(
 }
 
 // ==========================================
-// Parse Workout Image (Whiteboard OCR)
+// Image parsing
 // ==========================================
 
 export interface ParseWorkoutImageResponse {
@@ -1155,72 +1127,26 @@ export interface ParseWorkoutImageResponse {
   raw_text: string;
 }
 
-/**
- * Sends a whiteboard photo to the backend for Gemini-based OCR + typo correction.
- * Returns structured WOD data including description, movements, and raw text.
- *
- * @param imageUri - Local file URI of the image (camera or gallery)
- */
-export async function parseWorkoutImage(
+/** Extract the WOD and movements from a whiteboard photo. */
+export function parseWorkoutImage(
   imageUri: string,
 ): Promise<ParseWorkoutImageResponse> {
-  const url = `${API_BASE_URL}/parse-workout-image`;
-
-  const filename = imageUri.split("/").pop() || "whiteboard.jpg";
-  const ext = filename.split(".").pop()?.toLowerCase();
-  const mimeType = ext === "png" ? "image/png" : "image/jpeg";
-
-  const headers: Record<string, string> = {};
-  const token = await getToken();
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-
-  const response = await uploadAsync(url, imageUri, {
-    httpMethod: "POST",
-    uploadType: FileSystemUploadType.MULTIPART,
-    fieldName: "image",
-    mimeType,
-    headers,
-  });
-
-  if (response.status === 401) {
-    await notifyUnauthorized();
-    throw new Error("Unauthorized");
-  }
-
-  if (response.status < 200 || response.status >= 300) {
-    let errorMsg = `API Error [${response.status}]`;
-    try {
-      const parsed = JSON.parse(response.body);
-      if (parsed.error) {
-        errorMsg = parsed.error;
-      }
-    } catch {
-      if (response.body) errorMsg += `: ${response.body}`;
-    }
-    throw new Error(errorMsg);
-  }
-
-  return JSON.parse(response.body) as ParseWorkoutImageResponse;
+  return uploadImageForParsing("/parse-workout-image", imageUri);
 }
 
-// ==========================================
-// Parse Appearance Image
-// ==========================================
-
-/**
- * Sends a person photo to the backend for Gemini-based appearance parsing.
- * Returns structured appearance cues (persistent, session, removable).
- *
- * @param imageUri - Local file URI of the image (camera or gallery)
- */
-export async function parseAppearanceImage(
+/** Extract appearance cues from a person's photo. */
+export function parseAppearanceImage(
   imageUri: string,
 ): Promise<{ appearance: string }> {
-  const url = `${API_BASE_URL}/appearance-from-image`;
+  return uploadImageForParsing("/appearance-from-image", imageUri);
+}
 
-  const filename = imageUri.split("/").pop() || "person.jpg";
+async function uploadImageForParsing<T>(
+  endpoint: "/parse-workout-image" | "/appearance-from-image",
+  imageUri: string,
+): Promise<T> {
+  const url = `${API_BASE_URL}${endpoint}`;
+  const filename = imageUri.split("/").pop() || "";
   const ext = filename.split(".").pop()?.toLowerCase();
   const mimeType = ext === "png" ? "image/png" : "image/jpeg";
 
@@ -1256,7 +1182,7 @@ export async function parseAppearanceImage(
     throw new Error(errorMsg);
   }
 
-  return JSON.parse(response.body) as { appearance: string };
+  return JSON.parse(response.body) as T;
 }
 
 // ==========================================

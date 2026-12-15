@@ -2,9 +2,11 @@ package worker
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
@@ -32,11 +34,13 @@ const (
 	minPass2NaturalSubwindowSecs = 30.0
 )
 
-// pass2Window is one Pass 2 call. Seg carries the clip bounds sent to the
-// observer; observations are owned inside [CoreStart, CoreEnd], plus verified
+// ClipStart and ClipEnd are the exact request bounds. Seg retains their text
+// for the prompt and cache. Observations belong to the core, plus verified
 // complete repetitions crossing into disjoint rest-boundary spillover context.
 type pass2Window struct {
 	Seg           Segment
+	ClipStart     time.Duration
+	ClipEnd       time.Duration
 	CoreStart     float64
 	CoreEnd       float64
 	Split         bool
@@ -52,13 +56,37 @@ func (w pass2Window) core() Segment {
 	return core
 }
 
-func hasHardBoundaryNear(point float64, hardBoundaries []float64, tol float64) bool {
+func (w pass2Window) clipBounds() (float64, float64) {
+	if w.ClipEnd > w.ClipStart {
+		return w.ClipStart.Seconds(), w.ClipEnd.Seconds()
+	}
+	start, startOK := parseSegmentTimestamp(w.Seg.Start)
+	end, endOK := parseSegmentTimestamp(w.Seg.End)
+	if !startOK || !endOK {
+		return 0, 0
+	}
+	return start.Seconds(), end.Seconds()
+}
+
+func (w pass2Window) coreBounds() (float64, float64) {
+	if w.CoreEnd > w.CoreStart {
+		return w.CoreStart, w.CoreEnd
+	}
+	return w.clipBounds()
+}
+
+// The pause check is anchored at the edge being extended.
+func touchesWithoutPause(edge, other float64, hardBoundaries []float64) bool {
+	const tolerance = 0.05
+	if math.Abs(edge-other) > tolerance {
+		return false
+	}
 	for _, b := range hardBoundaries {
-		if math.Abs(b-point) <= tol {
-			return true
+		if math.Abs(b-edge) <= tolerance {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func continuousSkippedSpans(gaps []workoutprogress.Gap, hardBoundaries []float64) [][2]float64 {
@@ -88,10 +116,8 @@ func continuousSkippedSpans(gaps []workoutprogress.Gap, hardBoundaries []float64
 	merged := [][2]float64{raw[0]}
 	for _, s := range raw[1:] {
 		last := &merged[len(merged)-1]
-		if math.Abs(s[0]-last[1]) <= 0.05 && !hasHardBoundaryNear(last[1], hardBoundaries, 0.05) {
-			if s[1] > last[1] {
-				last[1] = s[1]
-			}
+		if touchesWithoutPause(last[1], s[0], hardBoundaries) {
+			last[1] = math.Max(last[1], s[1])
 			continue
 		}
 		merged = append(merged, s)
@@ -158,12 +184,13 @@ func collectNaturalSplitCandidates(smoothed []timelineChunk, segStart, segEnd fl
 	return cands
 }
 
-func choosePass2SubwindowBounds(start, end float64, n int, smoothed []timelineChunk) []float64 {
+func choosePass2SubwindowBounds(start, end float64, smoothed []timelineChunk) []float64 {
+	if end-start <= maxPass2WindowSecs+1e-6 {
+		return []float64{start, end}
+	}
+	n := int(math.Ceil((end - start) / maxPass2WindowSecs))
 	bounds := make([]float64, 0, n+1)
 	bounds = append(bounds, start)
-	if n <= 1 {
-		return append(bounds, end)
-	}
 	cands := collectNaturalSplitCandidates(smoothed, start, end)
 	curStart := start
 	for k := 0; k < n-1; k++ {
@@ -258,6 +285,37 @@ func subwindowSegmentFromChunks(baseSeg Segment, coreStart, coreEnd float64, smo
 	return out
 }
 
+// Neighboring bouts share the intervening rest at its midpoint.
+func pass2RestPadding(times []segmentBounds, i int, skipped [][2]float64, hardBoundaries []float64, minClipStart float64) (lead, trail float64) {
+	start, end := times[i].start.Seconds(), times[i].end.Seconds()
+	for _, span := range skipped {
+		if !touchesWithoutPause(start, span[1], hardBoundaries) {
+			continue
+		}
+		from := math.Max(span[0], minClipStart)
+		if i > 0 && touchesWithoutPause(span[0], times[i-1].end.Seconds(), hardBoundaries) {
+			from = math.Max(from, (span[0]+span[1])/2)
+		}
+		lead = min(pass2RestSpilloverSecs, max(0, start-from))
+		break
+	}
+	if end < minClipStart-1e-6 {
+		return lead, 0
+	}
+	for _, span := range skipped {
+		if !touchesWithoutPause(end, span[0], hardBoundaries) {
+			continue
+		}
+		to := span[1]
+		if i+1 < len(times) && touchesWithoutPause(span[1], times[i+1].start.Seconds(), hardBoundaries) {
+			to = (span[0] + span[1]) / 2
+		}
+		trail = min(pass2RestSpilloverSecs, max(0, to-end))
+		break
+	}
+	return lead, trail
+}
+
 func splitPass2WindowsWithNaturalBoundaries(
 	segments []Segment,
 	gaps []workoutprogress.Gap,
@@ -268,98 +326,40 @@ func splitPass2WindowsWithNaturalBoundaries(
 	smoothed := prepareSmoothedTimelineChunks(timeline)
 	skipped := continuousSkippedSpans(gaps, hardBoundaries)
 	out := make([]pass2Window, 0, len(segments))
+	times := segmentTimes(segments)
 	for bIdx, seg := range segments {
-		start, end := convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()
-		duration := end - start
-		leadSecs, trailSecs := 0.0, 0.0
-		if !hasHardBoundaryNear(start, hardBoundaries, 0.05) {
-			for _, sp := range skipped {
-				if math.Abs(sp[1]-start) <= 0.05 {
-					effStart := math.Max(sp[0], minClipStart)
-					if effStart < start {
-						limit := start - effStart
-						if bIdx > 0 {
-							prevEnd := convertToSeconds(segments[bIdx-1].End).Seconds()
-							if math.Abs(prevEnd-sp[0]) <= 0.05 && !hasHardBoundaryNear(sp[0], hardBoundaries, 0.05) {
-								mid := math.Max((sp[0]+sp[1])/2, effStart)
-								limit = math.Max(0, start-mid)
-							}
-						}
-						leadSecs = math.Min(pass2RestSpilloverSecs, limit)
-					}
-					break
-				}
-			}
-		}
-		if !hasHardBoundaryNear(end, hardBoundaries, 0.05) && end >= minClipStart-1e-6 {
-			for _, sp := range skipped {
-				if math.Abs(sp[0]-end) <= 0.05 {
-					limit := math.Max(0, sp[1]-end)
-					if bIdx+1 < len(segments) {
-						nextStart := convertToSeconds(segments[bIdx+1].Start).Seconds()
-						if math.Abs(sp[1]-nextStart) <= 0.05 && !hasHardBoundaryNear(sp[1], hardBoundaries, 0.05) {
-							mid := (sp[0] + sp[1]) / 2
-							limit = math.Max(0, mid-end)
-						}
-					}
-					trailSecs = math.Min(pass2RestSpilloverSecs, limit)
-					break
-				}
-			}
-		}
-
-		if duration <= maxPass2WindowSecs+1e-6 {
-			clip := seg
-			if leadSecs > 0 {
-				clip.Start = formatSegmentTimestamp(start - leadSecs)
-			}
-			if trailSecs > 0 {
-				clip.End = formatSegmentTimestamp(end + trailSecs)
-			}
-			out = append(out, pass2Window{
-				Seg:           clip,
-				CoreStart:     start,
-				CoreEnd:       end,
-				LeadRestSecs:  math.Max(0, start-convertToSeconds(clip.Start).Seconds()),
-				TrailRestSecs: math.Max(0, convertToSeconds(clip.End).Seconds()-end),
-			})
-			continue
-		}
-		n := int(math.Ceil(duration / maxPass2WindowSecs))
-		bounds := choosePass2SubwindowBounds(start, end, n, smoothed)
+		start, end := times[bIdx].start.Seconds(), times[bIdx].end.Seconds()
+		leadSecs, trailSecs := pass2RestPadding(times, bIdx, skipped, hardBoundaries, minClipStart)
+		bounds := choosePass2SubwindowBounds(start, end, smoothed)
+		n := len(bounds) - 1
 		for i := 0; i < n; i++ {
-			coreStart := bounds[i]
-			coreEnd := bounds[i+1]
-			clip := subwindowSegmentFromChunks(seg, coreStart, coreEnd, smoothed)
-			splitLeft := i > 0
-			splitRight := i < n-1
-			winLead, winTrail := 0.0, 0.0
-			if splitLeft {
-				clip.Start = formatSegmentTimestamp(math.Max(start, coreStart-pass2OverlapSecs))
-			} else if leadSecs > 0 {
-				clip.Start = formatSegmentTimestamp(coreStart - leadSecs)
-				winLead = math.Max(0, coreStart-convertToSeconds(clip.Start).Seconds())
-			} else {
-				clip.Start = formatSegmentTimestamp(coreStart)
+			win := pass2Window{
+				Seg: seg, ClipStart: times[bIdx].start, ClipEnd: times[bIdx].end,
+				CoreStart: bounds[i], CoreEnd: bounds[i+1],
+				Split: n > 1, SplitLeft: i > 0, SplitRight: i < n-1,
 			}
-			if splitRight {
-				clip.End = formatSegmentTimestamp(math.Min(end, coreEnd+pass2OverlapSecs))
-			} else if trailSecs > 0 {
-				clip.End = formatSegmentTimestamp(coreEnd + trailSecs)
-				winTrail = math.Max(0, convertToSeconds(clip.End).Seconds()-coreEnd)
-			} else {
-				clip.End = formatSegmentTimestamp(coreEnd)
+			if win.Split {
+				win.Seg = subwindowSegmentFromChunks(seg, win.CoreStart, win.CoreEnd, smoothed)
 			}
-			out = append(out, pass2Window{
-				Seg:           clip,
-				CoreStart:     coreStart,
-				CoreEnd:       coreEnd,
-				Split:         true,
-				SplitLeft:     splitLeft,
-				SplitRight:    splitRight,
-				LeadRestSecs:  winLead,
-				TrailRestSecs: winTrail,
-			})
+
+			// Only outer edges can borrow rest. Internal overlap is context only.
+			if win.SplitLeft {
+				win.Seg.Start, win.ClipStart = segmentTimestamp(math.Max(start, win.CoreStart-pass2OverlapSecs))
+			} else if win.Split || leadSecs > 0 {
+				win.Seg.Start, win.ClipStart = segmentTimestamp(win.CoreStart - leadSecs)
+				if leadSecs > 0 {
+					win.LeadRestSecs = math.Max(0, win.CoreStart-win.ClipStart.Seconds())
+				}
+			}
+			if win.SplitRight {
+				win.Seg.End, win.ClipEnd = segmentTimestamp(math.Min(end, win.CoreEnd+pass2OverlapSecs))
+			} else if win.Split || trailSecs > 0 {
+				win.Seg.End, win.ClipEnd = segmentTimestamp(win.CoreEnd + trailSecs)
+				if trailSecs > 0 {
+					win.TrailRestSecs = math.Max(0, win.ClipEnd.Seconds()-win.CoreEnd)
+				}
+			}
+			out = append(out, win)
 		}
 	}
 	return out
@@ -471,20 +471,88 @@ func segmentCandidateMovements(seg Segment) []string {
 	return out
 }
 
+// Both analysis paths collect successful windows in media order after the workers finish.
+type pass2Results struct {
+	output      strings.Builder
+	intervals   []workoutprogress.Interval
+	gaps        []workoutprogress.Gap
+	highlights  []highlightCandidate
+	wodEvidence []wodSegmentEvidence
+	wodComplete bool
+}
+
+func (r *pass2Results) addWindow(index int, win pass2Window, text string, newWOD bool) {
+	clipStart, clipEnd := win.clipBounds()
+	coreStart, coreEnd := win.coreBounds()
+	intervals, gaps := parseWorkoutObservationsInBounds(text, clipStart, clipEnd, index)
+	intervals, gaps = ownWindowObservations(intervals, gaps, win)
+	r.intervals = append(r.intervals, intervals...)
+	r.gaps = append(r.gaps, gaps...)
+	r.highlights = append(r.highlights, parseHighlightCandidates(text, highlightSource{
+		Index:           index,
+		Start:           clipStart,
+		End:             clipEnd,
+		Movement:        win.Seg.Type,
+		HasBounds:       true,
+		HardGapBoundary: !win.Split,
+	})...)
+
+	core := win.core()
+	header := core
+	if win.Split {
+		header = win.Seg
+	}
+	fmt.Fprintf(&r.output, "\n\n---\n## 세그먼트 %d: %s (%s ~ %s)\n\n", index+1, header.Type, header.Start, header.End)
+	r.output.WriteString(text)
+
+	if !newWOD || isFullyObservedRestWindowInBounds(coreStart, coreEnd, intervals, gaps) {
+		return
+	}
+	// Only a missing block permits fallback. An invalid block leaves coverage incomplete.
+	evidence, ok := decodeWODEvidenceListInBounds(text, clipStart, clipEnd)
+	if ok {
+		evidence = clipWODEvidence(evidence, win)
+		ok = len(evidence) > 0
+	} else if !strings.Contains(text, wodEvidenceFence) {
+		evidence, ok = wodEvidenceFromObservedIntervals(intervals)
+	}
+	if !ok {
+		r.wodComplete = false
+		return
+	}
+	r.wodEvidence = append(r.wodEvidence, evidence...)
+}
+
+func (r *pass2Results) highlightSegments(videoEnd float64) (string, int) {
+	events := consolidateHighlightCandidates(r.highlights, HighlightNormalizeOptions{VideoEndSeconds: videoEnd})
+	if len(events) == 0 {
+		return "", 0
+	}
+	return MarshalHighlightSegments(events), len(events)
+}
+
+const wodEvidenceFence = "```wod_evidence"
+
 // decodeWODEvidenceList accepts one or more wod_evidence blocks, each an
 // object or an array, so one continuous bout can carry several movements.
 // The bool is false when no valid evidence exists.
 func decodeWODEvidenceList(text string, seg Segment) ([]wodSegmentEvidence, bool) {
-	const fence = "```wod_evidence"
-	lo, hi := convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()
+	return decodeWODEvidenceListInBounds(
+		text,
+		convertToSeconds(seg.Start).Seconds(),
+		convertToSeconds(seg.End).Seconds(),
+	)
+}
+
+func decodeWODEvidenceListInBounds(text string, lo, hi float64) ([]wodSegmentEvidence, bool) {
 	valid := []wodSegmentEvidence{}
 	rest := text
 	for {
-		start := strings.Index(rest, fence)
+		start := strings.Index(rest, wodEvidenceFence)
 		if start < 0 {
 			break
 		}
-		rest = rest[start+len(fence):]
+		rest = rest[start+len(wodEvidenceFence):]
 		end := strings.Index(rest, "```")
 		if end < 0 {
 			break
@@ -529,6 +597,11 @@ func clipWODEvidence(items []wodSegmentEvidence, w pass2Window) []wodSegmentEvid
 	for _, e := range items {
 		s, en := math.Max(e.StartSecs, lo), math.Min(e.EndSecs, hi)
 		if en > s {
+			// Free text describes the whole clip, including reps owned by a
+			// neighbor. The timed form and pace observations live in progress.
+			if s != e.StartSecs || en != e.EndSecs {
+				e.Form, e.Pace = nil, nil
+			}
 			e.StartSecs, e.EndSecs = s, en
 			out = append(out, e)
 		}

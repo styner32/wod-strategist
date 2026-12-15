@@ -88,6 +88,19 @@ let state: RecorderState = {
 
 let stopPromise: Promise<StopResult | null> | null = null;
 
+function captureOffsetMs(epochMs: number): number {
+  return Math.max(0, epochMs - state.baseEpochMs);
+}
+
+function closePauseAt(endOffsetMs: number): void {
+  if (state.pauseStartTime === null) return;
+  state.pauseIntervals.push({
+    start_offset_ms: state.pauseStartTime,
+    end_offset_ms: endOffsetMs,
+  });
+  state.pauseStartTime = null;
+}
+
 /**
  * Monotonic token identifying the current PMD setup attempt.
  *
@@ -142,7 +155,7 @@ export const PolarSensorRecorder: BleSensorSink & {
     if (changed && state.isActive) {
       state.writer?.writeImmediate({
         k: "battery",
-        t: Math.max(0, Date.now() - state.baseEpochMs),
+        t: captureOffsetMs(Date.now()),
         percent,
       });
     }
@@ -240,7 +253,7 @@ export const PolarSensorRecorder: BleSensorSink & {
   pause(): void {
     if (!state.isActive || state.isPaused) return;
     state.isPaused = true;
-    const offset = Math.max(0, Date.now() - state.baseEpochMs);
+    const offset = captureOffsetMs(Date.now());
     state.pauseStartTime = offset;
     state.writer?.writeImmediate({ k: "pause", t: offset });
   },
@@ -248,14 +261,8 @@ export const PolarSensorRecorder: BleSensorSink & {
   resume(): void {
     if (!state.isActive || !state.isPaused) return;
     state.isPaused = false;
-    const offset = Math.max(0, Date.now() - state.baseEpochMs);
-    if (state.pauseStartTime !== null) {
-      state.pauseIntervals.push({
-        start_offset_ms: state.pauseStartTime,
-        end_offset_ms: offset,
-      });
-      state.pauseStartTime = null;
-    }
+    const offset = captureOffsetMs(Date.now());
+    closePauseAt(offset);
     state.writer?.writeImmediate({ k: "resume", t: offset });
   },
 
@@ -275,17 +282,9 @@ export const PolarSensorRecorder: BleSensorSink & {
     invalidatePmdGeneration();
 
     stopPromise = (async () => {
-      const { sessionId, baseEpochMs, pauseIntervals, pauseStartTime } = state;
-      const endOffset = Math.max(0, Date.now() - baseEpochMs);
-
-      // Close any unclosed pause interval
-      if (pauseStartTime !== null) {
-        pauseIntervals.push({
-          start_offset_ms: pauseStartTime,
-          end_offset_ms: endOffset,
-        });
-        state.pauseStartTime = null;
-      }
+      const { sessionId, pauseIntervals } = state;
+      const endOffset = captureOffsetMs(Date.now());
+      closePauseAt(endOffset);
 
       // Stop PMD measurement on device with timeout
       if (state.device) {
@@ -371,7 +370,7 @@ export const PolarSensorRecorder: BleSensorSink & {
       return;
     }
 
-    const offset = Math.max(0, Date.now() - state.baseEpochMs);
+    const offset = captureOffsetMs(Date.now());
 
     // If there was an open gap, close it now
     if (state.openGapId !== null) {
@@ -413,10 +412,9 @@ export const PolarSensorRecorder: BleSensorSink & {
     if (state.isActive && state.writer && state.openGapId === null) {
       state.gaps += 1;
       state.openGapId = state.gaps;
-      const offset = Math.max(0, Date.now() - state.baseEpochMs);
       state.writer.writeImmediate({
         k: "gap_start",
-        t: offset,
+        t: captureOffsetMs(Date.now()),
         gap_id: state.gaps,
         reason,
       });
@@ -429,10 +427,9 @@ export const PolarSensorRecorder: BleSensorSink & {
     }
 
     state.hrSamples += 1;
-    const offset = Math.max(0, receivedAtMs - state.baseEpochMs);
     const event: { k: string; t: number; bpm: number; rr?: number[]; contact?: boolean } = {
       k: "hr",
-      t: offset,
+      t: captureOffsetMs(receivedAtMs),
       bpm,
     };
     if (contact !== undefined) event.contact = contact;

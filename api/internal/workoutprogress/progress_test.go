@@ -15,6 +15,59 @@ func exercise(start, end float64, events ...activity.Observation) Interval {
 	return Interval{Start: start, End: end, Activity: "exercise", Movement: "Power Clean", ObservationRefs: []string{"segment-1"}, RepEvents: events}
 }
 
+var _ = Describe("ObservedTotals", func() {
+	It("combines repeated sets and counts only observed time for timed movements", func() {
+		progress := Build([]Interval{
+			exercise(0, 5, cleanCycle(1, 3)),
+			{Start: 5, End: 10, Activity: "rest"},
+			{
+				Start: 10, End: 30, Activity: "exercise", Movement: "Row",
+				RepEvents: []activity.Observation{
+					{Movement: "Row", Unit: "seconds", Start: 11, End: 17.5, Complete: true, Evidence: "pulls"},
+					{Movement: "Row", Unit: "seconds", Start: 20, End: 26, Complete: true, Evidence: "pulls"},
+				},
+			},
+			exercise(30, 35, cleanCycle(31, 33)),
+		}, nil, "video")
+		totals, complete := progress.ObservedTotals(0, 35)
+		Expect(complete).To(BeTrue())
+		Expect(totals).To(Equal([]activity.Total{
+			{Movement: "Power Clean", Unit: "reps", Count: 2},
+			{Movement: "Row", Unit: "seconds", Seconds: 12.5},
+		}))
+	})
+
+	It("owns reps by completion, clips timed work and ignores gaps outside the WOD", func() {
+		progress := Build([]Interval{
+			exercise(0, 10, cleanCycle(1, 3), cleanCycle(4, 6)),
+			{
+				Start: 10, End: 30, Activity: "exercise", Movement: "Row",
+				RepEvents: []activity.Observation{
+					{Movement: "Row", Unit: "seconds", Start: 11, End: 28, Complete: true, Evidence: "pulls"},
+				},
+			},
+			exercise(30, 35, cleanCycle(31, 33)),
+		}, []Gap{{Clock: "media", Start: 35, End: 40, Reason: "out_of_frame"}}, "video")
+		totals, complete := progress.ObservedTotals(3, 20)
+		Expect(complete).To(BeTrue())
+		Expect(totals).To(Equal([]activity.Total{
+			{Movement: "Power Clean", Unit: "reps", Count: 1},
+			{Movement: "Row", Unit: "seconds", Seconds: 9},
+		}))
+	})
+
+	DescribeTable("retains observations but prevents incomplete totals from replacing a review",
+		func(other Interval) {
+			progress := Build([]Interval{exercise(0, 5, cleanCycle(1, 3)), other}, nil, "video")
+			totals, complete := progress.ObservedTotals(0, 10)
+			Expect(complete).To(BeFalse())
+			Expect(totals).To(Equal([]activity.Total{{Movement: "Power Clean", Unit: "reps", Count: 1}}))
+		},
+		Entry("no counted events", exercise(5, 10)),
+		Entry("unidentified activity", Interval{Start: 5, End: 10, Activity: "unknown"}),
+	)
+})
+
 var _ = Describe("Independent workout progress", func() {
 	It("preserves reappearing movement, load change and clock mapping without inventing rest", func() {
 		first := exercise(10, 20, cleanCycle(11, 13))
@@ -799,4 +852,3 @@ var _ = Describe("Confirmed performance benchmark math", func() {
 		})
 	})
 })
-

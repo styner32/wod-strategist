@@ -27,6 +27,7 @@ import { ApiError } from "../api/client";
 import {
   historyApi,
   type AnalysisFeedback,
+  type AnalysisResult,
   type ChunkAnalysisResult,
   type ChunkReanalysisRun,
   type FeedbackCorrection,
@@ -160,6 +161,11 @@ function isTerminalChunkReanalysisStatus(status?: ReanalysisStatus) {
   return status != null && status !== "QUEUED" && status !== "RUNNING";
 }
 
+function analysisInProgress(analysis?: AnalysisResult | null) {
+  return !!analysis && !analysis.archived_at && !analysis.automatic_processing_cancelled_at &&
+    ["PROCESSING", "PENDING", "MERGING", "UPLOADED"].includes(analysis.status.toUpperCase());
+}
+
 function orderChunksForTimeline(chunks: ChunkAnalysisResult[]) {
   return [...chunks].sort((a, b) => {
     const aStart = a.media_start_secs ?? null;
@@ -247,6 +253,10 @@ export function SessionDetailPage() {
       queryFn: () => historyApi.getSessionAnalysis(sessionId!),
       enabled: !!sessionId,
       retry: false,
+      refetchInterval: (query) => {
+        const current = query.state.data?.analysis ?? analyses?.[0];
+        return historyPollInterval(query, analysisInProgress(current) ? current?.status : undefined, true);
+      },
     },
   );
 
@@ -266,12 +276,7 @@ export function SessionDetailPage() {
       }
     }, 0);
   }, []);
-  const analysisStatusUpper = analysis?.status?.toUpperCase() ?? "";
-  const isAnalysisInProgress =
-    !isArchived && (analysisStatusUpper === "PROCESSING" ||
-    analysisStatusUpper === "PENDING" ||
-    analysisStatusUpper === "MERGING" ||
-    analysisStatusUpper === "UPLOADED");
+  const isAnalysisInProgress = analysisInProgress(analysis);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -1378,7 +1383,13 @@ export function SessionDetailPage() {
             />
           )}
           {analysis && <HeartRateSummaryPanel summary={analysis.heart_rate} />}
-          {sessionId && profileId && <ActivitySummaryPanel sessionId={sessionId} profileId={profileId} />}
+          {sessionId && profileId && (
+            <ActivitySummaryPanel
+              sessionId={sessionId}
+              profileId={profileId}
+              sourceUpdatedAt={analysis?.status.toUpperCase() === "COMPLETED" ? analysis.updated_at : undefined}
+            />
+          )}
       {/* Chunk metrics and H10 internal recording stay next to the main player. */}
       {chunks.length > 0 && (
         <div className="mt-6">

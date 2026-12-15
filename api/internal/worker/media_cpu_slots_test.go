@@ -159,19 +159,13 @@ var _ = Describe("runMediaExec", func() {
 		Expect(wait2).To(BeNumerically("<", 10*time.Millisecond))
 	})
 
-	It("disables serialization and thread limits when MediaCPUSlotsEnabled is false or MediaRunner is disabled", func() {
-		disabledFlagWorker := &Worker{
-			MediaCPUSlotsEnabled: BoolPtr(false),
-			MediaRunner:          media.NewRunner(true, zap.NewNop()),
-			logger:               zap.NewNop(),
-		}
+	It("disables serialization and thread limits when MediaRunner is disabled", func() {
 		disabledRunnerWorker := &Worker{
-			MediaCPUSlotsEnabled: BoolPtr(true),
-			MediaRunner:          media.NewRunner(false, zap.NewNop()),
-			logger:               zap.NewNop(),
+			MediaRunner: media.NewRunner(false, zap.NewNop()),
+			logger:      zap.NewNop(),
 		}
 
-		for _, w := range []*Worker{disabledFlagWorker, disabledRunnerWorker} {
+		for _, w := range []*Worker{disabledRunnerWorker} {
 			baseCtx := withWorkerMediaRuntime(context.Background(), w)
 			bothEntered := make(chan struct{})
 			var active atomic.Int32

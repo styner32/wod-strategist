@@ -94,17 +94,13 @@ type Config struct {
 	NewGenerateHardSub      HardSubTaskFactory
 	EnableChunkReanalysis   bool
 	EnableSessionReanalysis bool
-	// HistorySummaryCacheEnabled controls whether GET /history reuses valid stored
-	// sessions.activity_summary; nil defaults to true.
-	HistorySummaryCacheEnabled *bool
-	RecognitionReviewModel     string // validated deep-analysis model selected at startup
+	RecognitionReviewModel  string // validated deep-analysis model selected at startup
 	// SessionReanalysisDailyQuota is the rolling 24h run limit per profile; 0 uses the default.
 	SessionReanalysisDailyQuota int64
 }
 
 type Controller struct {
 	enableAgenticHighlights    bool
-	historySummaryCacheEnabled bool
 	db                         *gorm.DB
 	queueClient                QueueClient
 	analysisResults            AnalysisResultRepository
@@ -157,13 +153,7 @@ func New(config Config) (*Controller, error) {
 		}
 	}
 
-	historyCacheEnabled := true
-	if config.HistorySummaryCacheEnabled != nil {
-		historyCacheEnabled = *config.HistorySummaryCacheEnabled
-	}
-
 	return &Controller{
-		historySummaryCacheEnabled: historyCacheEnabled,
 		db:                         config.DB,
 		queueClient:                config.QueueClient,
 		analysisResults:            config.AnalysisResults,

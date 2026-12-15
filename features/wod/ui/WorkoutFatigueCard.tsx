@@ -19,8 +19,6 @@ export const MUSCLE_GROUPS = [
   "cardio_metabolic",
 ] as const;
 
-export type MuscleGroupKey = (typeof MUSCLE_GROUPS)[number];
-
 export function getFatigueColor(score: number): string {
   if (score <= 25) return "#30D158"; // Green
   if (score <= 50) return "#64D2FF"; // Cyan

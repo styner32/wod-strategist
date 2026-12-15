@@ -504,9 +504,7 @@ var _ = Describe("HandleVerifyHighlightsTask", func() {
 	var database *gorm.DB
 
 	BeforeEach(func() {
-		var err error
-		database, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database = ensureWorkerTestDB()
 		testhelpers.CleanupDB(database)
 	})
 

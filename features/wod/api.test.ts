@@ -747,11 +747,11 @@ describe("API Client Methods", () => {
     it("should throw Unauthorized on 401 response", async () => {
       mockSensorUploadAsync.mockResolvedValueOnce({
         status: 401,
-        body: "Unauthorized",
+        body: "token expired",
       });
 
       await expect(parseWorkoutImage("file:///path/to/whiteboard.jpg")).rejects.toThrow(
-        "Unauthorized",
+        /^Unauthorized$/,
       );
     });
   });
@@ -774,8 +774,18 @@ describe("API Client Methods", () => {
           httpMethod: "POST",
           uploadType: FileSystemUploadType.MULTIPART,
           fieldName: "image",
+          mimeType: "image/jpeg",
         }),
       );
+    });
+
+    it.each([
+      { status: 300, body: "", message: "API Error [300]" },
+      { status: 503, body: "Unavailable", message: "API Error [503]: Unavailable" },
+      { status: 422, body: '{"error":"No person"}', message: "No person" },
+    ])("preserves the upload error for status $status", async ({ status, body, message }) => {
+      mockSensorUploadAsync.mockResolvedValueOnce({ status, body });
+      await expect(parseAppearanceImage("file:///person.jpg")).rejects.toMatchObject({ message });
     });
   });
 });

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,30 +56,17 @@ func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayloa
 		}
 		var chunks []db.ChunkAnalysisResult
 		if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error == nil {
-			intervals, gaps = mergeChunkFallbackObservationsWithOptions(intervals, gaps, chunks, p.WorkoutType, w.pass2RestFallbackSplitEnabled())
-			intervals, gaps = mapProgressCaptureTimes(intervals, gaps, chunks)
-			hardBoundaries = captureDiscontinuityPoints(chunks)
+			intervals, gaps = mergeChunkFallbackObservations(intervals, gaps, chunks, p.WorkoutType)
+			timed := progressChunksByMediaTime(chunks)
+			hardBoundaries = captureDiscontinuityPoints(timed)
+			intervals, gaps = mapProgressCaptureTimes(intervals, gaps, timed)
 		}
 	}
 	intervals = append([]workoutprogress.Interval(nil), intervals...)
 	attachProgressLoadCandidates(intervals, normalizedWorkout)
 	if activity.ValidInterval(0, duration) {
-		coverageStart := 0.0
-		if strings.EqualFold(p.WorkoutType, WorkoutTypeWOD) && (len(intervals) > 0 || len(gaps) > 0) {
-			coverageStart = duration
-			for _, in := range intervals {
-				coverageStart = math.Min(coverageStart, in.Start)
-			}
-			for _, gap := range gaps {
-				if gap.Clock == "media" {
-					coverageStart = math.Min(coverageStart, gap.Start)
-				}
-			}
-			if coverageStart == duration {
-				coverageStart = 0
-			}
-		}
-		gaps = append(gaps, missingProgressCoverage(intervals, gaps, coverageStart, duration)...)
+		wod := strings.EqualFold(p.WorkoutType, WorkoutTypeWOD)
+		gaps = append(gaps, missingProgressCoverage(intervals, gaps, duration, wod)...)
 	}
 	// One person is followed continuously: sub-second boundary fragments join
 	// the next observation and touching same-movement windows become one interval.
@@ -86,23 +74,40 @@ func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayloa
 	return workoutprogress.Build(intervals, gaps, source)
 }
 
-// captureDiscontinuityPoints returns merged-media seconds where the capture
-// clock advanced more than the media clock between adjacent verified chunks
-// (a recording pause). Continuity normalization never joins across them.
-func captureDiscontinuityPoints(chunks []db.ChunkAnalysisResult) []float64 {
+// progressChunksByMediaTime prepares the paired clocks shared by capture
+// mapping and pause detection. Only mapping narrows them to the observed span.
+func progressChunksByMediaTime(chunks []db.ChunkAnalysisResult) []db.ChunkAnalysisResult {
 	valid := make([]db.ChunkAnalysisResult, 0, len(chunks))
 	for _, chunk := range chunks {
-		if chunk.StartSecs != nil && chunk.EndSecs != nil && chunk.MediaStartSecs != nil && chunk.MediaEndSecs != nil &&
-			activity.ValidInterval(*chunk.StartSecs, *chunk.EndSecs) && activity.ValidInterval(*chunk.MediaStartSecs, *chunk.MediaEndSecs) {
+		if activity.Timed(chunk) && activity.MediaTimed(chunk) {
 			valid = append(valid, chunk)
 		}
 	}
 	sort.Slice(valid, func(i, j int) bool { return *valid[i].MediaStartSecs < *valid[j].MediaStartSecs })
+	return valid
+}
+
+// Keep division before multiplication: the exact endpoints enter source_version.
+func mapChunkTime(t, fromStart, fromEnd, toStart, toEnd float64) float64 {
+	return toStart + (t-fromStart)/(fromEnd-fromStart)*(toEnd-toStart)
+}
+
+func captureAtMedia(chunk *db.ChunkAnalysisResult, media float64) float64 {
+	return mapChunkTime(media, *chunk.MediaStartSecs, *chunk.MediaEndSecs, *chunk.StartSecs, *chunk.EndSecs)
+}
+
+func capturePaused(prev, next *db.ChunkAnalysisResult) bool {
+	return *next.StartSecs-*prev.EndSecs > *next.MediaStartSecs-*prev.MediaEndSecs+0.01
+}
+
+// captureDiscontinuityPoints returns merged-media seconds where the capture
+// clock advanced more than the media clock between adjacent verified chunks
+// (a recording pause). Continuity normalization never joins across them.
+func captureDiscontinuityPoints(valid []db.ChunkAnalysisResult) []float64 {
 	points := []float64{}
 	for i := 1; i < len(valid); i++ {
-		prev, next := valid[i-1], valid[i]
-		if *next.StartSecs-*prev.EndSecs > *next.MediaStartSecs-*prev.MediaEndSecs+0.01 {
-			points = append(points, *prev.MediaEndSecs)
+		if capturePaused(&valid[i-1], &valid[i]) {
+			points = append(points, *valid[i-1].MediaEndSecs)
 		}
 	}
 	return points
@@ -116,7 +121,7 @@ func (w *Worker) sessionCaptureDiscontinuities(ctx context.Context, sessionID st
 	if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", sessionID, profileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error != nil {
 		return nil
 	}
-	return captureDiscontinuityPoints(chunks)
+	return captureDiscontinuityPoints(progressChunksByMediaTime(chunks))
 }
 
 // subtractSkippedNonExerciseByIntervals trims only skipped_non_exercise gaps by
@@ -172,7 +177,7 @@ func subtractMediaSpanFromGaps(gaps []workoutprogress.Gap, spanStart, spanEnd fl
 	return out
 }
 
-func missingProgressCoverage(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, coverageStart, duration float64) []workoutprogress.Gap {
+func missingProgressCoverage(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, duration float64, wod bool) []workoutprogress.Gap {
 	type span struct{ start, end float64 }
 	spans := make([]span, 0, len(intervals)+len(gaps))
 	for _, in := range intervals {
@@ -185,7 +190,11 @@ func missingProgressCoverage(intervals []workoutprogress.Interval, gaps []workou
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
 	out := []workoutprogress.Gap{}
-	end := coverageStart
+	// WOD coverage starts at the first observed media span, after any setup.
+	end := 0.0
+	if wod && len(spans) > 0 && spans[0].start < duration {
+		end = spans[0].start
+	}
 	for _, item := range spans {
 		if item.start > end {
 			out = append(out, workoutprogress.Gap{Start: end, End: math.Min(item.start, duration), Clock: "media", Reason: "not_analyzed"})
@@ -200,78 +209,55 @@ func missingProgressCoverage(intervals []workoutprogress.Interval, gaps []workou
 
 // Capture endpoints are recorded only when the entire media span is backed by
 // non-overlapping verified chunk mapping. Capture gaps remain explicit gaps.
-func mapProgressCaptureTimes(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, chunks []db.ChunkAnalysisResult) ([]workoutprogress.Interval, []workoutprogress.Gap) {
-	valid := make([]db.ChunkAnalysisResult, 0, len(chunks))
-	for _, chunk := range chunks {
-		if chunk.StartSecs != nil && chunk.EndSecs != nil && chunk.MediaStartSecs != nil && chunk.MediaEndSecs != nil && activity.ValidInterval(*chunk.StartSecs, *chunk.EndSecs) && activity.ValidInterval(*chunk.MediaStartSecs, *chunk.MediaEndSecs) {
+func mapProgressCaptureTimes(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, timed []db.ChunkAnalysisResult) ([]workoutprogress.Interval, []workoutprogress.Gap) {
+	attemptedStart, attemptedEnd := progressMediaBounds(intervals, gaps, false)
+	valid := make([]db.ChunkAnalysisResult, 0, len(timed))
+	for _, chunk := range timed {
+		if *chunk.MediaEndSecs > attemptedStart && *chunk.MediaStartSecs < attemptedEnd {
 			valid = append(valid, chunk)
 		}
 	}
-	sort.Slice(valid, func(i, j int) bool { return *valid[i].MediaStartSecs < *valid[j].MediaStartSecs })
-	attemptedStart, attemptedEnd := math.Inf(1), math.Inf(-1)
-	for _, in := range intervals {
-		attemptedStart = math.Min(attemptedStart, in.Start)
-		attemptedEnd = math.Max(attemptedEnd, in.End)
-	}
-	for _, gap := range gaps {
-		if gap.Clock == "media" {
-			attemptedStart = math.Min(attemptedStart, gap.Start)
-			attemptedEnd = math.Max(attemptedEnd, gap.End)
-		}
-	}
-	relevant := make([]db.ChunkAnalysisResult, 0, len(valid))
-	for _, chunk := range valid {
-		if *chunk.MediaEndSecs > attemptedStart && *chunk.MediaStartSecs < attemptedEnd {
-			relevant = append(relevant, chunk)
-		}
-	}
-	valid = relevant
+	var pauses []int
 	for i := 1; i < len(valid); i++ {
-		prev, next := valid[i-1], valid[i]
+		prev, next := &valid[i-1], &valid[i]
 		if *next.MediaStartSecs < *prev.MediaEndSecs-0.01 || *next.StartSecs < *prev.EndSecs-0.01 {
 			gaps = append(gaps, workoutprogress.Gap{Start: attemptedStart, End: attemptedEnd, Clock: "media", Reason: "unverified_capture_mapping"})
 			return intervals, gaps // conflicting mappings cannot support an elapsed rate
 		}
-		mediaSeparation := *next.MediaStartSecs - *prev.MediaEndSecs
-		captureSeparation := *next.StartSecs - *prev.EndSecs
-		if captureSeparation > mediaSeparation+0.01 && *next.MediaStartSecs > attemptedStart && *prev.MediaEndSecs < attemptedEnd {
+		if !capturePaused(prev, next) {
+			continue
+		}
+		pauses = append(pauses, i)
+		if *next.MediaStartSecs > attemptedStart && *prev.MediaEndSecs < attemptedEnd {
 			reason := "recording_gap"
-			if mediaSeparation > 0.01 {
+			if *next.MediaStartSecs-*prev.MediaEndSecs > 0.01 {
 				reason = "unverified_capture_mapping" // missing-media position within this clock span is unknown
 			}
 			gaps = append(gaps, workoutprogress.Gap{Start: *prev.EndSecs, End: *next.StartSecs, Clock: "capture", Reason: reason})
 		}
 	}
-	mapPoint := func(chunk db.ChunkAnalysisResult, sec float64) float64 {
-		return *chunk.StartSecs + (sec-*chunk.MediaStartSecs)/(*chunk.MediaEndSecs-*chunk.MediaStartSecs)*(*chunk.EndSecs-*chunk.StartSecs)
-	}
 	out := append([]workoutprogress.Interval(nil), intervals...)
 	for i := range out {
 		in := &out[i]
-		discontinuous := false
-		for j := 1; j < len(valid); j++ {
-			previous, next := valid[j-1], valid[j]
-			if in.Start < *next.MediaStartSecs && in.End > *previous.MediaEndSecs && *next.StartSecs-*previous.EndSecs > *next.MediaStartSecs-*previous.MediaEndSecs+0.01 {
-				discontinuous = true
-				break
-			}
-		}
-		if discontinuous {
+		if slices.ContainsFunc(pauses, func(j int) bool {
+			return in.Start < *valid[j].MediaStartSecs && in.End > *valid[j-1].MediaEndSecs
+		}) {
 			in.CaptureStart, in.CaptureEnd = nil, nil
-			continue // paired endpoints must not imply linear mapping through a gap
+			continue // never interpolate through a pause
 		}
 		covered := in.Start
 		var a, b *float64
-		for _, chunk := range valid {
+		for j := range valid {
+			chunk := &valid[j]
 			if *chunk.MediaEndSecs <= covered || *chunk.MediaStartSecs > covered+0.01 {
 				continue
 			}
 			if a == nil {
-				mapped := mapPoint(chunk, covered)
+				mapped := captureAtMedia(chunk, covered)
 				a = &mapped
 			}
 			covered = math.Min(in.End, *chunk.MediaEndSecs)
-			mapped := mapPoint(chunk, covered)
+			mapped := captureAtMedia(chunk, covered)
 			b = &mapped
 			if covered >= in.End {
 				break
@@ -335,10 +321,19 @@ const skippedNonExerciseReason = "skipped_non_exercise"
 // any span a selected segment still observes.
 func skippedNonExerciseGaps(skipped, selected []Segment) []workoutprogress.Gap {
 	out := []workoutprogress.Gap{}
+	if len(skipped) == 0 {
+		return out
+	}
+	selectedTimes := segmentTimes(selected)
 	for _, seg := range skipped {
-		pieces := [][2]float64{{convertToSeconds(seg.Start).Seconds(), convertToSeconds(seg.End).Seconds()}}
-		for _, sel := range selected {
-			start, end := convertToSeconds(sel.Start).Seconds(), convertToSeconds(sel.End).Seconds()
+		segStart, startOK := parseSegmentTimestamp(seg.Start)
+		segEnd, endOK := parseSegmentTimestamp(seg.End)
+		if !startOK || !endOK || segEnd <= segStart {
+			continue
+		}
+		pieces := [][2]float64{{segStart.Seconds(), segEnd.Seconds()}}
+		for _, sel := range selectedTimes {
+			start, end := sel.start.Seconds(), sel.end.Seconds()
 			next := make([][2]float64, 0, len(pieces)+1)
 			for _, piece := range pieces {
 				if end <= piece[0] || start >= piece[1] {
@@ -366,14 +361,19 @@ func skippedNonExerciseGaps(skipped, selected []Segment) []workoutprogress.Gap {
 // The assessed span covers every attempted window, including failed or
 // budget-omitted ones, but not unindexed or classified-skipped media.
 func progressAssessedSpan(progress workoutprogress.Progress) (float64, float64) {
+	return progressMediaBounds(progress.Intervals, progress.Unassessed, true)
+}
+
+func progressMediaBounds(intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, assessedOnly bool) (float64, float64) {
 	from, to := math.Inf(1), math.Inf(-1)
-	for _, in := range progress.Intervals {
+	for _, in := range intervals {
 		from, to = math.Min(from, in.Start), math.Max(to, in.End)
 	}
-	for _, gap := range progress.Unassessed {
-		if gap.Clock == "media" && gap.Reason != "not_analyzed" && gap.Reason != skippedNonExerciseReason {
-			from, to = math.Min(from, gap.Start), math.Max(to, gap.End)
+	for _, gap := range gaps {
+		if gap.Clock != "media" || assessedOnly && (gap.Reason == "not_analyzed" || gap.Reason == skippedNonExerciseReason) {
+			continue
 		}
+		from, to = math.Min(from, gap.Start), math.Max(to, gap.End)
 	}
 	return from, to
 }

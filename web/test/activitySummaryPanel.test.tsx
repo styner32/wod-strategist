@@ -1,78 +1,58 @@
-jest.mock('react', () => jest.requireActual('../../node_modules/react'));
-
-import { createElement, type ReactElement } from 'react';
-import { environmentManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ActivitySummary } from '../../shared/activity';
 import { ActivitySummaryPanel } from '../src/history/components/ActivitySummaryPanel';
 
-const mockGet = jest.fn();
-jest.mock('../src/api/client', () => ({
-  api: {
-    get: (...args: unknown[]) => mockGet(...args),
-  },
-}));
-
-type Node = string | { children: Node[] | null } | Node[] | null;
-interface Renderer {
-  toJSON: () => Node;
-  unmount: () => void;
-}
-const { act, create } = require('react-test-renderer') as {
-  act: (callback: () => void | Promise<void>) => Promise<void>;
-  create: (element: ReactElement) => Renderer;
-};
-
-function renderText(node: Node): string {
-  if (typeof node === 'string') return node;
-  if (Array.isArray(node)) return node.map(renderText).join('');
-  return node?.children?.map(renderText).join('') ?? '';
-}
-
-describe('ActivitySummaryPanel out-of-frame gap labels', () => {
-  let wasServer: boolean;
-  beforeEach(() => {
-    wasServer = environmentManager.isServer();
-    environmentManager.setIsServer(() => false);
+it('reads the completed WOD separately from the earlier chunk review', () => {
+  const props = { sessionId: 'WOD-20261215-TEST', profileId: 10, sourceUpdatedAt: '2026-12-15T01:00:00Z' };
+  const key = ['activity-summary', props.profileId, props.sessionId];
+  const summary: ActivitySummary = {
+    version: 1, review_version: 1, available: true, review_state: 'partial',
+    coverage_scope: 'recorded_chunks', source_version: 'v1', unassessed: [], reviews: [],
+    movements: [{ movement: 'Clean & Jerk', unit: 'reps', count: 14, seconds: 0 }],
+  };
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+  client.setQueryData(key, summary);
+  client.setQueryData<ActivitySummary>([...key, props.sourceUpdatedAt], {
+    ...summary, totals_source: 'workout_progress',
+    movements: [{ ...summary.movements[0], count: 28 }],
   });
-  afterEach(() => {
-    environmentManager.setIsServer(() => wasServer);
-  });
+  const markup = renderToStaticMarkup(
+    createElement(QueryClientProvider, { client }, createElement(ActivitySummaryPanel, props)),
+  );
+  client.clear();
 
-  it('renders readable labels for target_not_visible and target_not_visible_sensor_active intervals', async () => {
-    const summary: ActivitySummary = {
-      version: 1,
-      review_version: 1,
-      available: true,
-      review_state: 'partial',
-      coverage_scope: 'recorded_chunks',
-      media_generation: '1',
-      source_version: 'v1',
-      movements: [],
-      unassessed: [
-        { chunk_id: 1, clock: 'media', start_secs: 10, end_secs: 20, reason: 'target_not_visible' },
-        { chunk_id: 2, clock: 'media', start_secs: 20, end_secs: 30, reason: 'target_not_visible_sensor_active' },
-      ],
-      reviews: [],
-    };
-    mockGet.mockResolvedValue(summary);
+  expect(markup).toContain('28 observed repetitions');
+  expect(markup).not.toContain('14 observed repetitions');
+  expect(markup).toContain('Totals from full WOD analysis · Chunk review partial');
+});
 
-    const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
-    let renderer!: Renderer;
-    try {
-      await act(async () => {
-        renderer = create(
-          createElement(QueryClientProvider, { client }, createElement(ActivitySummaryPanel, { sessionId: 'WOD-20261027-TEST', profileId: 1 })),
-        );
-      });
-      await act(async () => {
-        await Promise.resolve();
-      });
-      const text = renderText(renderer.toJSON());
-      expect(text).toContain('Target athlete out of camera view');
-      expect(text).toContain('Target athlete out of camera view (sensor movement detected)');
-    } finally {
-      if (renderer) await act(async () => renderer.unmount());
-      client.clear();
-    }
-  });
+it('distinguishes out-of-frame intervals with and without sensor movement', () => {
+  const sessionId = 'WOD-20261027-TEST';
+  const profileId = 1;
+  const summary: ActivitySummary = {
+    version: 1,
+    review_version: 1,
+    available: true,
+    review_state: 'partial',
+    coverage_scope: 'recorded_chunks',
+    media_generation: '1',
+    source_version: 'v1',
+    movements: [],
+    unassessed: [
+      { chunk_id: 1, clock: 'media', start_secs: 10, end_secs: 20, reason: 'target_not_visible' },
+      { chunk_id: 2, clock: 'media', start_secs: 20, end_secs: 30, reason: 'target_not_visible_sensor_active' },
+    ],
+    reviews: [],
+  };
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+  client.setQueryData(['activity-summary', profileId, sessionId], summary);
+  const markup = renderToStaticMarkup(
+    createElement(QueryClientProvider, { client }, createElement(ActivitySummaryPanel, { sessionId, profileId })),
+  );
+  client.clear();
+
+  expect(markup).toContain('10.00–20.00s · Target athlete out of camera view</li>');
+  expect(markup).toContain('20.00–30.00s · Target athlete out of camera view (sensor movement detected)');
 });

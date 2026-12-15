@@ -731,9 +731,6 @@ func recognitionChoice(value string, choices ...string) bool {
 }
 
 func (w *Worker) recognitionTrackingInputs(ctx context.Context, snapshot recognitionreview.Snapshot, batch recognitionreview.Batch) (string, [][]byte) {
-	if !w.TrackingContinuityEnabled {
-		return "", nil
-	}
 	refs := []trackingReferenceRef{}
 	for _, chunk := range snapshot.Chunks {
 		if !debugMediaIntervalValid(chunk.MediaStartSecs, chunk.MediaEndSecs) {

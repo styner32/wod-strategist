@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -17,7 +16,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
@@ -233,15 +231,8 @@ var _ = Describe("HandleGenerateHighlightTask", func() {
 		profileID uint
 	)
 
-	const (
-		geminiBaseURL = "https://generativelanguage.googleapis.com"
-		geminiAPIKey  = "test-api-key"
-	)
-
 	BeforeEach(func() {
-		var err error
-		dbConn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		dbConn = ensureWorkerTestDB()
 		testhelpers.CleanupDB(dbConn)
 
 		storageTransport := testhelpers.NewMockTransport()
@@ -252,14 +243,7 @@ var _ = Describe("HandleGenerateHighlightTask", func() {
 		// calls generateContent on the lyria model. We return an empty response
 		// (no InlineData) so the call is best-effort and fails gracefully.
 		geminiTransport := testhelpers.NewMockTransport()
-		geminiClient, gErr := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-			APIKey:       geminiAPIKey,
-			BaseURL:      geminiBaseURL,
-			HTTPClient:   &http.Client{Transport: geminiTransport},
-			PollInterval: time.Millisecond,
-			Sleep:        func(time.Duration) {},
-		})
-		Expect(gErr).NotTo(HaveOccurred())
+		geminiClient := newTestGeminiClient(geminiTransport)
 
 		w = &Worker{
 			DB:            dbConn,
@@ -380,18 +364,11 @@ var _ = Describe("HandleGenerateHighlightTask", func() {
 
 			// Wire a Gemini transport that returns empty audio (best-effort music fails gracefully)
 			geminiTransport := testhelpers.NewMockTransport()
-			geminiClient, gErr := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey:       geminiAPIKey,
-				BaseURL:      geminiBaseURL,
-				HTTPClient:   &http.Client{Transport: geminiTransport},
-				PollInterval: time.Millisecond,
-				Sleep:        func(time.Duration) {},
-			})
-			Expect(gErr).NotTo(HaveOccurred())
+			geminiClient := newTestGeminiClient(geminiTransport)
 			w.GeminiClient = geminiClient
 
 			// Music generation: generateContent returns no InlineData → best-effort fails gracefully
-			geminiTransport.New(geminiBaseURL).
+			geminiTransport.New(testGeminiBaseURL).
 				Post("/v1beta/models/lyria-3-clip-preview:generateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{

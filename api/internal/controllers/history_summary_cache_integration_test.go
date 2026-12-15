@@ -214,6 +214,49 @@ var _ = Describe("GET /api/v1/history", func() {
 			}
 		}
 
+		// Helper to invoke GET /api/v1/history and capture structured logs.
+		callHistory := func(acceptGzip bool) (*httptest.ResponseRecorder, []byte, *observer.ObservedLogs) {
+			core, logs := observer.New(zapcore.InfoLevel)
+			zlog := zap.New(core)
+			prevLog := logger.Log
+			logger.Log = zlog
+			defer func() { logger.Log = prevLog }()
+
+			storageClient, sErr := testhelpers.NewStorageClient("test-bucket", testhelpers.NewMockTransport())
+			Expect(sErr).NotTo(HaveOccurred())
+			ctl, err := controllers.New(controllers.Config{
+				DB:               dbConn,
+				StorageClient:    storageClient,
+				BucketName:       "test-bucket",
+				QueueClient:      queueClient,
+				AnalysisResults:  controllers.NewGormAnalysisResultRepository(dbConn),
+				Profiles:         controllers.NewGormProfileRepository(dbConn),
+				HighlightResults: controllers.NewGormHighlightResultRepository(dbConn),
+			})
+			Expect(err).NotTo(HaveOccurred())
+			r, err := server.SetupRouter("test", nil, ctl, nil, authService)
+			Expect(err).NotTo(HaveOccurred())
+
+			req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/history?profile_id=%d&limit=20", profile.ID), nil)
+			if acceptGzip {
+				req.Header.Set("Accept-Encoding", "gzip")
+			}
+			authorizeRequest(req, &user)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+
+			rawBody := rec.Body.Bytes()
+			if rec.Header().Get("Content-Encoding") == "gzip" {
+				gr, gErr := gzip.NewReader(rec.Body)
+				Expect(gErr).NotTo(HaveOccurred())
+				rawBody, gErr = io.ReadAll(gr)
+				Expect(gErr).NotTo(HaveOccurred())
+				Expect(gr.Close()).To(Succeed())
+			}
+			return rec, rawBody, logs
+		}
+
 		// Step 1: Dry-run backfill must report WouldUpdate == 20 and mutate nothing.
 		dryStats, err := activity.BackfillSummaries(context.Background(), dbConn, activity.BackfillOptions{
 			BatchSize: 8,
@@ -225,6 +268,14 @@ var _ = Describe("GET /api/v1/history", func() {
 		Expect(dryStats.WouldUpdate).To(Equal(sessionCount))
 		Expect(dryStats.Updated).To(Equal(0))
 		Expect(dryStats.ChunksLoaded).To(Equal(expectedTotRows))
+
+		// Capture uncached GET /api/v1/history JSON before backfill sets activity_summary_cache_version.
+		_, uncachedBody, uncachedLogs := callHistory(false)
+		missEntries := uncachedLogs.FilterMessage("history fetched").All()
+		Expect(missEntries).To(HaveLen(1))
+		Expect(missEntries[0].ContextMap()["summary_cache_hits"]).To(Equal(int64(0)))
+		Expect(missEntries[0].ContextMap()["summary_rebuilt"]).To(Equal(int64(20)))
+		Expect(missEntries[0].ContextMap()["chunk_rows_loaded"]).To(Equal(int64(expectedTotRows)))
 
 		// Step 2: Apply backfill in small sequential batches -> Updated == 20, workout_progress & performance_records untouched.
 		applyStats, err := activity.BackfillSummaries(context.Background(), dbConn, activity.BackfillOptions{
@@ -252,56 +303,9 @@ var _ = Describe("GET /api/v1/history", func() {
 		Expect(dbConn.First(&verifyPerf, protectedPerfRecord.ID).Error).To(Succeed())
 		Expect(*verifyPerf.Reps).To(Equal(15))
 
-		// Helper to invoke GET /api/v1/history with a custom cache setting and capture structured logs.
-		callHistory := func(cacheEnabled bool, acceptGzip bool) (*httptest.ResponseRecorder, []byte, *observer.ObservedLogs) {
-			core, logs := observer.New(zapcore.InfoLevel)
-			zlog := zap.New(core)
-			prevLog := logger.Log
-			logger.Log = zlog
-			defer func() { logger.Log = prevLog }()
-
-			storageClient, sErr := testhelpers.NewStorageClient("test-bucket", testhelpers.NewMockTransport())
-			Expect(sErr).NotTo(HaveOccurred())
-			boolVal := cacheEnabled
-			ctl, err := controllers.New(controllers.Config{
-				DB:                         dbConn,
-				StorageClient:              storageClient,
-				BucketName:                 "test-bucket",
-				QueueClient:                queueClient,
-				AnalysisResults:            controllers.NewGormAnalysisResultRepository(dbConn),
-				Profiles:                   controllers.NewGormProfileRepository(dbConn),
-				HighlightResults:           controllers.NewGormHighlightResultRepository(dbConn),
-				HistorySummaryCacheEnabled: &boolVal,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			r, err := server.SetupRouter("test", nil, ctl, nil, authService)
-			Expect(err).NotTo(HaveOccurred())
-
-			req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/history?profile_id=%d&limit=20", profile.ID), nil)
-			if acceptGzip {
-				req.Header.Set("Accept-Encoding", "gzip")
-			}
-			authorizeRequest(req, &user)
-			rec := httptest.NewRecorder()
-			r.ServeHTTP(rec, req)
-			Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
-
-			rawBody := rec.Body.Bytes()
-			if rec.Header().Get("Content-Encoding") == "gzip" {
-				gr, gErr := gzip.NewReader(rec.Body)
-				Expect(gErr).NotTo(HaveOccurred())
-				rawBody, gErr = io.ReadAll(gr)
-				Expect(gErr).NotTo(HaveOccurred())
-				Expect(gr.Close()).To(Succeed())
-			}
-			return rec, rawBody, logs
-		}
-
-		// Step 3: Full cache hit (20/20) vs uncached rebuild -> 0 chunk rows loaded, 0 tasks enqueued, 100% identical JSON, Gzip active!
-		cachedRec, cachedBody, cachedLogs := callHistory(true, true)
+		// Step 3: Full cache hit (20/20) -> 0 chunk rows loaded, 0 tasks enqueued, 100% identical JSON, Gzip active!
+		cachedRec, cachedBody, cachedLogs := callHistory(true)
 		Expect(cachedRec.Header().Get("Content-Encoding")).To(Equal("gzip"))
-		_, uncachedBody, uncachedLogs := callHistory(false, false)
-
 		Expect(cachedBody).To(MatchJSON(uncachedBody))
 
 		hitEntries := cachedLogs.FilterMessage("history fetched").All()
@@ -311,12 +315,6 @@ var _ = Describe("GET /api/v1/history", func() {
 		Expect(hitFields["summary_cache_hits"]).To(Equal(int64(20)))
 		Expect(hitFields["summary_rebuilt"]).To(Equal(int64(0)))
 		Expect(hitFields["chunk_rows_loaded"]).To(Equal(int64(0)))
-
-		missEntries := uncachedLogs.FilterMessage("history fetched").All()
-		Expect(missEntries).To(HaveLen(1))
-		Expect(missEntries[0].ContextMap()["summary_cache_hits"]).To(Equal(int64(0)))
-		Expect(missEntries[0].ContextMap()["summary_rebuilt"]).To(Equal(int64(20)))
-		Expect(missEntries[0].ContextMap()["chunk_rows_loaded"]).To(Equal(int64(expectedTotRows)))
 
 		// GET /api/v1/history must NEVER enqueue background analysis tasks.
 		pending, err := inspector.ListPendingTasks("default")
@@ -338,15 +336,17 @@ var _ = Describe("GET /api/v1/history", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dbConn.Model(&db.ChunkAnalysisResult{}).Where("id = ?", invalidatedChunkID).Update("movement_observations", db.NullableJSONDocument(updatedObs)).Error).To(Succeed())
 
-		_, mixedBody, mixedLogs := callHistory(true, false)
-		_, uncachedAfterUpdateBody, _ := callHistory(false, false)
-		Expect(mixedBody).To(MatchJSON(uncachedAfterUpdateBody))
-
+		_, mixedBody, mixedLogs := callHistory(false)
 		mixedFields := mixedLogs.FilterMessage("history fetched").All()[0].ContextMap()
 		Expect(mixedFields["sessions_total"]).To(Equal(int64(20)))
 		Expect(mixedFields["summary_cache_hits"]).To(Equal(int64(19)))
 		Expect(mixedFields["summary_rebuilt"]).To(Equal(int64(1)))
 		Expect(mixedFields["chunk_rows_loaded"]).To(Equal(int64(chunksPerSess)))
+
+		// Clear cache versions to verify full-rebuild JSON still matches mixedBody byte-for-byte.
+		Expect(dbConn.Model(&db.Session{}).Where("profile_id = ?", profile.ID).Update("activity_summary_cache_version", 0).Error).To(Succeed())
+		_, uncachedAfterUpdateBody, _ := callHistory(false)
+		Expect(mixedBody).To(MatchJSON(uncachedAfterUpdateBody))
 	})
 })
 
@@ -426,16 +426,15 @@ var _ = Describe("POST /api/v1/history/:id/unarchive", func() {
 
 		histCached := historyArchiveRequest(routerCached, user, http.MethodGet, fmt.Sprintf("/api/v1/history?profile_id=%d", profile.ID), "")
 		Expect(histCached.Code).To(Equal(http.StatusOK))
-
-		disableCache := false
-		routerUncached := newTestRouter(controllers.Config{HistorySummaryCacheEnabled: &disableCache})
-		histUncached := historyArchiveRequest(routerUncached, user, http.MethodGet, fmt.Sprintf("/api/v1/history?profile_id=%d", profile.ID), "")
-		Expect(histUncached.Code).To(Equal(http.StatusOK))
-
-		Expect(histCached.Body.Bytes()).To(MatchJSON(histUncached.Body.Bytes()))
 		fetched := logs.FilterMessage("history fetched").All()
 		Expect(fetched).To(HaveLen(1))
 		Expect(fetched[0].ContextMap()["summary_cache_hits"]).To(Equal(int64(1)))
 		Expect(fetched[0].ContextMap()["chunk_rows_loaded"]).To(Equal(int64(0)))
+
+		Expect(dbConn.Model(&sess).Update("activity_summary_cache_version", 0).Error).To(Succeed())
+		histUncached := historyArchiveRequest(routerCached, user, http.MethodGet, fmt.Sprintf("/api/v1/history?profile_id=%d", profile.ID), "")
+		Expect(histUncached.Code).To(Equal(http.StatusOK))
+
+		Expect(histCached.Body.Bytes()).To(MatchJSON(histUncached.Body.Bytes()))
 	})
 })

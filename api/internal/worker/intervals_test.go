@@ -67,6 +67,19 @@ var _ = Describe("intervals", func() {
 			Expect(merged[0].EndSecs).To(Equal(60.0))
 			Expect(merged[0].Reasons).To(Equal([]string{"Outer", "Inner"}))
 		})
+
+		It("drops entries with malformed timestamps instead of treating them as 0s", func() {
+			entries := []FocusEntry{
+				{Start: "bad", End: "0:20", Reason: "MalformedStart"},
+				{Start: "0:10", End: "bad", Reason: "MalformedEnd"},
+				{Start: "0:30", End: "0:45", Reason: "Valid"},
+			}
+			merged := mergeFocusIntervals(entries)
+			Expect(merged).To(HaveLen(1))
+			Expect(merged[0].StartSecs).To(Equal(30.0))
+			Expect(merged[0].EndSecs).To(Equal(45.0))
+			Expect(merged[0].Reasons).To(Equal([]string{"Valid"}))
+		})
 	})
 
 	Context("capFocusIntervals", func() {

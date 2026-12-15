@@ -15,11 +15,11 @@ import (
 )
 
 const (
-	preferredTestOpenAIBase  = "https://api.openai.com/v1"
-	preferredTestGeminiBase  = "https://generativelanguage.googleapis.com"
-	preferredTestGeminiPath  = "/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent"
-	preferredTestOpenAIKey   = "sk-test"
-	preferredTestGeminiKey   = "test-api-key"
+	preferredTestOpenAIBase = "https://api.openai.com/v1"
+	preferredTestGeminiBase = testGeminiBaseURL
+	preferredTestGeminiPath = "/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent"
+	preferredTestOpenAIKey  = "sk-test"
+	preferredTestGeminiKey  = testGeminiAPIKey
 )
 
 func newPreferredTestClients() (*openai.Client, *testhelpers.MockTransport, *gemini.Client, *testhelpers.MockTransport) {
@@ -31,12 +31,7 @@ func newPreferredTestClients() (*openai.Client, *testhelpers.MockTransport, *gem
 	Expect(err).NotTo(HaveOccurred())
 
 	gemTransport := testhelpers.NewMockTransport()
-	gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-		APIKey:     preferredTestGeminiKey,
-		BaseURL:    preferredTestGeminiBase,
-		HTTPClient: &http.Client{Transport: gemTransport},
-	})
-	Expect(err).NotTo(HaveOccurred())
+	gemClient := newTestGeminiClient(gemTransport)
 
 	return oaClient, oaTransport, gemClient, gemTransport
 }
@@ -59,16 +54,7 @@ func mockOpenAISuccess(transport *testhelpers.MockTransport, model, text string)
 }
 
 func mockGeminiTextSuccess(transport *testhelpers.MockTransport, text string) {
-	transport.New(preferredTestGeminiBase).
-		Post(preferredTestGeminiPath).
-		Reply(http.StatusOK).
-		JSON(map[string]any{
-			"candidates": []map[string]any{{
-				"content": map[string]any{
-					"parts": []map[string]any{{"text": text}},
-				},
-			}},
-		})
+	mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, text)
 }
 
 var _ = Describe("Validate", func() {

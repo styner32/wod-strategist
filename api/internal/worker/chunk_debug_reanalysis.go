@@ -11,8 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -32,7 +30,6 @@ const (
 	chunkDebugSchemaVersion   = "chunk-reanalysis-candidate-v1"
 	chunkDebugMaxRetries      = 2
 	chunkDebugMaxOutputTokens = int32(16384)
-	geminiFileCacheTTL        = 47 * time.Hour
 )
 
 type ChunkDebugReanalysisPayload struct {
@@ -73,70 +70,6 @@ type chunkDebugMedia struct {
 	Kind   string
 	Start  time.Duration
 	End    time.Duration
-}
-
-type reusableGeminiFile struct {
-	URI       string
-	Name      string
-	MIMEType  string
-	Expires   *time.Time
-	Duration  time.Duration
-	LocalPath string
-	// releaseLocal returns LocalPath's share of the retained-media budget.
-	releaseLocal func()
-}
-
-// removeLocal deletes the retained local copy and returns its budget.
-func (f reusableGeminiFile) removeLocal() {
-	if f.LocalPath != "" {
-		_ = os.Remove(f.LocalPath)
-	}
-	if f.releaseLocal != nil {
-		f.releaseLocal()
-	}
-}
-
-// Reanalysis keeps a local copy in the worker's memory-backed temp dir for the
-// whole task so frame grids can read it. Copies that do not fit this budget,
-// shared by concurrent runs, are deleted after upload or probe; those runs use
-// VideoMetadata analysis.
-const maxRetainedReanalysisMediaBytes int64 = 1 << 30
-
-var retainedReanalysisMediaBytes atomic.Int64
-
-// retainReanalysisMedia reserves size bytes of the budget and returns the
-// release func, or nil when the copy does not fit.
-func retainReanalysisMedia(size int64) func() {
-	if size <= 0 {
-		return nil
-	}
-	for {
-		current := retainedReanalysisMediaBytes.Load()
-		if current+size > maxRetainedReanalysisMediaBytes {
-			return nil
-		}
-		if retainedReanalysisMediaBytes.CompareAndSwap(current, current+size) {
-			var once sync.Once
-			return func() { once.Do(func() { retainedReanalysisMediaBytes.Add(-size) }) }
-		}
-	}
-}
-
-// keepLocalForFrameGrids keeps file.LocalPath only while it fits the
-// retained-media budget.
-func keepLocalForFrameGrids(file reusableGeminiFile) reusableGeminiFile {
-	if file.LocalPath == "" {
-		return file
-	}
-	if info, err := os.Stat(file.LocalPath); err == nil {
-		if release := retainReanalysisMedia(info.Size()); release != nil {
-			file.releaseLocal = release
-			return file
-		}
-	}
-	_ = os.Remove(file.LocalPath)
-	file.LocalPath = ""
-	return file
 }
 
 func NewChunkDebugReanalysisTask(runID uint) (*asynq.Task, error) {
@@ -355,7 +288,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 
 	schemaCtx := gemini.WithResponseSchema(
 		ctx,
-		video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{}),
+		video_analysis.BuildBaseChunkResponseSchema(),
 	)
 	if !gemini.IsGemini4FrontierModel(selectedModel) {
 		schemaCtx = gemini.WithMaxOutputTokens(schemaCtx, chunkDebugMaxOutputTokens)
@@ -655,80 +588,29 @@ func (w *Worker) prepareChunkDebugGeminiFile(ctx context.Context, run *db.ChunkR
 		}
 	}
 
-	localPath, err := createTempFile("chunk-debug-reanalysis", ".mp4")
+	file, uploadBytes, err := w.uploadDebugGeminiSource(ctx, "chunk-debug-reanalysis", "debug source", media.GCSURI, false)
 	if err != nil {
-		return reusableGeminiFile{}, 0, err
+		return reusableGeminiFile{}, uploadBytes, err
 	}
-	if err := w.StorageClient.DownloadFile(ctx, media.GCSURI, localPath); err != nil {
-		_ = os.Remove(localPath)
-		return reusableGeminiFile{}, 0, fmt.Errorf("download debug source: %w", err)
-	}
-	var uploadBytes int64
-	if info, err := os.Stat(localPath); err == nil {
-		uploadBytes = info.Size()
-	}
-
-	upload, err := w.GeminiClient.UploadVideo(ctx, localPath)
-	if err != nil {
-		_ = os.Remove(localPath)
-		if upload != nil && upload.FileName != "" {
-			if deleteErr := w.GeminiClient.DeleteFile(context.Background(), upload.FileName); deleteErr != nil {
-				w.logger.Warn("failed to clean up incomplete debug upload", zap.Error(deleteErr))
-			}
-		}
-		return reusableGeminiFile{}, uploadBytes, fmt.Errorf("upload debug source: %w", err)
-	}
-	expires := time.Now().UTC().Add(geminiFileCacheTTL)
 	if err := w.DB.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
-		"gemini_file_uri":        upload.FileURI,
-		"gemini_file_name":       upload.FileName,
-		"gemini_mime_type":       upload.MIMEType,
-		"gemini_file_expires_at": expires,
+		"gemini_file_uri":        file.URI,
+		"gemini_file_name":       file.Name,
+		"gemini_mime_type":       file.MIMEType,
+		"gemini_file_expires_at": *file.Expires,
 	}).Error; err != nil {
 		w.logger.Warn("failed to persist debug Gemini cache metadata", zap.Uint("run_id", run.ID), zap.Error(err))
 	}
-	return keepLocalForFrameGrids(reusableGeminiFile{
-		URI: upload.FileURI, Name: upload.FileName, MIMEType: upload.MIMEType,
-		Expires: &expires, Duration: upload.VideoDuration, LocalPath: localPath,
-	}), uploadBytes, nil
+	return keepLocalForFrameGrids(file), uploadBytes, nil
 }
 
 func (w *Worker) findReusableChunkDebugGeminiFile(ctx context.Context, run *db.ChunkReanalysisRun, sourceURI string) reusableGeminiFile {
 	cutoff := time.Now().UTC().Add(time.Minute)
-	if run.SourceGCSURI == sourceURI && run.GeminiFileURI != "" && run.GeminiFileName != "" &&
-		run.GeminiFileExpiresAt != nil && run.GeminiFileExpiresAt.After(cutoff) &&
-		w.geminiFileStillExists(ctx, run.GeminiFileName) {
-		return reusableGeminiFile{
-			URI: run.GeminiFileURI, Name: run.GeminiFileName,
-			MIMEType: run.GeminiMIMEType, Expires: run.GeminiFileExpiresAt,
+	if run.SourceGCSURI == sourceURI {
+		if file, ok := w.reusableGeminiFileIfValid(ctx, run.GeminiFileURI, run.GeminiFileName, run.GeminiMIMEType, run.GeminiFileExpiresAt, cutoff); ok {
+			return file
 		}
 	}
-
-	var previous db.ChunkReanalysisRun
-	err := w.DB.WithContext(ctx).
-		Where("session_id = ? AND profile_id = ? AND source_gcs_uri = ? AND gemini_file_uri <> '' AND gemini_file_name <> '' AND gemini_file_expires_at > ?",
-			run.SessionID, run.ProfileID, sourceURI, cutoff).
-		Where("id <> ?", run.ID).
-		Order("created_at DESC").First(&previous).Error
-	if err == nil && w.geminiFileStillExists(ctx, previous.GeminiFileName) {
-		return reusableGeminiFile{
-			URI: previous.GeminiFileURI, Name: previous.GeminiFileName,
-			MIMEType: previous.GeminiMIMEType, Expires: previous.GeminiFileExpiresAt,
-		}
-	}
-
-	var sessionRun db.SessionReanalysisRun
-	err = w.DB.WithContext(ctx).
-		Where("session_id = ? AND profile_id = ? AND source_gcs_uri = ? AND gemini_file_uri <> '' AND gemini_file_name <> '' AND gemini_file_expires_at > ?",
-			run.SessionID, run.ProfileID, sourceURI, cutoff).
-		Order("created_at DESC").First(&sessionRun).Error
-	if err == nil && w.geminiFileStillExists(ctx, sessionRun.GeminiFileName) {
-		return reusableGeminiFile{
-			URI: sessionRun.GeminiFileURI, Name: sessionRun.GeminiFileName,
-			MIMEType: sessionRun.GeminiMIMEType, Expires: sessionRun.GeminiFileExpiresAt,
-		}
-	}
-	return reusableGeminiFile{}
+	return w.findReusableDebugGeminiFile(ctx, run.SessionID, run.ProfileID, sourceURI, run.ID, 0, false, cutoff)
 }
 
 const (
@@ -782,15 +664,6 @@ func (w *Worker) findReusableChunkDebugCandidate(ctx context.Context, run *db.Ch
 		return db.ChunkReanalysisRun{}, false
 	}
 	return prev, true
-}
-
-func (w *Worker) geminiFileStillExists(ctx context.Context, name string) bool {
-	exists, err := w.GeminiClient.FileExists(ctx, name)
-	if err != nil {
-		w.logger.Warn("failed to validate reusable Gemini file", zap.String("file_name", name), zap.Error(err))
-		return false
-	}
-	return exists
 }
 
 func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) string {
@@ -898,10 +771,6 @@ func safeChunkDebugError(status string) string {
 	}
 }
 
-func debugMediaIntervalValid(start, end *float64) bool {
-	return start != nil && end != nil && *start >= 0 && *end > *start
-}
-
 func secondsDuration(seconds float64) time.Duration {
 	return time.Duration(math.Round(seconds * float64(time.Second)))
 }
@@ -911,10 +780,6 @@ func nullablePositiveDurationSeconds(duration time.Duration) any {
 		return nil
 	}
 	return duration.Seconds()
-}
-
-func fileVideoDuration(file reusableGeminiFile) time.Duration {
-	return file.Duration
 }
 
 func chunkDebugMIMEType(value string) string {

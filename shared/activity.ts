@@ -35,6 +35,7 @@ export interface ActivitySummary {
   review_version: number;
   review_state: "unavailable" | "provisional" | "queued" | "running" | "completed" | "partial" | "failed" | "disabled";
   coverage_scope: "recorded_chunks";
+  totals_source?: "workout_progress";
   movements: { movement: string; unit: "reps" | "seconds"; count: number; seconds: number }[];
   unassessed: { chunk_id?: number; clock: "capture" | "media" | "chunk"; start_secs: number | null; end_secs: number | null; reason: string; movement?: string }[];
   reviews: { chunk_id: number; state: string; observations: MovementObservations }[];

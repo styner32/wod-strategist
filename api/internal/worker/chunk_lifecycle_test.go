@@ -28,16 +28,11 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 	var uri string
 
 	BeforeAll(func() {
-		var err error
-		database, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
+		database = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
 		DeferCleanup(inspector.Close)
-		sqlDB, err := database.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
 	})
 
 	BeforeEach(func() {

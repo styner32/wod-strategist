@@ -97,17 +97,6 @@ observed_signals JSON 예시:
 - fatigue_visually_established: 기존 응답 형식을 유지하는 필드입니다. 새 관찰 응답에서는 false로 기록하세요. 이는 피로가 없다는 뜻이 아니라 관찰 단계에서 피로를 판정하지 않았다는 뜻입니다.
 - fatigue_evidence_types, fatigue_evidence: 새 관찰 응답에서는 빈 배열로 기록하세요. 보이는 정렬 문제는 form_issues_seen, 시간 정보는 set_duration_s/avg_cadence_s에 원인 해석 없이 남기세요.
 - has_exercise가 false인 경우에는 observed_signals를 null로 두세요.`
-
-	TargetPersonPrompt = `
-
-## 대상 인물 식별 근거 (Target Person)
-운동 여부(has_exercise)와 관계없이 영상에 대상 인물이 보이면 응답 JSON의 target_person 객체에 아래 형식으로 반드시 기록하세요.
-
-target_person JSON 예시: {"matched_cues":["흰색 나이키","짧은 검은 머리"],"ambiguous":false,"confidence":0.9}
-- matched_cues: 위 대상 인물 컨텍스트 항목 중 이 영상에서 **실제로 눈으로 확인한 것만** 나열하세요.
-  컨텍스트에 있다는 이유로 나열하지 마세요. 별도 외형 컨텍스트가 없거나 확인한 항목이 없으면 빈 배열([])입니다.
-- ambiguous: 조건에 맞는 인물이 여러 명이거나 대상을 확신할 수 없으면 true.
-- confidence: 대상 인물이 한 명으로 명확히 특정되는 확신도(0.0~1.0). 별도 외형 컨텍스트가 없더라도 전면/중앙에서 주요 운동을 수행하는 대상 인물이 1명으로 명확하면 0.85~0.95, 후보가 여러 명이거나 불확실하면 0.5 이하로 두세요.`
 )
 
 const MovementEvidenceRulesPrompt = `
@@ -228,6 +217,7 @@ unit: reps 또는 seconds. complete: 시작과 완료를 모두 직접 관찰했
 로잉, 바이크 에르그, 에코 바이크, 스키에르그에서 핸들·페달과 접촉한 채 움직임이 이어지면 앉아 있어도 exercise입니다. 낮은 각도나 가림으로 수행 여부가 불명확하면 rest가 아니라 unknown으로 기록하세요.
 후방 촬영으로 몸통에 바벨 중앙이 가려지더라도 양쪽 원판의 바닥 이격과 고관절·어깨의 신전·굴곡 사이클이 보이면 Deadlift 등 exercise로 기록하세요. 벽 물구나무(Handstand Push-up)도 머리·발의 수직 이동으로 사이클을 기록하며, 가림으로 완료 여부가 불명확하면 rest가 아니라 unknown 또는 unassessed로 기록하세요.
 클린과 스내치는 'Clean', 'Hang Clean', 'Snatch', 'Hang Snatch' 같은 포괄적 명칭을 쓰지 마세요. 바닥/행 시작 위치와 캐치 깊이에 따라 다음 표준 영어 명칭 중 하나로 정확히 지정하세요:
+- 바닥에서 당긴 바벨을 어깨에 받아 저크까지 이어가면 프런트 랙에서 잠시 멈춰도 'Clean & Jerk' 한 건으로 기록하세요. 바벨이 바닥에서 떨어진 순간부터 저크 완료까지로 잡고 이후 하강은 제외하세요. 클린과 저크를 따로 세거나 스내치로 분류하지 마세요. 바벨을 내려놓고 다시 시작한 독립된 클린과 저크는 합치지 마세요.
 - 'Hang Power Clean' (무릎 위에서 시작, 평행 위 캐치) / 'Hang Squat Clean' (무릎 위에서 시작, 평행 이하 풀 스쿼트 캐치)
 - 'Power Clean' (바닥에서 시작, 평행 위 캐치) / 'Squat Clean' (바닥에서 시작, 평행 이하 풀 스쿼트 캐치)
 - 'Hang Power Snatch' (무릎 위에서 시작, 평행 위 캐치) / 'Hang Squat Snatch' (무릎 위에서 시작, 평행 이하 풀 스쿼트 캐치)

@@ -71,26 +71,11 @@ type Server struct {
 	CookieSecure             bool   // COOKIE_SECURE — set Secure flag on cookie; default true in prod, false for local dev
 	ChunkReanalysisEnabled   bool   // ENABLE_CHUNK_REANALYSIS — owner-only web debugging; default false
 	SessionReanalysisEnabled bool   // ENABLE_SESSION_REANALYSIS — owner-only whole-workout debugging; default false
-	// HISTORY_SUMMARY_CACHE_ENABLED — reuse stored sessions.activity_summary in GET /history; default true, "false" disables
-	HistorySummaryCacheEnabled bool
 	// SESSION_REANALYSIS_DAILY_QUOTA — optional positive integer runs per profile per rolling 24h; 0 (unset) uses the controller default
 	SessionReanalysisDailyQuota int64
 }
 
 type Worker struct {
-	CaptureFeedbackEnabled    bool
-	ContextualCoachingEnabled bool
-	ActivityCountingEnabled   bool
-	// TrackingContinuityEnabled — ENABLE_TRACKING_CONTINUITY. Chunk analysis
-	// receives the tracked person marked in previous frames (Tracking channel
-	// only). "true"/"false" override; unset defaults to on outside production.
-	TrackingContinuityEnabled bool
-	// ACTIVITY_REVIEW_WINDOW_RETRY_ENABLED — durable per-window retry & media reuse; default true, "false" disables
-	ActivityReviewWindowRetryEnabled bool
-	// PASS2_REST_FALLBACK_SPLIT_ENABLED — guarded rest-interval splitting in mergeChunkFallbackObservations; default true, "false" disables
-	Pass2RestFallbackSplitEnabled bool
-	// WORKER_MEDIA_CPU_SLOTS_ENABLED — 1 live chunk + 1 shared FFmpeg CPU slot isolation; default true, "false" disables
-	MediaCPUSlotsEnabled bool
 	Common
 	Concurrency          int // WORKER_CONCURRENCY — max concurrent video tasks; defaults to 5
 	GeminiAPIKey         string
@@ -103,8 +88,6 @@ type Worker struct {
 	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
 	GeminiBatchEnabledTasks []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
 	GeminiBatchTimeout      time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
-	UseCache                bool          // GEMINI_USE_CACHE — enable context caching for long videos
-	PipelineMode         string  // PIPELINE_MODE — legacy, optimized, compare
 
 	WorkerMode string // WORKER_MODE — "asynq" (default) or "http" (Cloud Run HTTP worker)
 	Port       string // PORT — HTTP listen port in WORKER_MODE=http; defaults to "8080"
@@ -150,7 +133,6 @@ func InitServer() (Server, error) {
 		CookieSecure:               !strings.EqualFold(strings.TrimSpace(os.Getenv("COOKIE_SECURE")), "false"),
 		ChunkReanalysisEnabled:     strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_CHUNK_REANALYSIS")), "true"),
 		SessionReanalysisEnabled:   strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_SESSION_REANALYSIS")), "true"),
-		HistorySummaryCacheEnabled: defaultTrueFlag(os.Getenv("HISTORY_SUMMARY_CACHE_ENABLED")),
 	}
 	// Merge web origin into the CORS allowlist so the web SPA is always permitted.
 	if cfg.WebOrigin != "" {
@@ -206,17 +188,6 @@ func InitWorker() (Worker, error) {
 		appEnv = "production"
 	}
 
-	pMode := strings.TrimSpace(os.Getenv("PIPELINE_MODE"))
-	if pMode == "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true") {
-			pMode = "optimized"
-		} else {
-			pMode = "legacy"
-		}
-	} else if pMode != "legacy" && pMode != "optimized" && pMode != "compare" {
-		pMode = "legacy"
-	}
-
 	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
 	if model == "" {
 		model = gemini.ModelCarbon4
@@ -253,13 +224,6 @@ func InitWorker() (Worker, error) {
 	cloudTasksEnabledTypes, cloudTasksQueuePath, cloudTasksTargetURL, cloudTasksServiceAccount, cloudTasksErr := loadCloudTasksConfig()
 
 	cfg := Worker{
-		CaptureFeedbackEnabled:           strings.EqualFold(os.Getenv("ENABLE_CAPTURE_FEEDBACK"), "true"),
-		ContextualCoachingEnabled:        strings.EqualFold(os.Getenv("ENABLE_CONTEXTUAL_COACHING"), "true"),
-		ActivityCountingEnabled:          strings.EqualFold(os.Getenv("ENABLE_ACTIVITY_COUNTING"), "true"),
-		TrackingContinuityEnabled:        trackingContinuityEnabled(os.Getenv("ENABLE_TRACKING_CONTINUITY")),
-		ActivityReviewWindowRetryEnabled: defaultTrueFlag(os.Getenv("ACTIVITY_REVIEW_WINDOW_RETRY_ENABLED")),
-		Pass2RestFallbackSplitEnabled:    defaultTrueFlag(os.Getenv("PASS2_REST_FALLBACK_SPLIT_ENABLED")),
-		MediaCPUSlotsEnabled:             defaultTrueFlag(os.Getenv("WORKER_MEDIA_CPU_SLOTS_ENABLED")),
 		Common: Common{
 			AgenticHighlightsEnabled: strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_AGENTIC_HIGHLIGHTS")), "true"),
 			GeminiIncludeThoughts:    strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_INCLUDE_THOUGHTS")), "true"),
@@ -290,8 +254,6 @@ func InitWorker() (Worker, error) {
 		GeminiBatchEnabled:           strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
 		GeminiBatchEnabledTasks: batchTasks,
 		GeminiBatchTimeout:      batchTimeout,
-		UseCache:                strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_USE_CACHE")), "true"),
-		PipelineMode:         pMode,
 		WorkerMode:               workerMode,
 		Port:                     port,
 	}
@@ -493,18 +455,6 @@ func parseListEnv(name string, fallback []string) []string {
 	}
 
 	return values
-}
-
-// trackingContinuityEnabled defaults to true and honours an explicit "false"
-// kill-switch so chunk analysis records target boxes and reference frames unless
-// disabled via environment configuration.
-func trackingContinuityEnabled(raw string) bool {
-	return defaultTrueFlag(raw)
-}
-
-// defaultTrueFlag defaults to true and honours an explicit "false" rollback switch.
-func defaultTrueFlag(raw string) bool {
-	return !strings.EqualFold(strings.TrimSpace(raw), "false")
 }
 
 func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort, preferred string) {

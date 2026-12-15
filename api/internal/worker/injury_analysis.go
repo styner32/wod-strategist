@@ -47,7 +47,6 @@ type InjuryAnalysisPayload struct {
 	GeminiFileURI  string `json:"gemini_file_uri,omitempty"`
 	GeminiFileName string `json:"gemini_file_name,omitempty"`
 	GeminiMIMEType string `json:"gemini_mime_type,omitempty"`
-	PipelineMode   string `json:"pipeline_mode,omitempty"`
 }
 
 func NewInjuryAnalysisTask(sessionID, filePath string, injuries []string, profileID uint, focusTimestamps string) (*asynq.Task, error) {
@@ -94,15 +93,43 @@ func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) er
 		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
 	}
 
-	// Use two-pass path when a Gemini file URI was passed from video analysis
-	if p.GeminiFileURI != "" {
-		return w.handleInjuryAnalysisWithFile(ctx, p)
+	// Upload to Gemini Files API when no file URI was passed from Pass 1/2.
+	if p.GeminiFileURI == "" {
+		localFilePath, err := createTempFile("injury", ".mp4")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if remErr := os.Remove(localFilePath); remErr != nil {
+				w.logger.Error("Failed to remove temp file", zap.Error(remErr))
+			}
+		}()
+
+		w.logger.Info("Downloading file from GCS for injury analysis", zap.String("uri", p.FilePath), zap.String("dest", localFilePath))
+		if err := w.StorageClient.DownloadFile(ctx, p.FilePath, localFilePath); err != nil {
+			return fmt.Errorf("failed to download file from GCS: %w", err)
+		}
+
+		upload, upErr := w.GeminiClient.UploadVideo(ctx, localFilePath)
+		if upload != nil && upload.FileName != "" {
+			defer func(fileName string) {
+				if delErr := w.GeminiClient.DeleteFile(context.WithoutCancel(ctx), fileName); delErr != nil {
+					w.logger.Error("Failed to delete file from Gemini", zap.Error(delErr))
+				}
+			}(upload.FileName)
+		}
+		if upErr != nil {
+			return fmt.Errorf("failed to upload video for injury analysis: %w", upErr)
+		}
+		p.GeminiFileURI = upload.FileURI
+		p.GeminiFileName = upload.FileName
+		p.GeminiMIMEType = upload.MIMEType
 	}
-	return w.handleInjuryAnalysisLegacy(ctx, p)
+
+	return w.handleInjuryAnalysisWithFile(ctx, p)
 }
 
-// handleInjuryAnalysisWithFile reuses the Gemini file from video analysis.
-// It analyzes each focus timestamp segment individually using AnalyzeSegment.
+// handleInjuryAnalysisWithFile analyzes merged/capped focus timestamp segments using AnalyzeSegment.
 func (w *Worker) handleInjuryAnalysisWithFile(ctx context.Context, p InjuryAnalysisPayload) error {
 	prompt := w.buildInjuryAnalysisPrompt(p)
 
@@ -112,142 +139,59 @@ func (w *Worker) handleInjuryAnalysisWithFile(ctx context.Context, p InjuryAnaly
 		_ = json.Unmarshal([]byte(p.FocusTimestamps), &focusEntries)
 	}
 
-	pMode := p.PipelineMode
-	if pMode == "" {
-		pMode = string(w.PipelineMode)
-	}
-	if pMode == "" && w.UseCache {
-		pMode = string(PipelineModeOptimized)
-	}
-
-	var legacyIntervals []mergedInterval
-	if PipelineMode(pMode) == PipelineModeLegacy || PipelineMode(pMode) == PipelineModeCompare {
-		legacyIntervals = toIntervals(focusEntries)
-	}
-
-	var optIntervals []mergedInterval
-	var skippedCalls int
-	if PipelineMode(pMode) == PipelineModeOptimized || PipelineMode(pMode) == PipelineModeCompare {
-		mergedIntervals := mergeFocusIntervals(focusEntries)
-		optIntervals = capFocusIntervals(mergedIntervals, maxInjuryFocusSegments)
-
-		if len(mergedIntervals) > 0 {
-			skippedCalls = len(mergedIntervals) - len(optIntervals)
-			var unionDuration float64
-			for _, iv := range mergedIntervals {
-				unionDuration += (iv.EndSecs - iv.StartSecs)
-			}
-			var keptDuration float64
-			for _, iv := range optIntervals {
-				keptDuration += (iv.EndSecs - iv.StartSecs)
-			}
-			var coverage float64 = 1.0
-			if unionDuration > 0 {
-				coverage = keptDuration / unionDuration
-			}
-			w.logger.Info("Injury coverage calculated",
-				zap.Float64("coverage", coverage),
-				zap.Int("merged_count", len(mergedIntervals)),
-				zap.Int("capped_count", len(optIntervals)),
-				zap.Int("skipped_calls", skippedCalls))
+	mergedIntervals := mergeFocusIntervals(focusEntries)
+	optIntervals := capFocusIntervals(mergedIntervals, maxInjuryFocusSegments)
+	skippedCalls := 0
+	if len(mergedIntervals) > 0 {
+		skippedCalls = len(mergedIntervals) - len(optIntervals)
+		var unionDuration float64
+		for _, iv := range mergedIntervals {
+			unionDuration += (iv.EndSecs - iv.StartSecs)
 		}
-	}
-
-	var legacyOut, optOut string
-	switch PipelineMode(pMode) {
-	case PipelineModeLegacy:
-		legacyOut = w.runInjuryVariant(ctx, p, prompt, "legacy", legacyIntervals, 0)
-	case PipelineModeOptimized:
-		optOut = w.runInjuryVariant(ctx, p, prompt, "optimized", optIntervals, skippedCalls)
-	case PipelineModeCompare:
-		if len(legacyIntervals) == 0 && len(optIntervals) == 0 {
-			// With no focus entries, both variants run the identical full-video call.
-			// Run once and share the output to save 2x Gemini API cost.
-			legacyOut = w.runInjuryVariant(ctx, p, prompt, "legacy", legacyIntervals, 0)
-			optOut = legacyOut
-		} else {
-			legacyOut = w.runInjuryVariant(ctx, p, prompt, "legacy", legacyIntervals, 0)
-			optOut = w.runInjuryVariant(ctx, p, prompt, "optimized", optIntervals, skippedCalls)
+		var keptDuration float64
+		for _, iv := range optIntervals {
+			keptDuration += (iv.EndSecs - iv.StartSecs)
 		}
-	default:
-		legacyOut = w.runInjuryVariant(ctx, p, prompt, "legacy", legacyIntervals, 0)
+		var coverage float64 = 1.0
+		if unionDuration > 0 {
+			coverage = keptDuration / unionDuration
+		}
+		w.logger.Info("Injury coverage calculated",
+			zap.Float64("coverage", coverage),
+			zap.Int("merged_count", len(mergedIntervals)),
+			zap.Int("capped_count", len(optIntervals)),
+			zap.Int("skipped_calls", skippedCalls))
 	}
 
-	// Determine what goes to main output vs alt output
-	var mainOutput, altOutput string
-	switch PipelineMode(pMode) {
-	case PipelineModeLegacy:
-		mainOutput = legacyOut
-	case PipelineModeOptimized:
-		mainOutput = optOut
-	case PipelineModeCompare:
-		mainOutput = legacyOut
-		altOutput = optOut
-	default:
-		mainOutput = legacyOut
-	}
-
-	// Validate retry conditions: compare mode requires both outputs to be non-empty
-	retry := false
-	switch PipelineMode(pMode) {
-	case PipelineModeLegacy:
-		retry = mainOutput == ""
-	case PipelineModeOptimized:
-		retry = mainOutput == ""
-	case PipelineModeCompare:
-		retry = mainOutput == "" || altOutput == ""
-	default:
-		retry = mainOutput == ""
-	}
-
-	if retry {
-		w.logger.Warn("Injury analysis variant returned empty. Retrying...",
-			zap.String("mode", pMode),
-			zap.Bool("legacy_empty", legacyOut == ""),
-			zap.Bool("opt_empty", optOut == ""))
-		return fmt.Errorf("injury analysis failed for one or more variants")
+	mainOutput := w.runInjuryVariant(ctx, p, prompt, "optimized", optIntervals, skippedCalls)
+	if mainOutput == "" {
+		w.logger.Warn("Injury analysis returned empty. Retrying...")
+		return fmt.Errorf("injury analysis failed")
 	}
 
 	// Persist — append to existing result if present
 	var existing db.AnalysisResult
 	if findErr := w.DB.Where("session_id = ? AND analysis_type = ?", p.SessionID, db.AnalysisTypeWOD).First(&existing).Error; findErr == nil {
-		updates := map[string]any{}
-		if mainOutput != "" {
-			newInjuryOutput := mainOutput
-			if existing.InjuryOutput != "" {
-				// Prevent duplicate appends if this is a retry/redelivery
-				if !strings.Contains(existing.InjuryOutput, mainOutput) {
-					newInjuryOutput = existing.InjuryOutput + "\n\n---\n\n" + mainOutput
-				} else {
-					newInjuryOutput = existing.InjuryOutput
-				}
+		newInjuryOutput := mainOutput
+		if existing.InjuryOutput != "" {
+			// Prevent duplicate appends if this is a retry/redelivery
+			if !strings.Contains(existing.InjuryOutput, mainOutput) {
+				newInjuryOutput = existing.InjuryOutput + "\n\n---\n\n" + mainOutput
+			} else {
+				newInjuryOutput = existing.InjuryOutput
 			}
-			updates["injury_output"] = newInjuryOutput
 		}
-		if altOutput != "" {
-			newInjuryOutputAlt := altOutput
-			if existing.InjuryOutputAlt != "" {
-				// Prevent duplicate appends if this is a retry/redelivery
-				if !strings.Contains(existing.InjuryOutputAlt, altOutput) {
-					newInjuryOutputAlt = existing.InjuryOutputAlt + "\n\n---\n\n" + altOutput
-				} else {
-					newInjuryOutputAlt = existing.InjuryOutputAlt
-				}
-			}
-			updates["injury_output_alt"] = newInjuryOutputAlt
-		}
-		if len(updates) > 0 {
-			if err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Model(&existing).Updates(updates).Error }); err != nil {
-				return fmt.Errorf("failed to update existing injury result: %w", err)
-			}
+		if err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
+			return tx.Model(&existing).Updates(map[string]any{"injury_output": newInjuryOutput}).Error
+		}); err != nil {
+			return fmt.Errorf("failed to update existing injury result: %w", err)
 		}
 	} else {
 		result := &db.AnalysisResult{
-			SessionID:       p.SessionID,
-			AnalysisType:    db.AnalysisTypeInjurySupplement,
-			Status:          "COMPLETED",
-			Output:          mainOutput,
-			InjuryOutputAlt: altOutput,
+			SessionID:    p.SessionID,
+			AnalysisType: db.AnalysisTypeInjurySupplement,
+			Status:       "COMPLETED",
+			Output:       mainOutput,
 		}
 		result.ProfileID = p.ProfileID
 		if err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Create(result).Error }); err != nil {
@@ -274,8 +218,8 @@ func (w *Worker) runInjuryVariant(ctx context.Context, p InjuryAnalysisPayload,
 			zap.String("variant", variant),
 			zap.String("session_id", p.SessionID))
 
-		analysis, usage, err := w.GeminiClient.AnalyzeSegment(
-			ctx, p.GeminiFileURI, p.GeminiMIMEType, 0, 0, basePrompt)
+		analysis, usage, err := w.GeminiClient.AnalyzeUploadedVideo(
+			ctx, p.GeminiFileURI, p.GeminiMIMEType, basePrompt)
 		w.saveTokenUsage(p.SessionID, p.ProfileID, "injury:segment:"+variant, usage)
 		if err != nil {
 			w.logger.Error("Full injury analysis failed", zap.String("variant", variant), zap.Error(err))
@@ -341,100 +285,6 @@ func (w *Worker) runInjuryVariant(ctx context.Context, p InjuryAnalysisPayload,
 	w.recordStageMetrics(p.SessionID, p.ProfileID, "injury_analysis", variant,
 		len(intervals), skippedCalls, 0, time.Since(started))
 	return sb.String()
-}
-
-// handleInjuryAnalysisLegacy is the original file-upload based path.
-func (w *Worker) handleInjuryAnalysisLegacy(ctx context.Context, p InjuryAnalysisPayload) error {
-	localFilePath, err := createTempFile("injury", ".mp4")
-	if err != nil {
-		return err
-	}
-
-	w.logger.Info("Downloading file from GCS for injury analysis", zap.String("uri", p.FilePath), zap.String("dest", localFilePath))
-	if err := w.StorageClient.DownloadFile(ctx, p.FilePath, localFilePath); err != nil {
-		return fmt.Errorf("failed to download file from GCS: %w", err)
-	}
-
-	defer func() {
-		if err := os.Remove(localFilePath); err != nil {
-			w.logger.Error("Failed to remove temp file", zap.Error(err))
-		}
-	}()
-
-	prompt := w.buildInjuryAnalysisPrompt(p)
-
-	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeVideo(ctx, localFilePath, prompt)
-
-	if geminiFile != "" {
-		defer func() {
-			if delErr := w.GeminiClient.DeleteFile(ctx, geminiFile); delErr != nil {
-				w.logger.Error("Failed to delete file from Gemini", zap.Error(delErr))
-			}
-		}()
-	}
-
-	// Save token usage regardless of analysis outcome
-	w.saveTokenUsage(p.SessionID, p.ProfileID, "injury:legacy", usage)
-
-	if err != nil {
-		w.logger.Error("Injury analysis failed", zap.Error(err))
-		// Update existing WOD row with failure note, or create standalone row
-		var existing db.AnalysisResult
-		if findErr := w.DB.Where("session_id = ? AND analysis_type = ?", p.SessionID, db.AnalysisTypeWOD).First(&existing).Error; findErr == nil {
-			failureNote := "An internal error occurred during injury analysis."
-			if existing.InjuryOutput != "" {
-				failureNote = existing.InjuryOutput + "\n\n---\n\n" + failureNote
-			}
-			if persistErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Model(&existing).Update("injury_output", failureNote).Error }); persistErr != nil {
-				return persistErr
-			}
-		} else {
-			failedResult := &db.AnalysisResult{
-				SessionID:    p.SessionID,
-				AnalysisType: db.AnalysisTypeInjurySupplement,
-				Status:       "FAILED",
-				Output:       "An internal error occurred during injury analysis.",
-			}
-			failedResult.ProfileID = p.ProfileID
-			if persistErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Create(failedResult).Error }); persistErr != nil {
-				return persistErr
-			}
-		}
-		return err
-	}
-
-	if analysis == "" {
-		w.logger.Warn("Injury analysis returned empty. Retrying...")
-		return fmt.Errorf("injury analysis is empty")
-	}
-
-	// Append injury output to existing WOD analysis row, or create standalone row as fallback
-	var existing db.AnalysisResult
-	if findErr := w.DB.Where("session_id = ? AND analysis_type = ?", p.SessionID, db.AnalysisTypeWOD).First(&existing).Error; findErr == nil {
-		newInjuryOutput := analysis
-		if existing.InjuryOutput != "" {
-			newInjuryOutput = existing.InjuryOutput + "\n\n---\n\n" + analysis
-		}
-		if persistErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Model(&existing).Update("injury_output", newInjuryOutput).Error }); persistErr != nil {
-			return persistErr
-		}
-	} else {
-		result := &db.AnalysisResult{
-			SessionID:    p.SessionID,
-			AnalysisType: db.AnalysisTypeInjurySupplement,
-			Status:       "COMPLETED",
-			Output:       analysis,
-		}
-		result.ProfileID = p.ProfileID
-		if persistErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Create(result).Error }); persistErr != nil {
-			return persistErr
-		}
-	}
-
-	w.logger.Info("Injury analysis completed",
-		zap.String("session_id", p.SessionID),
-		zap.String("analysis", analysis))
-	return nil
 }
 
 func (w *Worker) buildInjuryAnalysisPrompt(p InjuryAnalysisPayload) string {

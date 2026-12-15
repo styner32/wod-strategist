@@ -98,7 +98,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 				},
 			}
 
-			recovered, gaps := mergeChunkFallbackObservationsWithOptions(pass2Intervals, nil, chunks, WorkoutTypeWOD, true)
+			recovered, gaps := mergeChunkFallbackObservations(pass2Intervals, nil, chunks, WorkoutTypeWOD)
 			Expect(gaps).To(BeEmpty())
 
 			normalized, normGaps := workoutprogress.NormalizeContinuity(recovered, gaps, nil)
@@ -129,13 +129,6 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 			// [4] Set 3
 			Expect(normalized[4].Activity).To(Equal("exercise"))
 			Expect(normalized[4].Movement).To(Equal("Wallball Shot"))
-
-			// Rollback flag verification: disabling PASS2_REST_FALLBACK_SPLIT_ENABLED preserves legacy behavior.
-			unsplit, _ := mergeChunkFallbackObservationsWithOptions(pass2Intervals, nil, chunks, WorkoutTypeWOD, false)
-			Expect(unsplit).To(HaveLen(3))
-			Expect(unsplit[1].Activity).To(Equal("rest"))
-			Expect(unsplit[1].Start).To(Equal(1793.60))
-			Expect(unsplit[1].End).To(Equal(1828.60))
 		})
 
 		It("enforces false-positive guardrails (ambiguous target, low confidence, isolated 1-rep mismatch) while allowing 1+1 cross-chunk sets", func() {
@@ -155,7 +148,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 					{Movement: "Wallball Shot", Unit: "reps", Start: 5, End: 8, Complete: true, Evidence: "r2"},
 				}),
 			}}
-			got, _ := mergeChunkFallbackObservationsWithOptions(baseIntervals, nil, ambiguousChunk, WorkoutTypeWOD, true)
+			got, _ := mergeChunkFallbackObservations(baseIntervals, nil, ambiguousChunk, WorkoutTypeWOD)
 			Expect(got).To(HaveLen(3), "ambiguous chunk must not split rest")
 
 			// 2. Low target confidence (< 0.7) must NOT split rest.
@@ -168,7 +161,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 					{Movement: "Wallball Shot", Unit: "reps", Start: 5, End: 8, Complete: true, Evidence: "r2"},
 				}),
 			}}
-			got, _ = mergeChunkFallbackObservationsWithOptions(baseIntervals, nil, lowConfChunk, WorkoutTypeWOD, true)
+			got, _ = mergeChunkFallbackObservations(baseIntervals, nil, lowConfChunk, WorkoutTypeWOD)
 			Expect(got).To(HaveLen(3), "low confidence chunk must not split rest")
 
 			// 3. Isolated 1-rep chunk whose movement mismatches both neighbors must NOT split rest.
@@ -180,7 +173,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 					{Movement: "Burpee", Unit: "reps", Start: 3, End: 7, Complete: true, Evidence: "single burpee"},
 				}),
 			}}
-			got, _ = mergeChunkFallbackObservationsWithOptions(baseIntervals, nil, isolatedMismatch, WorkoutTypeWOD, true)
+			got, _ = mergeChunkFallbackObservations(baseIntervals, nil, isolatedMismatch, WorkoutTypeWOD)
 			Expect(got).To(HaveLen(3), "isolated 1-rep unrelated movement must not split rest")
 
 			// 4. Two adjacent chunks with 1 + 1 verified reps of the same movement (>= 2 total) MUST split rest and bridge.
@@ -202,7 +195,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 					}),
 				},
 			}
-			got, _ = mergeChunkFallbackObservationsWithOptions(baseIntervals, nil, crossChunkPair, WorkoutTypeWOD, true)
+			got, _ = mergeChunkFallbackObservations(baseIntervals, nil, crossChunkPair, WorkoutTypeWOD)
 			normalized, _ := workoutprogress.NormalizeContinuity(got, nil, nil)
 			Expect(normalized).To(HaveLen(5))
 			Expect(normalized[2].Activity).To(Equal("exercise"))
@@ -282,7 +275,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 			Expect(windows[0].CoreEnd).To(BeNumerically("~", 1769.07, 1e-2))
 			Expect(windows[0].CoreEnd - windows[0].CoreStart).To(BeNumerically("<=", maxPass2WindowSecs))
 			Expect(windows[0].Seg.Type).To(Equal("Box Step-up"))
-			prompt0 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[0].Seg, "", "", false)
+			prompt0 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[0].Seg, "")
 			Expect(prompt0).To(ContainSubstring("이 구간의 이전 청크 라벨은 'Box Step-up'입니다"))
 			Expect(prompt0).NotTo(ContainSubstring("'Wallball Shot'"))
 
@@ -290,7 +283,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 			Expect(windows[1].CoreEnd).To(BeNumerically("~", 1896.77, 1e-2))
 			Expect(windows[1].CoreEnd - windows[1].CoreStart).To(BeNumerically("<=", maxPass2WindowSecs))
 			Expect(windows[1].Seg.Type).To(Equal("Wallball Shot"))
-			prompt1 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[1].Seg, "", "", false)
+			prompt1 := (&Worker{}).buildSegmentAnalysisPrompt(VideoAnalysisPayload{}, windows[1].Seg, "")
 			Expect(prompt1).To(ContainSubstring("이 구간의 이전 청크 라벨은 'Wallball Shot'입니다"))
 			Expect(prompt1).NotTo(ContainSubstring("'Box Step-up'"))
 		})
@@ -348,7 +341,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 
 			for _, reason := range []string{"not_visible", "target_not_visible", skippedNonExerciseReason} {
 				gaps := []workoutprogress.Gap{{Start: 1333.0, End: 1357.0, Clock: "media", Reason: reason}}
-				recovered, recoveredGaps := mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), gaps, []db.ChunkAnalysisResult{partner}, WorkoutTypeWOD, true)
+				recovered, recoveredGaps := mergeChunkFallbackObservations(wallballPass2Base(), gaps, []db.ChunkAnalysisResult{partner}, WorkoutTypeWOD)
 				Expect(recovered).To(HaveLen(2), "Pass 2 "+reason+" gap must block standalone chunk fallback insertion")
 				Expect(recoveredGaps).To(HaveLen(1))
 				Expect(recoveredGaps[0].End).To(BeNumerically("~", 1357.0, 1e-6))
@@ -356,7 +349,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 
 			// Control case: Pass 2 failure/uncertainty (unconfirmed_target_or_activity) should still recover verified chunk reps.
 			controlGaps := []workoutprogress.Gap{{Start: 1347.10, End: 1357.00, Clock: "media", Reason: "unconfirmed_target_or_activity"}}
-			recoveredCtrl, recoveredCtrlGaps := mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), controlGaps, []db.ChunkAnalysisResult{partner}, WorkoutTypeWOD, true)
+			recoveredCtrl, recoveredCtrlGaps := mergeChunkFallbackObservations(wallballPass2Base(), controlGaps, []db.ChunkAnalysisResult{partner}, WorkoutTypeWOD)
 			Expect(recoveredCtrl).To(HaveLen(3))
 			Expect(recoveredCtrl[2].ID).To(Equal("chunk-41924"))
 			Expect(recoveredCtrlGaps).To(BeEmpty())
@@ -364,11 +357,11 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 
 		It("rejects ambiguous, low-confidence, or out-of-frame-isolated standalone Pass 1 fallback chunks", func() {
 			ambiguousChunk := partnerWallballChunk(0.90, `{"ambiguous":true,"confidence":0.90}`)
-			got, _ := mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), nil, []db.ChunkAnalysisResult{ambiguousChunk}, WorkoutTypeWOD, true)
+			got, _ := mergeChunkFallbackObservations(wallballPass2Base(), nil, []db.ChunkAnalysisResult{ambiguousChunk}, WorkoutTypeWOD)
 			Expect(got).To(HaveLen(2), "ambiguous standalone chunk must not be inserted")
 
 			lowConfChunk := partnerWallballChunk(0.55, `{"ambiguous":false,"confidence":0.55}`)
-			got, _ = mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), nil, []db.ChunkAnalysisResult{lowConfChunk}, WorkoutTypeWOD, true)
+			got, _ = mergeChunkFallbackObservations(wallballPass2Base(), nil, []db.ChunkAnalysisResult{lowConfChunk}, WorkoutTypeWOD)
 			Expect(got).To(HaveLen(2), "low-confidence standalone chunk must not be inserted")
 
 			// Exact 41923 -> 41924 -> 41925 isolated out-of-frame perimeter sequence without a covering Pass 2 gap:
@@ -404,7 +397,7 @@ var _ = Describe("Pass 2 missed-set recovery and long-bout natural splitting", f
 				MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":9.97,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`),
 			}
 
-			got, _ = mergeChunkFallbackObservationsWithOptions(wallballPass2Base(), nil, []db.ChunkAnalysisResult{outOfFrameLeft, partner, restRight}, WorkoutTypeWOD, true)
+			got, _ = mergeChunkFallbackObservations(wallballPass2Base(), nil, []db.ChunkAnalysisResult{outOfFrameLeft, partner, restRight}, WorkoutTypeWOD)
 			Expect(got).To(HaveLen(2), "isolated chunk immediately after out-of-frame exit and followed by rest must not be inserted")
 		})
 	})

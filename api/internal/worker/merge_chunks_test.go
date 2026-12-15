@@ -221,20 +221,28 @@ var _ = Describe("parseLeadingBlackTrimSecs", func() {
 			"[blackdetect @ 0x1] black_start:0.042 black_end:0.167 black_duration:0.125",
 			0.166,
 		),
-		Entry("a flash starting beyond the 24fps tolerance is never trimmed",
-			"[blackdetect @ 0x1] black_start:0.043 black_end:0.168 black_duration:0.125",
-			0.0,
+		Entry("Android 30fps black flash after two bright frames",
+			"[blackdetect @ 0x1] black_start:0.0666667 black_end:0.166667 black_duration:0.1",
+			0.165667,
 		),
-		Entry("a 24fps flash ending after 200ms is never trimmed",
-			"[blackdetect @ 0x1] black_start:0.0416667 black_end:0.208333 black_duration:0.166667",
-			0.0,
+		Entry("Android 24fps black flash after two bright frames",
+			"[blackdetect @ 0x1] black_start:0.0833333 black_end:0.208333 black_duration:0.125",
+			0.207333,
+		),
+		Entry("two 24fps frames rounded to millisecond precision",
+			"[blackdetect @ 0x1] black_start:0.084 black_end:0.209 black_duration:0.125",
+			0.208,
 		),
 		Entry("black flash starting at 0.04s",
 			"[blackdetect @ 0x1] black_start:0.04 black_end:0.14 black_duration:0.1",
 			0.139,
 		),
-		Entry("delayed black flash past 1-frame offset is never trimmed",
-			"[blackdetect @ 0x1] black_start:0.05 black_end:0.15 black_duration:0.1",
+		Entry("a flash starting beyond the 2-frame 24fps tolerance is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.085 black_end:0.210 black_duration:0.125",
+			0.0,
+		),
+		Entry("a 24fps flash ending after 220ms is never trimmed",
+			"[blackdetect @ 0x1] black_start:0.0833333 black_end:0.25 black_duration:0.166667",
 			0.0,
 		),
 		Entry("genuinely dark scene starting after frame 0 is never trimmed",
@@ -447,7 +455,7 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		Expect(string(bdOut)).NotTo(ContainSubstring("black_start:"))
 	})
 
-	DescribeTable("strips an Android 1-frame-offset leading black flash across a chunk seam", func(fps int) {
+	DescribeTable("strips an Android offset leading black flash across a chunk seam", func(fps, brightFrames int) {
 		if !hasFfmpeg() {
 			Skip("ffmpeg not installed, skipping")
 		}
@@ -469,13 +477,13 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		).CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out0))
 
-		// One bright frame, three black frames, then exactly two seconds of bright video.
-		blackEnd := 4.0 / float64(fps)
+		// One or two bright frames, three black frames, then exactly two seconds of bright video.
+		blackEnd := float64(brightFrames+3) / float64(fps)
 		chunk1 := filepath.Join(tmpDir, "chunk_001.mp4")
 		out1, err := exec.CommandContext(ctx, "ffmpeg", "-v", "error",
 			"-f", "lavfi", "-i", white,
 			"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=660:sample_rate=44100:d=%.6f", 2+blackEnd),
-			"-vf", fmt.Sprintf("trim=end_frame=%d,drawbox=color=black:t=fill:enable='between(n,1,3)'", 2*fps+4),
+			"-vf", fmt.Sprintf("trim=end_frame=%d,drawbox=color=black:t=fill:enable='between(n,%d,%d)'", 2*fps+brightFrames+3, brightFrames, brightFrames+2),
 			"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
 			"-video_track_timescale", "15360",
 			"-c:a", "aac", "-ar", "44100", "-ac", "2",
@@ -511,8 +519,10 @@ var _ = Describe("prepareChunkForConcatWithEvidence", func() {
 		Expect(err).NotTo(HaveOccurred(), string(bdOut))
 		Expect(string(bdOut)).NotTo(ContainSubstring("black_start:"))
 	},
-		Entry("at 24fps", 24),
-		Entry("at 30fps", 30),
+		Entry("at 24fps with 1 bright frame", 24, 1),
+		Entry("at 30fps with 1 bright frame", 30, 1),
+		Entry("at 24fps with 2 bright frames", 24, 2),
+		Entry("at 30fps with 2 bright frames", 30, 2),
 	)
 
 	DescribeTable("canonicalizes native mobile timescales before concat when only later chunks need black trimming",

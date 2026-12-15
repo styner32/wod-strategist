@@ -125,7 +125,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 			{ID: "seg-2", Start: 260, End: 270, Activity: "exercise", Movement: "Clean and Jerk", ObservationRefs: []string{"seg-2"}, RepEvents: []activity.Observation{{Start: 262, End: 266, Movement: "Clean and Jerk", Unit: "reps", Complete: true, Evidence: "clean and jerk"}}},
 		}
 		gaps := []workoutprogress.Gap{{Start: 250, End: 260, Clock: "media", Reason: "unconfirmed_target_or_activity"}}
-		recoveredIntervals, recoveredGaps := mergeChunkFallbackObservationsWithOptions(existing, gaps, chunks, WorkoutTypeWOD, true)
+		recoveredIntervals, recoveredGaps := mergeChunkFallbackObservations(existing, gaps, chunks, WorkoutTypeWOD)
 		Expect(recoveredGaps).To(BeEmpty())
 		Expect(recoveredIntervals).To(HaveLen(3))
 		Expect(recoveredIntervals[1].ID).To(Equal("chunk-34221"))
@@ -164,14 +164,14 @@ var _ = Describe("Independent workout progress helpers", func() {
 				},
 			},
 		}
-		keptIntervals, _ := mergeChunkFallbackObservationsWithOptions(pass2Clean, nil, []db.ChunkAnalysisResult{conflictingChunk}, WorkoutTypeWOD, true)
+		keptIntervals, _ := mergeChunkFallbackObservations(pass2Clean, nil, []db.ChunkAnalysisResult{conflictingChunk}, WorkoutTypeWOD)
 		Expect(keptIntervals).To(HaveLen(1))
 		Expect(keptIntervals[0].Movement).To(Equal("Power Clean"))
 		Expect(keptIntervals[0].RepEvents).To(HaveLen(1), "conflicting Pass 1 movement must not inject extra reps or overwrite Pass 2 label")
 
 		compositeChunk := conflictingChunk
 		compositeChunk.MovementObservations = db.NullableJSONDocument(`{"version":1,"duration_secs":10,"target_state":"identified","activity_state":"exercise","events":[{"movement":"Clean & Jerk","unit":"reps","start_secs":6.0,"end_secs":8.8,"complete":true,"evidence":"clean catch then overhead jerk"}],"unassessed":[]}`)
-		upgradedIntervals, _ := mergeChunkFallbackObservationsWithOptions(pass2Clean, nil, []db.ChunkAnalysisResult{compositeChunk}, WorkoutTypeWOD, true)
+		upgradedIntervals, _ := mergeChunkFallbackObservations(pass2Clean, nil, []db.ChunkAnalysisResult{compositeChunk}, WorkoutTypeWOD)
 		Expect(upgradedIntervals).To(HaveLen(1))
 		Expect(upgradedIntervals[0].Movement).To(Equal("Clean & Jerk"))
 		Expect(upgradedIntervals[0].RepEvents).To(HaveLen(2))
@@ -468,6 +468,74 @@ var _ = Describe("Workout summary source fingerprint", func() {
 		Expect(summaryFingerprint(a, WorkoutTypeWOD)).NotTo(Equal(before))
 		a.WorkoutProgress = db.NullableJSONDocument(`{"version":1,"source_version":"changed"}`)
 		Expect(summaryFingerprint(a, WorkoutTypeWarmup)).NotTo(Equal(before))
+	})
+})
+
+var _ = Describe("progressChunksByMediaTime", func() {
+	It("orders only paired clocks by media start without reordering the source rows", func() {
+		first := db.ChunkAnalysisResult{
+			StartSecs: ptr(40.0), EndSecs: ptr(50.0),
+			MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0),
+		}
+		second := db.ChunkAnalysisResult{
+			StartSecs: ptr(0.0), EndSecs: ptr(10.0),
+			MediaStartSecs: ptr(10.0), MediaEndSecs: ptr(20.0),
+		}
+		noCapture, noMedia := first, second
+		noCapture.StartSecs, noMedia.MediaEndSecs = nil, nil
+		chunks := []db.ChunkAnalysisResult{second, noCapture, first, noMedia}
+
+		Expect(progressChunksByMediaTime(chunks)).To(Equal([]db.ChunkAnalysisResult{first, second}))
+		Expect(chunks).To(Equal([]db.ChunkAnalysisResult{second, noCapture, first, noMedia}))
+	})
+})
+
+var _ = Describe("mapProgressCaptureTimes", func() {
+	It("does not interpolate across an unmapped chunk or discard later verified footage", func() {
+		chunks := progressChunksByMediaTime([]db.ChunkAnalysisResult{
+			{StartSecs: ptr(0.0), EndSecs: ptr(10.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0)},
+			{StartSecs: ptr(10.0), EndSecs: ptr(20.0)},
+			{StartSecs: ptr(20.0), EndSecs: ptr(32.0), MediaStartSecs: ptr(20.0), MediaEndSecs: ptr(30.0)},
+		})
+		items, _ := mapProgressCaptureTimes([]workoutprogress.Interval{
+			{Start: 5, End: 25},
+			{Start: 25, End: 30},
+		}, nil, chunks)
+
+		Expect(items[0].CaptureStart).To(BeNil())
+		Expect(items[0].CaptureEnd).To(BeNil())
+		Expect(items[1].CaptureStart).To(HaveValue(Equal(26.0)))
+		Expect(items[1].CaptureEnd).To(HaveValue(Equal(32.0)))
+	})
+
+	It("maps each side of a shared media boundary to its own capture endpoint", func() {
+		chunks := progressChunksByMediaTime([]db.ChunkAnalysisResult{
+			{StartSecs: ptr(0.0), EndSecs: ptr(10.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0)},
+			{StartSecs: ptr(40.0), EndSecs: ptr(50.0), MediaStartSecs: ptr(10.0), MediaEndSecs: ptr(20.0)},
+		})
+		items, gaps := mapProgressCaptureTimes([]workoutprogress.Interval{
+			{Start: 0, End: 10}, {Start: 10, End: 20},
+		}, nil, chunks)
+
+		Expect(items[0].CaptureEnd).To(HaveValue(Equal(10.0)))
+		Expect(items[1].CaptureStart).To(HaveValue(Equal(40.0)))
+		Expect(gaps).To(ConsistOf(workoutprogress.Gap{Start: 10, End: 40, Clock: "capture", Reason: "recording_gap"}))
+	})
+
+	It("preserves the source version for fractional capture endpoints", func() {
+		chunks := progressChunksByMediaTime([]db.ChunkAnalysisResult{{
+			StartSecs: ptr(0.0), EndSecs: ptr(10.2),
+			MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0),
+		}})
+		items, gaps := mapProgressCaptureTimes([]workoutprogress.Interval{
+			{Start: 0, End: 3, Activity: "rest"},
+		}, nil, chunks)
+
+		// The serialized endpoint changes if the capture/media ratio is computed first.
+		Expect(items[0].CaptureEnd).To(HaveValue(Equal(3.0599999999999996)))
+		Expect(workoutprogress.Build(items, gaps, "example").SourceVersion).To(Equal(
+			"a2bebe4ac2369bd2f440a40e329e3032ba3dac5533c27bb59012d4aa194d6049",
+		))
 	})
 })
 

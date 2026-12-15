@@ -5,20 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/gemini"
-	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/sensor"
 	"go.uber.org/zap"
@@ -125,47 +120,11 @@ func (w *Worker) saveActivityReview(ctx context.Context, p activityReviewPayload
 			"activity_summary":               db.JSONDocument(encoded),
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
 		}
-		// Publish the legacy task lease with its running summary. Its windows
-		// can take longer than the normal per-window stall threshold.
-		if result.ReviewState == "running" || (matching && ledger.RunSeq == p.RunSeq && ledger.LegacyLeaseExpiresAt != nil) {
-			if !matching {
-				ledger = activity.ReviewWindowLedger{
-					SourceVersion: p.SourceVersion, MediaGeneration: p.Generation, ReviewVersion: activity.Version,
-					PendingCancelJobs: appendUniqueStrings(ledger.PendingCancelJobs, batchJobNames(ledger.BatchJobs)...),
-				}
-			}
-			now := time.Now().UTC()
-			if result.ReviewState == "running" {
-				if ledger.RunSeq != p.RunSeq || ledger.StartedAt == nil || ledger.LegacyLeaseExpiresAt == nil || !ledger.LegacyLeaseExpiresAt.After(now) {
-					ledger.StartedAt = &now
-				}
-				ledger.Object, ledger.RunSeq = p.Object, p.RunSeq
-				deadline := ledger.StartedAt.Add(activity.ReviewTaskTimeout)
-				if taskDeadline, ok := ctx.Deadline(); ok && taskDeadline.Before(deadline) {
-					deadline = taskDeadline.UTC()
-				}
-				ledger.LegacyLeaseExpiresAt = &deadline
-				ledger.EnqueueStatus = activity.ReviewEnqueueDispatched
-			} else {
-				ledger.LegacyLeaseExpiresAt = nil
-				if result.ReviewState == "queued" {
-					ledger.QueuedAt = &now
-				}
-			}
-			raw, err := json.Marshal(ledger)
-			if err != nil {
-				return err
-			}
-			updates["activity_review_attempts"] = db.NullableJSONDocument(raw)
-		}
 		return tx.Model(&session).Updates(updates).Error
 	})
 }
 
 func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPayload, uri string) error {
-	if !w.ActivityCountingEnabled {
-		return nil
-	}
 	// refreshLiveActivity reconstructs its payload without MediaRunID. Check the
 	// durable session fence so late chunk observations cannot bypass the limit.
 	var overlongRecording int64
@@ -431,9 +390,6 @@ func (w *Worker) recordActivityReviewEnqueueResult(ctx context.Context, p Activi
 }
 
 func (w *Worker) skipOverlongActivityReview(ctx context.Context, p VideoAnalysisPayload, uri string) error {
-	if !w.ActivityCountingEnabled {
-		return nil
-	}
 	rows, err := w.activityRows(ctx, p.ProfileID, p.SessionID)
 	if err != nil {
 		return err
@@ -671,13 +627,15 @@ func isExplicitRestExerciseType(value string) bool {
 	return video_analysis.IsExplicitNonExerciseActivity(trimmed)
 }
 
-func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
+// Both skip paths require valid clocks and no exercise evidence. A not_visible
+// observation normally carries an unassessed interval, so only rest rejects it.
+func pass1ReviewSkipObservations(rows []db.ChunkAnalysisResult, idx int) (activity.Observations, bool) {
 	if !rowClockValid(rows, idx) {
-		return false
+		return activity.Observations{}, false
 	}
 	row := rows[idx]
-	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) {
-		return false
+	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) || len(row.MovementObservations) == 0 {
+		return activity.Observations{}, false
 	}
 	if rawSig := strings.TrimSpace(row.ObservedSignals); rawSig != "" && rawSig != "{}" {
 		var sig struct {
@@ -686,26 +644,29 @@ func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
 			RepCount      int    `json:"rep_count"`
 		}
 		if json.Unmarshal([]byte(rawSig), &sig) != nil {
-			return false
+			return activity.Observations{}, false
 		}
 		if strings.EqualFold(strings.TrimSpace(sig.ActivityState), "exercise") || sig.RepCount > 0 || !isExplicitRestExerciseType(sig.Movement) {
-			return false
+			return activity.Observations{}, false
 		}
 	}
-	if len(row.MovementObservations) == 0 {
-		return false
+	var local struct {
+		DurationSecs float64 `json:"duration_secs"`
 	}
-	var local activity.Observations
-	_ = json.Unmarshal(row.MovementObservations, &local)
+	if json.Unmarshal(row.MovementObservations, &local) != nil {
+		return activity.Observations{}, false
+	}
 	dur := local.DurationSecs
 	if !activity.ValidInterval(0, dur) {
 		dur = *row.EndSecs - *row.StartSecs
 	}
 	doc, err := activity.Decode(row.MovementObservations, 0, dur)
-	if err != nil {
-		return false
-	}
-	return doc.TargetState == "identified" && doc.ActivityState == "rest" && len(doc.Events) == 0 && len(doc.Unassessed) == 0
+	return doc, err == nil && len(doc.Events) == 0
+}
+
+func isPass1ExplicitRest(rows []db.ChunkAnalysisResult, idx int) bool {
+	doc, ok := pass1ReviewSkipObservations(rows, idx)
+	return ok && doc.TargetState == "identified" && doc.ActivityState == "rest" && len(doc.Unassessed) == 0
 }
 
 func isRestRunInterior(rows []db.ChunkAnalysisResult, idx int) bool {
@@ -718,46 +679,18 @@ func isRestRunInterior(rows []db.ChunkAnalysisResult, idx int) bool {
 }
 
 func isPass1ExplicitNotVisible(rows []db.ChunkAnalysisResult, idx int) bool {
-	if !rowClockValid(rows, idx) {
+	doc, ok := pass1ReviewSkipObservations(rows, idx)
+	if !ok || doc.TargetState != "not_visible" {
 		return false
 	}
 	row := rows[idx]
-	if row.Status != "COMPLETED" || !isExplicitRestExerciseType(row.ExerciseType) {
-		return false
-	}
 	if row.TargetConfidence >= video_analysis.TrackingMinConfidence {
 		return false
 	}
 	if tp, ok := video_analysis.ParseStoredTargetPerson(row.TargetCues); ok && ((!tp.Ambiguous && len(tp.Boxes) > 0) || tp.ReferenceImage != "") {
 		return false
 	}
-	if rawSig := strings.TrimSpace(row.ObservedSignals); rawSig != "" && rawSig != "{}" {
-		var sig struct {
-			Movement      string `json:"movement"`
-			ActivityState string `json:"activity_state"`
-			RepCount      int    `json:"rep_count"`
-		}
-		if json.Unmarshal([]byte(rawSig), &sig) != nil {
-			return false
-		}
-		if strings.EqualFold(strings.TrimSpace(sig.ActivityState), "exercise") || sig.RepCount > 0 || !isExplicitRestExerciseType(sig.Movement) {
-			return false
-		}
-	}
-	if len(row.MovementObservations) == 0 {
-		return false
-	}
-	var local activity.Observations
-	_ = json.Unmarshal(row.MovementObservations, &local)
-	dur := local.DurationSecs
-	if !activity.ValidInterval(0, dur) {
-		dur = *row.EndSecs - *row.StartSecs
-	}
-	doc, err := activity.Decode(row.MovementObservations, 0, dur)
-	if err != nil {
-		return false
-	}
-	return doc.TargetState == "not_visible" && len(doc.Events) == 0
+	return true
 }
 
 // isNotVisibleRunInterior returns true for interior chunks of a contiguous Pass-1
@@ -909,378 +842,5 @@ func buildActivityReviewBatches(rows []db.ChunkAnalysisResult, completedIDs map[
 }
 
 func (w *Worker) handleActivityReviewTask(ctx context.Context, t *asynq.Task) (taskErr error) {
-	if w.activityReviewWindowRetryEnabled() {
-		return w.handleActivityReviewTaskWindowRetry(ctx, t)
-	}
-	err := w.handleActivityReviewTaskLegacy(ctx, t)
-	if errors.Is(err, errActivitySourceSuperseded) {
-		return nil
-	}
-	return err
-}
-
-func (w *Worker) handleActivityReviewTaskLegacy(ctx context.Context, t *asynq.Task) (taskErr error) {
-	var p activityReviewPayload
-	if json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
-		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
-	}
-	rows, err := w.activityRows(ctx, p.ProfileID, p.SessionID)
-	if err != nil {
-		return err
-	}
-	if activity.SourceVersion(rows) != p.SourceVersion {
-		return nil
-	} // superseded
-	var session db.Session
-	if err = w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).First(&session).Error; err != nil {
-		return err
-	}
-	var stored activity.Summary
-	_ = json.Unmarshal(session.ActivitySummary, &stored)
-	currentGeneration, _ := strconv.ParseInt(stored.MediaGeneration, 10, 64)
-	if stored.SourceVersion == p.SourceVersion && currentGeneration > p.Generation {
-		return nil
-	}
-	ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
-	if ledger.MediaGeneration > p.Generation || (ok && p.matchesReviewSource(ledger) && ledger.RunSeq > p.RunSeq) {
-		return nil
-	}
-	if currentGeneration != p.Generation {
-		stored = activity.Summary{}
-	}
-	summary := activity.Build(rows, &stored)
-	if summary.ReviewState == "completed" {
-		return nil
-	}
-	if !w.ActivityCountingEnabled {
-		summary.ReviewState = "disabled"
-		return w.saveActivityReview(ctx, p, &summary)
-	}
-	summary.ReviewState = "running"
-	if err = w.saveActivityReview(ctx, p, &summary); err != nil {
-		return err
-	}
-	defer func() {
-		if taskErr != nil && !errors.Is(taskErr, errActivitySourceSuperseded) {
-			summary.ReviewState = "queued"
-			if getRetryCount(ctx) >= getMaxRetry(ctx, 2) {
-				summary.ReviewState = "failed"
-			}
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			if err := w.saveActivityReview(cleanup, p, &summary); err != nil {
-				w.logger.Warn("activity review state not saved", zap.Error(err))
-			}
-		}
-	}()
-
-	previous := map[uint]activity.ReviewedChunk{}
-	for _, r := range summary.Reviews {
-		previous[r.ChunkID] = r
-	}
-	replaceReview := func(review activity.ReviewedChunk) {
-		for i, old := range summary.Reviews {
-			if old.ChunkID == review.ChunkID {
-				summary.Reviews[i] = review
-				return
-			}
-		}
-		summary.Reviews = append(summary.Reviews, review)
-	}
-
-	timeline := w.loadSessionSensorTimeline(ctx, p.ProfileID, p.SessionID)
-	// Freeze the original skip candidates before protecting completion-owning
-	// successors. Using the adjusted decisions would propagate review through
-	// the rest of a rest run, and using completedIDs would drop protection on retry.
-	restSkipCandidates := make([]bool, len(rows))
-	for i := range rows {
-		restSkipCandidates[i] = shouldSkipActivityReviewRestChunk(rows, i, session.WorkoutType, timeline)
-	}
-	completedIDs := make(map[uint]bool, len(rows))
-	skippedRestChunks := 0
-	skippedNotVisibleChunks := 0
-	for i, row := range rows {
-		if saved, ok := previous[row.ID]; ok && saved.State == "completed" {
-			replaceReview(saved)
-			completedIDs[row.ID] = true
-			continue
-		}
-		if isNotVisibleRunInterior(rows, i) {
-			acc := chunkAccStats(timeline, *row.StartSecs, *row.EndSecs)
-			sensorActive := acc.hasValid && (acc.maxG >= activityReviewAccVetoMaxG || acc.meanG >= activityReviewAccVetoMeanG)
-			replaceReview(activity.ReviewedChunk{
-				ChunkID:      row.ID,
-				State:        "completed",
-				Observations: activity.ConfirmedNotVisible(*row.MediaStartSecs, *row.MediaEndSecs, sensorActive),
-			})
-			completedIDs[row.ID] = true
-			skippedNotVisibleChunks++
-			continue
-		}
-		skipRest := restSkipCandidates[i]
-		if !IsRecoveryWorkoutType(session.WorkoutType) && i > 0 &&
-			activity.Adjacent(rows[i-1], row) && !restSkipCandidates[i-1] {
-			skipRest = false
-		}
-		if skipRest {
-			dur := *row.MediaEndSecs - *row.MediaStartSecs
-			replaceReview(activity.ReviewedChunk{
-				ChunkID:      row.ID,
-				State:        "completed",
-				Observations: activity.ConfirmedRest(dur),
-			})
-			completedIDs[row.ID] = true
-			skippedRestChunks++
-			continue
-		}
-		if saved, ok := previous[row.ID]; ok {
-			replaceReview(saved)
-		} else {
-			replaceReview(activity.ReviewedChunk{ChunkID: row.ID, State: "pending"})
-		}
-	}
-
-	batches := buildActivityReviewBatches(rows, completedIDs)
-	w.logger.Info("activity review plan",
-		zap.String("session_id", p.SessionID),
-		zap.Int("total_chunks", len(rows)),
-		zap.Int("skipped_rest_chunks", skippedRestChunks),
-		zap.Int("skipped_not_visible_chunks", skippedNotVisibleChunks),
-		zap.Int("batch_count", len(batches)),
-		zap.Bool("has_sensor_timeline", timeline != nil),
-	)
-	if len(batches) == 0 {
-		summary.ReviewState = "completed"
-		built := activity.Build(rows, &summary)
-		if len(built.Unassessed) > 0 {
-			summary.ReviewState = "partial"
-		}
-		return w.saveActivityReview(ctx, p, &summary)
-	}
-
-	// Pin the exact merged generation selected when scheduling the review.
-	reader, err := w.StorageClient.NewReaderWithGeneration(ctx, p.Object, p.Generation)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	local, err := os.CreateTemp("", "activity-review-*.mp4")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(local.Name())
-	_, copyErr := io.Copy(local, reader)
-	closeErr := local.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	var (
-		uploadMu sync.Mutex
-		uploaded *gemini.UploadResult
-	)
-	defer func() {
-		if uploaded != nil && uploaded.FileName != "" {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			_ = w.GeminiClient.DeleteFile(cleanup, uploaded.FileName)
-		}
-	}()
-	ensureUploaded := func(callCtx context.Context) (*gemini.UploadResult, error) {
-		uploadMu.Lock()
-		defer uploadMu.Unlock()
-		if uploaded != nil && uploaded.FileURI != "" {
-			return uploaded, nil
-		}
-		res, upErr := w.GeminiClient.UploadVideo(callCtx, local.Name())
-		if res != nil && res.FileName != "" {
-			uploaded = res
-		}
-		if upErr != nil {
-			return nil, upErr
-		}
-		return uploaded, nil
-	}
-
-	duration := w.MediaRunner.ProbeVideoDuration(ctx, local.Name())
-	localProbed := duration > 0
-	if !localProbed {
-		up, upErr := ensureUploaded(ctx)
-		if upErr != nil {
-			return upErr
-		}
-		duration = up.VideoDuration.Seconds()
-	}
-	if duration <= 0 {
-		return errors.New("activity review media duration unavailable")
-	}
-	if duration > maxAnalysisVideoDuration.Seconds() {
-		w.logger.Warn("Activity review skipped: video duration exceeds maximum analysis limit",
-			zap.String("session_id", p.SessionID),
-			zap.Float64("duration_secs", duration),
-			zap.Float64("max_duration_secs", maxAnalysisVideoDuration.Seconds()))
-		for _, b := range batches {
-			for _, idx := range b.Indices {
-				replaceReview(activity.ReviewedChunk{
-					ChunkID: rows[idx].ID,
-					State:   "failed",
-				})
-			}
-		}
-		summary.ReviewState = "partial"
-		return w.saveActivityReview(ctx, p, &summary)
-	}
-
-	failed := false
-	target := w.buildTargetPersonContext(p.ProfileID, p.SessionID)
-	trackingRefs := w.loadTrackingReferences(ctx, p.SessionID, p.ProfileID)
-	trackingCache := make(map[string][]byte, len(trackingRefs))
-	if skippedRestChunks > 0 || skippedNotVisibleChunks > 0 {
-		if err = w.saveActivityReview(ctx, p, &summary); err != nil {
-			return err
-		}
-	}
-
-	var mu sync.Mutex
-	var saveErr error
-	sem := make(chan struct{}, maxConcurrentSegmentAnalyses)
-	var wg sync.WaitGroup
-
-	for _, b := range batches {
-		var trackingPrompt string
-		var trackingImages [][]byte
-		if b.Valid && b.WinEnd <= duration+0.001 {
-			trackingPrompt, trackingImages = w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, b.WinStart, b.WinEnd)
-		}
-		wg.Add(1)
-		go func(batch activityReviewBatch, batchTrackingPrompt string, batchTrackingImages [][]byte) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			chunkReviews := make([]activity.ReviewedChunk, 0, len(batch.Indices))
-			if batch.Valid && batch.WinEnd <= duration+0.001 {
-				batchPolicy := ""
-				if hasActivityBatchTravelingPolicyContext(session, rows, batch.Indices) {
-					batchPolicy = promptpkg.TravelingMovementPolicyPrompt
-				}
-				prompt := promptpkg.MovementObservationPrompt + batchPolicy + target + batchTrackingPrompt + fmt.Sprintf(
-					"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
-					batch.WinStart, batch.WinEnd, batch.CoreStart, batch.CoreEnd,
-				)
-				started := time.Now()
-				callCtx, cancel := context.WithTimeout(ctx, activityReviewWindowTimeout)
-				structuredCtx := withActivityReviewStructuredOutput(callCtx)
-				segStart := time.Duration(batch.WinStart * float64(time.Second))
-				segEnd := time.Duration(batch.WinEnd * float64(time.Second))
-				gridOpts := w.activityReviewFrameGridOptions()
-				gridOpts.ReferenceImages = batchTrackingImages
-				var (
-					raw     string
-					sheets  []FrameGridSheet
-					usage   *gemini.TokenUsage
-					callErr error
-				)
-				firstChunkID := rows[batch.Indices[0]].ID
-				useFrameGrid := localProbed && frameGridEligible(segEnd-segStart, gridOpts)
-				if useFrameGrid {
-					raw, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
-						structuredCtx, local.Name(), segStart, segEnd, prompt, gemini.ModelHydrogen4, gridOpts,
-					)
-				}
-				if !useFrameGrid || (callErr != nil && len(sheets) == 0) {
-					if callErr != nil {
-						w.logger.Warn("frame grid extraction failed for activity review window; falling back to video segment analysis",
-							zap.Uint("chunk_id", firstChunkID),
-							zap.Duration("start", segStart),
-							zap.Duration("end", segEnd),
-							zap.Error(callErr))
-					}
-					up, upErr := ensureUploaded(callCtx)
-					if upErr != nil {
-						callErr = upErr
-					} else {
-						segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
-						if len(batchTrackingImages) > 0 {
-							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4, batchTrackingImages,
-							)
-						} else {
-							raw, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModel(
-								segCtx, up.FileURI, up.MIMEType, segStart, segEnd, prompt, gemini.ModelHydrogen4,
-							)
-						}
-					}
-				}
-				cancel()
-				w.saveTokenUsage(p.SessionID, p.ProfileID, "activity:review", usage)
-				w.logger.Info("activity review window",
-					zap.Uint("chunk_id", firstChunkID),
-					zap.Int("batch_chunks", len(batch.Indices)),
-					zap.Duration("duration", time.Since(started)),
-					zap.Bool("failed", callErr != nil),
-				)
-				if callErr == nil {
-					document := strings.TrimSpace(raw)
-					for _, m := range liveBlocks.FindAllStringSubmatch(raw, -1) {
-						if strings.EqualFold(m[1], "movement_observations") {
-							document = m[2]
-							break
-						}
-					}
-					doc, parseErr := activity.Decode([]byte(stripJSONFence(document)), batch.WinStart, batch.WinEnd)
-					if parseErr == nil {
-						for _, idx := range batch.Indices {
-							chunkRow := rows[idx]
-							chunkReviews = append(chunkReviews, activity.ReviewedChunk{
-								ChunkID:      chunkRow.ID,
-								State:        "completed",
-								Observations: activity.Own(doc, *chunkRow.MediaStartSecs, *chunkRow.MediaEndSecs),
-							})
-						}
-					}
-				}
-			}
-			if len(chunkReviews) == 0 {
-				for _, idx := range batch.Indices {
-					chunkReviews = append(chunkReviews, activity.ReviewedChunk{
-						ChunkID: rows[idx].ID,
-						State:   "failed",
-					})
-				}
-			}
-
-			mu.Lock()
-			defer mu.Unlock()
-			for _, r := range chunkReviews {
-				if r.State != "completed" {
-					failed = true
-				}
-				replaceReview(r)
-			}
-			if saveErr == nil {
-				if err := w.saveActivityReview(ctx, p, &summary); err != nil {
-					saveErr = err
-				}
-			}
-		}(b, trackingPrompt, trackingImages)
-	}
-	wg.Wait()
-	if saveErr != nil {
-		return saveErr
-	}
-	summary.ReviewState = "completed"
-	built := activity.Build(rows, &summary)
-	if failed || len(built.Unassessed) > 0 {
-		summary.ReviewState = "partial"
-	}
-	if err = w.saveActivityReview(ctx, p, &summary); err != nil {
-		return err
-	}
-	if failed && getRetryCount(ctx) < getMaxRetry(ctx, 2) {
-		return errors.New("some activity review windows failed")
-	}
-	return nil
+	return w.handleActivityReviewTaskWindowRetry(ctx, t)
 }

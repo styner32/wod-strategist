@@ -11,13 +11,6 @@ import (
 	"gorm.io/gorm"
 )
 
-type ChunkAnalysisOptions struct {
-	TrackingContinuityEnabled bool
-	CaptureFeedbackEnabled    bool
-	ActivityCountingEnabled   bool
-	ContextualCoachingEnabled bool
-}
-
 func buildChunkPromptInput(
 	ctx context.Context,
 	dbConn *gorm.DB,
@@ -25,7 +18,6 @@ func buildChunkPromptInput(
 	sess *db.Session,
 	priorChunks []db.ChunkAnalysisResult,
 	heartRateBPM int,
-	opts ChunkAnalysisOptions,
 	trackingPrompt string,
 ) prompt.ChunkAnalysisInput {
 	hints, _ := session.DecodeMovementHints(sess.MovementHints)
@@ -56,9 +48,6 @@ func buildChunkPromptInput(
 		AppearanceCues:            loadAppearanceCues(ctx, dbConn, profile, sess.SessionID),
 		HeartRateBPM:              heartRateBPM,
 		HasPriorTravelingMovement: hasPriorTraveling,
-		TrackingContinuityEnabled: opts.TrackingContinuityEnabled,
-		CaptureFeedbackEnabled:    opts.CaptureFeedbackEnabled,
-		ActivityCountingEnabled:   opts.ActivityCountingEnabled,
 		TrackingPrompt:            trackingPrompt,
 	}
 }

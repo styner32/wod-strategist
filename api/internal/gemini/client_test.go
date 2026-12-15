@@ -880,6 +880,48 @@ var _ = Describe("Gemini client", func() {
 		})
 	})
 
+	Describe("AnalyzeUploadedVideo", func() {
+		const (
+			baseURL = "https://example.test"
+			apiKey  = "test-api-key"
+		)
+
+		It("generates content on ModelCarbon4 using fileUri without videoMetadata", func() {
+			transport := testhelpers.NewMockTransport()
+
+			transport.New(baseURL).
+				Post("/v1beta/models/"+ModelCarbon4+":generateContent").
+				MatchHeader("X-Goog-Api-Key", apiKey).
+				MatchBodyContains(`"fileUri":"https://example.test/files/mock-file"`).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": "full video injury analysis"}},
+						},
+					}},
+				})
+
+			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
+				APIKey:     apiKey,
+				BaseURL:    baseURL,
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			result, _, err := client.AnalyzeUploadedVideo(
+				context.Background(),
+				"https://example.test/files/mock-file", "video/mp4",
+				"Analyze full video",
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal("full video injury analysis"))
+			Expect(transport.Verify()).To(Succeed())
+			Expect(transport.Requests()).To(HaveLen(1))
+			Expect(string(transport.Requests()[0].Body)).NotTo(ContainSubstring("videoMetadata"))
+		})
+	})
+
 	Describe("AnalyzeSegment", func() {
 		const (
 			baseURL = "https://example.test"

@@ -20,14 +20,7 @@ import (
 
 var _ = Describe("Sensor quality worker", func() {
 	var conn *gorm.DB
-	BeforeAll(func() { var err error; conn, err = testhelpers.InitDB(); Expect(err).NotTo(HaveOccurred()) })
-	AfterAll(func() {
-		if conn != nil {
-			sql, err := conn.DB()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(sql.Close()).To(Succeed())
-		}
-	})
+	BeforeAll(func() { conn = worker.EnsureWorkerTestDB() })
 	BeforeEach(func() { testhelpers.CleanupDB(conn) })
 	It("completes trailing HR files using the sensor footer even when video chunks are incomplete", func() {
 		profile := testhelpers.CreateProfile(conn, &db.Profile{})

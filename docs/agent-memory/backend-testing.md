@@ -29,6 +29,7 @@
 - PostgreSQL default: `localhost:5432/wod_test`
 - Redis default: `localhost:6379`, DB 15
 - Overrides: `TEST_DATABASE_URL`, `TEST_REDIS_URL`
+- `testhelpers.LoadTestEnv()` resolves `api/.env.test` relative to its source file via `runtime.Caller(0)`, so `go test` picks up `TEST_DATABASE_URL` and `TEST_REDIS_URL` from any package depth without manual `POSTGRES_PORT` or `REDIS_PORT` env overrides.
 
 Run from `api/`:
 - `make migrate-test-up` — applies all pending migrations (also bootstraps a fresh test database).
@@ -41,10 +42,7 @@ See also: [migrations.md](migrations.md).
   `wod_test` DB and Redis DB 15, and `CleanupDB` truncates every table.
 - Never run two test invocations concurrently (IDE runners, second
   worktree) — they will corrupt each other's state.
-- DB connections are **suite-scoped**: opened lazily on demand or in `BeforeSuite` (or once per `Ordered` integration `Describe` in `BeforeAll` with `DeferCleanup(sqlDB.Close)`), cleaned with
-  `CleanupDB` in `BeforeEach`. Do not call `InitDB()` per spec — each call
-  opens a GORM pool that is never closed. In the `controllers` package, DB initialization is deferred via `ensureTestDB()` so pure unit specs do not require a live database. (Some worker suites still do
-  this; migrate them opportunistically when touching those files.)
+- DB connections are **suite-scoped**: opened lazily on first integration test and closed in `AfterSuite` (`ensureWorkerTestDB()` / `EnsureWorkerTestDB()` in `api/internal/worker/worker_suite_test.go`, `ensureTestDB()` in `api/internal/controllers/`), cleaned with `CleanupDB` in `BeforeEach`. Do not call `testhelpers.InitDB()` directly or close the shared `sqlDB` pool inside individual test files — each `InitDB()` call opens a new GORM pool, and closing the shared pool breaks subsequent specs in the suite.
 
 ## Spec structure & readability
 - **One `Describe` per function (or route) + pure/integration split:**
@@ -54,7 +52,7 @@ See also: [migrations.md](migrations.md).
 - **One behavior per `It`:**
   - Do not bundle multiple independent cases (`Case 1`, `Case 2`, ...) inside a single `It`. Split each case into its own `It` (or `DescribeTable` + `Entry` for tabular pure cases).
 - **Sharing `*Worker` and `MockTransport` across `It` specs:**
-  - When multiple `It` blocks share a DB connection and Gemini client, put `Ordered, ContinueOnFailure` on the outer `Describe`, create `conn` (+ `DeferCleanup(sqlDB.Close)`), `transport := testhelpers.NewMockTransport()`, `gemini.Client`, and `w := &Worker{...}` once in `BeforeAll`, and wipe state in `BeforeEach`:
+  - When multiple `It` blocks share a DB connection and Gemini client, put `Ordered, ContinueOnFailure` on the outer `Describe`, grab `conn = ensureWorkerTestDB()`, `transport := testhelpers.NewMockTransport()`, `newTestGeminiClient(transport)`, and `w := &Worker{...}` (or `NewWorker(...)`) once in `BeforeAll`, close only per-container clients such as `queueClient`/`inspector` in `AfterAll` (never `conn`), and wipe state in `BeforeEach`:
     ```go
     var _ = Describe("Feature group", Ordered, ContinueOnFailure, func() {
         var (
@@ -64,24 +62,9 @@ See also: [migrations.md](migrations.md).
         )
 
         BeforeAll(func() {
-            var err error
-            conn, err = testhelpers.InitDB()
-            Expect(err).NotTo(HaveOccurred())
-            sqlDB, err := conn.DB()
-            Expect(err).NotTo(HaveOccurred())
-            DeferCleanup(sqlDB.Close)
-
+            conn = ensureWorkerTestDB()
             transport = testhelpers.NewMockTransport()
-            client, err := gemini.NewClientWithOptions(
-                context.Background(),
-                zap.NewNop(),
-                gemini.Options{
-                    APIKey:     "test",
-                    HTTPClient: &http.Client{Transport: transport},
-                },
-            )
-            Expect(err).NotTo(HaveOccurred())
-
+            client := newTestGeminiClient(transport)
             w = &Worker{DB: conn, GeminiClient: client, logger: zap.NewNop()}
         })
 
@@ -91,12 +74,12 @@ See also: [migrations.md](migrations.md).
         })
     })
     ```
-  - Because `http.Client` holds the `*MockTransport` pointer, `transport.Reset()` clears both `Expectations` and captured `requests` between specs without recreating `MockTransport`, `gemini.Client`, or `Worker` inside individual `It` blocks.
+  - Because `http.Client` holds the `*MockTransport` pointer, `transport.Reset()` clears both `Expectations` and captured `requests` between specs without recreating `MockTransport`, `gemini.Client`, or `Worker` inside individual `It` blocks. (If a `BeforeEach` creates a fresh `*Worker`, share `client` from `BeforeAll` unless the spec needs a custom `RoundTripper` wrapper.)
   - Always pair `ContinueOnFailure` with `Ordered` when `Ordered` is used solely for `BeforeAll`; without it, a single failing `It` skips all remaining independent specs in the container.
 - **Multiline structs & JSON fixtures:**
   - Format multi-field struct literals across multiple lines (one field per line) and JSON payloads/responses as indented multiline raw string literals (`` `...` ``) rather than cramped single-line strings.
 - **Helper reuse & scoping:**
-  - Reuse existing helpers (`mockGeminiTextSuccess`, `ptr`, `testhelpers.Create*` factories, Gomega `HaveValue(...)`) instead of repeating nested `map[string]any{"candidates": ...}` boilerplate.
+  - Reuse shared helpers in `api/internal/worker/worker_test_helpers_test.go` (`testGeminiBaseURL`, `newTestGeminiClient`, `mockGeminiFileUpload`, `mockGeminiFileDelete`, `mockGeminiGenerateContent`, `mockGeminiTextSuccess`, `ptr`, `testhelpers.Create*` factories, Gomega `HaveValue(...)`) instead of repeating client setup, upload chains, or nested `map[string]any{"candidates": ...}` boilerplate.
   - Keep request/wire parsing helpers scoped to the `Describe` that matches that wire shape (e.g., text-only `extractTextPrompt` inside `synthesizeWODWithProgress` vs `VideoMetadata`-asserting `parseWODStartWire` inside `detectWODStart`).
 
 ## Controller (route) tests
@@ -132,15 +115,13 @@ Do not introduce:
 - ad-hoc HTTP servers unless existing helpers cannot cover the case
 
 ## Layer 1 — Database
-Suite-scoped connection (`BeforeSuite`) or `Ordered, ContinueOnFailure` container connection (`BeforeAll` + `DeferCleanup(sqlDB.Close)`), with per-spec cleanup in `BeforeEach`:
+Lazy suite-scoped connections (`ensureTestDB()` in `controllers`, `ensureWorkerTestDB()` / `EnsureWorkerTestDB()` in `api/internal/worker/worker_suite_test.go`, closed in `AfterSuite`), with per-spec cleanup in `BeforeEach`:
 
 ```go
 var dbConn *gorm.DB
 
-BeforeSuite(func() {
-    var err error
-    dbConn, err = testhelpers.InitDB()
-    Expect(err).NotTo(HaveOccurred())
+BeforeAll(func() {
+    dbConn = ensureWorkerTestDB() // or EnsureWorkerTestDB() in package worker_test
 })
 
 BeforeEach(func() {
@@ -149,29 +130,20 @@ BeforeEach(func() {
 ```
 
 ## Layer 2 — Gemini API
-For a single-call path that owns deletion, wire a real `gemini.Client` to a `MockTransport` and register the expected lifecycle requests (`upload-start`, `upload-finalize`, `poll`, `generateContent`,
-`deleteFile` — matching is unordered, see
+For a single-call path that owns deletion, wire a real `gemini.Client` via `newTestGeminiClient(transport)` and register the expected lifecycle requests using helpers from `api/internal/worker/worker_test_helpers_test.go` (`testGeminiBaseURL`, `mockGeminiFileUpload`, `mockGeminiFileDelete`, `mockGeminiGenerateContent` — matching is unordered, see
 [Assertions on outbound HTTP](#assertions-on-outbound-http)):
 
 ```go
 transport := testhelpers.NewMockTransport()
-realClient, _ := gemini.NewClientWithOptions(ctx, zap.NewNop(), gemini.Options{
-    APIKey:       "test-api-key",
-    BaseURL:      "https://generativelanguage.googleapis.com",
-    HTTPClient:   &http.Client{Transport: transport},
-    PollInterval: time.Millisecond,
-    Sleep:        func(time.Duration) {}, // no-op sleep: deterministic polling
-})
-w.GeminiClient = realClient
+w.GeminiClient = newTestGeminiClient(transport)
 
-transport.New(geminiBaseURL).Post("/upload/v1beta/files"). ...
+fileURI := mockGeminiFileUpload(transport, "files/mock-file", "60s")
+mockGeminiFileDelete(transport, "files/mock-file")
 
 // Match on the request body where the wire contract matters — e.g. the
 // generateContent call must reference the URI returned by the upload chain:
-transport.New(geminiBaseURL).
-    Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
-    MatchBodyContains(`"fileUri":"`+geminiBaseURL+`/files/mock-file"`).
-    Reply(http.StatusOK).JSON(...)
+mockGeminiGenerateContent(transport, gemini.ModelCarbon4, "...").
+    MatchBodyContains(`"fileUri":"` + fileURI + `"`)
 
 Expect(w.HandleVideoAnalysisTask(ctx, task)).To(Succeed())
 Expect(transport.Verify()).To(Succeed())
@@ -258,10 +230,16 @@ It("enqueues an injury follow-up task", func() {
   single-line (JSON escapes newlines/quotes).
 
 ## Shared helpers
-All shared worker test utilities live in `worker_test_helpers_test.go`:
+Shared worker test utilities live in `worker_test_helpers_test.go` (plus suite DB accessors in `worker_suite_test.go`):
 
 | Symbol | Purpose |
 |---|---|
+| `ensureWorkerTestDB()` / `EnsureWorkerTestDB()` | Lazily initializes and returns the suite-shared test `*gorm.DB` (`worker_suite_test.go`, closed in `AfterSuite`) |
+| `testGeminiBaseURL` | Shared `"https://generativelanguage.googleapis.com"` constant for `MockTransport` stubs |
+| `newTestGeminiClient(rt, customize...)` | Builds a real `*gemini.Client` backed by `rt` with `PollInterval: time.Millisecond` and no-op `Sleep` |
+| `mockGeminiFileUpload(t, fileName, dur)` | Registers 3-step resumable upload + `ACTIVE` status stubs and returns the file URI |
+| `mockGeminiFileDelete(t, fileName)` | Registers `DELETE /v1beta/<fileName>` -> `200 {}` |
+| `mockGeminiGenerateContent(t, model, text)` | Stubs a `POST /v1beta/models/<model>:generateContent` single-text candidate reply (chainable) |
 | `makeVideoAnalysisTask(p)` | Marshals a payload into `*asynq.Task` |
 | `ptr[T](v)` | Returns a pointer to literal/value `v` (`worker_test_helpers_test.go`) |
 | `mockGeminiTextSuccess(t, text)` | Stubs a `Hydrogen4` `:generateContent` text reply on `MockTransport` (`preferred_client_test.go`) |

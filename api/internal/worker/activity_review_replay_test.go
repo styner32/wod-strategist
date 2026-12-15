@@ -20,6 +20,58 @@ import (
 	"gorm.io/gorm"
 )
 
+var _ = Describe("buildActivityReviewWindowSlots", func() {
+	rows := []db.ChunkAnalysisResult{{ID: 10}, {ID: 20}, {ID: 30}}
+	p := activityReviewPayload{SourceVersion: "source", Generation: 2}
+
+	It("preserves context and core bounds and copies the planned chunk order", func() {
+		batch := activityReviewBatch{
+			Indices:   []int{1, 2},
+			WinStart:  5,
+			WinEnd:    35,
+			CoreStart: 10,
+			CoreEnd:   30,
+			Valid:     true,
+		}
+		key := formatActivityReviewWindowKey(p, batch, rows)
+		slots := buildActivityReviewWindowSlots(p, rows, []activityReviewBatch{batch}, 0)
+		batch.Indices[0] = 0
+		Expect(slots).To(Equal([]activityReviewWindowSlot{{
+			Key:       key,
+			ChunkIDs:  []uint{20, 30},
+			Indices:   []int{1, 2},
+			WinStart:  5,
+			WinEnd:    35,
+			CoreStart: 10,
+			CoreEnd:   30,
+			Valid:     true,
+			State:     "pending",
+		}}))
+	})
+
+	DescribeTable("retains the attempt budget and failure reason",
+		func(valid bool, attempts int, state, stage string) {
+			batches := []activityReviewBatch{{
+				Indices: []int{0},
+				WinEnd:  10,
+				CoreEnd: 10,
+				Valid:   valid,
+			}}
+			slot := buildActivityReviewWindowSlots(p, rows, batches, attempts)[0]
+			Expect(slot.ReservedAttempts).To(Equal(attempts))
+			Expect(slot.State).To(Equal(state))
+			Expect(slot.LastStage).To(Equal(stage))
+			if state == "failed" {
+				Expect(slot.ChunkReviews).To(Equal([]activity.ReviewedChunk{{ChunkID: 10, State: "failed"}}))
+			}
+		},
+		Entry("one attempt left", true, activityReviewMaxWindowAttempts-1, "pending", ""),
+		Entry("attempts exhausted", true, activityReviewMaxWindowAttempts, "failed", ""),
+		Entry("invalid initial window", false, 0, "failed", "invalid_clock"),
+		Entry("invalid exhausted window", false, activityReviewMaxWindowAttempts, "failed", "invalid_clock"),
+	)
+})
+
 var _ = Describe("activityReviewPoll.recordReservation", func() {
 	DescribeTable("keeps the previous reservation if the next transaction fails",
 		func(candidate int) {
@@ -171,12 +223,7 @@ var _ = Describe("handleActivityReviewTaskWindowRetry batch replay scheduling", 
 	)
 
 	BeforeAll(func() {
-		var err error
-		conn, err = testhelpers.InitDB()
-		Expect(err).NotTo(HaveOccurred())
-		sqlDB, err := conn.DB()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(sqlDB.Close)
+		conn = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
@@ -199,7 +246,6 @@ var _ = Describe("handleActivityReviewTaskWindowRetry batch replay scheduling", 
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		w = NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
-		w.ActivityCountingEnabled = true
 		w.GeminiBatchEnabled = true
 		w.GeminiBatchTimeout = 5 * time.Minute
 		w.activityReviewBatchPollDelay = func(int) time.Duration { return 30 * time.Second }

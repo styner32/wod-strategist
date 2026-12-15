@@ -8,7 +8,7 @@ import { acquireAppleAiSlot } from '../ai-coach/appleAiExecution';
 import { readAppleAiPower } from '../ai-coach/appleAiPower';
 import { advanceAppleAiProtection, initialAppleAiProtection } from '../ai-coach/appleAiProtection';
 import { NdjsonWriter } from '../health/polar/ndjsonWriter';
-import { archiveEvidence, bundlePath, holdEnvironmentUploads, saveRecord, saveSession, flushEnvironmentUploads } from './store';
+import { archiveEvidence, holdEnvironmentUploads, saveRecord, saveSession, flushEnvironmentUploads } from './store';
 import { environmentPromptVersion, prepareObservation, finishObservation } from './observation';
 import { observationKinds, type Context, type EnvironmentRecord, type EnvironmentSession, type SourceChunk } from './types';
 

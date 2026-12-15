@@ -126,7 +126,6 @@ type VideoAnalysisPayload struct {
 	EnableTTS         bool      `json:"enable_tts,omitempty"`         // generate TTS narration in hardsub
 	WODDescription    string    `json:"wod_description,omitempty"`    // user-supplied WOD descriptor (e.g. "Fran", "For Time: 5 rounds of...")
 	WorkoutConfidence float64   `json:"workout_confidence,omitempty"` // client-side workout confidence index
-	PipelineMode      string    `json:"pipeline_mode,omitempty"`
 	MergeRequestedAt  time.Time `json:"merge_requested_at,omitempty"`
 }
 
@@ -177,28 +176,9 @@ type QueueClient interface {
 	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
 }
 
-type PipelineMode string
-
-const (
-	PipelineModeLegacy    PipelineMode = "legacy"    // 기존 동작 그대로
-	PipelineModeOptimized PipelineMode = "optimized" // 개선 경로만
-	PipelineModeCompare   PipelineMode = "compare"   // 둘 다 실행, 결과·메트릭 별도 저장
-)
-
 // Worker holds all dependencies shared across task handlers.
 type Worker struct {
-	AgenticHighlightsEnabled  bool
-	CaptureFeedbackEnabled    bool
-	ContextualCoachingEnabled bool
-	ActivityCountingEnabled   bool
-	// TrackingContinuityEnabled hands the tracked person (marked reference
-	// images, location, activity hint) to the next chunk. Tracking channel only.
-	TrackingContinuityEnabled bool
-	// Rollback feature switches (nil defaults to true so struct-literal unit tests
-	// and NewWorker both enable improved paths unless explicitly set to false).
-	ActivityReviewWindowRetryEnabled *bool
-	Pass2RestFallbackSplitEnabled    *bool
-	MediaCPUSlotsEnabled             *bool
+	AgenticHighlightsEnabled bool
 
 	DB                     *gorm.DB
 	StorageClient          *storage.Client
@@ -209,8 +189,6 @@ type Worker struct {
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
 	QueueInspector         *asynq.Inspector
-	UseCache                    bool            // enable context caching for long video analysis
-	PipelineMode                PipelineMode
 	WarmupPass2FPS              float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
 	ActivityReviewThinkingLevel string          // thinking level for activity:review; empty defaults to "LOW"
 	GeminiBatchEnabled          bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
@@ -220,31 +198,6 @@ type Worker struct {
 	stretchHistoryRevision     *int64
 	activityReviewSleep        func(context.Context, time.Duration) error
 	activityReviewBatchPollDelay func(pollCount int) time.Duration
-}
-
-func BoolPtr(v bool) *bool {
-	return &v
-}
-
-func (w *Worker) activityReviewWindowRetryEnabled() bool {
-	if w == nil || w.ActivityReviewWindowRetryEnabled == nil {
-		return true
-	}
-	return *w.ActivityReviewWindowRetryEnabled
-}
-
-func (w *Worker) pass2RestFallbackSplitEnabled() bool {
-	if w == nil || w.Pass2RestFallbackSplitEnabled == nil {
-		return true
-	}
-	return *w.Pass2RestFallbackSplitEnabled
-}
-
-func (w *Worker) mediaCPUSlotsEnabled() bool {
-	if w == nil || w.MediaCPUSlotsEnabled == nil {
-		return true
-	}
-	return *w.MediaCPUSlotsEnabled
 }
 
 const (
@@ -294,13 +247,6 @@ func (w *Worker) frameGridBatchClient() (*gemini.Client, bool) {
 	return w.GeminiClient, true
 }
 
-func (w *Worker) frameGridAsyncBatchClient() (*gemini.Client, bool) {
-	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
-		return nil, false
-	}
-	return w.GeminiClient, true
-}
-
 // activityReviewBatchPoller intentionally ignores GeminiBatchEnabled / GeminiBatchEnabledTasks
 // so already-submitted in-flight batch jobs drain cleanly if the flag is disabled mid-flight.
 func (w *Worker) activityReviewBatchPoller() (*gemini.Client, bool) {
@@ -315,9 +261,6 @@ func NewWorker(db *gorm.DB, storageClient *storage.Client, bucketName string, ge
 		log = zap.NewNop()
 	}
 	return &Worker{
-		ActivityReviewWindowRetryEnabled: BoolPtr(true),
-		Pass2RestFallbackSplitEnabled:    BoolPtr(true),
-		MediaCPUSlotsEnabled:             BoolPtr(true),
 		DB:                               db,
 		StorageClient:                    storageClient,
 		BucketName:                       bucketName,

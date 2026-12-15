@@ -248,63 +248,6 @@ var _ = Describe("Sensor Parser", func() {
 		})
 	})
 
-	Describe("CaptureToMedia", func() {
-		chunks := []sensor.ChunkTimeline{
-			{CaptureStartMs: 0, CaptureEndMs: 10000, MediaStartMs: 0.0, MediaEndMs: 10.0, IsFinal: false},
-			{CaptureStartMs: 12000, CaptureEndMs: 22000, MediaStartMs: 10.0, MediaEndMs: 20.0, IsFinal: true},
-		}
-
-		It("maps timestamps correctly", func() {
-			media, ok := sensor.CaptureToMedia(5000, chunks)
-			Expect(ok).To(BeTrue())
-			Expect(media).To(BeNumerically("~", 5.0, 0.001))
-
-			_, ok = sensor.CaptureToMedia(11000, chunks)
-			Expect(ok).To(BeFalse(), "expected false for gap")
-
-			media, ok = sensor.CaptureToMedia(15000, chunks)
-			Expect(ok).To(BeTrue())
-			Expect(media).To(BeNumerically("~", 13.0, 0.001))
-
-			media, ok = sensor.CaptureToMedia(22000, chunks)
-			Expect(ok).To(BeTrue())
-			Expect(media).To(BeNumerically("~", 20.0, 0.001))
-		})
-
-		It("returns false for overlapping chunks", func() {
-			badChunks := []sensor.ChunkTimeline{
-				{CaptureStartMs: 0, CaptureEndMs: 10000, MediaStartMs: 0.0, MediaEndMs: 10.0, IsFinal: false},
-				{CaptureStartMs: 8000, CaptureEndMs: 15000, MediaStartMs: 10.0, MediaEndMs: 17.0, IsFinal: true},
-			}
-			_, ok := sensor.CaptureToMedia(5000, badChunks)
-			Expect(ok).To(BeFalse(), "expected false for overlapping chunks")
-		})
-	})
-
-	Describe("MediaToCapture", func() {
-		chunks := []sensor.ChunkTimeline{
-			{CaptureStartMs: 0, CaptureEndMs: 10000, MediaStartMs: 0.0, MediaEndMs: 10.0, IsFinal: false},
-			{CaptureStartMs: 12000, CaptureEndMs: 22000, MediaStartMs: 10.0, MediaEndMs: 20.0, IsFinal: true},
-		}
-
-		It("maps timestamps correctly", func() {
-			capMs, ok := sensor.MediaToCapture(5.0, chunks)
-			Expect(ok).To(BeTrue())
-			Expect(capMs).To(Equal(int64(5000)))
-
-			capMs, ok = sensor.MediaToCapture(13.0, chunks)
-			Expect(ok).To(BeTrue())
-			Expect(capMs).To(Equal(int64(15000)))
-
-			capMs, ok = sensor.MediaToCapture(20.0, chunks)
-			Expect(ok).To(BeTrue())
-			Expect(capMs).To(Equal(int64(22000)))
-
-			_, ok = sensor.MediaToCapture(25.0, chunks)
-			Expect(ok).To(BeFalse(), "expected false for out-of-range media time")
-		})
-	})
-
 	Describe("Duplicate HR Timestamps", func() {
 		It("processes duplicate timestamps without error", func() {
 			optsV2 := sensor.ParseOptions{

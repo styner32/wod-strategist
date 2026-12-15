@@ -283,10 +283,11 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		AppearanceCues:            video_analysis.LoadAppearanceCues(ctx, w.DB, p.ProfileID, p.SessionID),
 		HeartRateBPM:              p.HeartRateBPM,
 		HasPriorTravelingMovement: w.hasChunkTravelingPolicyContext(p.ProfileID, p.SessionID, normalizedHints, p.WODDescription),
+		TrackingPrompt:            video_analysis.TrackingOutputPrompt,
 	})
 
 	chunkCtx := gemini.WithMaxOutputTokens(
-		gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema(video_analysis.ChunkAnalysisOptions{})),
+		gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema()),
 		video_analysis.ChunkMaxOutputTokens,
 	)
 	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(chunkCtx, localPath, prompt, gemini.ModelHydrogen4, nil)
@@ -312,7 +313,9 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 	}
 
 	// Extract exercise type and clean output (same as HandleChunkAnalysisWithSessionTask)
-	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{})
+	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{
+		DurationSecs: endSecs - startSecs,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to parse split chunk analysis response: %w", err)
 	}

@@ -15,7 +15,9 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/worker"
+	"github.com/wod-strategist/api/internal/workoutprogress"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -69,6 +71,32 @@ func truncateActivityEnqueueErr(msg string) string {
 	return trimmed[:512]
 }
 
+// Only project totals onto the response. The cached review and its source
+// fingerprint still describe the chunks used for review and manual resume.
+func applyWODActivityTotals(summary *activity.Summary, session *db.Session, result *db.AnalysisResult) {
+	if !summary.Available || session == nil || session.WorkoutType != worker.WorkoutTypeWOD ||
+		!result.IsCompleted() || result.ArchivedAt != nil || result.AutomaticProcessingCancelledAt != nil ||
+		result.AnalysisType != db.AnalysisTypeWOD || result.ProfileID != session.ProfileID {
+		return
+	}
+	score, ok := wodeval.Decode(result.SessionScore)
+	if !ok || score.EvidenceStatus != "complete" || !wodeval.ValidWindow(score.WODStart) {
+		return
+	}
+	raw := result.WorkoutProgress
+	if len(raw) == 0 {
+		raw = result.FatigueWorkoutProgress() // History omits the timeline from its JSON.
+	}
+	progress, err := workoutprogress.Decode(raw)
+	if err != nil {
+		return
+	}
+	if totals, complete := progress.ObservedTotals(*score.WODStart.Seconds, *score.WODStart.EndSeconds); complete {
+		summary.Movements = totals
+		summary.TotalsSource = "workout_progress"
+	}
+}
+
 // GetActivitySummary returns deterministic counts, never legacy rep estimates.
 // @Summary Get observed workout activity
 // @Tags analysis
@@ -100,8 +128,8 @@ func (ctl *Controller) GetActivitySummary(c *gin.Context) {
 	var parent db.AnalysisResult
 	isBlocked := false
 	if aErr := ctl.db.WithContext(c.Request.Context()).
-		Select("id, archived_at, automatic_processing_cancelled_at").
-		Where("session_id = ?", sid).
+		Select("id, profile_id, status, analysis_type, session_score, workout_progress, archived_at, automatic_processing_cancelled_at").
+		Where("session_id = ? AND profile_id = ?", sid, pid).
 		First(&parent).Error; aErr != nil && !errors.Is(aErr, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "activity summary unavailable"})
 		return
@@ -130,6 +158,7 @@ func (ctl *Controller) GetActivitySummary(c *gin.Context) {
 	_ = json.Unmarshal(session.ActivitySummary, &stored)
 	summary := activity.Build(rows, &stored)
 	activity.AttachResumeStatus(&summary, session.ActivityReviewAttempts, isBlocked, time.Now().UTC())
+	applyWODActivityTotals(&summary, &session, &parent)
 	c.JSON(http.StatusOK, summary)
 }
 
@@ -278,7 +307,6 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		nextLedger.EnqueueStatus = activity.ReviewEnqueueReserved
 		nextLedger.QueuedAt = &now
 		nextLedger.StartedAt = nil
-		nextLedger.LegacyLeaseExpiresAt = nil
 		nextLedger.NextPollAt = nil
 		nextLedger.PollEnqueueStatus = ""
 		nextLedger.LastEnqueueError = ""

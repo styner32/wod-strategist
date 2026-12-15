@@ -62,7 +62,7 @@
 
 ### 4. 촬영 시간과 영상 시간 사이의 변환식만 공유
 
-[WOD 경과 시간](../api/internal/worker/wod_evaluation.go#L632), [심박수](../api/internal/worker/wod_evaluation.go#L685), [진행률](../api/internal/worker/workout_progress.go#L245)에서 청크를 선택한 뒤의 계산을 기존 [timeline.Chunk](../api/internal/timeline/timeline.go#L10)에 모은다. 초 단위로 `도착 시작 + (입력 - 출발 시작) / 출발 길이 * 도착 길이` 순서를 유지한다.
+[WOD 경과 시간](../api/internal/worker/wod_evaluation.go#L607), [심박수](../api/internal/worker/wod_evaluation.go#L633), [진행률](../api/internal/worker/workout_progress.go#L209)에서 청크를 선택한 뒤의 비례 계산만 공유 대상으로 삼는다. 초 단위로 `도착 시작 + (입력 - 출발 시작) / 출발 길이 * 도착 길이` 순서를 유지한다.
 
 | 호출처 | 호출처가 계속 담당할 판단 |
 |---|---|
@@ -71,7 +71,7 @@
 | 진행률 | 전체 구간의 연속성, 겹침, 누락, 중단 사유를 보존한다. 10ms 이내 경계 처리도 유지한다. |
 | 센서 그래프 | [API](../api/internal/controllers/sensor_timeline_handlers.go#L61)가 검증한 ms 쌍으로 [웹](../web/src/history/timelineUtils.ts#L15)에서 변환한다. 마지막 끝점만 포함한다. |
 
-기존 `SessionTimeline.CaptureToMedia`는 양 끝을 포함하고 촬영 시간순으로 검색한다. [sensor.MediaToCapture와 CaptureToMedia](../api/internal/sensor/media_mapping.go#L27)는 방향에 따라 비례식과 단순 오프셋을 쓴다. 두 구현 모두 현재 워커에서 호출하지 않는다. 그대로 교체하면 결과가 달라진다. 미사용 코드는 테스트 의도를 이관하고 참조를 재확인한 뒤 별도로 정리한다. `timeline → db → sensor` 의존성이 있어 `sensor`에서 `timeline`을 역으로 가져오지 않는다.
+청크 누락과 마지막 끝점 처리는 [워커 진행률 테스트](../api/internal/worker/workout_progress_test.go), 심박 시각 변환은 [WOD 평가 테스트](../api/internal/worker/wod_evaluation_test.go)에서 검증한다.
 
 ### 5. 앱과 웹에서 같은 판단을 반복하는 부분 정리
 

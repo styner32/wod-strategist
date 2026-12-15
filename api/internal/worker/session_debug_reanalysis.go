@@ -213,7 +213,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	}
 	newWOD := NormalizeWorkoutType(p.WorkoutType) == WorkoutTypeWOD
 	wodStart := wodeval.Start{}
-	wodComplete := true
+	pass2 := pass2Results{wodComplete: true}
 	if newWOD {
 		if len(wodStartRequest) > 0 && string(wodStartRequest) != "null" {
 			var seconds float64
@@ -226,7 +226,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 			return w.finishSessionDebugUnavailable(ctx, run.ID, db.SessionReanalysisStatusContextUnavailable, started, "The start must precede the last confirmed exercise.")
 		}
 		segments = trimWODSegments(segments, wodStart)
-		wodComplete = w.wodCoverageComplete(ctx, p, wodStart)
+		pass2.wodComplete = w.wodCoverageComplete(ctx, p, wodStart)
 	}
 	evalVersion := w.wodEvaluationVersion(ctx, p)
 	if newWOD {
@@ -267,9 +267,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 
 	wodContext := promptpkg.BuildWODContext(target.WODDescription)
 	assessmentContext := buildSessionDebugAssessmentContext(target.Corrections)
-	var wodEvidence []wodSegmentEvidence
-	var progressIntervals []workoutprogress.Interval
-	progressGaps := skippedNonExerciseGaps(skippedSegments, segments)
+	pass2.gaps = skippedNonExerciseGaps(skippedSegments, segments)
 	defaultClientModel := w.GeminiClient.Model()
 
 	type sessionDebugSegmentOutcome struct {
@@ -280,8 +278,6 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		analysis string
 		usage    *gemini.TokenUsage
 		err      error
-		start    time.Duration
-		end      time.Duration
 	}
 	minClipStart := 0.0
 	if wodStart.Status == "confirmed" && wodStart.Seconds != nil {
@@ -289,7 +285,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	}
 	windows := splitPass2WindowsWithNaturalBoundaries(
 		segments,
-		progressGaps,
+		pass2.gaps,
 		w.sessionCaptureDiscontinuities(ctx, run.SessionID, run.ProfileID),
 		minClipStart,
 		target.TimelineChunks,
@@ -301,12 +297,12 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 
 	for i, win := range windows {
 		segment := win.Seg
-		start, end := convertToSeconds(segment.Start), convertToSeconds(segment.End)
+		start, end := win.ClipStart, win.ClipEnd
 		if end <= start {
 			continue
 		}
 		segCorrections := correctionsForSegment(promptCorrections, start.Seconds(), end.Seconds())
-		prompt := w.buildSegmentAnalysisPrompt(p, segment, wodContext, "", false)
+		prompt := w.buildSegmentAnalysisPrompt(p, segment, wodContext)
 		trackingPrompt, trackingImages := w.pass2TrackingInputs(ctx, trackingRefs, start.Seconds(), end.Seconds())
 		prompt += trackingPrompt
 		if newWOD {
@@ -333,8 +329,6 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 				cacheKey: cacheKey,
 				model:    cachedModel,
 				analysis: cached.Analysis,
-				start:    start,
-				end:      end,
 			}
 			continue
 		}
@@ -387,15 +381,11 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 				analysis: analysis,
 				usage:    usage,
 				err:      callErr,
-				start:    segStart,
-				end:      segEnd,
 			}
 		}(i, segment, start, end, prompt, selectedModel, plannedMode, trackingImages)
 	}
 	wg.Wait()
 
-	var output strings.Builder
-	var highlightCandidates []highlightCandidate
 	completedSegments := make(map[string]cachedSessionDebugSegment, len(windows))
 	skippedCalls := 0
 	var firstErr error
@@ -434,33 +424,9 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		if res.model != "" {
 			model = res.model
 		}
-		observedIntervals, observedGaps := parseWorkoutObservations(res.analysis, segment, i)
-		observedIntervals, observedGaps = ownWindowObservations(observedIntervals, observedGaps, win)
-		progressIntervals = append(progressIntervals, observedIntervals...)
-		progressGaps = append(progressGaps, observedGaps...)
-		if newWOD && !isFullyObservedRestWindow(win.core(), observedIntervals, observedGaps) {
-			if evidence, ok := decodeWODEvidenceList(res.analysis, segment); ok {
-				wodEvidence = append(wodEvidence, clipWODEvidence(evidence, win)...)
-			} else if !strings.Contains(res.analysis, "```wod_evidence") {
-				if fallback, ok := wodEvidenceFromObservedIntervals(observedIntervals); ok {
-					wodEvidence = append(wodEvidence, fallback...)
-				} else {
-					wodComplete = false
-				}
-			} else {
-				wodComplete = false
-			}
-		}
-		highlightCandidates = append(highlightCandidates, parseHighlightCandidates(res.analysis, highlightSource{
-			Index: i, Start: res.start.Seconds(), End: res.end.Seconds(), Movement: segment.Type, HasBounds: true, HardGapBoundary: !win.Split,
-		})...)
-		headerSeg := segment
-		if !win.Split {
-			headerSeg = win.core()
-		}
-		output.WriteString(fmt.Sprintf("\n\n---\n## 세그먼트 %d: %s (%s ~ %s)\n\n%s", i+1, headerSeg.Type, headerSeg.Start, headerSeg.End, res.analysis))
+		pass2.addWindow(i, win, res.analysis, newWOD)
 	}
-	sortWODEvidence(wodEvidence)
+	sortWODEvidence(pass2.wodEvidence)
 
 	if firstErr != nil {
 		if len(completedSegments) > 0 {
@@ -477,36 +443,30 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 			"The analyzer could not complete every workout segment.", firstErr)
 	}
 
-	if strings.TrimSpace(output.String()) == "" {
+	if strings.TrimSpace(pass2.output.String()) == "" {
 		return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The analyzer could not produce a candidate.", errors.New("all session debug segments failed"))
 	}
 	if model == "" {
 		model = defaultClientModel
 	}
-	analysis := output.String()
+	analysis := pass2.output.String()
 	normalizedWorkout := ""
 	if NormalizeWorkoutType(p.WorkoutType) == WorkoutTypeWOD && strings.TrimSpace(p.WODDescription) != "" {
 		normalizedWorkout = w.normalizeWorkout(ctx, p.SessionID, p.ProfileID, p.WODDescription, p.Movements, observeWODUsage)
 	}
-	progress := w.buildWorkoutProgress(ctx, p, file.URI, progressIntervals, progressGaps, file.Duration.Seconds(), normalizedWorkout)
+	progress := w.buildWorkoutProgress(ctx, p, file.URI, pass2.intervals, pass2.gaps, file.Duration.Seconds(), normalizedWorkout)
 	progressJSON, encodeErr := json.Marshal(progress)
 	if encodeErr != nil {
 		return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The performed observations could not be saved.", encodeErr)
 	}
 	var sessionScore string
 	if newWOD {
-		sessionScore = w.synthesizeWODWithProgress(ctx, p, wodStart, wodEvidence, wodComplete, progress, assessmentContext, observeWODUsage)
+		sessionScore = w.synthesizeWODWithProgress(ctx, p, wodStart, pass2.wodEvidence, pass2.wodComplete, progress, assessmentContext, observeWODUsage)
 	} else {
 		sessionScore = w.assessWorkoutProgress(ctx, p, progress, assessmentContext, observeWODUsage)
 	}
 	analysis += "\n\n```score\n" + sessionScore + "\n```"
-	normalizedHighlights := consolidateHighlightCandidates(highlightCandidates, HighlightNormalizeOptions{
-		VideoEndSeconds: file.Duration.Seconds(),
-	})
-	highlightSegments := ""
-	if len(normalizedHighlights) > 0 {
-		highlightSegments = MarshalHighlightSegments(normalizedHighlights)
-	}
+	highlightSegments, _ := pass2.highlightSegments(file.Duration.Seconds())
 	hash := sha256.Sum256([]byte(promptRecord.String()))
 	w.recordStageMetrics(run.SessionID, run.ProfileID, "session_reanalysis", "current", apiCalls, skippedCalls, uploadBytes, time.Since(started))
 	return w.completeSessionDebugRun(ctx, run.ID, db.SessionReanalysisStatusCompleted, started, map[string]any{
@@ -1024,60 +984,23 @@ func (w *Worker) prepareSessionDebugGeminiFile(ctx context.Context, run *db.Sess
 		}
 		w.logger.Warn("could not probe cached session debug source; uploading a fresh Files object", zap.Uint("run_id", run.ID), zap.Error(err))
 	}
-	localPath, err := createTempFile("session-debug-reanalysis", ".mp4")
+	file, uploadBytes, err := w.uploadDebugGeminiSource(ctx, "session-debug-reanalysis", "session debug source", run.SourceGCSURI, true)
 	if err != nil {
-		return reusableGeminiFile{}, 0, err
+		return reusableGeminiFile{}, uploadBytes, err
 	}
-	if err := w.StorageClient.DownloadFile(ctx, run.SourceGCSURI, localPath); err != nil {
-		_ = os.Remove(localPath)
-		return reusableGeminiFile{}, 0, fmt.Errorf("download session debug source: %w", err)
-	}
-	var uploadBytes int64
-	if info, err := os.Stat(localPath); err == nil {
-		uploadBytes = info.Size()
-	}
-	upload, err := w.GeminiClient.UploadVideo(ctx, localPath)
-	if err != nil {
-		_ = os.Remove(localPath)
-		if upload != nil && upload.FileName != "" {
-			if deleteErr := w.GeminiClient.DeleteFile(context.Background(), upload.FileName); deleteErr != nil {
-				w.logger.Warn("failed to clean up incomplete session debug upload", zap.Error(deleteErr))
-			}
-		}
-		return reusableGeminiFile{}, uploadBytes, fmt.Errorf("upload session debug source: %w", err)
-	}
-	if upload.VideoDuration <= 0 {
-		if seconds := w.MediaRunner.ProbeVideoDuration(ctx, localPath); seconds > 0 {
-			upload.VideoDuration = secondsDuration(seconds)
-		}
-	}
-	expires := time.Now().UTC().Add(geminiFileCacheTTL)
 	_ = w.DB.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
-		"gemini_file_uri": upload.FileURI, "gemini_file_name": upload.FileName,
-		"gemini_mime_type": upload.MIMEType, "gemini_file_expires_at": expires,
+		"gemini_file_uri": file.URI, "gemini_file_name": file.Name,
+		"gemini_mime_type": file.MIMEType, "gemini_file_expires_at": *file.Expires,
 	}).Error
-	return keepLocalForFrameGrids(reusableGeminiFile{
-		URI: upload.FileURI, Name: upload.FileName, MIMEType: upload.MIMEType,
-		Expires: &expires, Duration: upload.VideoDuration, LocalPath: localPath,
-	}), uploadBytes, nil
+	return keepLocalForFrameGrids(file), uploadBytes, nil
 }
 
 func (w *Worker) findReusableSessionDebugGeminiFile(ctx context.Context, run *db.SessionReanalysisRun) reusableGeminiFile {
 	cutoff := time.Now().UTC().Add(time.Minute)
-	if run.GeminiFileURI != "" && run.GeminiFileName != "" && run.GeminiFileExpiresAt != nil && run.GeminiFileExpiresAt.After(cutoff) && w.geminiFileStillExists(ctx, run.GeminiFileName) {
-		return reusableGeminiFile{URI: run.GeminiFileURI, Name: run.GeminiFileName, MIMEType: run.GeminiMIMEType, Expires: run.GeminiFileExpiresAt}
+	if file, ok := w.reusableGeminiFileIfValid(ctx, run.GeminiFileURI, run.GeminiFileName, run.GeminiMIMEType, run.GeminiFileExpiresAt, cutoff); ok {
+		return file
 	}
-	var previous db.SessionReanalysisRun
-	if err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND source_gcs_uri = ? AND id <> ? AND gemini_file_uri <> '' AND gemini_file_name <> '' AND gemini_file_expires_at > ?",
-		run.ProfileID, run.SessionID, run.SourceGCSURI, run.ID, cutoff).Order("created_at DESC").First(&previous).Error; err == nil && w.geminiFileStillExists(ctx, previous.GeminiFileName) {
-		return reusableGeminiFile{URI: previous.GeminiFileURI, Name: previous.GeminiFileName, MIMEType: previous.GeminiMIMEType, Expires: previous.GeminiFileExpiresAt}
-	}
-	var chunk db.ChunkReanalysisRun
-	if err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND source_gcs_uri = ? AND gemini_file_uri <> '' AND gemini_file_name <> '' AND gemini_file_expires_at > ?",
-		run.ProfileID, run.SessionID, run.SourceGCSURI, cutoff).Order("created_at DESC").First(&chunk).Error; err == nil && w.geminiFileStillExists(ctx, chunk.GeminiFileName) {
-		return reusableGeminiFile{URI: chunk.GeminiFileURI, Name: chunk.GeminiFileName, MIMEType: chunk.GeminiMIMEType, Expires: chunk.GeminiFileExpiresAt}
-	}
-	return reusableGeminiFile{}
+	return w.findReusableDebugGeminiFile(ctx, run.SessionID, run.ProfileID, run.SourceGCSURI, 0, run.ID, true, cutoff)
 }
 
 func (w *Worker) downloadAndProbeSessionDebugSource(ctx context.Context, sourceURI string) (time.Duration, string, error) {

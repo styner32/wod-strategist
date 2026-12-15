@@ -63,6 +63,45 @@ type Progress struct {
 	Unassessed    []Gap      `json:"unassessed"`
 }
 
+// ObservedTotals counts validated events within the assessed media window.
+// A partial timeline can inform the assessment but cannot replace a review.
+func (p Progress) ObservedTotals(start, end float64) ([]activity.Total, bool) {
+	complete := true
+	for _, gap := range p.Unassessed {
+		if gap.Clock != "media" || (gap.Start < end && gap.End > start && gap.Reason != "skipped_non_exercise") {
+			complete = false
+		}
+	}
+	byMovement := make(map[string]activity.Total)
+	for _, in := range p.Intervals {
+		if in.Activity == "rest" || in.End <= start || in.Start >= end {
+			continue
+		}
+		owned := activity.Own(activity.Observations{Events: in.RepEvents}, start, end)
+		if in.Activity != "exercise" || len(owned.Events) == 0 {
+			complete = false
+			continue
+		}
+		for _, event := range owned.Events {
+			name := activity.CanonicalMovement(event.Movement)
+			total := byMovement[name]
+			total.Movement, total.Unit = name, event.Unit
+			if event.Unit == "reps" {
+				total.Count++
+			} else {
+				total.Seconds += event.End - event.Start
+			}
+			byMovement[name] = total
+		}
+	}
+	totals := make([]activity.Total, 0, len(byMovement))
+	for _, total := range byMovement {
+		totals = append(totals, total)
+	}
+	sort.Slice(totals, func(i, j int) bool { return totals[i].Movement < totals[j].Movement })
+	return totals, complete && len(totals) > 0
+}
+
 func ValidLoad(load *Load) bool {
 	return load == nil || (!math.IsNaN(load.Value) && !math.IsInf(load.Value, 0) && load.Value > 0 &&
 		(load.Unit == "lb" || load.Unit == "kg") && (load.Basis == "total" || load.Basis == "per_implement"))

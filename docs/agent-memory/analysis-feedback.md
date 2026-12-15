@@ -15,8 +15,7 @@
   unique per profile. Reusing it with different content returns `409`.
 - PATCH and DELETE append revision `expected_revision + 1`; stale revisions
   return `409`. PATCH may change `category` within the same revision chain.
-- Notes are limited to 500 characters. Notes and fatigue corrections are never
-  inserted into personal movement hints.
+- Notes are limited to 500 characters.
 
 ## Correction values
 
@@ -28,13 +27,9 @@
   characters and safe prompt characters. They do not need to belong to the
   movement suggestion list.
 
-## Personal hints and consent
+## Feedback use and consent
 
-- A movement confusion becomes a weak personal hint only when the same
-  case/whitespace-normalized predicted-to-corrected pair occurs in at least two
-  distinct sessions among the latest 20 feedback-bearing sessions.
-- Return at most five hints, exclude the current session and retracted events,
-  and never let hints override direct visual evidence.
-- `consent_to_improve` is for separately reviewed offline evaluation. It is not
-  automatic model training and is independent from private profile-scoped
-  personalization.
+- The analysis pipeline does not derive cross-session movement hints from
+  feedback. Session-specific corrections remain available for re-analysis.
+- `consent_to_improve` is for separately reviewed offline evaluation.
+  It does not trigger automatic training.

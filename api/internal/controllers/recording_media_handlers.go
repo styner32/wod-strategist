@@ -579,7 +579,7 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 			return err
 		}
 		digest := sha256.Sum256(raw)
-		payload := worker.VideoAnalysisPayload{MediaRunID: run.ID, SessionID: req.SessionID, ProfileID: req.ProfileID, FilePath: fmt.Sprintf("gs://%s/videos/%d/%s/", ctl.bucketName, req.ProfileID, req.SessionID), WorkoutType: worker.NormalizeWorkoutType(req.WorkoutType), Movements: req.Movements, Injuries: req.Injuries, EnableTTS: req.EnableTTS, WODDescription: req.WODDescription, PipelineMode: req.PipelineMode, MergeRequestedAt: time.Now().UTC()}
+		payload := worker.VideoAnalysisPayload{MediaRunID: run.ID, SessionID: req.SessionID, ProfileID: req.ProfileID, FilePath: fmt.Sprintf("gs://%s/videos/%d/%s/", ctl.bucketName, req.ProfileID, req.SessionID), WorkoutType: worker.NormalizeWorkoutType(req.WorkoutType), Movements: req.Movements, Injuries: req.Injuries, EnableTTS: req.EnableTTS, WODDescription: req.WODDescription, MergeRequestedAt: time.Now().UTC()}
 		encoded, err := json.Marshal(payload)
 		if err != nil {
 			return err

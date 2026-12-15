@@ -10,11 +10,9 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 )
 
-// ParseChunkOptions configures feature-gated parsing behavior for a chunk response.
+// ParseChunkOptions configures parsing behavior for a chunk response.
 type ParseChunkOptions struct {
-	DurationSecs            float64
-	CaptureFeedbackEnabled  bool
-	ActivityCountingEnabled bool
+	DurationSecs float64
 }
 
 // ParsedChunkAnalysis contains all structured fields and cleaned coaching text extracted from a Gemini chunk response.
@@ -74,17 +72,13 @@ func parseStructuredChunkResponse(raw string, opts ParseChunkOptions) (ParsedChu
 	targetCues, targetConfidence := parseTargetPersonBlocks(rawJSONBlocks(doc.TargetPerson))
 
 	parsed := ParsedChunkAnalysis{
-		ExerciseType:     exerciseType,
-		Output:           output,
-		ObservedSignals:  observedSignals,
-		TargetCues:       targetCues,
-		TargetConfidence: targetConfidence,
-	}
-	if opts.CaptureFeedbackEnabled {
-		parsed.CaptureAssessment = parseCaptureAssessmentBlocks(rawJSONBlocks(doc.CaptureAssessment))
-	}
-	if opts.ActivityCountingEnabled {
-		parsed.MovementObservations = parseMovementObservationBlocks(rawJSONBlocks(doc.MovementObservations), opts.DurationSecs, exerciseType)
+		ExerciseType:         exerciseType,
+		Output:               output,
+		ObservedSignals:      observedSignals,
+		TargetCues:           targetCues,
+		TargetConfidence:     targetConfidence,
+		CaptureAssessment:    parseCaptureAssessmentBlocks(rawJSONBlocks(doc.CaptureAssessment)),
+		MovementObservations: parseMovementObservationBlocks(rawJSONBlocks(doc.MovementObservations), opts.DurationSecs, exerciseType),
 	}
 	return parsed, true
 }
@@ -192,18 +186,13 @@ func ParseChunkResponse(raw string, opts ParseChunkOptions) ParsedChunkAnalysis 
 	targetCues, targetConfidence := parseTargetPersonBlocks(blocks.targetPerson)
 
 	parsed := ParsedChunkAnalysis{
-		ExerciseType:     exerciseType,
-		Output:           cleanOutput,
-		ObservedSignals:  observedSignals,
-		TargetCues:       targetCues,
-		TargetConfidence: targetConfidence,
-	}
-
-	if opts.CaptureFeedbackEnabled {
-		parsed.CaptureAssessment = parseCaptureAssessmentBlocks(blocks.captureAssessment)
-	}
-	if opts.ActivityCountingEnabled {
-		parsed.MovementObservations = parseMovementObservationBlocks(blocks.movementObservations, opts.DurationSecs, exerciseType)
+		ExerciseType:         exerciseType,
+		Output:               cleanOutput,
+		ObservedSignals:      observedSignals,
+		TargetCues:           targetCues,
+		TargetConfidence:     targetConfidence,
+		CaptureAssessment:    parseCaptureAssessmentBlocks(blocks.captureAssessment),
+		MovementObservations: parseMovementObservationBlocks(blocks.movementObservations, opts.DurationSecs, exerciseType),
 	}
 
 	return parsed

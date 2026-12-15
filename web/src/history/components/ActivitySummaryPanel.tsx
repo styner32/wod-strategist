@@ -26,12 +26,16 @@ const gapReasons: Record<string, string> = {
 export const ActivitySummaryPanel = memo(function ActivitySummaryPanel({
   sessionId,
   profileId,
+  sourceUpdatedAt,
 }: {
   sessionId: string;
   profileId: number;
+  sourceUpdatedAt?: string;
 }) {
   const client = useQueryClient();
   const key = ["activity-summary", profileId, sessionId];
+  // A review may finish before the full analysis publishes its totals.
+  if (sourceUpdatedAt) key.push(sourceUpdatedAt);
   const query = useQuery({
     queryKey: key,
     queryFn: () => api.get<ActivitySummary>(activitySummaryPath(sessionId, profileId)),
@@ -48,14 +52,10 @@ export const ActivitySummaryPanel = memo(function ActivitySummaryPanel({
   });
   const resumeMutation = useMutation({
     mutationFn: () => api.post<ActivitySummary>(activityReviewResumePath(sessionId, profileId)),
-    onSuccess: (updated) => {
-      client.setQueryData(key, updated);
+    // Resume returns the chunk ledger. Only GET supplies final WOD totals.
+    onSettled: () => {
       resetHistoryPolling(client, key);
-      void client.invalidateQueries({ queryKey: key });
-    },
-    onError: () => {
-      resetHistoryPolling(client, key);
-      void client.invalidateQueries({ queryKey: key });
+      return client.invalidateQueries({ queryKey: key });
     },
   });
   const data = query.data;
@@ -64,7 +64,11 @@ export const ActivitySummaryPanel = memo(function ActivitySummaryPanel({
   if (!data?.available) return null;
   return <section className="rounded-xl border border-slate-700 bg-slate-900 p-4 text-slate-100">
     <h2 className="font-semibold">Observed workout activity</h2>
-    <p className="text-sm text-sky-300">{labels[data.review_state]}</p>
+    {data.totals_source === "workout_progress" ? (
+      <p className="text-sm text-sky-300">Totals from full WOD analysis · Chunk review {data.review_state}</p>
+    ) : (
+      <p className="text-sm text-sky-300">{labels[data.review_state]}</p>
+    )}
     {showResumeAction && <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2">
       <p className="text-sm text-amber-200">{activityReviewResumeReasonLabel(data.resume_reason)}</p>
       <button
