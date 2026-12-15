@@ -22,8 +22,8 @@ import (
 const (
 	leadingBlackProbeWindowSecs   = 0.35
 	minLeadingBlackTrimSecs       = 0.015
-	maxLeadingBlackTrimSecs       = 0.20
-	maxLeadingBlackStartSecs      = 0.042 // One Android 24fps frame rounded to milliseconds, before 30fps normalization.
+	maxLeadingBlackTrimSecs       = 0.22
+	maxLeadingBlackStartSecs      = 0.084 // Up to two Android 24fps frames (83.33ms) rounded to milliseconds, before 30fps normalization.
 	minChunkDurationForTrimSecs   = 1.0
 	canonicalConcatVideoTimescale = 30000
 )
