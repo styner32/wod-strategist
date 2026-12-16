@@ -8,6 +8,7 @@ For detailed patterns see:
 - [../docs/agent-memory/migrations.md](../docs/agent-memory/migrations.md)
 - [../docs/agent-memory/video-analysis.md](../docs/agent-memory/video-analysis.md)
 - [../docs/agent-memory/storage-and-session-format.md](../docs/agent-memory/storage-and-session-format.md)
+- [../docs/agent-memory/live-replay.md](../docs/agent-memory/live-replay.md)
 
 ## Architecture direction (apply when writing or touching code)
 * **Schema lives in migrations, not gorm tags.** `NOT NULL`, defaults, `UNIQUE`, FKs, and indexes go in `.up.sql`. Gorm structs are Go-side row shapes only. See [migrations.md](../docs/agent-memory/migrations.md#schema-authority--migrations-not-struct-tags).
@@ -55,6 +56,11 @@ Follow the **4-layer real-client strategy** (see [backend-testing.md](../docs/ag
 3. **GCS Storage:** Use real client + `testhelpers.NewStorageClient` and `MockGCS*` helpers.
 4. **Queue:** Use real asynq client (Redis DB 15) + `QueueInspector`.
 * *Note: Wrap ffmpeg-dependent tests with `if !hasFfmpeg() { Skip(...) }`.*
+
+## Live Verification & Deployment
+* **Deploy before `make test-live`:** `make test-live` always targets the deployed dev environment (`LIVE_TEST_API_URL`, profile 10). After changing `api/` server or worker code, deploy the affected targets before running live verification (`make -C api update-image-worker`, `deploy-worker`, and `deploy-worker-http` for worker/pipeline changes; `update-image-api` and `deploy-api` for API server changes; `terraform -chdir=infra apply` for env/variable changes).
+* **Keep `live-replay` validator in sync:** Whenever `merge_chunks.go` changes concat/trimming tolerances (e.g., leading black-flash trim bounds), update `api/cmd/live-replay/validate.go` and `validate_test.go` in the same change.
+* **Post-run telemetry check:** `make test-live` always creates `workout_type: "wod"` sessions and verifies completion/integrity, not which AI model/provider ran. After model or routing changes, check `token_usages` and Cloud Run logs (`worker` / `worker_http`) for actual model usage and fallback warnings, and test `warmup`-only switches via temporary override or a real `WARMUP` session.
 
 ## Database Migrations
 * Use `golang-migrate`. Files live in `internal/db/migrations/`, named `000NNN_description.{up,down}.sql`.

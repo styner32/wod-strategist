@@ -17,10 +17,12 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -140,6 +142,40 @@ var _ = Describe("Batch API task gating and timeout", func() {
 		_, fgOK = noneWorker.frameGridBatchClient()
 		Expect(segOK).To(BeFalse())
 		Expect(fgOK).To(BeFalse())
+	})
+
+	It("bypasses Gemini frame-grid batch when OpenAI Frame-Grid is enabled for activity:review while keeping batch polling active", func() {
+		gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey: "test-key",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+			APIKey: "sk-test",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		switchedWorker := (&Worker{
+			GeminiClient:         gemClient,
+			OpenAIClient:         oaClient,
+			GeminiBatchEnabled:   true,
+			OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+		}).scopedSessionWorker(context.Background())
+		_, segOK := switchedWorker.segmentBatchClient()
+		_, fgOK := switchedWorker.frameGridBatchClient()
+		_, pollOK := switchedWorker.activityReviewBatchPoller()
+		Expect(segOK).To(BeTrue())
+		Expect(fgOK).To(BeFalse())
+		Expect(pollOK).To(BeTrue())
+
+		// Without an active OpenAIClient, Gemini Batch stays enabled.
+		noOpenAIWorker := &Worker{
+			GeminiClient:         gemClient,
+			GeminiBatchEnabled:   true,
+			OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+		}
+		_, fgNoOA := noOpenAIWorker.frameGridBatchClient()
+		Expect(fgNoOA).To(BeTrue())
 	})
 
 	It("defaults geminiBatchTimeout to 20m and honours explicit positive durations", func() {

@@ -7,6 +7,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/openai"
 	"google.golang.org/genai"
 )
 
@@ -206,5 +207,46 @@ var _ = Describe("BuildChunkResponseSchema", func() {
 		defaultSchema := BuildMovementObservationsSchema(0)
 		Expect(*defaultSchema.Properties["events"].Items.Properties["start_secs"].Maximum).To(Equal(ChunkMaxTimestampSecs))
 		Expect(*defaultSchema.Properties["unassessed"].Items.Properties["end_secs"].Maximum).To(Equal(ChunkMaxTimestampSecs))
+	})
+
+	It("converts base, full chunk, and activity-review schemas into strict OpenAI JSON Schemas without unsupported keywords", func() {
+		var assertStrictOpenAISchema func(path string, node any)
+		assertStrictOpenAISchema = func(path string, node any) {
+			m, ok := node.(map[string]any)
+			Expect(ok).To(BeTrue(), "expected map at %s", path)
+			for _, forbidden := range []string{"minimum", "maximum", "nullable", "propertyOrdering"} {
+				Expect(m).NotTo(HaveKey(forbidden), "forbidden keyword %s at %s", forbidden, path)
+			}
+			if rawProps, hasProps := m["properties"]; hasProps {
+				props := rawProps.(map[string]any)
+				Expect(m["additionalProperties"]).To(BeFalse(), "expected additionalProperties=false at %s", path)
+				expectedKeys := make([]string, 0, len(props))
+				for k := range props {
+					expectedKeys = append(expectedKeys, k)
+				}
+				Expect(m["required"]).To(ConsistOf(expectedKeys), "required mismatch at %s", path)
+				for k, child := range props {
+					assertStrictOpenAISchema(path+"."+k, child)
+				}
+			}
+			if items, hasItems := m["items"]; hasItems {
+				assertStrictOpenAISchema(path+"[]", items)
+			}
+			if rawAnyOf, hasAnyOf := m["anyOf"]; hasAnyOf {
+				for i, branch := range rawAnyOf.([]any) {
+					assertStrictOpenAISchema(fmt.Sprintf("%s.anyOf[%d]", path, i), branch)
+				}
+			}
+		}
+
+		for name, src := range map[string]*genai.Schema{
+			"base":            BuildBaseChunkResponseSchema(),
+			"chunk":           BuildChunkResponseSchema(),
+			"activity_review": BuildMovementObservationsSchema(ActivityReviewMaxTimestampSecs),
+		} {
+			converted, err := openai.ConvertGenAISchemaToOpenAI(src)
+			Expect(err).NotTo(HaveOccurred(), "conversion failed for %s", name)
+			assertStrictOpenAISchema(name, converted)
+		}
 	})
 })

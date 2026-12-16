@@ -667,13 +667,13 @@ func (r *replayRun) checkMergedVideo(ctx context.Context) error {
 		return err
 	}
 	r.report.MergedDurationSecs = duration
-	want := r.report.Fixture.MediaEndSecs - r.report.Fixture.MediaStartSecs
+	want := expectedMergedMediaDuration(r.report.Fixture, r.report.ChunkResults)
 	delta := duration - want
 	if delta < 0 {
 		delta = -delta
 	}
 	if delta > 1/r.report.Fixture.FPS+0.001 {
-		return fmt.Errorf("merged duration %.6fs differs from fixture %.6fs", duration, want)
+		return fmt.Errorf("merged duration %.6fs differs from verified media %.6fs", duration, want)
 	}
 	return nil
 }

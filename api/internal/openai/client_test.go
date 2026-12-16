@@ -13,6 +13,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
+	"google.golang.org/genai"
 )
 
 type stubTextParser struct {
@@ -651,6 +652,285 @@ var _ = Describe("NewRoutedImageParser", func() {
 		Expect(observed).To(HaveLen(1))
 		Expect(observed[0].Model).To(Equal(ModelGPT6Luna))
 		Expect(observed[0].TotalTokens).To(Equal(int32(320)))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
+var _ = Describe("ConvertGenAISchemaToOpenAI", func() {
+	It("rejects nil, non-object, nullable-root, and empty-property schemas", func() {
+		_, err := ConvertGenAISchemaToOpenAI(nil)
+		Expect(err).To(HaveOccurred())
+
+		_, err = ConvertGenAISchemaToOpenAI(&genai.Schema{Type: genai.TypeString})
+		Expect(err).To(HaveOccurred())
+
+		_, err = ConvertGenAISchemaToOpenAI(&genai.Schema{
+			Type:       genai.TypeObject,
+			Nullable:   genai.Ptr(true),
+			Properties: map[string]*genai.Schema{"ok": {Type: genai.TypeBoolean}},
+		})
+		Expect(err).To(HaveOccurred())
+
+		_, err = ConvertGenAISchemaToOpenAI(&genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{},
+		})
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("converts nested objects, arrays, enums, and nullable fields while omitting unsupported keywords", func() {
+		src := &genai.Schema{
+			Type:             genai.TypeObject,
+			PropertyOrdering: []string{"z_count", "a_note", "items"},
+			Required:         []string{"z_count"},
+			Properties: map[string]*genai.Schema{
+				"z_count": {
+					Type:    genai.TypeInteger,
+					Minimum: genai.Ptr(0.0),
+					Maximum: genai.Ptr(100.0),
+				},
+				"a_note": {
+					Type:     genai.TypeString,
+					Nullable: genai.Ptr(true),
+					Enum:     []string{"tilt", "framing"},
+				},
+				"items": {
+					Type: genai.TypeArray,
+					Items: &genai.Schema{
+						Type:     genai.TypeObject,
+						Nullable: genai.Ptr(true),
+						Properties: map[string]*genai.Schema{
+							"score": {
+								Type:    genai.TypeNumber,
+								Minimum: genai.Ptr(0.0),
+								Maximum: genai.Ptr(1.0),
+							},
+						},
+					},
+				},
+			},
+		}
+
+		converted, err := ConvertGenAISchemaToOpenAI(src)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(converted["type"]).To(Equal("object"))
+		Expect(converted["additionalProperties"]).To(BeFalse())
+		Expect(converted["required"]).To(Equal([]string{"a_note", "items", "z_count"}))
+		Expect(converted).NotTo(HaveKey("propertyOrdering"))
+
+		props := converted["properties"].(map[string]any)
+		zCount := props["z_count"].(map[string]any)
+		Expect(zCount["type"]).To(Equal("integer"))
+		Expect(zCount).NotTo(HaveKey("minimum"))
+		Expect(zCount).NotTo(HaveKey("maximum"))
+
+		aNote := props["a_note"].(map[string]any)
+		Expect(aNote).NotTo(HaveKey("nullable"))
+		Expect(aNote["anyOf"]).To(Equal([]any{
+			map[string]any{
+				"type": "string",
+				"enum": []string{"tilt", "framing"},
+			},
+			map[string]any{"type": "null"},
+		}))
+
+		items := props["items"].(map[string]any)
+		Expect(items["type"]).To(Equal("array"))
+		itemNode := items["items"].(map[string]any)
+		itemAnyOf := itemNode["anyOf"].([]any)
+		Expect(itemAnyOf).To(HaveLen(2))
+		innerObj := itemAnyOf[0].(map[string]any)
+		Expect(innerObj["additionalProperties"]).To(BeFalse())
+		Expect(innerObj["required"]).To(Equal([]string{"score"}))
+		Expect(innerObj["properties"].(map[string]any)["score"]).To(Equal(map[string]any{"type": "number"}))
+	})
+})
+
+var _ = Describe("AnalyzeFrameGrids", func() {
+	const baseURL = "https://openai.example.test/v1"
+
+	It("sends multiple high-detail images, gpt-6.2-sol reasoning effort, max_output_tokens, and strict json_schema", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT62Sol,
+				"status":      "completed",
+				"output_text": `{"has_exercise":true,"note":null}`,
+				"usage": map[string]any{
+					"input_tokens":  2400,
+					"output_tokens": 180,
+					"total_tokens":  2580,
+					"output_tokens_details": map[string]any{
+						"reasoning_tokens": 100,
+					},
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		schema := &genai.Schema{
+			Type: genai.TypeObject,
+			Properties: map[string]*genai.Schema{
+				"has_exercise": {Type: genai.TypeBoolean},
+				"note":         {Type: genai.TypeString, Nullable: genai.Ptr(true)},
+			},
+		}
+
+		img1 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01}
+		img2 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x02}
+		out, usage, err := client.AnalyzeFrameGrids(
+			context.Background(),
+			[][]byte{img1, img2},
+			"image/jpeg",
+			"analyze contact sheets",
+			FrameGridOptions{
+				Model:           ModelGPT62Sol,
+				ReasoningEffort: "low",
+				ResponseSchema:  schema,
+				SchemaName:      "chunk_test_schema",
+				MaxOutputTokens: 4096,
+			},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal(`{"has_exercise":true,"note":null}`))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.Model).To(Equal(ModelGPT62Sol))
+		Expect(usage.CandidateTokens).To(Equal(int32(80)))
+		Expect(usage.Details.Thinking).To(HaveValue(Equal(int64(100))))
+
+		var sent map[string]any
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &sent)).To(Succeed())
+		Expect(sent["model"]).To(Equal(ModelGPT62Sol))
+		Expect(sent["reasoning"]).To(Equal(map[string]any{"effort": "low"}))
+		Expect(sent["max_output_tokens"]).To(Equal(float64(4096)))
+
+		textCfg := sent["text"].(map[string]any)
+		fmtCfg := textCfg["format"].(map[string]any)
+		Expect(fmtCfg["type"]).To(Equal("json_schema"))
+		Expect(fmtCfg["name"]).To(Equal("chunk_test_schema"))
+		Expect(fmtCfg["strict"]).To(BeTrue())
+		Expect(fmtCfg["schema"]).NotTo(BeNil())
+
+		inputArr := sent["input"].([]any)
+		content := inputArr[0].(map[string]any)["content"].([]any)
+		Expect(content).To(HaveLen(3))
+		firstImg := content[0].(map[string]any)
+		secondImg := content[1].(map[string]any)
+		Expect(firstImg["type"]).To(Equal("input_image"))
+		Expect(firstImg["detail"]).To(Equal("high"))
+		Expect(firstImg["image_url"]).To(Equal("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img1)))
+		Expect(secondImg["type"]).To(Equal("input_image"))
+		Expect(secondImg["detail"]).To(Equal("high"))
+		Expect(secondImg["image_url"]).To(Equal("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img2)))
+		Expect(content[2]).To(Equal(map[string]any{"type": "input_text", "text": "analyze contact sheets"}))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("omits reasoning parameter when gpt-6-luna is selected", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":       ModelGPT6Luna,
+				"status":      "completed",
+				"output_text": `{"ok":true}`,
+				"usage": map[string]any{
+					"input_tokens":  500,
+					"output_tokens": 12,
+					"total_tokens":  512,
+				},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		out, usage, err := client.AnalyzeFrameGrids(
+			context.Background(),
+			[][]byte{{0xFF, 0xD8, 0xFF, 0xE0}},
+			"image/jpeg",
+			"light frame check",
+			FrameGridOptions{Model: ModelGPT6Luna},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(Equal(`{"ok":true}`))
+		Expect(usage.Model).To(Equal(ModelGPT6Luna))
+
+		var sent map[string]any
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &sent)).To(Succeed())
+		Expect(sent).NotTo(HaveKey("reasoning"))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("returns retained usage on incomplete max_output_tokens and RetryAfterError on HTTP 429", func() {
+		transport := testhelpers.NewMockTransport()
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusOK).
+			JSON(map[string]any{
+				"model":              ModelGPT62Sol,
+				"status":             "incomplete",
+				"incomplete_details": map[string]any{"reason": "max_output_tokens"},
+				"output_text":        "{",
+				"usage": map[string]any{
+					"input_tokens":  1800,
+					"output_tokens": 4096,
+					"total_tokens":  5896,
+				},
+			})
+		transport.New(baseURL).
+			Post("/v1/responses").
+			Reply(http.StatusTooManyRequests).
+			Header("Retry-After", "9").
+			JSON(map[string]any{
+				"error": map[string]any{"message": "rate limit exceeded"},
+			})
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, usage, incErr := client.AnalyzeFrameGrids(
+			context.Background(),
+			[][]byte{{0xFF, 0xD8, 0xFF, 0xE0}},
+			"image/jpeg",
+			"prompt",
+			FrameGridOptions{Model: ModelGPT62Sol},
+		)
+		Expect(incErr).To(HaveOccurred())
+		Expect(incErr.Error()).To(ContainSubstring("max_output_tokens"))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.TotalTokens).To(Equal(int32(5896)))
+
+		_, errUsage, err429 := client.AnalyzeFrameGrids(
+			context.Background(),
+			[][]byte{{0xFF, 0xD8, 0xFF, 0xE0}},
+			"image/jpeg",
+			"prompt",
+			FrameGridOptions{Model: ModelGPT62Sol},
+		)
+		Expect(err429).To(HaveOccurred())
+		Expect(errUsage).To(BeNil())
+		status, ok := gemini.HTTPStatusCode(err429)
+		Expect(ok).To(BeTrue())
+		Expect(status).To(Equal(http.StatusTooManyRequests))
+		delay, hasDelay := gemini.RetryAfterDuration(err429)
+		Expect(hasDelay).To(BeTrue())
+		Expect(delay).To(Equal(9 * time.Second))
 		Expect(transport.Verify()).To(Succeed())
 	})
 })

@@ -194,6 +194,61 @@ var _ = Describe("Live replay chunk result validation", func() {
 		_, err = validateChunkResults(m, []db.ChunkAnalysisResult{row}, row.SessionID, true)
 		Expect(err).To(MatchError(ContainSubstring("mapping")))
 	})
+
+	It("allows worker leading black-flash trimming within bounds while rejecting excess trim or seams", func() {
+		raw := validationTelemetry()
+		multi := validationManifest(raw)
+		multi.ChunkSeconds = 10
+		multi.MediaStartSecs, multi.MediaEndSecs = 0, 20
+		multi.Chunks = []ReplayChunk{
+			{File: "chunks/chunk_0000.mp4", MediaStartSecs: 0, MediaEndSecs: 10, CaptureStartSecs: 0, CaptureEndSecs: 10, HeartRateBPM: 120},
+			{File: "chunks/chunk_0001.mp4", MediaStartSecs: 10, MediaEndSecs: 20, CaptureStartSecs: 10, CaptureEndSecs: 20, HeartRateBPM: 125},
+		}
+		makeRows := func(end1, start2, end2 float64) []db.ChunkAnalysisResult {
+			r1 := validationRow()
+			r1.ID = 1
+			r1.FilePath = "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0000.mp4"
+			r1.StartSecs, r1.EndSecs = validationNumber(0), validationNumber(10)
+			r1.MediaStartSecs, r1.MediaEndSecs = validationNumber(0), validationNumber(end1)
+			r1.HeartRateBPM = 120
+
+			r2 := validationRow()
+			r2.ID = 2
+			r2.FilePath = "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4"
+			r2.StartSecs, r2.EndSecs = validationNumber(10), validationNumber(20)
+			r2.MediaStartSecs, r2.MediaEndSecs = validationNumber(start2), validationNumber(end2)
+			r2.HeartRateBPM = 125
+			return []db.ChunkAnalysisResult{r1, r2}
+		}
+
+		// Valid leading black-flash trim of ~0.1667s on chunk 1 shifts chunk 2 cleanly.
+		rows := makeRows(9.833333, 9.833333, 19.833333)
+		ready, err := validateChunkResults(multi, rows, "WOD-20261026-VALIDATION", true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready).To(BeTrue())
+		Expect(expectedMergedMediaDuration(multi, rows)).To(BeNumerically("~", 19.833333, 1e-6))
+
+		// Trimming beyond maxChunkLeadingTrimSecs + 1/FPS (10.0 -> 9.5) fails.
+		_, err = validateChunkResults(multi, makeRows(9.5, 9.5, 19.5), "WOD-20261026-VALIDATION", true)
+		Expect(err).To(MatchError(ContainSubstring("mapping")))
+
+		// Discontinuity seam between consecutive chunks fails.
+		_, err = validateChunkResults(multi, makeRows(9.833333, 10.0, 20.0), "WOD-20261026-VALIDATION", true)
+		Expect(err).To(MatchError(ContainSubstring("mapping")))
+
+		// Trimming a chunk shorter than minChunkDurationForTrimSecs (0.8s -> 0.65s) fails.
+		shortManifest := validationManifest(raw)
+		shortManifest.ChunkSeconds = 0.8
+		shortManifest.MediaStartSecs, shortManifest.MediaEndSecs = 0, 0.8
+		shortManifest.Chunks = []ReplayChunk{
+			{File: "chunks/chunk_0001.mp4", MediaStartSecs: 0, MediaEndSecs: 0.8, CaptureStartSecs: 0, CaptureEndSecs: 0.8, HeartRateBPM: 125},
+		}
+		shortRow := validationRow()
+		shortRow.StartSecs, shortRow.EndSecs = validationNumber(0), validationNumber(0.8)
+		shortRow.MediaStartSecs, shortRow.MediaEndSecs = validationNumber(0), validationNumber(0.65)
+		_, err = validateChunkResults(shortManifest, []db.ChunkAnalysisResult{shortRow}, shortRow.SessionID, true)
+		Expect(err).To(MatchError(ContainSubstring("mapping")))
+	})
 })
 
 var _ = Describe("Live replay sensor result validation", func() {

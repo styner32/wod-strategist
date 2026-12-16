@@ -123,6 +123,18 @@ resource "google_cloud_run_v2_service" "worker_http" {
         value = local.preferred_client
       }
       env {
+        name  = "OPENAI_FRAME_GRID_TASKS"
+        value = var.openai_frame_grid_tasks
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_MODEL"
+        value = var.openai_frame_grid_model
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_REASONING_EFFORT"
+        value = var.openai_frame_grid_reasoning_effort
+      }
+      env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
       }

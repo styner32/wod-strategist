@@ -16,13 +16,18 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/workfence"
 	"go.uber.org/zap"
+	"google.golang.org/genai"
 )
 
 const (
-	ModelGPT6Luna          = "gpt-6-luna"
-	ModelGPT62Astra        = "gpt-6.2-astra"
-	ModelGPT62Sol          = "gpt-6.2-sol"
-	DefaultReasoningEffort = "medium"
+	ModelGPT6Luna                   = "gpt-6-luna"
+	ModelGPT62Astra                 = "gpt-6.2-astra"
+	ModelGPT63Astra                 = "gpt-6.3-astra"
+	ModelGPT62Sol                   = "gpt-6.2-sol"
+	DefaultReasoningEffort          = "medium"
+	DefaultFrameGridReasoningEffort = "low"
+	defaultFrameGridImageDetail     = "high"
+	defaultFrameGridSchemaName      = "frame_grid_response"
 
 	defaultBaseURL        = "https://api.openai.com/v1"
 	defaultRequestTimeout = 3 * time.Minute
@@ -129,7 +134,8 @@ func (c *Client) ReasoningModel() string {
 }
 
 func isReasoningModel(model string) bool {
-	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "astra")
+	norm := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(norm, "astra") || strings.Contains(norm, "sol")
 }
 
 // ParseText sends a text prompt using the configured default model (gpt-6-luna).
@@ -204,6 +210,114 @@ func (c *Client) ParseImage(ctx context.Context, imageBytes []byte, mimeType str
 	return text, usage, nil
 }
 
+// FrameGridOptions configures multi-image Frame-Grid inference via OpenAI's Responses API.
+type FrameGridOptions struct {
+	Model           string
+	ReasoningEffort string
+	ImageDetail     string        // default "high"
+	ResponseSchema  *genai.Schema // optional; converted via ConvertGenAISchemaToOpenAI
+	SchemaName      string        // default "frame_grid_response"
+	MaxOutputTokens int32         // optional; maps to max_output_tokens when > 0
+}
+
+// AnalyzeFrameGrids analyzes one or more stitched contact-sheet or reference images
+// with OpenAI's Responses API, enforcing detail level and optional strict JSON Schema.
+func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeType, prompt string, opts FrameGridOptions) (string, *gemini.TokenUsage, error) {
+	if c == nil {
+		return "", nil, errors.New("openai client is nil")
+	}
+	if len(images) == 0 {
+		return "", nil, errors.New("at least one frame grid image is required")
+	}
+
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = ModelGPT62Sol
+	}
+
+	detail := strings.ToLower(strings.TrimSpace(opts.ImageDetail))
+	if detail == "" {
+		detail = defaultFrameGridImageDetail
+	}
+
+	effort := strings.ToLower(strings.TrimSpace(opts.ReasoningEffort))
+	if effort == "" {
+		effort = DefaultFrameGridReasoningEffort
+	}
+	if err := ValidateReasoningEffort(effort); err != nil {
+		return "", nil, err
+	}
+
+	schemaName := strings.TrimSpace(opts.SchemaName)
+	if schemaName == "" {
+		schemaName = defaultFrameGridSchemaName
+	}
+
+	var textFmt *textParam
+	if opts.ResponseSchema != nil {
+		converted, err := ConvertGenAISchemaToOpenAI(opts.ResponseSchema)
+		if err != nil {
+			return "", nil, fmt.Errorf("convert response schema for OpenAI: %w", err)
+		}
+		textFmt = &textParam{
+			Format: &textFormatParam{
+				Type:   "json_schema",
+				Name:   schemaName,
+				Strict: true,
+				Schema: converted,
+			},
+		}
+	}
+
+	contents := make([]inputContent, 0, len(images)+1)
+	totalBytes := 0
+	for i, imgBytes := range images {
+		if len(imgBytes) == 0 {
+			return "", nil, fmt.Errorf("frame grid image at index %d is empty", i)
+		}
+		resolvedMIME := strings.TrimSpace(mimeType)
+		if resolvedMIME == "" {
+			resolvedMIME = gemini.DetectImageMIME(imgBytes)
+		}
+		if resolvedMIME == "" {
+			resolvedMIME = "image/jpeg"
+		}
+		dataURL := "data:" + resolvedMIME + ";base64," + base64.StdEncoding.EncodeToString(imgBytes)
+		contents = append(contents, inputContent{
+			Type:     "input_image",
+			ImageURL: dataURL,
+			Detail:   detail,
+		})
+		totalBytes += len(imgBytes)
+	}
+	contents = append(contents, inputContent{Type: "input_text", Text: prompt})
+
+	c.logger.Info("Analyzing frame grids with OpenAI",
+		zap.String("model", model),
+		zap.String("image_detail", detail),
+		zap.Int("image_count", len(images)),
+		zap.Int("total_image_bytes", totalBytes),
+		zap.Bool("has_schema", textFmt != nil))
+
+	text, usage, err := c.createResponseWithOptions(
+		ctx,
+		model,
+		false,
+		effort,
+		contents,
+		textFmt,
+		opts.MaxOutputTokens,
+	)
+	if err != nil {
+		return "", usage, fmt.Errorf("failed to analyze frame grids: %w", err)
+	}
+	c.logger.Info("OpenAI frame grids analyzed",
+		zap.String("model", usageModelOr(usage, model)),
+		zap.Int("image_count", len(images)),
+		zap.Int("response_length", len(text)))
+	return text, usage, nil
+}
+
 func usageModelOr(usage *gemini.TokenUsage, fallback string) string {
 	if usage != nil && strings.TrimSpace(usage.Model) != "" {
 		return usage.Model
@@ -212,9 +326,22 @@ func usageModelOr(usage *gemini.TokenUsage, fallback string) string {
 }
 
 type responsesRequest struct {
-	Model     string          `json:"model"`
-	Reasoning *reasoningParam `json:"reasoning,omitempty"`
-	Input     []inputMessage  `json:"input"`
+	Model           string          `json:"model"`
+	Reasoning       *reasoningParam `json:"reasoning,omitempty"`
+	Input           []inputMessage  `json:"input"`
+	Text            *textParam      `json:"text,omitempty"`
+	MaxOutputTokens int32           `json:"max_output_tokens,omitempty"`
+}
+
+type textParam struct {
+	Format *textFormatParam `json:"format,omitempty"`
+}
+
+type textFormatParam struct {
+	Type   string         `json:"type"`
+	Name   string         `json:"name"`
+	Strict bool           `json:"strict"`
+	Schema map[string]any `json:"schema"`
 }
 
 type reasoningParam struct {
@@ -230,6 +357,7 @@ type inputContent struct {
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 type responsesReply struct {
@@ -268,6 +396,18 @@ type responsesUsage struct {
 }
 
 func (c *Client) createResponse(ctx context.Context, model string, useReasoning bool, contents []inputContent) (string, *gemini.TokenUsage, error) {
+	return c.createResponseWithOptions(ctx, model, useReasoning, "", contents, nil, 0)
+}
+
+func (c *Client) createResponseWithOptions(
+	ctx context.Context,
+	model string,
+	useReasoning bool,
+	effortOverride string,
+	contents []inputContent,
+	textFmt *textParam,
+	maxOutputTokens int32,
+) (string, *gemini.TokenUsage, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
@@ -277,9 +417,17 @@ func (c *Client) createResponse(ctx context.Context, model string, useReasoning 
 			Role:    "user",
 			Content: contents,
 		}},
+		Text: textFmt,
+	}
+	if maxOutputTokens > 0 {
+		reqBody.MaxOutputTokens = maxOutputTokens
 	}
 	if useReasoning || isReasoningModel(model) {
-		reqBody.Reasoning = &reasoningParam{Effort: c.reasoningEffort}
+		effort := c.reasoningEffort
+		if trimmed := strings.ToLower(strings.TrimSpace(effortOverride)); trimmed != "" {
+			effort = trimmed
+		}
+		reqBody.Reasoning = &reasoningParam{Effort: effort}
 	}
 
 	encoded, err := json.Marshal(reqBody)

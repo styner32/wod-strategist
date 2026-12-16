@@ -650,6 +650,54 @@ var _ = Describe("InitWorker", func() {
 			_, err = config.InitWorker()
 			Expect(err).To(MatchError(ContainSubstring("OPENAI_REASONING_EFFORT")))
 		})
+
+		It("defaults OPENAI_FRAME_GRID_TASKS to disabled, model to gpt-6.2-sol, and effort to low while honoring overrides", func() {
+			setEnv("OPENAI_FRAME_GRID_TASKS", "")
+			setEnv("OPENAI_FRAME_GRID_MODEL", "")
+			setEnv("OPENAI_FRAME_GRID_REASONING_EFFORT", "")
+
+			cfgDefault, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgDefault.OpenAIFrameGridTasks).To(BeEmpty())
+			Expect(cfgDefault.OpenAIFrameGridModel).To(Equal("gpt-6.2-sol"))
+			Expect(cfgDefault.OpenAIFrameGridReasoningEffort).To(Equal("low"))
+
+			setEnv("OPENAI_FRAME_GRID_TASKS", " ACTIVITY:REVIEW , reanalysis , chunk:analysis:warmup , activity:review ")
+			setEnv("OPENAI_FRAME_GRID_MODEL", " gpt-6-luna ")
+			setEnv("OPENAI_FRAME_GRID_REASONING_EFFORT", " MEDIUM ")
+			cfgCustom, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgCustom.OpenAIFrameGridTasks).To(Equal([]string{
+				config.OpenAIFrameGridTaskActivityReview,
+				config.OpenAIFrameGridTaskReanalysis,
+				config.OpenAIFrameGridTaskChunkAnalysisWarmup,
+			}))
+			Expect(cfgCustom.OpenAIFrameGridModel).To(Equal("gpt-6-luna"))
+			Expect(cfgCustom.OpenAIFrameGridReasoningEffort).To(Equal("medium"))
+
+			setEnv("OPENAI_FRAME_GRID_TASKS", "chunk:analysis")
+			cfgFullChunk, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgFullChunk.OpenAIFrameGridTasks).To(Equal([]string{config.OpenAIFrameGridTaskChunkAnalysis}))
+
+			setEnv("OPENAI_FRAME_GRID_TASKS", "none")
+			cfgNone, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgNone.OpenAIFrameGridTasks).To(BeEmpty())
+		})
+
+		DescribeTable("rejects invalid OpenAI Frame-Grid config at startup",
+			func(envName, value, substr string) {
+				setEnv(envName, value)
+				_, err := config.InitWorker()
+				Expect(err).To(MatchError(ContainSubstring(substr)))
+			},
+			Entry("unsupported task", "OPENAI_FRAME_GRID_TASKS", "video:segment", "OPENAI_FRAME_GRID_TASKS"),
+			Entry("none combined with task", "OPENAI_FRAME_GRID_TASKS", "none,reanalysis", "OPENAI_FRAME_GRID_TASKS"),
+			Entry("empty comma list", "OPENAI_FRAME_GRID_TASKS", ",", "OPENAI_FRAME_GRID_TASKS"),
+			Entry("effort none", "OPENAI_FRAME_GRID_REASONING_EFFORT", "none", "OPENAI_FRAME_GRID_REASONING_EFFORT"),
+			Entry("effort invalid", "OPENAI_FRAME_GRID_REASONING_EFFORT", "ultra", "OPENAI_FRAME_GRID_REASONING_EFFORT"),
+		)
 	})
 
 	Context("WorkerMode and CloudTasks", func() {

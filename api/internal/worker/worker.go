@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -188,24 +189,67 @@ type Worker struct {
 	PreferredClient        string
 	QueueClient            QueueClient
 	MediaRunner            *media.Runner
-	QueueInspector         *asynq.Inspector
-	WarmupPass2FPS              float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
-	ActivityReviewThinkingLevel string          // thinking level for activity:review; empty defaults to "LOW"
-	GeminiBatchEnabled          bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
-	GeminiBatchEnabledTasks map[string]bool // optional per-task allow-list; nil defaults to all eligible tasks when GeminiBatchEnabled is true
-	GeminiBatchTimeout      time.Duration   // optional per-batch timeout; 0 defaults to 20 minutes
-	logger                     *zap.Logger
+	QueueInspector                 *asynq.Inspector
+	ChunkFPS                       float64         // FPS used for Frame-Grid chunk fallback/OpenAI routing; <=0 defaults to 2.0
+	WarmupPass2FPS                 float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
+	ActivityReviewThinkingLevel    string          // thinking level for activity:review; empty defaults to "LOW"
+	GeminiBatchEnabled             bool            // enable Gemini Batch API (50% discount) for Pass 2 & activity review
+	GeminiBatchEnabledTasks        map[string]bool // optional per-task allow-list; nil defaults to all eligible tasks when GeminiBatchEnabled is true
+	GeminiBatchTimeout             time.Duration   // optional per-batch timeout; 0 defaults to 20 minutes
+	OpenAIFrameGridTasks           map[string]bool // optional per-task allow-list for OpenAI Frame-Grid routing
+	OpenAIFrameGridModel           string          // optional OpenAI model override for Frame-Grid tasks (default gpt-6.2-sol)
+	OpenAIFrameGridReasoningEffort string          // optional OpenAI reasoning effort for Frame-Grid tasks (default low)
+	logger                         *zap.Logger
 	stretchHistoryRevision     *int64
-	activityReviewSleep        func(context.Context, time.Duration) error
-	activityReviewBatchPollDelay func(pollCount int) time.Duration
+	activityReviewSleep             func(context.Context, time.Duration) error
+	activityReviewBatchPollDelay    func(pollCount int) time.Duration
+	openAIFrameGridPrimaryTimeout   time.Duration // optional override for tests; <=0 defaults to defaultOpenAIFrameGridPrimaryTimeout
 }
 
 const (
-	defaultGeminiBatchTimeout            = 20 * time.Minute
-	defaultActivityReviewThinkingLevel   = "LOW"
-	GeminiBatchTaskVideoSegment          = "video:segment"
-	GeminiBatchTaskActivityReview        = "activity:review"
+	defaultGeminiBatchTimeout          = 20 * time.Minute
+	defaultActivityReviewThinkingLevel = "LOW"
+	defaultChunkFrameGridFPS           = 2.0
+	GeminiBatchTaskVideoSegment        = "video:segment"
+	GeminiBatchTaskActivityReview      = "activity:review"
 )
+
+func (w *Worker) useOpenAIFrameGridForTask(task string) bool {
+	return w != nil && w.OpenAIClient != nil && w.OpenAIFrameGridTasks[task]
+}
+
+func (w *Worker) useOpenAIFrameGridForChunk(workoutType string) bool {
+	if w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskChunkAnalysis) {
+		return true
+	}
+	return NormalizeWorkoutType(workoutType) == WorkoutTypeWarmup &&
+		w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskChunkAnalysisWarmup)
+}
+
+func (w *Worker) openAIFrameGridModel() string {
+	if w != nil {
+		if model := strings.TrimSpace(w.OpenAIFrameGridModel); model != "" {
+			return model
+		}
+	}
+	return openai.ModelGPT62Sol
+}
+
+func (w *Worker) openAIFrameGridReasoningEffort() string {
+	if w != nil {
+		if effort := strings.ToLower(strings.TrimSpace(w.OpenAIFrameGridReasoningEffort)); effort != "" {
+			return effort
+		}
+	}
+	return openai.DefaultFrameGridReasoningEffort
+}
+
+func (w *Worker) chunkFrameGridFPS() float64 {
+	if w != nil && w.ChunkFPS > 0 {
+		return w.ChunkFPS
+	}
+	return defaultChunkFrameGridFPS
+}
 
 func (w *Worker) activityReviewThinkingLevel() string {
 	if w != nil {
@@ -242,6 +286,9 @@ func (w *Worker) segmentBatchClient() (*gemini.Client, bool) {
 
 func (w *Worker) frameGridBatchClient() (*gemini.Client, bool) {
 	if !w.geminiBatchEnabledForTask(GeminiBatchTaskActivityReview) || w.GeminiClient == nil {
+		return nil, false
+	}
+	if w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskActivityReview) {
 		return nil, false
 	}
 	return w.GeminiClient, true

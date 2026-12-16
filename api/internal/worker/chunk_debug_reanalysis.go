@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
@@ -162,6 +163,11 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	reusableHashes := []string{chunkDebugPromptHash(prompt, debugAnalysisModeFrameGrid), chunkDebugPromptHash(prompt, debugAnalysisModeVideo)}
 	defaultClientModel := w.GeminiClient.Model()
 	selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
+	openAIRequested := strings.TrimSpace(run.Model) == "" && w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskReanalysis)
+	earlyReuseModel := selectedModel
+	if openAIRequested {
+		earlyReuseModel = w.openAIFrameGridModel()
+	}
 
 	buildSnapshot := func(m chunkDebugMedia) []byte {
 		payload := map[string]any{
@@ -189,7 +195,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	}
 
 	if reusePrevious && media.End > media.Start {
-		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, selectedModel, reusableHashes, media); ok {
+		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, earlyReuseModel, reusableHashes, media); ok {
 			contextSnapshot := buildSnapshot(media)
 			if err := w.DB.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
 				"source_context_snapshot": string(contextSnapshot),
@@ -263,8 +269,14 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 			db.ChunkReanalysisStatusFailed, "The re-analysis state could not be saved.", err)
 	}
 
+	useOpenAI := plannedMode == debugAnalysisModeFrameGrid && openAIRequested
+	reuseModel := selectedModel
+	if useOpenAI {
+		reuseModel = w.openAIFrameGridModel()
+	}
+
 	if reusePrevious {
-		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, selectedModel, reusableHashes, media); ok {
+		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, reuseModel, reusableHashes, media); ok {
 			w.recordStageMetrics(target.SessionID, target.ProfileID, "chunk_reanalysis", "current", 0, 1, uploadBytes, time.Since(started))
 			return w.completeChunkDebugRun(ctx, run.ID, db.ChunkReanalysisStatusCompleted, started, map[string]any{
 				"raw_output":           cached.RawOutput,
@@ -295,7 +307,14 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	}
 
 	if plannedMode == debugAnalysisModeFrameGrid {
-		gridOpts := FrameGridOptions{}
+		gridOpts := FrameGridOptions{
+			Task:         config.OpenAIFrameGridTaskReanalysis,
+			SchemaName:   "chunk_debug_reanalysis",
+			PreferOpenAI: &useOpenAI,
+			OnFallbackUsage: func(u *gemini.TokenUsage) {
+				w.saveTokenUsage(target.SessionID, target.ProfileID, "chunk:reanalysis", u)
+			},
+		}
 		if media.Kind == db.ChunkReanalysisSourceChunk && target.MediaStartSecs != nil && *target.MediaStartSecs >= 0 {
 			offset := secondsDuration(*target.MediaStartSecs)
 			gridOpts.TimestampOffset = &offset
@@ -642,6 +661,24 @@ func shouldReuseChunkDebugCandidate(rawSnapshot []byte) bool {
 	return json.Unmarshal(rawSnapshot, &flags) == nil && flags.ReusePrevious
 }
 
+// reanalysisModelMatches treats exact matches and dated/versioned snapshots
+// (e.g. "gpt-6.2-sol-2026-10-01" for requested "gpt-6.2-sol") as compatible
+// while rejecting distinct model variants whose suffix starts with a letter
+// (e.g. "gpt-6-luna" vs "gpt-6").
+func reanalysisModelMatches(storedModel, requestedModel string) bool {
+	stored := strings.ToLower(strings.TrimSpace(storedModel))
+	requested := strings.ToLower(strings.TrimSpace(requestedModel))
+	if stored == "" || requested == "" || stored == requested {
+		return true
+	}
+	prefix := requested + "-"
+	if !strings.HasPrefix(stored, prefix) {
+		return false
+	}
+	rest := stored[len(prefix):]
+	return len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9'
+}
+
 func (w *Worker) findReusableChunkDebugCandidate(ctx context.Context, run *db.ChunkReanalysisRun, selectedModel string, promptHashes []string, media chunkDebugMedia) (db.ChunkReanalysisRun, bool) {
 	if w.DB == nil {
 		return db.ChunkReanalysisRun{}, false
@@ -660,7 +697,7 @@ func (w *Worker) findReusableChunkDebugCandidate(ctx context.Context, run *db.Ch
 	if err != nil {
 		return db.ChunkReanalysisRun{}, false
 	}
-	if prev.Model != "" && selectedModel != "" && !strings.EqualFold(prev.Model, selectedModel) {
+	if !reanalysisModelMatches(prev.Model, selectedModel) {
 		return db.ChunkReanalysisRun{}, false
 	}
 	return prev, true

@@ -9,6 +9,10 @@
 - Do not rename unrelated symbols or reformat unrelated files.
 - Reuse existing helpers, clients, and package boundaries.
 
+## Live verification & deployment
+- Backend and worker changes are always verified live via `make test-live` against the deployed dev Cloud Run environment. Treat deployment as a required step before live verification (`worker` + `worker_http` for worker/pipeline changes, `api` for server changes, `terraform -chdir=infra apply` for env/config changes). Only local-only CLI edits under `api/cmd/live-replay/` run without redeploying Cloud Run.
+- When changing media merge/trim rules in `api/internal/worker/merge_chunks.go`, update `api/cmd/live-replay/validate.go` in the same change so `make test-live` stays in sync.
+
 ## Commit protection
 - Run `make install-hooks` once per clone to enable `.githooks/pre-commit` (requires Node.js). The Git config is shared with linked worktrees; each checkout needs these hook files.
 - The hook blocks known private agent settings, MCP configs, credentials, and history paths in the commit index. The path list is in `scripts/check-private-files.cjs`; shared rules and templates remain allowed.
@@ -69,3 +73,4 @@ Consult these when working on the relevant domain:
 - [docs/agent-memory/go-conventions.md](docs/agent-memory/go-conventions.md) — Interface rules, testing philosophy, function signatures
 - [docs/agent-memory/web-media-playback.md](docs/agent-memory/web-media-playback.md) — `<video>` seek-loop gotcha, convergence rules for media event handlers
 - [docs/agent-memory/movement-catalog.md](docs/agent-memory/movement-catalog.md) — Static movement catalog touchpoints and dynamic Web catalog TODO
+- [docs/agent-memory/live-replay.md](docs/agent-memory/live-replay.md) — Live dev replay (`make test-live`) workflow, fixture preparation, validation contracts

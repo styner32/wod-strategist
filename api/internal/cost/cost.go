@@ -64,6 +64,10 @@ var ModelPricing = map[string]ModelRate{
 		PromptPerMillion:    8.00,
 		CandidatePerMillion: 40.00,
 	},
+	openai.ModelGPT63Astra: {
+		PromptPerMillion:    8.00,
+		CandidatePerMillion: 40.00,
+	},
 }
 
 var DefaultRate = ModelRate{

@@ -234,6 +234,9 @@ func activityReviewRetryDelay(ctx context.Context, stage string, attempt int, er
 	if ctx.Err() != nil || attempt >= activityReviewMaxWindowAttempts {
 		return 0
 	}
+	// If an OpenAI response is syntactically valid against strict JSON Schema
+	// yet fails semantic validation (e.g. out-of-window timestamps or overlapping events),
+	// allow one retry on Gemini rather than repeating the same OpenAI parse failure.
 	if stage == "parse" {
 		if attempt >= activityReviewMaxParseAttempts {
 			return 0
@@ -250,6 +253,41 @@ func activityReviewRetryDelay(ctx context.Context, stage string, attempt int, er
 		return 5 * time.Second
 	}
 	return 15 * time.Second
+}
+
+func shouldFallbackOpenAIActivityReviewParse(
+	stage string,
+	attemptNum int,
+	usedOpenAI, hasGemini, alreadyForced bool,
+	ctxErr error,
+	currentDelay time.Duration,
+) (bool, time.Duration) {
+	if stage != "parse" || !usedOpenAI || !hasGemini || alreadyForced {
+		return false, currentDelay
+	}
+	if ctxErr != nil || attemptNum >= activityReviewMaxWindowAttempts {
+		return false, currentDelay
+	}
+	if currentDelay <= 0 {
+		return true, activityReviewParseRetryDelay
+	}
+	return true, currentDelay
+}
+
+func (w *Worker) activityReviewAttemptUsedOpenAI(sheets []FrameGridSheet, opts FrameGridOptions, usage *gemini.TokenUsage, fellBackFromOpenAI, forceGeminiFallback bool) bool {
+	if len(sheets) == 0 || forceGeminiFallback {
+		return false
+	}
+	if usage != nil && strings.TrimSpace(usage.Model) != "" {
+		return isOpenAIModelName(usage.Model)
+	}
+	if fellBackFromOpenAI {
+		return false
+	}
+	if opts.PreferOpenAI != nil {
+		return *opts.PreferOpenAI && w.OpenAIClient != nil
+	}
+	return opts.Task != "" && w.useOpenAIFrameGridForTask(opts.Task)
 }
 
 func activityReviewResponseSchema() *genai.Schema {
@@ -1418,6 +1456,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 
 	// After the first attempt, reuse either the extracted sheets or the video fallback.
 	prepared := len(wi.sheets) > 0
+	forceGeminiFallback := false
 	for {
 		if err := checkSessionWork(ctx); err != nil {
 			return err
@@ -1466,16 +1505,27 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 
 		// Start the 180s AI call deadline strictly AFTER semaphore wait, frame extraction,
 		// and short-TX attempt reservation complete.
+		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, slot.Key, attemptNum)
 		aiStart := time.Now()
 		callCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
 		structuredCtx := withActivityReviewStructuredOutput(callCtx)
 		var (
-			raw        string
-			usage      *gemini.TokenUsage
-			attemptErr error
+			raw                 string
+			usage               *gemini.TokenUsage
+			attemptErr          error
+			fellBackFromOpenAI  bool
 		)
 		if len(wi.sheets) > 0 {
-			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, wi.gridOpts)
+			callOpts := wi.gridOpts
+			if forceGeminiFallback {
+				preferOA := false
+				callOpts.PreferOpenAI = &preferOA
+			}
+			callOpts.OnFallbackUsage = func(u *gemini.TokenUsage) {
+				fellBackFromOpenAI = true
+				w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey+":fallback-primary", u)
+			}
+			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, callOpts)
 		} else if up, upErr := ensureUploaded(callCtx); upErr != nil {
 			attemptErr = upErr
 		} else {
@@ -1488,7 +1538,6 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		aiMs := time.Since(aiStart).Milliseconds()
 		<-sem
 
-		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, slot.Key, attemptNum)
 		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey, usage)
 
 		stage := "ai_call"
@@ -1525,6 +1574,15 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 			return err
 		}
 		delay := activityReviewRetryDelay(ctx, stage, attemptNum, attemptErr)
+		usedOpenAI := w.activityReviewAttemptUsedOpenAI(wi.sheets, wi.gridOpts, usage, fellBackFromOpenAI, forceGeminiFallback)
+		var switchToGemini bool
+		switchToGemini, delay = shouldFallbackOpenAIActivityReviewParse(
+			stage, attemptNum, usedOpenAI, w.GeminiClient != nil, forceGeminiFallback, ctx.Err(), delay,
+		)
+		if switchToGemini {
+			forceGeminiFallback = true
+			fields = append(fields, zap.Bool("fallback_to_gemini_next", true))
+		}
 		fields = append(fields,
 			zap.String("stage", stage),
 			zap.Int("max_attempts", activityReviewMaxWindowAttempts),

@@ -26,8 +26,12 @@ const (
 
 	DefaultGeminiBatchTimeout     = 20 * time.Minute
 	maxGeminiBatchTimeout         = 24 * time.Hour
-	GeminiBatchTaskVideoSegment   = "video:segment"
-	GeminiBatchTaskActivityReview = "activity:review"
+	GeminiBatchTaskVideoSegment            = "video:segment"
+	GeminiBatchTaskActivityReview          = "activity:review"
+	OpenAIFrameGridTaskActivityReview      = "activity:review"
+	OpenAIFrameGridTaskReanalysis          = "reanalysis"
+	OpenAIFrameGridTaskChunkAnalysisWarmup = "chunk:analysis:warmup"
+	OpenAIFrameGridTaskChunkAnalysis       = "chunk:analysis"
 
 	WorkerModeAsynq              = "asynq"
 	WorkerModeHTTP               = "http"
@@ -85,9 +89,12 @@ type Worker struct {
 	GeminiThinkingActivityReview string  // GEMINI_THINKING_ACTIVITY_REVIEW — default "LOW"
 	GeminiChunkFPS               float64 // GEMINI_CHUNK_FPS — default 2.0; 0 omits explicit FPS metadata; otherwise [1, 24]
 	GeminiWarmupPass2FPS         float64 // GEMINI_WARMUP_PASS2_FPS — default 2.0; valid range [1, 24]
-	GeminiBatchEnabled      bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
-	GeminiBatchEnabledTasks []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
-	GeminiBatchTimeout      time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
+	GeminiBatchEnabled             bool          // GEMINI_BATCH_ENABLED — enable Gemini Batch API (50% discount) for Pass 2 & activity review; default false
+	GeminiBatchEnabledTasks        []string      // GEMINI_BATCH_ENABLED_TASKS — comma-separated subset of video:segment, activity:review, or "none"; unset/empty enables both
+	GeminiBatchTimeout             time.Duration // GEMINI_BATCH_TIMEOUT — per-batch timeout as Go duration; default 20m
+	OpenAIFrameGridTasks           []string      // OPENAI_FRAME_GRID_TASKS — comma-separated subset of activity:review, reanalysis, chunk:analysis:warmup, chunk:analysis, or "none"; default disabled
+	OpenAIFrameGridModel           string        // OPENAI_FRAME_GRID_MODEL — default "gpt-6.2-sol"
+	OpenAIFrameGridReasoningEffort string        // OPENAI_FRAME_GRID_REASONING_EFFORT — default "low" (low, medium, high, xhigh, max)
 
 	WorkerMode string // WORKER_MODE — "asynq" (default) or "http" (Cloud Run HTTP worker)
 	Port       string // PORT — HTTP listen port in WORKER_MODE=http; defaults to "8080"
@@ -216,6 +223,15 @@ func InitWorker() (Worker, error) {
 	dbMaxOpenConns, dbMaxOpenConnsErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", db.DefaultWorkerMaxOpenConns)
 	dbMaxIdleConns, dbMaxIdleConnsErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", db.DefaultMaxIdleConns)
 	openAIKey, openAIDefaultModel, openAIReasoningModel, openAIEffort, preferredClient := loadOpenAIConfig()
+	openAIFrameGridTasks, openAIFrameGridTasksErr := parseOpenAIFrameGridTasks(os.Getenv("OPENAI_FRAME_GRID_TASKS"))
+	openAIFrameGridModel := strings.TrimSpace(os.Getenv("OPENAI_FRAME_GRID_MODEL"))
+	if openAIFrameGridModel == "" {
+		openAIFrameGridModel = openai.ModelGPT62Sol
+	}
+	openAIFrameGridEffort := strings.ToLower(strings.TrimSpace(os.Getenv("OPENAI_FRAME_GRID_REASONING_EFFORT")))
+	if openAIFrameGridEffort == "" {
+		openAIFrameGridEffort = openai.DefaultFrameGridReasoningEffort
+	}
 	workerMode, workerModeErr := parseWorkerMode(os.Getenv("WORKER_MODE"))
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -251,10 +267,13 @@ func InitWorker() (Worker, error) {
 		GeminiThinkingActivityReview: thinkingActivityReview,
 		GeminiChunkFPS:               chunkFPS,
 		GeminiWarmupPass2FPS:         warmupPass2FPS,
-		GeminiBatchEnabled:           strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
-		GeminiBatchEnabledTasks: batchTasks,
-		GeminiBatchTimeout:      batchTimeout,
-		WorkerMode:               workerMode,
+		GeminiBatchEnabled:             strings.EqualFold(strings.TrimSpace(os.Getenv("GEMINI_BATCH_ENABLED")), "true"),
+		GeminiBatchEnabledTasks:        batchTasks,
+		GeminiBatchTimeout:             batchTimeout,
+		OpenAIFrameGridTasks:           openAIFrameGridTasks,
+		OpenAIFrameGridModel:           openAIFrameGridModel,
+		OpenAIFrameGridReasoningEffort: openAIFrameGridEffort,
+		WorkerMode:                     workerMode,
 		Port:                     port,
 	}
 
@@ -274,6 +293,7 @@ func InitWorker() (Worker, error) {
 		validateThinkingLevel("GEMINI_THINKING_CHUNK", cfg.GeminiThinkingChunk),
 		validateThinkingLevel("GEMINI_THINKING_ACTIVITY_REVIEW", cfg.GeminiThinkingActivityReview),
 		openai.ValidateReasoningEffort(cfg.OpenAIReasoningEffort),
+		validateOpenAIFrameGridReasoningEffort(cfg.OpenAIFrameGridReasoningEffort),
 		validatePreferredClient(cfg.PreferredClient),
 		chunkFPSErr,
 		concurrencyErr,
@@ -282,6 +302,7 @@ func InitWorker() (Worker, error) {
 		warmupPass2FPSErr,
 		batchTasksErr,
 		batchTimeoutErr,
+		openAIFrameGridTasksErr,
 		workerModeErr,
 		validatePort(cfg.Port),
 		cloudTasksErr,
@@ -494,6 +515,23 @@ func validatePreferredClient(preferred string) error {
 func parseGeminiBatchEnabledTasks(raw string) ([]string, error) {
 	defaultAndAllowed := []string{GeminiBatchTaskVideoSegment, GeminiBatchTaskActivityReview}
 	return parseTaskListEnv("GEMINI_BATCH_ENABLED_TASKS", raw, defaultAndAllowed, defaultAndAllowed)
+}
+
+func parseOpenAIFrameGridTasks(raw string) ([]string, error) {
+	allowed := []string{
+		OpenAIFrameGridTaskActivityReview,
+		OpenAIFrameGridTaskReanalysis,
+		OpenAIFrameGridTaskChunkAnalysisWarmup,
+		OpenAIFrameGridTaskChunkAnalysis,
+	}
+	return parseTaskListEnv("OPENAI_FRAME_GRID_TASKS", raw, []string{}, allowed)
+}
+
+func validateOpenAIFrameGridReasoningEffort(effort string) error {
+	if err := openai.ValidateReasoningEffort(effort); err != nil {
+		return fmt.Errorf("invalid OPENAI_FRAME_GRID_REASONING_EFFORT %q: must be one of low, medium, high, xhigh, max", effort)
+	}
+	return nil
 }
 
 func loadCloudTasksConfig() ([]string, string, string, string, error) {

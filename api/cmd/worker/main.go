@@ -140,6 +140,7 @@ func main() {
 	defer w.QueueInspector.Close()
 	w.MediaRunner = media.NewRunner(true, logger.Log)
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
+	w.ChunkFPS = cfg.GeminiChunkFPS
 	w.WarmupPass2FPS = cfg.GeminiWarmupPass2FPS
 	w.ActivityReviewThinkingLevel = cfg.GeminiThinkingActivityReview
 	w.GeminiBatchEnabled = cfg.GeminiBatchEnabled
@@ -148,6 +149,12 @@ func main() {
 		w.GeminiBatchEnabledTasks[task] = true
 	}
 	w.GeminiBatchTimeout = cfg.GeminiBatchTimeout
+	w.OpenAIFrameGridTasks = make(map[string]bool, len(cfg.OpenAIFrameGridTasks))
+	for _, task := range cfg.OpenAIFrameGridTasks {
+		w.OpenAIFrameGridTasks[task] = true
+	}
+	w.OpenAIFrameGridModel = cfg.OpenAIFrameGridModel
+	w.OpenAIFrameGridReasoningEffort = cfg.OpenAIFrameGridReasoningEffort
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -177,6 +184,9 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
 		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
 		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
+		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
+		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
+		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
 	)
 
 	go func() {
@@ -258,6 +268,9 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
 		zap.Strings("gemini_batch_enabled_tasks", cfg.GeminiBatchEnabledTasks),
 		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
+		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
+		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
+		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
 	)
 
 	go func() {

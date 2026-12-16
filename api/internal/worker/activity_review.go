@@ -13,6 +13,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/sensor"
@@ -471,6 +472,8 @@ func (w *Worker) activityReviewFrameGridOptions() FrameGridOptions {
 	return FrameGridOptions{
 		FormatSecondsBadge: true,
 		ThinkingLevel:      w.activityReviewThinkingLevel(),
+		Task:               config.OpenAIFrameGridTaskActivityReview,
+		SchemaName:         "activity_review_observations",
 	}
 }
 
