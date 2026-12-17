@@ -218,7 +218,10 @@ test('installation checks the index before changing Git configuration', (t) => {
 
 test('missing Node.js, checker, or Git index inspection fails closed', (t) => {
   const f = fixture(t);
-  const withoutNode = f.run('/bin/sh', ['.githooks/pre-commit'], { env: { PATH: '' } });
+  // Empty PATH and no HOME/NVM_DIR: must not leak host nvm into the failure case.
+  const withoutNode = f.run('/bin/sh', ['.githooks/pre-commit'], {
+    env: { PATH: '', HOME: path.join(f.root, 'no-home'), NVM_DIR: '' },
+  });
   assert.notEqual(withoutNode.status, 0);
   assert.match(withoutNode.output, /Node.js is required/);
   f.write('README.md', 'safe\n');
@@ -228,4 +231,32 @@ test('missing Node.js, checker, or Git index inspection fails closed', (t) => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'wod-hook-outside-'));
   t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
   f.blocked(f.run(process.execPath, [path.join(sourceRoot, 'scripts/check-private-files.cjs')], { cwd: outside }));
+});
+
+test('pre-commit recovers Node.js from NVM_DIR when node is absent from PATH', (t) => {
+  const f = fixture(t);
+  const nodeDir = path.dirname(process.execPath);
+  const nvmDir = path.join(f.root, 'fake-nvm');
+  fs.mkdirSync(nvmDir);
+  fs.writeFileSync(
+    path.join(nvmDir, 'nvm.sh'),
+    `PATH=${JSON.stringify(nodeDir)}:\${PATH:-}\nexport PATH\n`,
+  );
+
+  // Mimic Cursor Git: system tools remain, but nvm's node directory is gone.
+  const leanPath = f.env.PATH.split(path.delimiter)
+    .filter((entry) => entry && entry !== nodeDir && !entry.includes(`${path.sep}.nvm${path.sep}`))
+    .join(path.delimiter);
+  assert.ok(!leanPath.split(path.delimiter).includes(nodeDir));
+
+  f.write('README.md', 'safe\n');
+  f.ok(f.git('add', 'README.md'));
+  f.ok(f.run('git', ['commit', '-m', 'nvm recovery'], {
+    env: {
+      ...f.env,
+      PATH: leanPath,
+      NVM_DIR: nvmDir,
+      HOME: path.join(f.root, 'no-home'),
+    },
+  }));
 });
