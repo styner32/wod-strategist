@@ -75,6 +75,23 @@ describe('sensor timeline interaction', () => {
     await act(async () => renderer.unmount());
   });
 
+  it('can refresh a pending request and retry after failure while a previous timeline exists', async () => {
+    const refresh = jest.fn();
+    const retry = jest.fn();
+    const panel = (status: 'pending' | 'failed', error?: string) => createElement(SensorTimelinePanel, {
+      timelineResponse: { ...response, status }, onReprocess: retry,
+      onRefreshStatus: status === 'pending' ? refresh : undefined, reprocessError: error,
+    });
+    await act(async () => renderer.update(panel('pending')));
+    await act(async () => renderer.root.findByType('button').props.onClick({}));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(retry).not.toHaveBeenCalled();
+    await act(async () => renderer.update(panel('failed', 'Task enqueue failed')));
+    expect(renderedText(renderer)).toContain('Task enqueue failed');
+    await act(async () => renderer.root.findByType('button').props.onClick({}));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
   it('shows the missing 5-second selection and seeks that exact time on click', async () => {
     await act(async () => renderer.root.findByType('svg').props.onPointerDown(pointerAt(5000)));
     await act(async () => renderer.root.findByType('svg').props.onPointerUp(pointerAt(5000)));

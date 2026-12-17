@@ -577,10 +577,13 @@ export function SessionDetailPage() {
   });
 
   const reprocessSensorMutation = useMutation({
-    mutationFn: () => historyApi.reprocessSensor(sessionId!, profileId!),
-    onSuccess: async () => {
+    mutationFn: (target: { sessionId: string; profileId: number }) =>
+      historyApi.reprocessSensor(target.sessionId, target.profileId),
+    onSettled: async (_result, _error, { sessionId, profileId }) => {
       const sessionKey = `${sessionId}:${profileId}`;
-      sensorPollingBudget.current = { sessionKey, startedAtMs: Date.now() };
+      if (sensorPollingBudget.current.sessionKey === sessionKey) {
+        sensorPollingBudget.current.startedAtMs = Date.now();
+      }
       await Promise.allSettled([
         queryClient.invalidateQueries({
           queryKey: ["sensor-timeline", sessionId, profileId],
@@ -850,7 +853,12 @@ export function SessionDetailPage() {
     fallbackTime: currentTime,
   });
 
-  const { data: sensorTimelineResponse, isLoading: sensorTimelineLoading } =
+  const {
+    data: sensorTimelineResponse,
+    isLoading: sensorTimelineLoading,
+    isError: sensorTimelineFailed,
+    refetch: refetchSensorTimeline,
+  } =
     useQuery({
       queryKey: sensorTimelineQueryKey(
         sessionId,
@@ -899,6 +907,17 @@ export function SessionDetailPage() {
       },
       retry: false,
     });
+
+  const timelineStatus = sensorTimelineResponse?.status;
+  useEffect(() => {
+    if (sessionId && ["UPLOADING", "PENDING", "RUNNING"].includes(analysis?.sensor_state ?? "") &&
+      timelineStatus && ["completed", "limited", "failed", "unavailable"].includes(timelineStatus)) {
+      void queryClient.invalidateQueries({ queryKey: ["session-analysis", sessionId] });
+    }
+  }, [sessionId, analysis?.sensor_state, timelineStatus, queryClient]);
+
+  const reprocessingThisSession = reprocessSensorMutation.variables?.sessionId === sessionId &&
+    reprocessSensorMutation.variables?.profileId === profileId;
 
   const { data: h10MemoryData } = useQuery({
     queryKey: ["h10-memory", profileId, sessionId],
@@ -1372,11 +1391,16 @@ export function SessionDetailPage() {
               onSeekMedia={handleTimelineSeek}
               isMergedVideo={effectiveVideoKind === "merged"}
               onReprocess={
-                sessionId && profileId
-                  ? () => reprocessSensorMutation.mutate()
+                sessionId && profileId && !isArchived && !analysis.automatic_processing_cancelled_at
+                  ? () => reprocessSensorMutation.mutate({ sessionId, profileId })
                   : undefined
               }
-              isReprocessing={reprocessSensorMutation.isPending}
+              isReprocessing={reprocessingThisSession && reprocessSensorMutation.isPending}
+              reprocessError={reprocessingThisSession ? reprocessSensorMutation.error?.message : undefined}
+              onRefreshStatus={sensorTimelineFailed || sensorTimelineResponse?.status === "pending" ? () => {
+                sensorPollingBudget.current.startedAtMs = Date.now();
+                void refetchSensorTimeline();
+              } : undefined}
               sessionId={sessionId}
               profileId={profileId}
               h10MemoryData={h10MemoryData}

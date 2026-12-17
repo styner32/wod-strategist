@@ -26,6 +26,8 @@ export interface SensorTimelinePanelProps {
   isMergedVideo?: boolean;
   onReprocess?: () => Promise<void> | void;
   isReprocessing?: boolean;
+  reprocessError?: string;
+  onRefreshStatus?: () => void;
   sessionId?: string;
   profileId?: number;
   h10MemoryData?: unknown;
@@ -55,6 +57,8 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
   isMergedVideo = true,
   onReprocess,
   isReprocessing,
+  reprocessError,
+  onRefreshStatus,
   h10MemoryData,
 }: SensorTimelinePanelProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -391,6 +395,21 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
     ],
   );
 
+  const statusActions = (
+    <>
+      {reprocessError && (
+        <p role="alert" className="mt-2 text-sm text-error">
+          {labels.reprocessFailed} {reprocessError}
+        </p>
+      )}
+      {onRefreshStatus && (
+        <button type="button" className="mt-2 text-sm text-accent underline" onClick={onRefreshStatus}>
+          {labels.refreshStatus}
+        </button>
+      )}
+    </>
+  );
+
   // States: loading, pending, empty, failed
   if (isLoading || timelineResponse?.status === "pending") {
     return (
@@ -408,6 +427,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
           <div className="w-5 h-5 border-2 border-accent border-t-transparent rounded-full animate-spin mr-3" />
           {labels.processing}
         </div>
+        {statusActions}
       </section>
     );
   }
@@ -435,6 +455,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             {isReprocessing ? labels.reprocessing : labels.reprocess}
           </button>
         )}
+        {statusActions}
       </section>
     );
   }
@@ -450,6 +471,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
         <p className="text-sm text-text-muted">
           {isPastSession ? labels.unavailable : labels.empty}
         </p>
+        {statusActions}
       </section>
     );
   }
@@ -462,6 +484,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
       onKeyDown={handleKeyDown}
       role="region"
     >
+      {statusActions}
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex items-center gap-3">
