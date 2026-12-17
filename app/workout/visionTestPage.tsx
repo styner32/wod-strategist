@@ -4,6 +4,7 @@ import { flushEnvironmentUploads } from "../../features/environment/store";
 import { useEnvironmentRecorder } from "../../features/environment/useEnvironmentRecorder";
 import { EnvironmentLiveCard } from "../../features/environment/EnvironmentCard";
 import { useLiveWorkoutFeedback } from "../../features/wod/useLiveWorkoutFeedback";
+import { LiveFeedbackList } from "../../features/wod/ui/LiveFeedbackList";
 import { useIsFocused } from "expo-router/react-navigation";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import * as MediaLibrary from "expo-media-library/legacy";
@@ -623,17 +624,12 @@ function VisionTestPageContent() {
   const profileId = useProfileStore((s) => s.activeProfileId);
   const activeRecordingProfile = useRef(profileId); activeRecordingProfile.current = profileId;
   const liveFeedback = useLiveWorkoutFeedback(isRecording, profileId ?? 0, liveFeedbackSessionIdRef, recordingStartTime);
-  const chunkFeedback = liveFeedback.coaching;
+  const { feedbackItems } = liveFeedback;
   const [isFeedbackCollapsed, setIsFeedbackCollapsed] = useState(false);
-  const prevChunkFeedbackRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (chunkFeedback && chunkFeedback !== prevChunkFeedbackRef.current) {
-      setIsFeedbackCollapsed(false);
-      prevChunkFeedbackRef.current = chunkFeedback;
-    }
-  }, [chunkFeedback]);
-
+  const telemetryScroll = useRef<ScrollView>(null);
+  const showLatestFeedback = useCallback(() => {
+    telemetryScroll.current?.scrollTo({ y: 0, animated: false });
+  }, []);
 
   const observedMovements = liveFeedback.summary?.available
     ? liveFeedback.summary.movements
@@ -1445,6 +1441,7 @@ function VisionTestPageContent() {
       bpmRef.current = 0;
       isRecordingRef.current = true;
       setIsRecording(true);
+      setIsFeedbackCollapsed(false);
       setIsPaused(false);
       useAuthStore.getState().setRecordingActive(true);
       accumulatedMs.current = 0;
@@ -2286,6 +2283,7 @@ function VisionTestPageContent() {
           {/* Telemetry Section (Scrollable Cards - Visible only when expanded) */}
           {isTelemetryExpanded && (
             <ScrollView
+              ref={telemetryScroll}
               testID="recording-telemetry"
               style={styles.telemetryScrollView}
               contentContainerStyle={[styles.telemetryContent, isLandscapeLayout && styles.telemetryContentLandscape]}
@@ -2293,7 +2291,7 @@ function VisionTestPageContent() {
               showsVerticalScrollIndicator={false}
             >
               {/* Card 1: 실시간 피드백 (Live Coaching Feedback) */}
-              {!previewOnly && (isRecording || chunkFeedback || liveFeedback.captureAdvice || liveFeedback.summary?.available) && (
+              {!previewOnly && isRecording && (
                 <View style={styles.feedbackCardWrapper}>
                   {isFeedbackCollapsed ? (
                     <TouchableOpacity
@@ -2306,7 +2304,7 @@ function VisionTestPageContent() {
                       <View style={styles.collapsedFeedbackContent}>
                         <IconSymbol name="sparkles" size={14} color="#30D158" />
                         <Text style={styles.collapsedFeedbackText} numberOfLines={1}>
-                          {chunkFeedback ||
+                          {feedbackItems[0]?.text ||
                             liveFeedback.captureAdvice ||
                             t("overlay.feedback.collapsedLabel")}
                         </Text>
@@ -2320,20 +2318,22 @@ function VisionTestPageContent() {
                     </TouchableOpacity>
                   ) : (
                     <View style={styles.feedbackCard}>
-                      <View style={styles.feedbackHeader}>
-                        <View style={styles.feedbackHeaderLeft}>
+                      <View style={[styles.feedbackHeader, isLandscapeLayout && styles.cardHeaderLandscape]}>
+                        <View style={[styles.feedbackHeaderLeft, isLandscapeLayout && styles.cardTitleLandscape]}>
                           <IconSymbol name="sparkles" size={15} color="#30D158" />
                           <Text style={styles.feedbackTitle} numberOfLines={1}>
                             {t("overlay.feedback.title")}
                           </Text>
                         </View>
                         <View style={styles.feedbackHeaderRight}>
-                          {!isLandscapeLayout && <View style={styles.badgeActivePill}>
+                          <View style={styles.badgeActivePill}>
                             <View style={styles.activeDot} />
                             <Text style={styles.badgeActiveText}>
-                              {t("overlay.recording.feedbackActive")}
+                              {feedbackItems.length > 0
+                                ? t("overlay.feedback.total", { count: feedbackItems.length })
+                                : t("overlay.recording.feedbackActive")}
                             </Text>
-                          </View>}
+                          </View>
                           <TouchableOpacity
                             style={styles.collapseBtn}
                             onPress={() => setIsFeedbackCollapsed(true)}
@@ -2349,19 +2349,12 @@ function VisionTestPageContent() {
                         </View>
                       </View>
 
-                      {liveFeedback.captureAdvice && (
-                        <View style={styles.adviceRow}>
-                          <IconSymbol name="camera.fill" size={14} color="#FFD28A" />
-                          <Text style={styles.adviceText}>
-                            {t("activity.camera")}: {liveFeedback.captureAdvice}
-                          </Text>
-                        </View>
-                      )}
-
-                      {chunkFeedback && (
-                        <Text style={styles.coachingText}>{chunkFeedback}</Text>
-                      )}
-
+                      <LiveFeedbackList
+                        key={`${profileId}/${liveFeedback.sessionId}/${locale}`}
+                        items={feedbackItems}
+                        captureAdvice={liveFeedback.captureAdvice}
+                        onShowLatest={showLatestFeedback}
+                      />
                     </View>
                   )}
                 </View>
@@ -3078,6 +3071,7 @@ const styles = StyleSheet.create({
   },
   feedbackHeaderRight: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
   },
@@ -3116,20 +3110,6 @@ const styles = StyleSheet.create({
     color: "#94A3B8",
     fontSize: 10,
     fontWeight: "600",
-  },
-  adviceRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: "rgba(255, 210, 138, 0.08)",
-    padding: 8,
-    borderRadius: 8,
-  },
-  adviceText: {
-    color: "#FFD28A",
-    fontSize: 12,
-    fontWeight: "600",
-    flex: 1,
   },
   coachingText: {
     color: "#E2E8F0",

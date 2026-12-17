@@ -507,6 +507,12 @@
     "uploaded": "%{count}개 업로드 완료",
     "feedback": {
       "title": "실시간 피드백",
+      "total": "%{count}건",
+      "captureTime": "녹화 시작 기준 · 일시정지 시간 포함",
+      "empty": "아직 도착한 피드백이 없어요.",
+      "showOlder": "이전 피드백 %{count}건 더 보기",
+      "showLatest": "최신 피드백 보기",
+      "showNew": "최신 보기 · 새 피드백 %{count}건",
       "collapse": "접기",
       "expand": "펼치기",
       "collapsedLabel": "실시간 피드백"
