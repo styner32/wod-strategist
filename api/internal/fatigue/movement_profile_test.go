@@ -72,9 +72,57 @@ var _ = Describe("GetMovementProfile and catalog additions", func() {
 
 	It("returns zero profile for non-load mobility movements including Quadruped Hold", func() {
 		Expect(fatigue.IsNonLoadMovement("Quadruped Hold")).To(BeTrue())
-		for _, mov := range []string{"Runner's Lunge", "Quadruped Hold", "Chest Stretch", "Mobility"} {
+		for _, mov := range []string{
+			"Runner's Lunge",
+			"Quadruped Hold",
+			"Chest Stretch",
+			"Mobility",
+			"Banded Hip Mobilization",
+			"Banded Ankle Mobilization",
+		} {
+			Expect(fatigue.IsNonLoadMovement(mov)).To(BeTrue(), mov)
 			Expect(fatigue.GetMovementProfile(mov)).To(Equal(fatigue.MovementLoadProfile{}), mov)
 		}
+	})
+
+	It("keeps jump-rope StrainPerRep aligned with high cadence instead of rep-based bodyweight exercises", func() {
+		su := fatigue.GetMovementProfile("Single-under")
+		du := fatigue.GetMovementProfile("Double-under")
+		cross := fatigue.GetMovementProfile("Crossover")
+		air := fatigue.GetMovementProfile("Air Squat")
+
+		Expect(su.StrainPerRep).To(BeNumerically(">", 0.0))
+		Expect(su.StrainPerRep).To(BeNumerically("<", du.StrainPerRep))
+		Expect(du.StrainPerRep).To(BeNumerically("<", cross.StrainPerRep))
+		Expect(cross.StrainPerRep).To(BeNumerically("<", air.StrainPerRep))
+
+		// 100 Double-unders (~1 min at ~100 reps/min) should stay on the same order of magnitude as 1 min * StrainPerMin (14.0).
+		_, duStrain, ok := fatigue.ComputeIntervalRawStrain(
+			makeRepInterval("du-1", "Double-under", 0, 100, 0.6, nil),
+			fatigue.ConfirmedRecordIndex{},
+			nil,
+			nil,
+		)
+		Expect(ok).To(BeTrue())
+		Expect(duStrain).To(BeNumerically("~", 12.0, 0.1))
+	})
+
+	It("resolves Kettlebell compound lifts and Goblet Squat to Tier 4 weighted profiles", func() {
+		for _, mov := range []string{
+			"Double Kettlebell Hang Power Snatch",
+			"Double Kettlebell Hang Power Clean",
+			"Kettlebell Front Rack Squat",
+		} {
+			prof := fatigue.GetMovementProfile(mov)
+			Expect(prof.StrainPerRep).To(BeNumerically("~", 1.10, 0.01), mov)
+			Expect(prof.RefKg).To(Equal(15.0), mov)
+			Expect(prof.RefBasis).To(Equal(fatigue.LoadBasisPerImplement), mov)
+		}
+
+		goblet := fatigue.GetMovementProfile("Goblet Squat")
+		Expect(goblet.StrainPerRep).To(BeNumerically("~", 0.95, 0.01))
+		Expect(goblet.RefKg).To(Equal(20.0))
+		Expect(goblet.RefBasis).To(Equal(fatigue.LoadBasisTotal))
 	})
 
 	It("adds missing catalog weights (Split Jerk, Squat Clean) and falls back to default for unknown movements", func() {
