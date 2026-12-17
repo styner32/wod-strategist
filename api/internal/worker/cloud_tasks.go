@@ -47,25 +47,27 @@ type CloudTasksTaskEnvelope struct {
 
 // CloudTasksConfig configures selective routing of asynq tasks to Google Cloud Tasks.
 type CloudTasksConfig struct {
-	EnabledTypes   []string
-	QueuePath      string
-	TargetURL      string
-	ServiceAccount string
-	Logger         *zap.Logger
-	EnqueueTimeout time.Duration
+	EnabledTypes    []string
+	QueuePath       string
+	SensorQueuePath string
+	TargetURL       string
+	ServiceAccount  string
+	Logger          *zap.Logger
+	EnqueueTimeout  time.Duration
 }
 
 // RoutingQueueClient selectively dispatches configured task types to Google Cloud Tasks
 // and delegates non-enabled task types to the underlying Redis Asynq QueueClient.
 // Cloud Tasks-enabled task types never fall back to Redis Asynq.
 type RoutingQueueClient struct {
-	fallback       QueueClient
-	tasksService   *cloudtasks.Service
-	enabledTypes   map[string]bool
-	queuePath      string
-	serviceAccount string
-	enqueueTimeout time.Duration
-	logger         *zap.Logger
+	fallback        QueueClient
+	tasksService    *cloudtasks.Service
+	enabledTypes    map[string]bool
+	queuePath       string
+	sensorQueuePath string
+	serviceAccount  string
+	enqueueTimeout  time.Duration
+	logger          *zap.Logger
 
 	mu        sync.RWMutex
 	targetURL string
@@ -92,14 +94,15 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 	}
 
 	return &RoutingQueueClient{
-		fallback:       fallback,
-		tasksService:   tasksService,
-		enabledTypes:   enabled,
-		queuePath:      strings.TrimSpace(cfg.QueuePath),
-		targetURL:      strings.TrimSpace(cfg.TargetURL),
-		serviceAccount: strings.TrimSpace(cfg.ServiceAccount),
-		enqueueTimeout: enqueueTimeout,
-		logger:         logger,
+		fallback:        fallback,
+		tasksService:    tasksService,
+		enabledTypes:    enabled,
+		queuePath:       strings.TrimSpace(cfg.QueuePath),
+		sensorQueuePath: strings.TrimSpace(cfg.SensorQueuePath),
+		targetURL:       strings.TrimSpace(cfg.TargetURL),
+		serviceAccount:  strings.TrimSpace(cfg.ServiceAccount),
+		enqueueTimeout:  enqueueTimeout,
+		logger:          logger,
 	}
 }
 
@@ -109,6 +112,44 @@ func (r *RoutingQueueClient) RoutesToCloudTasks(taskType string) bool {
 		return false
 	}
 	return r.isEnabled(taskType)
+}
+
+func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
+	switch taskType {
+	case TypeActivityReview:
+		return r.queuePath
+	case TypeSensorTelemetry:
+		return r.sensorQueuePath
+	default:
+		return ""
+	}
+}
+
+// HasCloudTasksQueue reports whether this task type has a queue to drain after rollback.
+func (r *RoutingQueueClient) HasCloudTasksQueue(taskType string) bool {
+	return r != nil && r.taskQueuePath(taskType) != ""
+}
+
+// CloudTaskExists checks the named delivery, including after its producer flag is disabled.
+// taskID is the original Asynq task ID passed to Enqueue, before Cloud Tasks sanitization.
+func (r *RoutingQueueClient) CloudTaskExists(ctx context.Context, taskType, taskID string) (bool, error) {
+	if !r.HasCloudTasksQueue(taskType) || r.tasksService == nil {
+		return false, ErrCloudTasksConfigIncomplete
+	}
+	id := sanitizeCloudTaskID(taskID)
+	if id == "" {
+		return false, errors.New("cloud tasks lookup requires a task ID")
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.enqueueTimeout)
+	defer cancel()
+
+	name := r.taskQueuePath(taskType) + "/tasks/" + id
+	_, err := r.tasksService.Projects.Locations.Queues.Tasks.Get(name).Fields("name").Context(ctx).Do()
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // WithTargetURL sets the Cloud Tasks HTTP target URL and returns r.
@@ -150,11 +191,12 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	}
 
 	targetURL := r.getTargetURL()
-	if r.tasksService == nil || r.queuePath == "" || targetURL == "" {
+	queuePath := r.taskQueuePath(task.Type())
+	if r.tasksService == nil || queuePath == "" || targetURL == "" {
 		r.logger.Error("Cloud Tasks config incomplete; refusing enqueue",
 			zap.String("task_type", task.Type()),
 			zap.Bool("has_service", r.tasksService != nil),
-			zap.Bool("has_queue", r.queuePath != ""),
+			zap.Bool("has_queue", queuePath != ""),
 			zap.Bool("has_target_url", targetURL != ""))
 		return nil, ErrCloudTasksConfigIncomplete
 	}
@@ -216,14 +258,14 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	var sanitizedID string
 	if parsed.taskID != "" {
 		sanitizedID = sanitizeCloudTaskID(parsed.taskID)
-		ctTask.Name = strings.TrimRight(r.queuePath, "/") + "/tasks/" + sanitizedID
+		ctTask.Name = queuePath + "/tasks/" + sanitizedID
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), r.enqueueTimeout)
 	defer cancel()
 
 	created, err := r.tasksService.Projects.Locations.Queues.Tasks.Create(
-		r.queuePath,
+		queuePath,
 		&cloudtasks.CreateTaskRequest{Task: ctTask},
 	).Context(ctx).Do()
 	if err != nil {

@@ -2,11 +2,14 @@ package controllers_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	. "github.com/onsi/ginkgo/v2"
@@ -14,6 +17,9 @@ import (
 	"github.com/wod-strategist/api/internal/controllers"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/worker"
+	"google.golang.org/api/cloudtasks/v2"
+	"google.golang.org/api/option"
 )
 
 var _ = Describe("Sensor Handlers", func() {
@@ -434,6 +440,132 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-upload calculation ve
 	})
 })
 
+var _ = Describe("POST /api/v1/sessions/:session_id/sensor-complete", Ordered, ContinueOnFailure, func() {
+	const (
+		sid       = "WOD-20260908-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
+		requestID = "a0000000-0000-0000-0000-000000000001"
+		queue     = "projects/test/locations/asia-northeast3/queues/sensor"
+	)
+	var (
+		router    *gin.Engine
+		transport *testhelpers.MockTransport
+		user      db.User
+		profile   db.Profile
+	)
+
+	BeforeAll(func() {
+		ensureTestDB()
+		transport = testhelpers.NewMockTransport()
+		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		service, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
+		Expect(err).NotTo(HaveOccurred())
+		redis := testhelpers.NewQueueClient()
+		DeferCleanup(redis.Close)
+		routing := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
+			EnabledTypes:    []string{worker.TypeSensorTelemetry},
+			SensorQueuePath: queue,
+			TargetURL:       "https://worker-http.run.app/tasks",
+		})
+		router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, QueueClient: routing})
+	})
+
+	BeforeEach(func() {
+		testhelpers.CleanupDB(dbConn)
+		testhelpers.FlushRedis()
+		transport.Reset()
+		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
+		Expect(dbConn.First(&user, profile.UserID).Error).To(Succeed())
+		object := fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_%s.ndjson", profile.ID, sid, requestID)
+		data, err := json.Marshal(controllers.SensorProcessingData{
+			RequestID:         requestID,
+			ObjectName:        object,
+			UploadExpiresAt:   time.Now().Add(time.Hour),
+			ExpectedSizeBytes: 100,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		testhelpers.CreateAnalysisResultWithSession(dbConn, &db.AnalysisResult{
+			SessionID: sid, ProfileID: profile.ID, Status: "COMPLETED",
+			SensorVersion: 1, SensorState: db.SensorStateUploading, SensorProcessing: db.JSONDocument(data),
+		})
+		transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + url.PathEscape(object)).
+			Reply(http.StatusOK).JSON(map[string]string{
+			"generation": "12345", "size": "100", "contentType": "application/x-ndjson",
+		})
+	})
+
+	post := func(action string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(controllers.CompleteSensorUploadRequest{
+			ProfileID: profile.ID, RequestID: requestID, Version: "1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		req := newAuthorizedJSONRequest(http.MethodPost, "/api/v1/sessions/"+sid+"/"+action, string(body), &user)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	expectDispatch := func(status int) {
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queue + "/tasks").
+			Reply(status).JSON(map[string]any{})
+	}
+
+	saved := func() (db.AnalysisResult, controllers.SensorProcessingData) {
+		var row db.AnalysisResult
+		Expect(dbConn.Where("session_id = ?", sid).First(&row).Error).To(Succeed())
+		var processing controllers.SensorProcessingData
+		Expect(json.Unmarshal(row.SensorProcessing, &processing)).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+		return row, processing
+	}
+
+	It("exposes a rejected Cloud Tasks dispatch as a failed upload with the generation available for manual processing", func() {
+		expectDispatch(http.StatusForbidden)
+		w := post("sensor-complete")
+		Expect(w.Code).To(Equal(http.StatusServiceUnavailable), w.Body.String())
+		Expect(decodeMapBody(w)).To(HaveKeyWithValue("error_code", "SENSOR_ENQUEUE_FAILED"))
+		row, proc := saved()
+		Expect(row.SensorState).To(Equal(db.SensorStateFailed))
+		Expect(row.SensorNextAttemptAt).To(BeNil())
+		Expect(proc.LastErrorCode).To(HaveValue(Equal("SENSOR_ENQUEUE_FAILED")))
+		Expect(proc.TargetGeneration).To(HaveValue(Equal("12345")))
+	})
+
+	It("keeps an ambiguous Cloud Tasks dispatch pending and blocks duplicate reprocessing", func() {
+		expectDispatch(http.StatusGatewayTimeout)
+		Expect(post("sensor-complete").Code).To(Equal(http.StatusAccepted))
+		Expect(post("sensor-reprocess").Code).To(Equal(http.StatusConflict))
+		row, proc := saved()
+		Expect(row.SensorState).To(Equal(db.SensorStatePending))
+		Expect(row.SensorNextAttemptAt).To(HaveValue(BeTemporally(">", time.Now())))
+		Expect(proc.CloudTaskID).NotTo(BeEmpty())
+	})
+
+	It("gives manual reprocessing a fresh Cloud Tasks ID tied to the persisted reservation", func() {
+		expectDispatch(http.StatusForbidden)
+		Expect(post("sensor-complete").Code).To(Equal(http.StatusServiceUnavailable))
+		_, failed := saved()
+		transport.Reset()
+		expectDispatch(http.StatusOK)
+		Expect(post("sensor-reprocess").Code).To(Equal(http.StatusAccepted))
+		row, proc := saved()
+		Expect(row.SensorState).To(Equal(db.SensorStatePending))
+		Expect(proc.CloudTaskID).NotTo(Equal(failed.CloudTaskID))
+		Expect(proc.LastErrorCode).To(BeNil())
+		var create cloudtasks.CreateTaskRequest
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &create)).To(Succeed())
+		Expect(create.Task.Name).To(HavePrefix(queue + "/tasks/" + proc.CloudTaskID + "_"))
+		body, err := base64.StdEncoding.DecodeString(create.Task.HttpRequest.Body)
+		Expect(err).NotTo(HaveOccurred())
+		var env worker.CloudTasksTaskEnvelope
+		Expect(json.Unmarshal(body, &env)).To(Succeed())
+		var payload worker.SensorTelemetryPayload
+		Expect(json.Unmarshal(env.Payload, &payload)).To(Succeed())
+		Expect(payload.CloudTaskID).To(Equal(proc.CloudTaskID))
+		Expect(payload.RequestID).To(Equal(requestID))
+	})
+})
+
 var _ = Describe("POST /api/v1/sessions/:session_id/sensor-reprocess", func() {
 	var (
 		router  *gin.Engine
@@ -469,6 +601,35 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-reprocess", func() {
 
 		Expect(w.Code).To(Equal(http.StatusBadRequest))
 		Expect(w.Body.String()).To(ContainSubstring("NO_SENSOR_DATA"))
+	})
+
+	It("retains legacy integrity metadata and clears the prior Cloud Tasks reservation after rollback", func() {
+		sid := "WOD-20260908-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
+		row := testhelpers.CreateAnalysisResultWithSession(dbConn, &db.AnalysisResult{
+			SessionID:     sid,
+			ProfileID:     profile.ID,
+			Status:        "COMPLETED",
+			SensorState:   db.SensorStateFailed,
+			SensorVersion: 1,
+			SensorProcessing: db.JSONDocument(`{
+				"request_id": "old-upload",
+				"cloud_task_id": "previous-dispatch",
+				"object_name": "sensor.ndjson",
+				"target_generation": "12345",
+				"sha256": "prior-digest",
+				"size_bytes": 512
+			}`),
+		})
+		path := fmt.Sprintf("/api/v1/sessions/%s/sensor-reprocess?profile_id=%d", sid, profile.ID)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, newAuthorizedJSONRequest(http.MethodPost, path, "", &user))
+		Expect(w.Code).To(Equal(http.StatusAccepted), w.Body.String())
+		Expect(dbConn.First(&row, row.ID).Error).To(Succeed())
+		var saved map[string]any
+		Expect(json.Unmarshal(row.SensorProcessing, &saved)).To(Succeed())
+		Expect(saved).To(HaveKeyWithValue("sha256", "prior-digest"))
+		Expect(saved).To(HaveKeyWithValue("size_bytes", float64(512)))
+		Expect(saved).NotTo(HaveKey("cloud_task_id"))
 	})
 
 	It("resets FAILED sensor state to PENDING and enqueues task", func() {

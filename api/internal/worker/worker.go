@@ -85,22 +85,31 @@ func getMaxRetry(ctx context.Context, defaultMax int) int {
 	return defaultMax
 }
 
+// SensorCloudTaskCheckDelay allows a newly reserved task to reach Cloud Tasks
+// before recovery checks for a lost dispatch.
+const SensorCloudTaskCheckDelay = 2 * time.Minute
+
 // SensorTelemetryPayload is the minimal queue message for sensor processing.
 type SensorTelemetryPayload struct {
 	AnalysisResultID uint   `json:"analysis_result_id"`
 	ProfileID        uint   `json:"profile_id"`
 	RequestID        string `json:"request_id"`
 	Version          int64  `json:"version"`
+	CloudTaskID      string `json:"cloud_task_id,omitempty"`
 }
 
-// NewSensorTelemetryTask constructs an asynq task for sensor telemetry processing with MaxRetry(0).
+// NewSensorTelemetryTask constructs a Redis-owned sensor task.
 func NewSensorTelemetryTask(analysisResultID, profileID uint, requestID string, version int64) (*asynq.Task, error) {
-	payload, err := json.Marshal(SensorTelemetryPayload{
+	return SensorTelemetryPayload{
 		AnalysisResultID: analysisResultID,
 		ProfileID:        profileID,
 		RequestID:        requestID,
 		Version:          version,
-	})
+	}.Task()
+}
+
+func (p SensorTelemetryPayload) Task() (*asynq.Task, error) {
+	payload, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
 	}

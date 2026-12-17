@@ -80,15 +80,17 @@ func main() {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
-			EnabledTypes:   cfg.CloudTasksEnabledTypes,
-			QueuePath:      cfg.CloudTasksQueuePath,
-			TargetURL:      cfg.CloudTasksTargetURL,
-			ServiceAccount: cfg.CloudTasksServiceAccount,
-			Logger:         logger.Log,
+			EnabledTypes:    cfg.CloudTasksEnabledTypes,
+			QueuePath:       cfg.CloudTasksQueuePath,
+			SensorQueuePath: cfg.CloudTasksSensorQueuePath,
+			TargetURL:       cfg.CloudTasksTargetURL,
+			ServiceAccount:  cfg.CloudTasksServiceAccount,
+			Logger:          logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured for API",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

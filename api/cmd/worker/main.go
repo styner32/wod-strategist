@@ -80,21 +80,24 @@ func main() {
 	defer redisQueueClient.Close()
 
 	var queueClient worker.QueueClient = redisQueueClient
-	if len(cfg.CloudTasksEnabledTypes) > 0 {
+	// A queued sensor task can outlive the producer flag. Keep its lookup client after rollback.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
-			EnabledTypes:   cfg.CloudTasksEnabledTypes,
-			QueuePath:      cfg.CloudTasksQueuePath,
-			TargetURL:      cfg.CloudTasksTargetURL,
-			ServiceAccount: cfg.CloudTasksServiceAccount,
-			Logger:         logger.Log,
+			EnabledTypes:    cfg.CloudTasksEnabledTypes,
+			QueuePath:       cfg.CloudTasksQueuePath,
+			SensorQueuePath: cfg.CloudTasksSensorQueuePath,
+			TargetURL:       cfg.CloudTasksTargetURL,
+			ServiceAccount:  cfg.CloudTasksServiceAccount,
+			Logger:          logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -172,7 +175,7 @@ func main() {
 func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           w.NewHTTPTaskHandler(cfg.CloudTasksEnabledTypes),
+		Handler:           w.NewHTTPTaskHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      35 * time.Minute,

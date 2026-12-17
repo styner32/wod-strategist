@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	gcs "cloud.google.com/go/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
@@ -53,6 +55,7 @@ type CalculationInputsSnapshot struct {
 type SensorProcessingData struct {
 	SchemaVersion     int                       `json:"schema_version"`
 	RequestID         string                    `json:"request_id"`
+	CloudTaskID       string                    `json:"cloud_task_id,omitempty"`
 	BaseVersion       string                    `json:"base_version"`
 	ObjectName        string                    `json:"object_name"`
 	TargetGeneration  *string                   `json:"target_generation"`
@@ -554,7 +557,6 @@ func (ctl *Controller) CompleteSensorUpload(c *gin.Context) {
 	generationStr := strconv.FormatInt(attrs.Generation, 10)
 
 	// 3. Re-acquire lock and update to PENDING
-	var analysisResultID uint
 	txErr := ctl.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		_ = tx.Exec("SET LOCAL lock_timeout = '500ms'").Error
 		_ = tx.Exec("SET LOCAL statement_timeout = '2s'").Error
@@ -576,17 +578,9 @@ func (ctl *Controller) CompleteSensorUpload(c *gin.Context) {
 			return errors.New("request superseded during verification")
 		}
 
-		analysisResultID = lockedRow.ID
-		lockedProcessing.TargetGeneration = &generationStr
-		procJSON, _ := json.Marshal(lockedProcessing)
-		now := time.Now().UTC()
-
-		return tx.Model(&lockedRow).Updates(map[string]any{
-			"sensor_state":           db.SensorStatePending,
-			"sensor_processing":      db.JSONDocument(procJSON),
-			"sensor_next_attempt_at": now,
-			"updated_at":             now,
-		}).Error
+		processing = lockedProcessing
+		processing.TargetGeneration = &generationStr
+		return ctl.reserveSensorTask(tx, &lockedRow, &processing)
 	})
 
 	if txErr != nil {
@@ -594,16 +588,8 @@ func (ctl *Controller) CompleteSensorUpload(c *gin.Context) {
 		return
 	}
 
-	// 4. Enqueue task to asynq (SensorQueue)
-	if ctl.queueClient != nil {
-		task, taskErr := worker.NewSensorTelemetryTask(analysisResultID, req.ProfileID, req.RequestID, versionInt)
-		if taskErr == nil {
-			if _, enqErr := ctl.queueClient.Enqueue(task, asynq.Queue(worker.SensorQueueName), asynq.MaxRetry(0)); enqErr != nil {
-				logger.Log.Warn("failed to enqueue sensor telemetry task immediately (recovery loop will handle it)",
-					zap.Uint("analysis_result_id", analysisResultID),
-					zap.Error(enqErr))
-			}
-		}
+	if !ctl.dispatchSensorTask(c, &row, &processing) {
+		return
 	}
 
 	c.JSON(http.StatusAccepted, CompleteSensorUploadResponse{
@@ -773,48 +759,25 @@ func (ctl *Controller) ReprocessSensor(c *gin.Context) {
 		}
 
 		now := time.Now().UTC()
-		if row.SensorState == db.SensorStateRunning && row.SensorNextAttemptAt != nil && now.Before(*row.SensorNextAttemptAt) {
+		queued := row.SensorState == db.SensorStatePending && processing.CloudTaskID != ""
+		running := row.SensorState == db.SensorStateRunning && row.SensorNextAttemptAt != nil && now.Before(*row.SensorNextAttemptAt)
+		if queued || running {
 			c.JSON(http.StatusConflict, gin.H{"error": "sensor processing is already running", "error_code": "SENSOR_ALREADY_RUNNING"})
 			return errors.New("already running")
 		}
 
-		// Reset execution attempts, lease, and error code
-		processing.Attempts = 0
-		processing.LeaseToken = nil
-		processing.LeaseStartedAt = nil
-		processing.LastErrorCode = nil
-		processing.LastErrorMsg = nil
-		processing.RetryNotBefore = nil
-
-		procJSON, err := json.Marshal(processing)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to serialize sensor processing"})
-			return err
-		}
-
-		nextAttempt := now
-		return tx.Model(&row).Updates(map[string]any{
-			"sensor_state":           db.SensorStatePending,
-			"sensor_processing":      db.JSONDocument(procJSON),
-			"sensor_next_attempt_at": &nextAttempt,
-			"updated_at":             now,
-		}).Error
+		return ctl.reserveSensorTask(tx, &row, &processing)
 	})
 
 	if txErr != nil {
+		if !c.Writer.Written() {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reserve sensor task"})
+		}
 		return
 	}
 
-	// Enqueue task to asynq sensor queue
-	if ctl.queueClient != nil {
-		task, taskErr := worker.NewSensorTelemetryTask(row.ID, req.ProfileID, processing.RequestID, row.SensorVersion)
-		if taskErr == nil {
-			if _, enqErr := ctl.queueClient.Enqueue(task, asynq.Queue(worker.SensorQueueName), asynq.MaxRetry(0)); enqErr != nil {
-				logger.Log.Warn("failed to enqueue sensor telemetry task immediately on reprocess (recovery loop will handle it)",
-					zap.Uint("analysis_result_id", row.ID),
-					zap.Error(enqErr))
-			}
-		}
+	if !ctl.dispatchSensorTask(c, &row, &processing) {
+		return
 	}
 
 	c.JSON(http.StatusAccepted, ReprocessSensorResponse{
@@ -822,4 +785,102 @@ func (ctl *Controller) ReprocessSensor(c *gin.Context) {
 		SessionID: sessionID,
 		State:     db.SensorStatePending,
 	})
+}
+
+// A manual reprocess reuses the upload request and version. Reserve a fresh
+// dispatch ID under the row lock so late deliveries cannot claim the new run.
+func (ctl *Controller) reserveSensorTask(tx *gorm.DB, row *db.AnalysisResult, processing *SensorProcessingData) error {
+	now := time.Now().UTC()
+	nextCheck := now
+	processing.CloudTaskID = ""
+	if routing, ok := ctl.queueClient.(*worker.RoutingQueueClient); ok && routing.RoutesToCloudTasks(worker.TypeSensorTelemetry) {
+		processing.CloudTaskID = "sensor-" + uuid.NewString()
+		nextCheck = now.Add(worker.SensorCloudTaskCheckDelay)
+	}
+	// Patch only execution fields. Historical uploads may still use size_bytes
+	// and sha256 in place of the current expected_* keys.
+	reservation := map[string]any{
+		"target_generation": processing.TargetGeneration,
+		"attempts":          0,
+		"lease_token":       nil,
+		"lease_started_at":  nil,
+		"last_error_code":   nil,
+	}
+	if processing.CloudTaskID != "" {
+		reservation["cloud_task_id"] = processing.CloudTaskID
+	}
+	data, err := json.Marshal(reservation)
+	if err != nil {
+		return err
+	}
+	return tx.Model(row).Updates(map[string]any{
+		"sensor_state":           db.SensorStatePending,
+		"sensor_processing":      gorm.Expr("(sensor_processing - 'cloud_task_id' - 'retry_not_before' - 'last_error_msg') || ?::jsonb", string(data)),
+		"sensor_next_attempt_at": nextCheck,
+		"updated_at":             now,
+	}).Error
+}
+
+// Dispatch only after commit. Redis recovery handles its own enqueue failures.
+// An ambiguous Cloud Tasks response stays pending until recovery checks the task.
+func (ctl *Controller) dispatchSensorTask(c *gin.Context, row *db.AnalysisResult, processing *SensorProcessingData) bool {
+	if ctl.queueClient == nil {
+		return true
+	}
+	payload := worker.SensorTelemetryPayload{
+		AnalysisResultID: row.ID,
+		ProfileID:        row.ProfileID,
+		RequestID:        processing.RequestID,
+		Version:          row.SensorVersion,
+		CloudTaskID:      processing.CloudTaskID,
+	}
+	task, err := payload.Task()
+	if err == nil {
+		opts := []asynq.Option{asynq.Queue(worker.SensorQueueName), asynq.MaxRetry(0)}
+		if payload.CloudTaskID != "" {
+			opts = append(opts, asynq.TaskID(payload.CloudTaskID), asynq.Timeout(3*time.Minute))
+		}
+		_, err = ctl.queueClient.Enqueue(task, opts...)
+	}
+	if err == nil {
+		return true
+	}
+	logger.Log.Warn("sensor telemetry enqueue failed", zap.Uint("analysis_result_id", row.ID),
+		zap.String("cloud_task_id", payload.CloudTaskID), zap.Error(err))
+	if payload.CloudTaskID == "" || worker.IsUncertainEnqueueError(err) || errors.Is(err, asynq.ErrTaskIDConflict) {
+		return true
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancel()
+	const code = "SENSOR_ENQUEUE_FAILED"
+	result := ctl.db.WithContext(ctx).Model(&db.AnalysisResult{}).
+		Where("id = ? AND sensor_version = ? AND sensor_state = ?", row.ID, row.SensorVersion, db.SensorStatePending).
+		Where("sensor_processing->>'cloud_task_id' = ?", payload.CloudTaskID).
+		Where("archived_at IS NULL AND automatic_processing_cancelled_at IS NULL").
+		Updates(map[string]any{
+			"sensor_state":           db.SensorStateFailed,
+			"sensor_next_attempt_at": nil,
+			"sensor_processing":      gorm.Expr("sensor_processing || jsonb_build_object('last_error_code', ?::text)", code),
+		})
+	if result.Error != nil {
+		logger.Log.Error("failed to record sensor dispatch failure", zap.Error(result.Error))
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "sensor dispatch status unavailable"})
+		return false
+	}
+	if result.RowsAffected == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "sensor request superseded", "error_code": "SENSOR_REQUEST_SUPERSEDED"})
+		return false
+	}
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"accepted":   false,
+		"state":      db.SensorStateFailed,
+		"error":      "sensor dispatch failed",
+		"error_code": code,
+		"retryable":  false,
+		"request_id": processing.RequestID,
+		"version":    strconv.FormatInt(row.SensorVersion, 10),
+		"session_id": row.SessionID,
+	})
+	return false
 }

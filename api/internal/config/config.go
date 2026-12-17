@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,9 +34,10 @@ const (
 	OpenAIFrameGridTaskChunkAnalysisWarmup = "chunk:analysis:warmup"
 	OpenAIFrameGridTaskChunkAnalysis       = "chunk:analysis"
 
-	WorkerModeAsynq              = "asynq"
-	WorkerModeHTTP               = "http"
-	CloudTasksTaskActivityReview = "activity:review"
+	WorkerModeAsynq               = "asynq"
+	WorkerModeHTTP                = "http"
+	CloudTasksTaskActivityReview  = "activity:review"
+	CloudTasksTaskSensorTelemetry = "sensor:telemetry"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -57,10 +59,12 @@ type Common struct {
 	RedisURL                 string
 	GCSBucketName            string
 	AppEnv                   string
-	CloudTasksEnabledTypes   []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
-	CloudTasksQueuePath      string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
-	CloudTasksTargetURL      string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
-	CloudTasksServiceAccount string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
+
+	CloudTasksEnabledTypes    []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePath       string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
+	CloudTasksSensorQueuePath string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
+	CloudTasksTargetURL       string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount  string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -125,10 +129,12 @@ func InitServer() (Server, error) {
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
-			CloudTasksEnabledTypes:   cloudTasksEnabledTypes,
-			CloudTasksQueuePath:      cloudTasksQueuePath,
-			CloudTasksTargetURL:      cloudTasksTargetURL,
-			CloudTasksServiceAccount: cloudTasksServiceAccount,
+
+			CloudTasksEnabledTypes:    cloudTasksEnabledTypes,
+			CloudTasksQueuePath:       cloudTasksQueuePath,
+			CloudTasksSensorQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
+			CloudTasksTargetURL:       cloudTasksTargetURL,
+			CloudTasksServiceAccount:  cloudTasksServiceAccount,
 		},
 		JWTSigningSecret:           strings.TrimSpace(os.Getenv("JWT_SIGNING_SECRET")),
 		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -178,8 +184,7 @@ func InitServer() (Server, error) {
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
 		cloudTasksErr,
-		validateCloudTasksQueuePath(cfg.CloudTasksQueuePath),
-		validateCloudTasksTargetURL(cfg.CloudTasksTargetURL),
+		validateCloudTasksConfig(cfg.Common, false),
 	); err != nil {
 		return Server{}, err
 	}
@@ -254,10 +259,12 @@ func InitWorker() (Worker, error) {
 			RedisURL:                 strings.TrimSpace(os.Getenv("REDIS_URL")),
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
-			CloudTasksEnabledTypes:   cloudTasksEnabledTypes,
-			CloudTasksQueuePath:      cloudTasksQueuePath,
-			CloudTasksTargetURL:      cloudTasksTargetURL,
-			CloudTasksServiceAccount: cloudTasksServiceAccount,
+
+			CloudTasksEnabledTypes:    cloudTasksEnabledTypes,
+			CloudTasksQueuePath:       cloudTasksQueuePath,
+			CloudTasksSensorQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
+			CloudTasksTargetURL:       cloudTasksTargetURL,
+			CloudTasksServiceAccount:  cloudTasksServiceAccount,
 		},
 		Concurrency:          concurrency,
 		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -306,8 +313,7 @@ func InitWorker() (Worker, error) {
 		workerModeErr,
 		validatePort(cfg.Port),
 		cloudTasksErr,
-		validateCloudTasksQueuePath(cfg.CloudTasksQueuePath),
-		validateCloudTasksTargetURL(cfg.CloudTasksTargetURL),
+		validateCloudTasksConfig(cfg.Common, cfg.WorkerMode == WorkerModeHTTP),
 	); err != nil {
 		return Worker{}, err
 	}
@@ -544,7 +550,7 @@ func loadCloudTasksConfig() ([]string, string, string, string, error) {
 }
 
 func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
-	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{CloudTasksTaskActivityReview})
+	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry})
 }
 
 func parseTaskListEnv(envName, raw string, defaultTasks, allowedTasks []string) ([]string, error) {
@@ -605,13 +611,41 @@ func parseWorkerMode(raw string) (string, error) {
 	}
 }
 
-func validateCloudTasksQueuePath(raw string) error {
+func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
+	if slices.Contains(cfg.CloudTasksEnabledTypes, CloudTasksTaskActivityReview) && cfg.CloudTasksQueuePath == "" {
+		return fmt.Errorf("CLOUD_TASKS_QUEUE_PATH is required when activity:review is enabled")
+	}
+	if slices.Contains(cfg.CloudTasksEnabledTypes, CloudTasksTaskSensorTelemetry) && cfg.CloudTasksSensorQueuePath == "" {
+		return fmt.Errorf("CLOUD_TASKS_SENSOR_QUEUE_PATH is required when sensor:telemetry is enabled")
+	}
+	if cfg.CloudTasksSensorQueuePath != "" && cfg.CloudTasksSensorQueuePath == cfg.CloudTasksQueuePath {
+		return fmt.Errorf("CLOUD_TASKS_SENSOR_QUEUE_PATH must use a separate queue from CLOUD_TASKS_QUEUE_PATH")
+	}
+	if err := validateCloudTasksQueuePath("CLOUD_TASKS_QUEUE_PATH", cfg.CloudTasksQueuePath); err != nil {
+		return err
+	}
+	if err := validateCloudTasksQueuePath("CLOUD_TASKS_SENSOR_QUEUE_PATH", cfg.CloudTasksSensorQueuePath); err != nil {
+		return err
+	}
+	if len(cfg.CloudTasksEnabledTypes) > 0 {
+		if cfg.CloudTasksServiceAccount == "" {
+			return fmt.Errorf("CLOUD_TASKS_SERVICE_ACCOUNT is required for OIDC dispatch")
+		}
+		// The HTTP worker derives its own URL from the first incoming delivery.
+		if !httpWorker && cfg.CloudTasksTargetURL == "" {
+			return fmt.Errorf("CLOUD_TASKS_TARGET_URL is required for Cloud Tasks producers")
+		}
+	}
+	return validateCloudTasksTargetURL(cfg.CloudTasksTargetURL)
+}
+
+func validateCloudTasksQueuePath(envName, raw string) error {
 	if raw == "" {
 		return nil
 	}
 	parts := strings.Split(raw, "/")
 	if len(parts) != 6 || parts[0] != "projects" || parts[1] == "" || parts[2] != "locations" || parts[3] == "" || parts[4] != "queues" || parts[5] == "" {
-		return fmt.Errorf("CLOUD_TASKS_QUEUE_PATH must match projects/<project>/locations/<location>/queues/<queue>, got %q", raw)
+		return fmt.Errorf("%s must match projects/<project>/locations/<location>/queues/<queue>, got %q", envName, raw)
 	}
 	return nil
 }

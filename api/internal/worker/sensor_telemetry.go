@@ -19,18 +19,17 @@ import (
 )
 
 type SensorProcessingRecord struct {
-	SchemaVersion     int        `json:"schema_version"`
-	RequestID         string     `json:"request_id"`
-	ObjectName        string     `json:"object_name"`
-	TargetGeneration  string     `json:"target_generation"`
-	UploadExpiresAt   time.Time  `json:"upload_expires_at"`
-	SizeBytes         int64      `json:"size_bytes"`
-	SHA256            string     `json:"sha256"`
-	LeaseToken        *string    `json:"lease_token,omitempty"`
-	LeaseStartedAt    *time.Time `json:"lease_started_at,omitempty"`
-	Attempts          int        `json:"attempts"`
-	RetryNotBefore    *time.Time `json:"retry_not_before,omitempty"`
-	LastErrorCode     *string    `json:"last_error_code,omitempty"`
+	SchemaVersion     int       `json:"schema_version"`
+	RequestID         string    `json:"request_id"`
+	CloudTaskID       string    `json:"cloud_task_id,omitempty"`
+	ObjectName        string    `json:"object_name"`
+	TargetGeneration  string    `json:"target_generation"`
+	UploadExpiresAt   time.Time `json:"upload_expires_at"`
+	SizeBytes         int64     `json:"size_bytes"`
+	SHA256            string    `json:"sha256"`
+	ExpectedSizeBytes int64     `json:"expected_size_bytes,omitempty"`
+	ExpectedSHA256    string    `json:"expected_sha256,omitempty"`
+	sensorExecutionState
 	CalculationInputs struct {
 		CalculationVersion int      `json:"calculation_version"`
 		Age                *int     `json:"age,omitempty"`
@@ -43,6 +42,21 @@ type SensorProcessingRecord struct {
 		ENMORefG           *float64 `json:"enmo_ref_g,omitempty"`
 		CalibrationVersion string   `json:"calibration_version,omitempty"`
 	} `json:"calculation_inputs"`
+}
+
+// Only these keys change while processing. Merge them into sensor_processing
+// so the upload identity and frozen calculation inputs survive every attempt.
+type sensorExecutionState struct {
+	LeaseToken     *string    `json:"lease_token"`
+	LeaseStartedAt *time.Time `json:"lease_started_at"`
+	Attempts       int        `json:"attempts"`
+	RetryNotBefore *time.Time `json:"retry_not_before"`
+	LastErrorCode  *string    `json:"last_error_code"`
+}
+
+func (s sensorExecutionState) executionJSON() string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
 }
 
 var retryBackoffs = []time.Duration{
@@ -73,82 +87,69 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 		leaseToken string
 	)
 
-	txErr := func() error {
-		tx := w.DB.WithContext(ctx).Begin()
-		defer tx.Rollback()
-
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+	claimed := false
+	txErr := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND archived_at IS NULL AND automatic_processing_cancelled_at IS NULL", payload.AnalysisResultID).
-			First(&row).Error; err != nil {
-			return err // disappeared, archived, or db error
+			First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
 		}
-
+		if err != nil {
+			return err
+		}
 		if row.ProfileID != payload.ProfileID || row.SensorVersion != payload.Version {
-			return errors.New("stale_task_version")
+			return nil
 		}
-
-		if err := json.Unmarshal([]byte(row.SensorProcessing), &processing); err != nil {
-			return fmt.Errorf("corrupt_processing_json: %w", err)
+		if err := json.Unmarshal(row.SensorProcessing, &processing); err != nil {
+			return fmt.Errorf("decode sensor processing record: %w", err)
 		}
-
-		if processing.RequestID != payload.RequestID {
-			return errors.New("stale_task_request_id")
+		if processing.RequestID != payload.RequestID || processing.CloudTaskID != payload.CloudTaskID {
+			return nil
 		}
 
 		now := time.Now().UTC()
-		canExecute := false
-
-		if row.SensorState == db.SensorStatePending {
-			if processing.RetryNotBefore == nil || now.After(*processing.RetryNotBefore) || now.Equal(*processing.RetryNotBefore) {
-				canExecute = true
+		switch row.SensorState {
+		case db.SensorStatePending:
+			if processing.RetryNotBefore != nil && now.Before(*processing.RetryNotBefore) {
+				return nil
 			}
-		} else if row.SensorState == db.SensorStateRunning {
-			if row.SensorNextAttemptAt != nil && now.After(*row.SensorNextAttemptAt) {
-				canExecute = true // expired lease
+		case db.SensorStateRunning:
+			// An expired Cloud Tasks execution needs a new, explicit manual dispatch.
+			if processing.CloudTaskID != "" || row.SensorNextAttemptAt == nil || !now.After(*row.SensorNextAttemptAt) {
+				return nil
 			}
-		}
-
-		if !canExecute {
-			return errors.New("not_ready_for_execution")
+		default:
+			return nil
 		}
 
 		if processing.Attempts >= 5 {
 			errCode := "MAX_ATTEMPTS_EXCEEDED"
 			processing.LastErrorCode = &errCode
-			procJSON, _ := json.Marshal(processing)
-			_ = tx.Model(&row).Updates(map[string]any{
+			return tx.Model(&row).Updates(map[string]any{
 				"sensor_state":           db.SensorStateFailed,
-				"sensor_processing":      db.JSONDocument(procJSON),
+				"sensor_processing":      gorm.Expr("sensor_processing || ?::jsonb", processing.executionJSON()),
 				"sensor_next_attempt_at": nil,
 				"updated_at":             now,
 			}).Error
-			_ = tx.Commit().Error
-			return errors.New("max_attempts_exceeded")
 		}
 
-		// Acquire lease
 		leaseToken = uuid.New().String()
 		processing.Attempts++
 		processing.LeaseToken = &leaseToken
 		processing.LeaseStartedAt = &now
 		nextAttempt := now.Add(60 * time.Second)
+		claimed = true
 
-		procJSON, _ := json.Marshal(processing)
-		if err := tx.Model(&row).Updates(map[string]any{
+		return tx.Model(&row).Updates(map[string]any{
 			"sensor_state":           db.SensorStateRunning,
-			"sensor_processing":      db.JSONDocument(procJSON),
+			"sensor_processing":      gorm.Expr("sensor_processing || ?::jsonb", processing.executionJSON()),
 			"sensor_next_attempt_at": &nextAttempt,
 			"updated_at":             now,
-		}).Error; err != nil {
-			return err
-		}
-
-		return tx.Commit().Error
-	}()
-
-	if txErr != nil {
-		w.logger.Info("sensor task preempt check bypassed", zap.Error(txErr))
-		return nil
+		}).Error
+	})
+	if txErr != nil || !claimed {
+		return txErr
 	}
 
 	// Step 2: Set execution context (max 120s) and heartbeat
@@ -194,28 +195,33 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 	// Step 3: Read fixed generation object from GCS and process
 	genInt, err := strconv.ParseInt(processing.TargetGeneration, 10, 64)
 	if err != nil {
-		w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "INVALID_TARGET_GENERATION", false)
-		return nil
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "INVALID_TARGET_GENERATION", false)
 	}
 
 	reader, err := w.StorageClient.NewReaderWithGeneration(execCtx, processing.ObjectName, genInt)
 	if err != nil {
 		if errors.Is(err, gcs.ErrObjectNotExist) {
-			w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "TARGET_GENERATION_NOT_FOUND", false)
-			return nil
+			return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "TARGET_GENERATION_NOT_FOUND", false)
 		}
 		// Temporary GCS error
-		w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "STORAGE_READ_ERROR", true)
-		return nil
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "STORAGE_READ_ERROR", true)
 	}
 	defer reader.Close()
+
+	// Older stored records used the worker's size_bytes/sha256 keys.
+	if processing.ExpectedSHA256 == "" {
+		processing.ExpectedSHA256 = processing.SHA256
+	}
+	if processing.ExpectedSizeBytes == 0 {
+		processing.ExpectedSizeBytes = processing.SizeBytes
+	}
 
 	opts := sensor.ParseOptions{
 		CalculationVersion: processing.CalculationInputs.CalculationVersion,
 		ExpectedProfileID:  row.ProfileID,
 		ExpectedSessionID:  row.SessionID,
-		ExpectedSHA256:     processing.SHA256,
-		ExpectedSizeBytes:  processing.SizeBytes,
+		ExpectedSHA256:     processing.ExpectedSHA256,
+		ExpectedSizeBytes:  processing.ExpectedSizeBytes,
 		Age:                processing.CalculationInputs.Age,
 		EstimatedMaxHR:     processing.CalculationInputs.MaxHR,
 		RestingHR:          processing.CalculationInputs.RestingHR,
@@ -234,8 +240,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 
 	processingResult, err := sensor.ParseAndProcessWithTimeline(reader, opts, timelineSource)
 	if err != nil {
-		w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "PARSE_FATAL_ERROR", false)
-		return nil
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "PARSE_FATAL_ERROR", false)
 	}
 	summaryResult := processingResult.Summary
 
@@ -244,8 +249,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 		if summaryResult.Quality.Status == "incomplete" {
 			errCode = "INCOMPLETE_SENSOR_FILE"
 		}
-		w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, errCode, false)
-		return nil
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, errCode, false)
 	}
 
 	// Enrich summary result with server-side identity
@@ -255,8 +259,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 
 	summaryJSON, err := json.Marshal(summaryResult)
 	if err != nil {
-		w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "SUMMARY_SERIALIZATION_ERROR", false)
-		return nil
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "SUMMARY_SERIALIZATION_ERROR", false)
 	}
 
 	var timelineStr string
@@ -284,7 +287,6 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 	}
 
 	processing.LeaseToken = nil
-	procFinalJSON, _ := json.Marshal(processing)
 
 	// Step 4: Conditional single UPDATE
 	res := w.DB.Exec(`
@@ -293,7 +295,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 		    sensor_timeline = NULLIF(?::text, '')::jsonb,
 		    sensor_state = 'COMPLETED',
 		    sensor_next_attempt_at = NULL,
-		    sensor_processing = ?::jsonb,
+		    sensor_processing = sensor_processing || ?::jsonb,
 		    updated_at = NOW()
 		WHERE id = ?
 		  AND profile_id = ?
@@ -305,7 +307,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 		  AND sensor_processing->>'target_generation' = ?
 		  AND sensor_processing->>'lease_token' = ?
 		  AND sensor_next_attempt_at > NOW()
-	`, string(summaryJSON), timelineStr, string(procFinalJSON), row.ID, row.ProfileID, row.SensorVersion, processing.RequestID, processing.TargetGeneration, leaseToken)
+	`, string(summaryJSON), timelineStr, processing.executionJSON(), row.ID, row.ProfileID, row.SensorVersion, processing.RequestID, processing.TargetGeneration, leaseToken)
 
 	if res.Error != nil {
 		w.logger.Error("failed to commit sensor summary update", zap.Error(res.Error))
@@ -349,63 +351,40 @@ func (w *Worker) maybePromoteProfileENMOCalibration(ctx context.Context, profile
 	}
 }
 
-func (w *Worker) recordSensorFailure(id, profileID uint, version int64, leaseToken string, proc SensorProcessingRecord, errCode string, retryable bool) {
+func (w *Worker) recordSensorFailure(id, profileID uint, version int64, leaseToken string, proc SensorProcessingRecord, errCode string, retryable bool) error {
 	now := time.Now().UTC()
 	proc.LastErrorCode = &errCode
 	proc.LeaseToken = nil
 
-	if retryable && proc.Attempts < 5 {
-		backoffIdx := proc.Attempts - 1
-		if backoffIdx >= len(retryBackoffs) {
-			backoffIdx = len(retryBackoffs) - 1
-		}
-		if backoffIdx < 0 {
-			backoffIdx = 0
-		}
-		delay := retryBackoffs[backoffIdx]
-		nextAttempt := now.Add(delay)
-		proc.RetryNotBefore = &nextAttempt
-
-		procJSON, _ := json.Marshal(proc)
-		w.DB.Exec(`
-			UPDATE analysis_results
-			SET sensor_state = 'PENDING',
-			    sensor_processing = ?::jsonb,
-			    sensor_next_attempt_at = ?,
-			    updated_at = NOW()
-			WHERE id = ?
-			  AND profile_id = ?
-			  AND sensor_version = ?
-			  AND sensor_state = 'RUNNING'
-			  AND archived_at IS NULL
-					  AND automatic_processing_cancelled_at IS NULL
-			  AND sensor_processing->>'lease_token' = ?
-		`, string(procJSON), nextAttempt, id, profileID, version, leaseToken)
-		w.logger.Info("sensor task rescheduled with backoff",
-			zap.Uint("id", id),
-			zap.String("err_code", errCode),
-			zap.Duration("delay", delay))
-		return
+	state := db.SensorStateFailed
+	var nextAttempt *time.Time
+	if retryable && proc.CloudTaskID == "" && proc.Attempts < 5 {
+		backoffIdx := max(0, min(proc.Attempts-1, len(retryBackoffs)-1))
+		at := now.Add(retryBackoffs[backoffIdx])
+		nextAttempt = &at
+		state = db.SensorStatePending
 	}
-
-	// Permanent failure or max attempts reached
-	proc.RetryNotBefore = nil
-	procJSON, _ := json.Marshal(proc)
-	w.DB.Exec(`
+	proc.RetryNotBefore = nextAttempt
+	err := w.DB.Exec(`
 		UPDATE analysis_results
-		SET sensor_state = 'FAILED',
-		    sensor_processing = ?::jsonb,
-		    sensor_next_attempt_at = NULL,
+		SET sensor_state = ?,
+		    sensor_processing = sensor_processing || ?::jsonb,
+		    sensor_next_attempt_at = ?,
 		    updated_at = NOW()
 		WHERE id = ?
 		  AND profile_id = ?
 		  AND sensor_version = ?
 		  AND sensor_state = 'RUNNING'
 		  AND archived_at IS NULL
-					  AND automatic_processing_cancelled_at IS NULL
+		  AND automatic_processing_cancelled_at IS NULL
 		  AND sensor_processing->>'lease_token' = ?
-	`, string(procJSON), id, profileID, version, leaseToken)
-	w.logger.Warn("sensor task marked FAILED",
+	`, state, proc.executionJSON(), nextAttempt, id, profileID, version, leaseToken).Error
+	if err != nil {
+		return err
+	}
+	w.logger.Warn("sensor processing failed",
 		zap.Uint("id", id),
-		zap.String("err_code", errCode))
+		zap.String("err_code", errCode),
+		zap.String("sensor_state", state))
+	return nil
 }
