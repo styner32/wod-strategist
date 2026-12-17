@@ -523,6 +523,21 @@ func openAIPrimaryCallContext(ctx context.Context, hasFallback bool, maxPrimary 
 	return context.WithTimeout(ctx, timeout)
 }
 
+func openAIFallbackUsageFields(usage *gemini.TokenUsage) []zap.Field {
+	if usage == nil {
+		return nil
+	}
+	fields := []zap.Field{
+		zap.Int32("prompt_tokens", usage.PromptTokens),
+		zap.Int32("candidate_tokens", usage.CandidateTokens),
+		zap.Int32("total_tokens", usage.TotalTokens),
+	}
+	if usage.Details != nil && usage.Details.Thinking != nil {
+		fields = append(fields, zap.Int64("thinking_tokens", *usage.Details.Thinking))
+	}
+	return fields
+}
+
 // AnalyzePreparedFrameGrids runs OpenAI or Gemini inference on pre-extracted contact
 // sheets and optional tracking reference images without touching FFmpeg or disk.
 func (w *Worker) AnalyzePreparedFrameGrids(
@@ -547,14 +562,17 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 		if isOpenAIModelName(model) {
 			oaModel = strings.TrimSpace(model)
 		}
+		maxOut := gemini.MaxOutputTokensFromContext(ctx)
+		effort := w.openAIFrameGridReasoningEffort()
+		oaStart := time.Now()
 		oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, w.effectiveOpenAIFrameGridPrimaryTimeout())
 		text, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", fullPrompt, openai.FrameGridOptions{
 			Model:           oaModel,
-			ReasoningEffort: w.openAIFrameGridReasoningEffort(),
+			ReasoningEffort: effort,
 			ImageDetail:     "high",
 			ResponseSchema:  gemini.ResponseSchemaFromContext(ctx),
 			SchemaName:      opts.SchemaName,
-			MaxOutputTokens: gemini.MaxOutputTokensFromContext(ctx),
+			MaxOutputTokens: maxOut,
 		})
 		oaCancel()
 		if err == nil {
@@ -567,10 +585,17 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 			opts.OnFallbackUsage(usage)
 		}
 		if w.logger != nil {
-			w.logger.Warn("OpenAI frame grid analysis failed, falling back to Gemini",
+			fields := []zap.Field{
 				zap.String("task", opts.Task),
 				zap.String("openai_model", oaModel),
-				zap.Error(err))
+				zap.String("schema_name", opts.SchemaName),
+				zap.String("reasoning_effort", effort),
+				zap.Int32("max_output_tokens", maxOut),
+				zap.Int64("elapsed_ms", time.Since(oaStart).Milliseconds()),
+			}
+			fields = append(fields, openAIFallbackUsageFields(usage)...)
+			fields = append(fields, zap.Error(err))
+			w.logger.Warn("OpenAI frame grid analysis failed, falling back to Gemini", fields...)
 		}
 	}
 

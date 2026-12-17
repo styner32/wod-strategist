@@ -29,9 +29,11 @@ const (
 	defaultFrameGridImageDetail     = "high"
 	defaultFrameGridSchemaName      = "frame_grid_response"
 
-	defaultBaseURL        = "https://api.openai.com/v1"
-	defaultRequestTimeout = 3 * time.Minute
-	maxResponseBytes      = 4 << 20
+	defaultBaseURL         = "https://api.openai.com/v1"
+	defaultRequestTimeout  = 3 * time.Minute
+	maxResponseBytes       = 4 << 20
+	incompleteLogHeadRunes = 240
+	incompleteLogTailRunes = 320
 )
 
 // Options configures an OpenAI Responses API client.
@@ -361,6 +363,7 @@ type inputContent struct {
 }
 
 type responsesReply struct {
+	ID                string `json:"id"`
 	Model             string `json:"model"`
 	Status            string `json:"status"`
 	IncompleteDetails *struct {
@@ -370,6 +373,7 @@ type responsesReply struct {
 	Output     []struct {
 		Type    string `json:"type"`
 		Phase   string `json:"phase,omitempty"`
+		Status  string `json:"status,omitempty"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -422,12 +426,18 @@ func (c *Client) createResponseWithOptions(
 	if maxOutputTokens > 0 {
 		reqBody.MaxOutputTokens = maxOutputTokens
 	}
+	appliedEffort := ""
 	if useReasoning || isReasoningModel(model) {
 		effort := c.reasoningEffort
 		if trimmed := strings.ToLower(strings.TrimSpace(effortOverride)); trimmed != "" {
 			effort = trimmed
 		}
+		appliedEffort = effort
 		reqBody.Reasoning = &reasoningParam{Effort: effort}
+	}
+	schemaName := ""
+	if textFmt != nil && textFmt.Format != nil {
+		schemaName = strings.TrimSpace(textFmt.Format.Name)
 	}
 
 	encoded, err := json.Marshal(reqBody)
@@ -442,6 +452,7 @@ func (c *Client) createResponseWithOptions(
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
+	startedAt := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", nil, err
@@ -488,6 +499,7 @@ func (c *Client) createResponseWithOptions(
 		} else if reply.Error != nil && strings.TrimSpace(reply.Error.Message) != "" {
 			reason = reply.Error.Message
 		}
+		c.logNonCompletedResponse(&reply, usedModel, status, reason, schemaName, appliedEffort, maxOutputTokens, time.Since(startedAt))
 		if reason != "" {
 			return "", usage, fmt.Errorf("openai response not completed (status=%s, reason=%s)", status, reason)
 		}
@@ -539,6 +551,96 @@ func extractOutputText(reply *responsesReply) string {
 		return finalAnswer.String()
 	}
 	return defaultMessages.String()
+}
+
+func summarizeIncompleteOutput(reply *responsesReply) (partialRunes int, head, tail string, outputItems []string) {
+	if reply == nil {
+		return 0, "", "", nil
+	}
+	outputItems = make([]string, 0, len(reply.Output))
+	var allItemTexts strings.Builder
+	for _, item := range reply.Output {
+		desc := strings.TrimSpace(item.Type)
+		if phase := strings.TrimSpace(item.Phase); phase != "" {
+			desc += ":" + phase
+		}
+		if st := strings.TrimSpace(item.Status); st != "" {
+			desc += ":" + st
+		}
+		if desc != "" {
+			outputItems = append(outputItems, desc)
+		}
+		for _, part := range item.Content {
+			if part.Text != "" {
+				if allItemTexts.Len() > 0 {
+					allItemTexts.WriteByte('\n')
+				}
+				allItemTexts.WriteString(part.Text)
+			}
+		}
+	}
+
+	partial := extractOutputText(reply)
+	if partial == "" && reply.OutputText != "" {
+		partial = reply.OutputText
+	}
+	if partial == "" {
+		partial = allItemTexts.String()
+	}
+
+	runes := []rune(partial)
+	partialRunes = len(runes)
+	if partialRunes <= incompleteLogHeadRunes {
+		return partialRunes, partial, "", outputItems
+	}
+	head = string(runes[:incompleteLogHeadRunes]) + "..."
+	if partialRunes <= incompleteLogTailRunes {
+		tail = partial
+	} else {
+		tail = "..." + string(runes[partialRunes-incompleteLogTailRunes:])
+	}
+	return partialRunes, head, tail, outputItems
+}
+
+func (c *Client) logNonCompletedResponse(
+	reply *responsesReply,
+	model, status, reason, schemaName, reasoningEffort string,
+	maxOutputTokens int32,
+	elapsed time.Duration,
+) {
+	if c == nil || c.logger == nil || reply == nil {
+		return
+	}
+	partialRunes, head, tail, outputItems := summarizeIncompleteOutput(reply)
+	fields := []zap.Field{
+		zap.String("response_id", strings.TrimSpace(reply.ID)),
+		zap.String("model", model),
+		zap.String("status", status),
+		zap.String("reason", reason),
+		zap.String("schema_name", schemaName),
+		zap.String("reasoning_effort", reasoningEffort),
+		zap.Int32("max_output_tokens", maxOutputTokens),
+		zap.Int64("elapsed_ms", elapsed.Milliseconds()),
+	}
+	if reply.Usage != nil {
+		var reasoningTokens int64
+		if reply.Usage.OutputTokensDetails != nil {
+			reasoningTokens = reply.Usage.OutputTokensDetails.ReasoningTokens
+		}
+		fields = append(fields,
+			zap.Int64("input_tokens", reply.Usage.InputTokens),
+			zap.Int64("output_tokens", reply.Usage.OutputTokens),
+			zap.Int64("reasoning_tokens", reasoningTokens),
+			zap.Int64("total_tokens", reply.Usage.TotalTokens),
+		)
+	}
+	fields = append(fields,
+		zap.Strings("output_items", outputItems),
+		zap.Int("partial_text_runes", partialRunes),
+		zap.String("output_head", head),
+		zap.String("output_tail", tail),
+	)
+	c.logger.Warn("OpenAI response not completed", fields...)
 }
 
 // tokenUsageFromReply converts OpenAI Responses usage into gemini.TokenUsage without

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -932,5 +934,87 @@ var _ = Describe("AnalyzeFrameGrids", func() {
 		Expect(hasDelay).To(BeTrue())
 		Expect(delay).To(Equal(9 * time.Second))
 		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
+var _ = Describe("summarizeIncompleteOutput", func() {
+	decodeReply := func(payload map[string]any) *responsesReply {
+		raw, err := json.Marshal(payload)
+		Expect(err).NotTo(HaveOccurred())
+		var reply responsesReply
+		Expect(json.Unmarshal(raw, &reply)).To(Succeed())
+		return &reply
+	}
+
+	It("extracts output item metadata and rune-safe head and tail previews for long Korean output", func() {
+		loopUnit := `{"movement":"Double-under","evidence":"줄넘기 반복 점프 관찰"}`
+		longPartial := `{"has_exercise":true,"events":[` + strings.Repeat(loopUnit+",", 18) + loopUnit
+		reply := decodeReply(map[string]any{
+			"id":     "resp_inc_long",
+			"status": "incomplete",
+			"output": []map[string]any{
+				{"type": "reasoning", "content": []map[string]any{}},
+				{
+					"type":   "message",
+					"status": "incomplete",
+					"content": []map[string]any{
+						{"type": "output_text", "text": longPartial},
+					},
+				},
+			},
+		})
+
+		partialRunes, head, tail, outputItems := summarizeIncompleteOutput(reply)
+		Expect(outputItems).To(HaveExactElements("reasoning", "message:incomplete"))
+		Expect(partialRunes).To(Equal(utf8.RuneCountInString(longPartial)))
+		Expect(utf8.ValidString(head)).To(BeTrue())
+		Expect(strings.HasSuffix(head, "...")).To(BeTrue())
+		Expect(utf8.RuneCountInString(head)).To(Equal(incompleteLogHeadRunes + 3))
+		Expect(utf8.ValidString(tail)).To(BeTrue())
+		Expect(strings.HasPrefix(tail, "...")).To(BeTrue())
+		Expect(utf8.RuneCountInString(tail)).To(Equal(incompleteLogTailRunes + 3))
+		Expect(strings.HasSuffix(tail, loopUnit)).To(BeTrue())
+	})
+
+	It("returns the full OutputText in head with empty tail when within the head rune budget", func() {
+		shortPartial := `{"has_exercise":true,"coaching_feedback":"짧은 부분 응답"}`
+		reply := &responsesReply{OutputText: shortPartial}
+
+		partialRunes, head, tail, outputItems := summarizeIncompleteOutput(reply)
+		Expect(partialRunes).To(Equal(utf8.RuneCountInString(shortPartial)))
+		Expect(head).To(Equal(shortPartial))
+		Expect(tail).To(BeEmpty())
+		Expect(outputItems).To(BeEmpty())
+	})
+
+	It("falls back to non-final commentary item text when final answer text is absent", func() {
+		commentaryText := "중간 추론 텍스트"
+		reply := decodeReply(map[string]any{
+			"status": "incomplete",
+			"output": []map[string]any{
+				{
+					"type":   "message",
+					"phase":  "commentary",
+					"status": "incomplete",
+					"content": []map[string]any{
+						{"type": "output_text", "text": commentaryText},
+					},
+				},
+			},
+		})
+
+		partialRunes, head, tail, outputItems := summarizeIncompleteOutput(reply)
+		Expect(outputItems).To(HaveExactElements("message:commentary:incomplete"))
+		Expect(partialRunes).To(Equal(utf8.RuneCountInString(commentaryText)))
+		Expect(head).To(Equal(commentaryText))
+		Expect(tail).To(BeEmpty())
+	})
+
+	It("handles nil replies safely", func() {
+		partialRunes, head, tail, outputItems := summarizeIncompleteOutput(nil)
+		Expect(partialRunes).To(Equal(0))
+		Expect(head).To(BeEmpty())
+		Expect(tail).To(BeEmpty())
+		Expect(outputItems).To(BeNil())
 	})
 })

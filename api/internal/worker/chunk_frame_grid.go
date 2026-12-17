@@ -230,10 +230,12 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 
 	images, fullPrompt := buildChunkFrameGridPayload(sheets, resolvedOpts, prompt, keyframe, keyframeAt, trackingImages)
 	oaModel := w.openAIFrameGridModel()
+	effort := w.openAIFrameGridReasoningEffort()
+	oaStart := time.Now()
 	oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, w.effectiveOpenAIFrameGridPrimaryTimeout())
 	analysis, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", fullPrompt, openai.FrameGridOptions{
 		Model:           oaModel,
-		ReasoningEffort: w.openAIFrameGridReasoningEffort(),
+		ReasoningEffort: effort,
 		ImageDetail:     "high",
 		ResponseSchema:  schema,
 		SchemaName:      "chunk_analysis_response",
@@ -254,12 +256,18 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 		w.saveTokenUsage(sessionID, profileID, "chunk:analysis", usage)
 	}
 	if w.logger != nil {
-		w.logger.Warn("OpenAI chunk Frame-Grid analysis failed; falling back to Gemini",
+		fields := []zap.Field{
 			zap.String("session_id", sessionID),
 			zap.String("workout_type", workoutType),
 			zap.String("openai_model", oaModel),
+			zap.String("reasoning_effort", effort),
+			zap.Int32("max_output_tokens", video_analysis.ChunkMaxOutputTokens),
+			zap.Int64("elapsed_ms", time.Since(oaStart).Milliseconds()),
 			zap.Bool("empty_output", err == nil),
-			zap.Error(err))
+		}
+		fields = append(fields, openAIFallbackUsageFields(usage)...)
+		fields = append(fields, zap.Error(err))
+		w.logger.Warn("OpenAI chunk Frame-Grid analysis failed; falling back to Gemini", fields...)
 	}
 	return "", nil, false, nil
 }
