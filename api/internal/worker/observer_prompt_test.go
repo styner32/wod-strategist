@@ -33,6 +33,36 @@ var _ = Describe("buildActivityReviewWindowPrompt", func() {
 			buildActivityReviewWindowPrompt(db.Session{}, nil, slot, "", ""),
 		))
 	})
+
+	It("forbids generic Jump Rope and forwards canonical Double-under and Single-under hints without prescription counts", func() {
+		live := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD})
+		review := buildActivityReviewWindowPrompt(db.Session{}, nil, activityReviewWindowSlot{}, "", "")
+		for _, prompt := range []string{live, review} {
+			Expect(prompt).To(ContainSubstring("'Jump Rope' 같은 포괄적 명칭을 쓰지 말고"))
+			Expect(prompt).To(ContainSubstring("'Double-under' 또는 'Single-under'"))
+		}
+
+		session := db.Session{
+			WODDescription: "5 sets: 100 Double-under, 50 Single-under",
+			MovementHints:  db.JSONDocument(`["DU", "Double Unders", "SU", "Jump Rope", "Deadlift"]`),
+		}
+		slot := activityReviewWindowSlot{WinEnd: 40, CoreEnd: 30}
+		prompt := buildActivityReviewWindowPrompt(session, nil, slot, "", "")
+		hint := promptpkg.BuildMovementHintsContext([]string{"Double-under", "Single-under"})
+		Expect(prompt).To(ContainSubstring(hint))
+		Expect(prompt).NotTo(ContainSubstring("100 Double-under"))
+		Expect(strings.Replace(prompt, hint, "", 1)).To(Equal(
+			buildActivityReviewWindowPrompt(db.Session{}, nil, slot, "", ""),
+		))
+
+		combinedSession := db.Session{
+			MovementHints: db.JSONDocument(`["Clean and Jerk", "Double-under", "Front Squat"]`),
+		}
+		combinedPrompt := buildActivityReviewWindowPrompt(combinedSession, nil, slot, "", "")
+		Expect(combinedPrompt).To(ContainSubstring(
+			promptpkg.BuildMovementHintsContext([]string{"Clean & Jerk", "Double-under"}),
+		))
+	})
 })
 
 var _ = Describe("Observation-only prompt boundaries", func() {

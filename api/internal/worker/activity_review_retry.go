@@ -1373,6 +1373,18 @@ func partitionActivityReviewBatchItems(n int, sizeFn func(int) int, maxRawBytes,
 	return groups
 }
 
+func isActivityReviewMovementHint(canonical string) bool {
+	if strings.HasSuffix(canonical, "Clean & Jerk") {
+		return true
+	}
+	switch canonical {
+	case "Double-under", "Single-under":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysisResult, slot activityReviewWindowSlot, target, trackingPrompt string) string {
 	batchPolicy := ""
 	if hasActivityBatchTravelingPolicyContext(session, rows, slot.Indices) {
@@ -1380,7 +1392,7 @@ func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysis
 	}
 	var hints []string
 	for _, raw := range movementHintsFromDocument(session.MovementHints) {
-		if name := activity.CanonicalMovement(raw); strings.HasSuffix(name, "Clean & Jerk") {
+		if name := activity.CanonicalMovement(raw); isActivityReviewMovementHint(name) {
 			hints = appendUniqueFold(hints, name)
 		}
 	}
@@ -1510,10 +1522,10 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		callCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
 		structuredCtx := withActivityReviewStructuredOutput(callCtx)
 		var (
-			raw                 string
-			usage               *gemini.TokenUsage
-			attemptErr          error
-			fellBackFromOpenAI  bool
+			raw                string
+			usage              *gemini.TokenUsage
+			attemptErr         error
+			fellBackFromOpenAI bool
 		)
 		if len(wi.sheets) > 0 {
 			callOpts := wi.gridOpts
