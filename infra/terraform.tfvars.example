@@ -35,6 +35,6 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# To run the Cloud Tasks HTTP worker pilot, set this to "activity:review".
-# Failed Cloud Tasks reviews can be resumed from the session detail page.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary" for all three.
+# Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 cloud_tasks_enabled_types = ""

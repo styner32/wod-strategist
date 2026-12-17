@@ -168,6 +168,14 @@ resource "google_cloud_run_v2_service" "api" {
         value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
       }
       env {
+        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
+        value = google_cloud_tasks_queue.sensor_telemetry.id
+      }
+      env {
+        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_summary.id
+      }
+      env {
         name  = "CLOUD_TASKS_TARGET_URL"
         value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
       }
@@ -326,6 +334,14 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "CLOUD_TASKS_QUEUE_PATH"
         value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
+        value = google_cloud_tasks_queue.sensor_telemetry.id
+      }
+      env {
+        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_summary.id
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"

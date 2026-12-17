@@ -173,7 +173,7 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated task types routed to Cloud Tasks (set to \"activity:review\" to enable the HTTP worker pilot; empty keeps all tasks on Redis Asynq)"
+  description = "Comma-separated subset of activity:review, sensor:telemetry and analysis:summary routed to Cloud Tasks. Empty or none keeps producers on Redis Asynq."
   type        = string
   default     = ""
 }

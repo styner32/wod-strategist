@@ -21,3 +21,11 @@ output "worker_http_url" {
 output "activity_review_queue_path" {
   value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
 }
+
+output "sensor_telemetry_queue_path" {
+  value = google_cloud_tasks_queue.sensor_telemetry.id
+}
+
+output "analysis_summary_queue_path" {
+  value = google_cloud_tasks_queue.analysis_summary.id
+}
