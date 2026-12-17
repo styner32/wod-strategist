@@ -92,6 +92,7 @@ The scan filter matches devices by name or HR service UUID (`180D`) and explicit
 ## iOS sensor upload startup safety
 - A reinstall can change the absolute `file:///var/mobile/Containers/Data/Application/{UUID}/Documents/` prefix while retaining the files. `loadQueue()` rebases saved `Documents/sensor/*.ndjson` paths against the current `documentDirectory`, including backup recovery, without changing request IDs or upload stages.
 - Check `getInfoAsync(filePath)` before `PREPARE_PENDING` / `PUT_PENDING`. Missing files or directories become `NEEDS_ATTENTION`; retain the queue entry. `COMPLETE_PENDING` must still reconcile with the server even if the local file is absent.
+- A `sensor-complete` response with HTTP 503 or 422, `state=FAILED` and `retryable=false` moves the entry to `NEEDS_ATTENTION`. The web app can reprocess the uploaded generation. Transient 503 responses without that confirmation keep the mobile backoff.
 - Sensor PUTs use legacy `uploadAsync`, whose iOS implementation checks file existence before constructing a background upload. `createUploadTask().uploadAsync()` uses `uploadTaskStartAsync`, which lacks that guard in the installed Expo SDK and can raise an uncaught `NSInvalidArgumentException` for a stale path. JavaScript `.catch()` cannot catch that native exception.
 
 ## Chunk upload retry policy

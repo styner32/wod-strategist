@@ -12,6 +12,7 @@ import {
   completeSensorUpload,
   prepareSensorUpload,
   uploadSensorToGcs,
+  type CompleteSensorUploadResponse,
 } from "../../wod/api";
 
 export type SensorUploadStage =
@@ -647,6 +648,21 @@ async function processOneEntry(entry: SensorQueueEntry): Promise<boolean> {
       return false;
     } catch (err: any) {
       const errMsg = err?.message || "";
+      // A saved processing failure can be retried from the web using the uploaded generation.
+      if (err?.status === 503 || err?.status === 422) {
+        let result: CompleteSensorUploadResponse | undefined;
+        try {
+          result = JSON.parse(err.body);
+        } catch {
+          // A gateway error without a structured response still needs normal backoff.
+        }
+        if (result?.state === "FAILED" && result.retryable === false) {
+          entry.stage = "NEEDS_ATTENTION";
+          entry.lastError = result.error_code || result.state;
+          await updateEntry(entry);
+          return false;
+        }
+      }
       if (err?.status === 404 || errMsg.includes("UPLOAD_NOT_FOUND")) {
         entry.stage = "PUT_PENDING";
         applyBackoff(entry, err);
