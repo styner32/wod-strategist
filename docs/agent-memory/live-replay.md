@@ -61,15 +61,20 @@ make live-test WOD=diane
 make live-test FIXTURE=diane
 make live-test WOD=grace ARGS='--analysis-timeout=45m'
 
+# 요약을 처리한 워커가 Cloud Tasks HTTP 워커인지 함께 검증
+LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
+
 # 전체 옵션과 기본값 확인
 make live-test-prepare ARGS='-h'
 make live-test ARGS='-h'
 ```
 
 - 입력 재생은 선택한 fixture의 capture 길이를 그대로 따른다(`grace` 약 5분, `diane` 약 7분 5초). 각 조각의 capture 종료 시각까지 기다린 뒤 영상과 quality-filtered peak BPM을 전송한다. 마지막 조각 뒤 `calculation_version:3` 센서를 업로드하고, 완료된 timeline을 확인한 다음 merge를 요청한다. 이 순서는 센서 처리가 끝나기 전에 `activity:review`가 실행되는 경합을 막는다.
-- 기본 polling 간격은 5초, 센서 완료 대기는 5분, merge 이후 분석 대기는 30분이다. `--poll-interval`, `--sensor-timeout`, `--analysis-timeout`, `--output-dir`로 조절한다.
+- 기본 polling 간격은 5초, 센서 완료 대기는 5분이다. merge 이후 본 분석과 후속 요약이 30분을 공유한다. `--poll-interval`, `--sensor-timeout`, `--analysis-timeout`, `--output-dir`로 조절한다.
+- `analysis_summary` 단계는 `GET /sessions/:id/agentic-highlights`에서 완료된 요약의 `run_id`와 `result.overview`를 확인한다. Agentic 추가 분석이 진행 중이면 후속 요약까지 기다리고 `report.json`의 `analysis.analysis_summary`를 최신 결과로 갱신한다. `failed`와 `interrupted`는 즉시 실패한다.
+- `LIVE_TEST_SUMMARY_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 워커가 처리 시작 시 기록한 `execution_backend`가 누락되거나 다를 때 실패한다. 생략하면 요약 결과만 필수다. 센서와 Activity Review의 큐 경로는 HTTP 워커 로그에서 별도로 확인한다.
 - 결과는 `api/tmp/live-replay/runs/{새 session ID}/report.json`에 저장한다. 재식별한 `sensor.ndjson`과 확인용 `merged.mp4`도 같은 실행 폴더에 저장한다. 실패·중단 시 보고서와 이미 생성된 운영 세션을 보존한다. HTTP 요청을 자동 재전송하지 않으며, 명령을 다시 실행하면 새 세션을 만든다.
-- `passed`는 업로드·분석 완료, 입력/결과의 session·profile·센서 version·샘플/시간 정합성, activity review, 병합 영상 길이 확인을 뜻한다. **동작 분류·반복 수·코칭 내용의 정확도는 보고서와 웹 화면에서 수동 검토한다.** 계정 권한, 서버 기능 설정, 분석 실패와 timeout은 해당 단계의 실패로 기록한다.
+- `passed`는 업로드·분석 완료, 입력/결과의 session·profile·센서 version·샘플/시간 정합성, activity review, 최종 요약, 병합 영상 길이 확인을 뜻한다. **동작 분류·반복 수·코칭 내용의 정확도는 보고서와 웹 화면에서 수동 검토한다.** 계정 권한, 서버 기능 설정, 분석 실패와 timeout은 해당 단계의 실패로 기록한다.
 - 보고서의 `profile_before`, `profile_after`, 센서 `calculation_inputs`를 함께 확인한다. 보존된 테스트는 일반 profile 10 기록으로 취급된다. 유효 ACC가 120초 이상인 v3 완료 세션이 3개 이상 쌓이면 기존 worker가 개인 ENMO calibration을 자동 설정할 수 있으므로, 반복 결과가 이전과 항상 동일하다고 가정하지 않는다.
 
 ## 구현 시 지킬 계약

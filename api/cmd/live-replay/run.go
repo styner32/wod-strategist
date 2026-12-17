@@ -23,6 +23,7 @@ import (
 
 type RunOptions struct {
 	APIBase, Token, Username, Password, WebURL   string
+	ExpectedSummaryBackend                       string
 	FixtureDir, OutputDir                        string
 	PollInterval, SensorTimeout, AnalysisTimeout time.Duration
 	// Concrete clock functions keep scheduling specs fast without changing run speed.
@@ -129,6 +130,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if opts.PollInterval <= 0 || opts.SensorTimeout <= 0 || opts.AnalysisTimeout <= 0 {
 		return fmt.Errorf("poll and processing timeouts must be positive")
+	}
+	if opts.ExpectedSummaryBackend != "" && opts.ExpectedSummaryBackend != "cloud_tasks" && opts.ExpectedSummaryBackend != "redis" {
+		return fmt.Errorf("LIVE_TEST_SUMMARY_BACKEND must be cloud_tasks or redis when set")
 	}
 	api, err := newReplayClient(opts.APIBase, opts.Token, client)
 	if err != nil {
@@ -282,7 +286,13 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}); err != nil {
 		return err
 	}
+	analysisDeadline := opts.Now().Add(opts.AnalysisTimeout)
 	if err = r.stage("analysis", func() error { return r.waitAnalysis(ctx, raw) }); err != nil {
+		return err
+	}
+	if err = r.stage("analysis_summary", func() error {
+		return r.waitAnalysisSummary(ctx, analysisDeadline.Sub(opts.Now()))
+	}); err != nil {
 		return err
 	}
 	if err = r.stage("merged_video", func() error { return r.checkMergedVideo(ctx) }); err != nil {
@@ -583,6 +593,68 @@ func (r *replayRun) waitAnalysis(ctx context.Context, raw []byte) error {
 		}
 		r.report.SensorSummary = &sensorSummary
 		r.report.SensorTimeline = tl.Timeline
+		return true, nil
+	})
+}
+
+func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Duration) error {
+	if remaining <= 0 {
+		return fmt.Errorf("analysis deadline expired before summary verification")
+	}
+	path := "/sessions/" + r.report.SessionID + "/agentic-highlights?profile_id=10"
+	return r.poll(ctx, remaining, "analysis summary", func(ctx context.Context) (bool, error) {
+		var response struct {
+			Enabled  bool `json:"enabled"`
+			Analysis struct {
+				Status string `json:"status"`
+				RunID  string `json:"run_id"`
+			} `json:"analysis"`
+			Summary db.JSONDocument `json:"summary"`
+		}
+		if err := r.client.json(ctx, http.MethodGet, path, nil, &response); err != nil {
+			return false, err
+		}
+		// The original /analysis snapshot can still contain the running base summary.
+		r.report.Analysis.AnalysisSummary = response.Summary
+		var summary struct {
+			Status           string `json:"status"`
+			RunID            string `json:"run_id"`
+			Stage            string `json:"stage"`
+			AgenticRunID     string `json:"agentic_run_id"`
+			ExecutionBackend string `json:"execution_backend"`
+			Result           struct {
+				Overview string `json:"overview"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(response.Summary, &summary); err != nil {
+			return false, fmt.Errorf("decode analysis summary: %w", err)
+		}
+		switch summary.Status {
+		case "", "pending", "running", "stale":
+			return false, nil
+		case "completed":
+		default:
+			return false, fmt.Errorf("analysis summary %s: %s", summary.RunID, summary.Status)
+		}
+		if strings.TrimSpace(summary.RunID) == "" || strings.TrimSpace(summary.Result.Overview) == "" {
+			return false, fmt.Errorf("completed analysis summary requires run_id and result.overview")
+		}
+		if want := r.opts.ExpectedSummaryBackend; want != "" && summary.ExecutionBackend != want {
+			return false, fmt.Errorf("analysis summary %s used backend %q, expected %q", summary.RunID, summary.ExecutionBackend, want)
+		}
+		// Successful highlight processing replaces the base summary with a new run.
+		if response.Enabled {
+			switch response.Analysis.Status {
+			case "pending", "preparing", "running", "stale":
+				return false, nil
+			case "completed", "partial":
+				if summary.AgenticRunID != response.Analysis.RunID {
+					return false, nil
+				}
+			}
+		}
+		fmt.Fprintf(r.out, "[analysis_summary] status=%s run_id=%s stage=%s execution_backend=%q\n",
+			summary.Status, summary.RunID, summary.Stage, summary.ExecutionBackend)
 		return true, nil
 	})
 }

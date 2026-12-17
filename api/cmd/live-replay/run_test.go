@@ -168,7 +168,74 @@ func runTestRequestIndex(requests []testhelpers.CapturedRequest, method, path st
 	return -1
 }
 
+var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
+	const path = "/api/v1/sessions/" + runTestSessionID + "/agentic-highlights?profile_id=10"
+	var transport *testhelpers.MockTransport
+	var run *replayRun
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+	})
+	BeforeEach(func() {
+		transport.Reset()
+		clock := &runTestClock{now: time.Now()}
+		opts := runTestOptions("", clock)
+		client, err := newReplayClient(opts.APIBase, opts.Token, &http.Client{Transport: transport})
+		Expect(err).NotTo(HaveOccurred())
+		run = &replayRun{
+			opts: opts, client: client, out: io.Discard, dir: opts.OutputDir,
+			report: &RunReport{SessionID: runTestSessionID, Analysis: &db.AnalysisResult{}},
+		}
+	})
+
+	DescribeTable("fails when the latest summary cannot be verified",
+		func(summary string, want string, message string) {
+			run.opts.ExpectedSummaryBackend = want
+			transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
+				"enabled":  true,
+				"analysis": map[string]string{"status": "running"},
+				"summary":  json.RawMessage(summary),
+			})
+			err := run.waitAnalysisSummary(context.Background(), time.Second)
+			Expect(err).To(MatchError(ContainSubstring(message)))
+			Expect(string(run.report.Analysis.AnalysisSummary)).To(MatchJSON(summary))
+		},
+		Entry("failed with old content", `{"status":"failed","run_id":"a","result":{"overview":"old"}}`, "", "failed"),
+		Entry("interrupted", `{"status":"interrupted","run_id":"a"}`, "", "interrupted"),
+		Entry("missing identity", `{"status":"completed","result":{"overview":"done"}}`, "", "run_id"),
+		Entry("empty overview", `{"status":"completed","run_id":"a","result":{"overview":" "}}`, "", "result.overview"),
+		Entry("unexpected transport", `{"status":"completed","run_id":"a","execution_backend":"redis","result":{"overview":"done"}}`, "cloud_tasks", "expected \"cloud_tasks\""),
+		Entry("missing transport", `{"status":"completed","run_id":"a","result":{"overview":"done"}}`, "redis", "expected \"redis\""),
+		Entry("pending at deadline", `{"status":"pending","run_id":"a"}`, "", "analysis summary timed out"),
+	)
+
+	It("accepts base summaries without a backend requirement when highlights are disabled", func() {
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
+			"enabled": false,
+			"summary": {"status":"completed","run_id":"base","stage":"base","result":{"overview":"done"}}
+		}`)
+		Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(Succeed())
+	})
+
+	It("accepts the base summary for a completed batch with no highlights", func() {
+		run.opts.ExpectedSummaryBackend = "redis"
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
+			"enabled":true, "analysis":{"run_id":"empty","status":"completed","items":[]},
+			"summary":{
+				"status":"completed","run_id":"base","stage":"base","agentic_run_id":"empty",
+				"execution_backend":"redis","result":{"overview":"done"}
+			}
+		}`)
+		Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(Succeed())
+	})
+})
+
 var _ = Describe("Live replay execution", func() {
+	It("rejects invalid summary routing expectations before starting a session", func() {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedSummaryBackend = "cloud"
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_SUMMARY_BACKEND")))
+	})
 	It("applies the stage deadline to requests and rejects success arriving after it", func() {
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		run := &replayRun{opts: RunOptions{Now: clock.current, Wait: clock.wait, PollInterval: time.Second}, report: &RunReport{}, dir: GinkgoT().TempDir()}
@@ -184,6 +251,7 @@ var _ = Describe("Live replay execution", func() {
 		dir, manifest, merged := runTestFixture(true)
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
+		opts.ExpectedSummaryBackend = "cloud_tasks"
 		transport := testhelpers.NewMockTransport()
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
@@ -204,12 +272,34 @@ var _ = Describe("Live replay execution", func() {
 		transport.New(runTestAPI).Post("/api/v1/merge-chunks").Reply(202).JSON(map[string]string{"session_id": runTestSessionID, "task_id": "merge"})
 		transport.New(runTestAPI).Get("/api/v1/chunk-analysis/" + runTestSessionID).Reply(200).JSON(rows)
 		analysis.Status, analysis.Output = "COMPLETED", "Observed workout summary"
+		analysis.AnalysisSummary = db.JSONDocument(`{"status":"running","run_id":"base"}`)
 		transport.New(runTestAPI).Get("/api/v1/analysis/" + runTestSessionID).Reply(200).JSON([]db.AnalysisResult{analysis})
 		activitySummary := activity.Summary{Version: activity.Version, ReviewVersion: activity.Version, Available: true, ReviewState: "completed", CoverageScope: "recorded_chunks", MediaGeneration: "42", SourceVersion: activity.SourceVersion(rows), Reviews: []activity.ReviewedChunk{{ChunkID: 1, State: "completed"}, {ChunkID: 2, State: "completed"}}}
 		transport.New(runTestAPI).Get(prefix + "/activity-summary?profile_id=10").Reply(200).JSON(activitySummary)
 		afterMerge := beforeMerge
 		afterMerge.VideoMapping.Segments = []MappingSegment{{MediaStartMs: 0, MediaEndMs: 1000, CaptureStartMs: 0, CaptureEndMs: 1000}, {MediaStartMs: 1000, MediaEndMs: 2000, CaptureStartMs: 1000, CaptureEndMs: 2000}}
 		transport.New(runTestAPI).Get(prefix + "/sensor-timeline?profile_id=10").Reply(200).JSON(afterMerge)
+		summaryPath := prefix + "/agentic-highlights?profile_id=10"
+		transport.New(runTestAPI).Get(summaryPath).Reply(200).BodyString(`{
+			"enabled":true,"analysis":{"status":"running","run_id":"highlights"},
+			"summary":{"status":"completed","run_id":"base","stage":"base","execution_backend":"cloud_tasks","result":{"overview":"base"}}
+		}`)
+		transport.New(runTestAPI).Get(summaryPath).Reply(200).BodyString(`{
+			"enabled":true,"analysis":{"status":"completed","run_id":"highlights"},
+			"summary":{"status":"completed","run_id":"base","stage":"base","execution_backend":"cloud_tasks","result":{"overview":"base"}}
+		}`)
+		transport.New(runTestAPI).Get(summaryPath).Reply(200).BodyString(`{
+			"enabled":true,"analysis":{"status":"completed","run_id":"highlights"},
+			"summary":{"status":"running","run_id":"final","stage":"agentic","result":{"overview":"base"}}
+		}`)
+		finalSummary := json.RawMessage(`{
+			"status":"completed","run_id":"final","agentic_run_id":"highlights","stage":"agentic",
+			"execution_backend":"cloud_tasks","result":{"overview":"final"}
+		}`)
+		transport.New(runTestAPI).Get(summaryPath).Reply(200).JSON(map[string]any{
+			"enabled": true, "analysis": map[string]string{"status": "completed", "run_id": "highlights"},
+			"summary": finalSummary,
+		})
 		transport.New(runTestAPI).Get("/api/v1/video-download/" + runTestSessionID + "?profile_id=10&kind=merged").Reply(200).JSON(map[string]string{"session_id": runTestSessionID, "kind": "merged", "download_url": runTestStorage + "/merged?signature=private-signature"})
 		transport.New(runTestStorage).Get("/merged").Reply(200).Body(merged)
 		transport.New(runTestAPI).Get("/api/v1/profiles/10").Reply(200).JSON(map[string]any{"id": 10, "name": "Live test"})
@@ -220,6 +310,7 @@ var _ = Describe("Live replay execution", func() {
 		report, data := runTestReport(opts)
 		Expect(report.Status).To(Equal("passed"))
 		Expect(report.APICommit).To(Equal("release-under-test"))
+		Expect(string(report.Analysis.AnalysisSummary)).To(MatchJSON(string(finalSummary)))
 		Expect(report.MergedDurationSecs).To(BeNumerically("~", 2, 0.001))
 		Expect(report.Chunks).To(HaveLen(2))
 		Expect(report.Chunks[0].SubmittedAt.Sub(report.StartedAt)).To(Equal(time.Second))
