@@ -74,7 +74,8 @@ func main() {
 	defer client.Close()
 
 	var queueClient controllers.QueueClient = client
-	if len(cfg.CloudTasksEnabledTypes) > 0 {
+	// Manual resume still checks outstanding reviews after producer rollback.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))

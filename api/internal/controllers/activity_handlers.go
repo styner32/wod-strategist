@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,10 +24,12 @@ import (
 )
 
 var (
-	errResumeSessionNotFound = errors.New("session not found")
-	errResumeOverlong        = errors.New("activity review overlong")
-	errResumeNotResumable    = errors.New("activity review not resumable")
-	errResumeMediaMissing    = errors.New("activity media unavailable")
+	errResumeSessionNotFound  = errors.New("session not found")
+	errResumeOverlong         = errors.New("activity review overlong")
+	errResumeNotResumable     = errors.New("activity review not resumable")
+	errResumeMediaMissing     = errors.New("activity media unavailable")
+	errCheckReviewTask        = errors.New("check current activity review delivery")
+	errReviewQueueUnavailable = errors.New("activity review queue status unavailable")
 )
 
 type resumeActivityReviewBody struct {
@@ -69,6 +72,67 @@ func truncateActivityEnqueueErr(msg string) string {
 		return trimmed
 	}
 	return trimmed[:512]
+}
+
+type activityReviewTaskCheck struct {
+	queue     *worker.RoutingQueueClient
+	initialID string
+	pollID    string
+}
+
+// Set local eligibility first. Only a timed-out Cloud Tasks delivery needs an
+// external read before the API can offer or reserve another run.
+func (ctl *Controller) prepareActivityResumeCheck(summary *activity.Summary, session *db.Session, blocked bool) *activityReviewTaskCheck {
+	activity.AttachResumeStatus(summary, session.ActivityReviewAttempts, blocked, time.Now().UTC())
+	switch summary.ResumeReason {
+	case activity.ResumeReasonQueueTimeout, activity.ResumeReasonPollStalled, activity.ResumeReasonExecutionStalled:
+	default:
+		return nil
+	}
+	queue, ok := ctl.queueClient.(*worker.RoutingQueueClient)
+	// A queued delivery can outlive a change to the producer's routing flag.
+	if !ok || !queue.HasCloudTasksQueue(worker.TypeActivityReview) {
+		return nil
+	}
+	ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+	if !ok || ledger.RunSeq <= 0 || ledger.MediaGeneration <= 0 || ledger.ReviewVersion != activity.Version ||
+		ledger.SourceVersion != summary.SourceVersion ||
+		(summary.MediaGeneration != "" && summary.MediaGeneration != strconv.FormatInt(ledger.MediaGeneration, 10)) {
+		return nil
+	}
+	check := &activityReviewTaskCheck{
+		queue:     queue,
+		initialID: worker.ActivityReviewTaskID(session.ProfileID, session.SessionID, ledger.SourceVersion, ledger.MediaGeneration, ledger.RunSeq),
+	}
+	if summary.ResumeReason != activity.ResumeReasonQueueTimeout && ledger.BatchPollSeq > 0 {
+		check.pollID = worker.ActivityReviewPollTaskID(session.ProfileID, session.SessionID, ledger.SourceVersion, ledger.MediaGeneration, ledger.RunSeq, ledger.BatchPollSeq)
+	}
+	return check
+}
+
+func (check *activityReviewTaskCheck) verifyMissing(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for _, taskID := range []string{check.pollID, check.initialID} {
+		if taskID == "" {
+			continue
+		}
+		exists, err := check.queue.CloudTaskExists(ctx, worker.TypeActivityReview, taskID)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errReviewQueueUnavailable, err)
+		}
+		if exists {
+			return errResumeNotResumable
+		}
+	}
+	return nil
+}
+
+func (ctl *Controller) attachActivityResumeStatus(ctx context.Context, summary *activity.Summary, session *db.Session, blocked bool) {
+	if check := ctl.prepareActivityResumeCheck(summary, session, blocked); check != nil && check.verifyMissing(ctx) != nil {
+		summary.CanResume = false
+		summary.ResumeReason = ""
+	}
 }
 
 // Only project totals onto the response. The cached review and its source
@@ -157,7 +221,7 @@ func (ctl *Controller) GetActivitySummary(c *gin.Context) {
 	var stored activity.Summary
 	_ = json.Unmarshal(session.ActivitySummary, &stored)
 	summary := activity.Build(rows, &stored)
-	activity.AttachResumeStatus(&summary, session.ActivityReviewAttempts, isBlocked, time.Now().UTC())
+	ctl.attachActivityResumeStatus(c.Request.Context(), &summary, &session, isBlocked)
 	applyWODActivityTotals(&summary, &session, &parent)
 	c.JSON(http.StatusOK, summary)
 }
@@ -196,7 +260,7 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	var session db.Session
-	if err := ctl.db.WithContext(ctx).Select("profile_id").Where("session_id = ?", sid).First(&session).Error; err != nil {
+	if err := ctl.db.WithContext(ctx).Select("profile_id", "session_id").Where("session_id = ?", sid).First(&session).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 			return
@@ -217,6 +281,8 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		conflictSummary  activity.Summary
 		lookupSource     string
 		objectGeneration int64
+		queueCheck       *activityReviewTaskCheck
+		checkedAttempts  db.NullableJSONDocument
 	)
 
 	reserve := func(tx *gorm.DB) error {
@@ -249,12 +315,27 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		var stored activity.Summary
 		_ = json.Unmarshal(locked.ActivitySummary, &stored)
 		summary := activity.Build(rows, &stored)
-		now := time.Now().UTC()
-		canResume, reason := activity.EvaluateResume(&summary, locked.ActivityReviewAttempts, false, now)
-		if !canResume {
+		currentCheck := ctl.prepareActivityResumeCheck(&summary, &locked, false)
+		if !summary.CanResume {
 			conflictSummary = summary
-			conflictSummary.ResumeReason = reason
 			return errResumeNotResumable
+		}
+		if queueCheck != nil {
+			// A 404 for a previous delivery cannot authorize replacing a newer
+			// reservation, or one that made progress while we checked the queue.
+			if currentCheck == nil || *currentCheck != *queueCheck || !bytes.Equal(checkedAttempts, locked.ActivityReviewAttempts) {
+				conflictSummary = summary
+				conflictSummary.CanResume = false
+				conflictSummary.ResumeReason = ""
+				return errResumeNotResumable
+			}
+		} else if currentCheck != nil {
+			queueCheck = currentCheck
+			checkedAttempts = locked.ActivityReviewAttempts
+			conflictSummary = summary
+			conflictSummary.CanResume = false
+			conflictSummary.ResumeReason = ""
+			return errCheckReviewTask
 		}
 
 		existingLedger, hasParsedLedger := activity.ParseReviewLedger(locked.ActivityReviewAttempts)
@@ -281,6 +362,7 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		}
 
 		var nextLedger activity.ReviewWindowLedger
+		now := time.Now().UTC()
 		if matchingLedger {
 			nextLedger = existingLedger
 			for i := range nextLedger.Windows {
@@ -355,6 +437,12 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 			err = db.WithSessionAutomaticWork(ctx, ctl.db, uint(pid), sid, reserve)
 		}
 	}
+	if errors.Is(err, errCheckReviewTask) {
+		err = queueCheck.verifyMissing(ctx)
+		if err == nil {
+			err = db.WithSessionAutomaticWork(ctx, ctl.db, uint(pid), sid, reserve)
+		}
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrSessionWorkCancelled):
@@ -365,6 +453,8 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "recording exceeds activity review duration limit"})
 		case errors.Is(err, errResumeMediaMissing):
 			c.JSON(http.StatusConflict, gin.H{"error": "activity media unavailable"})
+		case errors.Is(err, errReviewQueueUnavailable):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errReviewQueueUnavailable.Error(), "activity_summary": conflictSummary})
 		case errors.Is(err, errResumeNotResumable):
 			c.JSON(http.StatusConflict, gin.H{"error": "activity review cannot be resumed", "activity_summary": conflictSummary})
 		default:
@@ -462,7 +552,8 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		return nil
 	})
 
-	activity.AttachResumeStatus(&updatedSummary, updatedAttempts, false, time.Now().UTC())
+	session.ActivityReviewAttempts = updatedAttempts
+	ctl.attachActivityResumeStatus(ctx, &updatedSummary, &session, false)
 	if enqErr != nil && !errors.Is(enqErr, asynq.ErrTaskIDConflict) && !worker.IsUncertainEnqueueError(enqErr) {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"error":            "failed to enqueue activity review",
