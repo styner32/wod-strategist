@@ -416,6 +416,9 @@ func (w *Worker) HandleAnalysisEnrichmentTask(ctx context.Context, t *asynq.Task
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
 		return asynq.SkipRetry
 	}
+	if t.Type() == TypeAnalysisSummary && (p.Phase != "summary" || p.RunID == "" || p.SessionID == "") {
+		return asynq.SkipRetry
+	}
 	if p.Phase == "cleanup" {
 		return w.handleAnalysisEnrichmentTask(ctx, t)
 	}

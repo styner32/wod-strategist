@@ -1,10 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"time"
@@ -19,6 +22,8 @@ import (
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
+	"google.golang.org/api/cloudtasks/v2"
+	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
 
@@ -69,6 +74,179 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		a = testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{SessionID: sid, ProfileID: p.ID, Status: "COMPLETED", Output: "original evidence", HighlightSegments: `[{"start":"00:10","end":"00:15","type":"best_form","movement":"DoNotInject","reason":"DoNotInject","observations":[{"start":"00:11","end":"00:12","type":"positive_form","reason":"DoNotInject"}]},{"start":"00:20","end":"00:25","type":"worst_form"}]`, GeminiFileURI: "https://example.test/shared", GeminiFileName: "files/shared", GeminiMIMEType: "video/mp4", GeminiFileExpiresAt: &expiry})
 	})
 	AfterEach(func() { Expect(transport.Verify()).To(Succeed()) })
+	Context("Cloud Tasks summary", func() {
+		const cloudAPI = "https://cloudtasks.googleapis.com"
+		const path = "projects/test/locations/as/queues/summary"
+		const endpoint = "/v2/" + path + "/tasks"
+		ctx := context.Background()
+		setRouting := func(types ...string) {
+			service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
+			Expect(err).NotTo(HaveOccurred())
+			w.QueueClient = NewRoutingQueueClient(queue, service, CloudTasksConfig{
+				EnabledTypes: types, SummaryQueuePath: path, TargetURL: "https://worker.run.app/tasks",
+			})
+		}
+		BeforeEach(func() { setRouting(TypeAnalysisSummary) })
+
+		It("routes only the summary to HTTP, accepts one delivery after rollback and leaves highlights on Redis", func() {
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+			_, err := w.scopedSessionWorker(ctx).ScheduleAnalysisEnrichment(ctx, sid, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			w.recoverEnrichments(ctx)
+			s, b := load()
+			Expect(s.CloudTaskID).To(Equal("summary-" + s.RunID))
+			Expect(s.CloudTaskCheckAt).NotTo(BeNil())
+			Expect(transport.Requests()).To(HaveLen(1))
+			var create cloudtasks.CreateTaskRequest
+			Expect(json.Unmarshal(transport.Requests()[0].Body, &create)).To(Succeed())
+			Expect(create.Task.Name).To(Equal(path + "/tasks/" + sanitizeCloudTaskID(s.CloudTaskID)))
+			Expect(create.Task.DispatchDeadline).To(Equal("720s"))
+			body, err := base64.StdEncoding.DecodeString(create.Task.HttpRequest.Body)
+			Expect(err).NotTo(HaveOccurred())
+			var env CloudTasksTaskEnvelope
+			Expect(json.Unmarshal(body, &env)).To(Succeed())
+			Expect(env.Type).To(Equal(TypeAnalysisSummary))
+			Expect(env.MaxRetry).To(BeZero())
+			Expect(env.TimeoutSeconds).To(Equal(int64(720)))
+			pending, err := inspector.ListPendingTasks("default")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(HaveLen(1))
+			Expect(pending[0].Type).To(Equal(TypeAnalysisEnrichment))
+			var prepare enrichmentTask
+			Expect(json.Unmarshal(pending[0].Payload, &prepare)).To(Succeed())
+			Expect(prepare).To(Equal(enrichmentTask{SessionID: sid, RunID: b.RunID, Phase: "prepare"}))
+
+			setRouting()
+			task(s.RunID, "summary", 0)
+			s, _ = load()
+			Expect(s.Status).To(Equal("pending"))
+			summary(`{"overview":"completed via HTTP"}`)
+			for range 2 {
+				rec := httptest.NewRecorder()
+				w.NewHTTPTaskHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body)))
+				Expect(rec.Code).To(Equal(http.StatusOK))
+			}
+			s, _ = load()
+			Expect(s.Status).To(Equal("completed"))
+			Expect(s.ExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(s.Result.Overview).To(Equal("completed via HTTP"))
+			Expect(s.CloudTaskCheckAt).To(BeNil())
+			Expect(transport.Requests()).To(HaveLen(2))
+		})
+
+		It("keeps legacy Redis outbox entries on Redis when Cloud Tasks becomes enabled", func() {
+			setRouting()
+			w.PrepareEnrichmentOutbox(ctx, conn, sid)
+			setRouting(TypeAnalysisSummary)
+			w.recoverEnrichments(ctx)
+			s, _ := load()
+			Expect(s.CloudTaskID).To(BeEmpty())
+			Expect(transport.Requests()).To(BeEmpty())
+			summary(`{"overview":"legacy"}`)
+			task(s.RunID, "summary", 0)
+			s, _ = load()
+			Expect(s.ExecutionBackend).To(Equal("redis"))
+			Expect(s.Status).To(Equal("completed"))
+		})
+
+		DescribeTable("checks uncertain dispatches without resubmitting or switching queues",
+			func(createStatus, lookupStatus int, expected string) {
+				transport.New(cloudAPI).Post(endpoint).Reply(createStatus).BodyString("{}")
+				_, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, false)
+				Expect(err).NotTo(HaveOccurred())
+				s, _ := load()
+				Expect(s.Status).To(Equal("pending"))
+				past := time.Now().Add(-time.Second)
+				s.CloudTaskCheckAt = &past
+				Expect(conn.Model(&a).UpdateColumn("analysis_summary", enrichmentJSON(s)).Error).To(Succeed())
+				setRouting()
+				transport.New(cloudAPI).Get(endpoint + "/" + sanitizeCloudTaskID(s.CloudTaskID)).
+					Reply(lookupStatus).BodyString("{}")
+				w.recoverEnrichments(ctx)
+				w.recoverEnrichments(ctx)
+				after, _ := load()
+				Expect(after.Status).To(Equal(expected))
+				Expect(after.RunID).To(Equal(s.RunID))
+				Expect(transport.Requests()).To(HaveLen(2))
+				pending, err := inspector.ListPendingTasks("default")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(pending).To(BeEmpty())
+			},
+			Entry("task still queued", http.StatusConflict, http.StatusOK, "pending"),
+			Entry("lookup permission denied", http.StatusGatewayTimeout, http.StatusForbidden, "pending"),
+			Entry("lost delivery", http.StatusGatewayTimeout, http.StatusNotFound, "failed"),
+		)
+
+		It("exposes a rejection for manual regeneration and ignores a previous run's late delivery", func() {
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusForbidden).BodyString("{}")
+			oldID, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, false)
+			Expect(err).NotTo(HaveOccurred())
+			s, _ := load()
+			Expect(s.Status).To(Equal("failed"))
+			Expect(s.Error).NotTo(BeEmpty())
+			pending, err := inspector.ListPendingTasks("default")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(BeEmpty())
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+			run, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, true)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(run).NotTo(Equal(oldID))
+			late := enrichmentTask{SessionID: sid, RunID: oldID, Phase: "summary"}
+			Expect(w.HandleAnalysisEnrichmentTask(ctx, asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(late)))).To(Succeed())
+			s, _ = load()
+			Expect(s.Status).To(Equal("pending"))
+			Expect(s.CloudTaskID).To(Equal("summary-" + run))
+			Expect(transport.Requests()).To(HaveLen(2))
+		})
+
+		It("retains the failed base run when highlights finish and uses their results on manual regeneration", func() {
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusForbidden).BodyString("{}")
+			_, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			failed, b := load()
+			b.Status = "running"
+			for i := range b.Items {
+				b.Items[i].Status = "completed"
+			}
+			Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
+			w.recoverEnrichments(ctx)
+			s, _ := load()
+			Expect(s.Status).To(Equal("failed"))
+			Expect(s.RunID).To(Equal(failed.RunID))
+			Expect(transport.Requests()).To(HaveLen(1))
+
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+			run, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, true)
+			Expect(err).NotTo(HaveOccurred())
+			s, _ = load()
+			Expect(s.Stage).To(Equal("agentic"))
+			Expect(s.AgenticRunID).To(Equal(b.RunID))
+			Expect(s.CloudTaskID).To(Equal("summary-" + run))
+		})
+
+		It("keeps the current result when the worker claims the run during a missing-task lookup", func() {
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+			_, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, false)
+			Expect(err).NotTo(HaveOccurred())
+			reservation, _ := load()
+			summary(`{"overview":"done"}`)
+			delivery := enrichmentTask{SessionID: sid, RunID: reservation.RunID, Phase: "summary"}
+			Expect(w.HandleAnalysisEnrichmentTask(ctx, asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(delivery)))).To(Succeed())
+
+			transport.New(cloudAPI).Get(endpoint + "/" + sanitizeCloudTaskID(reservation.CloudTaskID)).
+				Reply(http.StatusNotFound).BodyString("{}")
+			w.publishCloudSummary(ctx, sid, reservation)
+			s, _ := load()
+			Expect(s.Status).To(Equal("completed"))
+			Expect(s.Result.Overview).To(Equal("done"))
+		})
+
+		It("rejects non-summary phases on the HTTP route before running their handlers", func() {
+			payload := enrichmentTask{SessionID: sid, RunID: "old", Phase: "cleanup"}
+			err := w.HandleAnalysisEnrichmentTask(ctx, asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(payload)))
+			Expect(err).To(MatchError(asynq.SkipRetry))
+		})
+	})
 	It("shares one file, independently streams each highlight, preserves success through failure, and enriches the base summary once", func() {
 		id, err := w.ScheduleAnalysisEnrichment(context.Background(), sid, true, false)
 		Expect(err).NotTo(HaveOccurred())

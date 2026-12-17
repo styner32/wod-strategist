@@ -75,29 +75,31 @@ func main() {
 		logger.Log.Fatal("Failed to create gemini client", zap.Error(err))
 	}
 
-	// Create Asynq client for Redis queueing and Cloud Tasks fallback.
+	// Create the Asynq client for Redis-owned work.
 	redisQueueClient := asynq.NewClient(redisOpt)
 	defer redisQueueClient.Close()
 
 	var queueClient worker.QueueClient = redisQueueClient
-	// A queued sensor task can outlive the producer flag. Keep its lookup client after rollback.
-	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" {
+	// Keep sensor and summary lookups available after producer rollback.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" || cfg.CloudTasksSummaryQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
-			EnabledTypes:    cfg.CloudTasksEnabledTypes,
-			QueuePath:       cfg.CloudTasksQueuePath,
-			SensorQueuePath: cfg.CloudTasksSensorQueuePath,
-			TargetURL:       cfg.CloudTasksTargetURL,
-			ServiceAccount:  cfg.CloudTasksServiceAccount,
-			Logger:          logger.Log,
+			EnabledTypes:     cfg.CloudTasksEnabledTypes,
+			QueuePath:        cfg.CloudTasksQueuePath,
+			SensorQueuePath:  cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath: cfg.CloudTasksSummaryQueuePath,
+			TargetURL:        cfg.CloudTasksTargetURL,
+			ServiceAccount:   cfg.CloudTasksServiceAccount,
+			Logger:           logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
 			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
+			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

@@ -74,24 +74,26 @@ func main() {
 	defer client.Close()
 
 	var queueClient controllers.QueueClient = client
-	// Manual resume still checks outstanding reviews after producer rollback.
-	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" {
+	// Outstanding reviews and summaries can outlive their producer flags.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" || cfg.CloudTasksSummaryQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
-			EnabledTypes:    cfg.CloudTasksEnabledTypes,
-			QueuePath:       cfg.CloudTasksQueuePath,
-			SensorQueuePath: cfg.CloudTasksSensorQueuePath,
-			TargetURL:       cfg.CloudTasksTargetURL,
-			ServiceAccount:  cfg.CloudTasksServiceAccount,
-			Logger:          logger.Log,
+			EnabledTypes:     cfg.CloudTasksEnabledTypes,
+			QueuePath:        cfg.CloudTasksQueuePath,
+			SensorQueuePath:  cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath: cfg.CloudTasksSummaryQueuePath,
+			TargetURL:        cfg.CloudTasksTargetURL,
+			ServiceAccount:   cfg.CloudTasksServiceAccount,
+			Logger:           logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured for API",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
 			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
+			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -153,20 +155,20 @@ func main() {
 	}
 
 	handlers, err := controllers.New(controllers.Config{
-		DB:                         dbConn,
-		QueueClient:                queueClient,
-		AnalysisResults:            controllers.NewGormAnalysisResultRepository(dbConn),
-		Profiles:                   controllers.NewGormProfileRepository(dbConn),
-		HighlightResults:           controllers.NewGormHighlightResultRepository(dbConn),
-		StorageClient:              storageClient,
-		ImageParser:                imageParser,
-		TextParser:                 textParser,
-		BucketName:                 cfg.GCSBucketName,
-		GitCommit:                  GitCommit,
-		EnableChunkReanalysis:      cfg.ChunkReanalysisEnabled,
-		EnableSessionReanalysis:    cfg.SessionReanalysisEnabled,
-		RecognitionReviewModel:     cfg.GeminiModel,
-		EnableAgenticHighlights:    cfg.AgenticHighlightsEnabled,
+		DB:                      dbConn,
+		QueueClient:             queueClient,
+		AnalysisResults:         controllers.NewGormAnalysisResultRepository(dbConn),
+		Profiles:                controllers.NewGormProfileRepository(dbConn),
+		HighlightResults:        controllers.NewGormHighlightResultRepository(dbConn),
+		StorageClient:           storageClient,
+		ImageParser:             imageParser,
+		TextParser:              textParser,
+		BucketName:              cfg.GCSBucketName,
+		GitCommit:               GitCommit,
+		EnableChunkReanalysis:   cfg.ChunkReanalysisEnabled,
+		EnableSessionReanalysis: cfg.SessionReanalysisEnabled,
+		RecognitionReviewModel:  cfg.GeminiModel,
+		EnableAgenticHighlights: cfg.AgenticHighlightsEnabled,
 
 		SessionReanalysisDailyQuota: cfg.SessionReanalysisDailyQuota,
 	})

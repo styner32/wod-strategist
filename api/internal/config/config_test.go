@@ -272,6 +272,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -306,9 +307,10 @@ var _ = Describe("InitServer", func() {
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 			setEnv(missing, "")
@@ -316,6 +318,7 @@ var _ = Describe("InitServer", func() {
 			Expect(err).To(MatchError(ContainSubstring(missing)))
 		},
 			Entry("activity queue", "CLOUD_TASKS_QUEUE_PATH"),
+			Entry("summary queue", "CLOUD_TASKS_SUMMARY_QUEUE_PATH"),
 			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
 		)
@@ -330,6 +333,19 @@ var _ = Describe("InitServer", func() {
 			Entry("missing", ""),
 			Entry("malformed", "bad"),
 			Entry("same as activity review", "projects/p/locations/l/queues/review"),
+		)
+
+		DescribeTable("validates the summary queue even when draining outstanding requests", func(path string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", path)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_SUMMARY_QUEUE_PATH")))
+		},
+			Entry("malformed", "projects/p/queues/q"),
+			Entry("same as activity review", "projects/p/locations/l/queues/review"),
+			Entry("same as sensor telemetry", "projects/p/locations/l/queues/sensor"),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -748,6 +764,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -757,6 +774,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.Port).To(Equal("8080"))
 			Expect(cfg.CloudTasksEnabledTypes).To(BeEmpty())
 			Expect(cfg.CloudTasksQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksSummaryQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
 		})
@@ -774,8 +792,9 @@ var _ = Describe("InitWorker", func() {
 		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry ")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary ")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -784,8 +803,11 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeHTTP))
 			Expect(cfg.Port).To(Equal("9090"))
-			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry}))
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{
+				config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry, config.CloudTasksTaskAnalysisSummary,
+			}))
 			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
+			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
 			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -794,6 +816,7 @@ var _ = Describe("InitWorker", func() {
 			cfgNone, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgNone.CloudTasksEnabledTypes).To(BeEmpty())
+			Expect(cfgNone.CloudTasksSummaryQueuePath).To(Equal(cfg.CloudTasksSummaryQueuePath))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",

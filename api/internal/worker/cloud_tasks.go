@@ -47,27 +47,29 @@ type CloudTasksTaskEnvelope struct {
 
 // CloudTasksConfig configures selective routing of asynq tasks to Google Cloud Tasks.
 type CloudTasksConfig struct {
-	EnabledTypes    []string
-	QueuePath       string
-	SensorQueuePath string
-	TargetURL       string
-	ServiceAccount  string
-	Logger          *zap.Logger
-	EnqueueTimeout  time.Duration
+	EnabledTypes     []string
+	QueuePath        string
+	SensorQueuePath  string
+	SummaryQueuePath string
+	TargetURL        string
+	ServiceAccount   string
+	Logger           *zap.Logger
+	EnqueueTimeout   time.Duration
 }
 
 // RoutingQueueClient selectively dispatches configured task types to Google Cloud Tasks
 // and delegates non-enabled task types to the underlying Redis Asynq QueueClient.
 // Cloud Tasks-enabled task types never fall back to Redis Asynq.
 type RoutingQueueClient struct {
-	fallback        QueueClient
-	tasksService    *cloudtasks.Service
-	enabledTypes    map[string]bool
-	queuePath       string
-	sensorQueuePath string
-	serviceAccount  string
-	enqueueTimeout  time.Duration
-	logger          *zap.Logger
+	fallback         QueueClient
+	tasksService     *cloudtasks.Service
+	enabledTypes     map[string]bool
+	queuePath        string
+	sensorQueuePath  string
+	summaryQueuePath string
+	serviceAccount   string
+	enqueueTimeout   time.Duration
+	logger           *zap.Logger
 
 	mu        sync.RWMutex
 	targetURL string
@@ -94,15 +96,16 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 	}
 
 	return &RoutingQueueClient{
-		fallback:        fallback,
-		tasksService:    tasksService,
-		enabledTypes:    enabled,
-		queuePath:       strings.TrimSpace(cfg.QueuePath),
-		sensorQueuePath: strings.TrimSpace(cfg.SensorQueuePath),
-		targetURL:       strings.TrimSpace(cfg.TargetURL),
-		serviceAccount:  strings.TrimSpace(cfg.ServiceAccount),
-		enqueueTimeout:  enqueueTimeout,
-		logger:          logger,
+		fallback:         fallback,
+		tasksService:     tasksService,
+		enabledTypes:     enabled,
+		queuePath:        strings.TrimSpace(cfg.QueuePath),
+		sensorQueuePath:  strings.TrimSpace(cfg.SensorQueuePath),
+		summaryQueuePath: strings.TrimSpace(cfg.SummaryQueuePath),
+		targetURL:        strings.TrimSpace(cfg.TargetURL),
+		serviceAccount:   strings.TrimSpace(cfg.ServiceAccount),
+		enqueueTimeout:   enqueueTimeout,
+		logger:           logger,
 	}
 }
 
@@ -120,6 +123,8 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.queuePath
 	case TypeSensorTelemetry:
 		return r.sensorQueuePath
+	case TypeAnalysisSummary:
+		return r.summaryQueuePath
 	default:
 		return ""
 	}
@@ -180,13 +185,16 @@ func (r *RoutingQueueClient) getTargetURL() string {
 	return r.targetURL
 }
 
-// Enqueue routes configured task types strictly to Cloud Tasks and forwards all other
-// task types to the underlying Redis Asynq fallback client.
+// Enqueue routes configured tasks to Cloud Tasks and legacy work to Asynq.
 func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	if r == nil {
 		return nil, errors.New("routing queue client is nil")
 	}
 	if task == nil || !r.isEnabled(task.Type()) {
+		// Redis summaries use TypeAnalysisEnrichment. Only HTTP accepts TypeAnalysisSummary.
+		if task != nil && task.Type() == TypeAnalysisSummary {
+			return nil, ErrCloudTasksConfigIncomplete
+		}
 		return r.enqueueFallback(task, opts...)
 	}
 

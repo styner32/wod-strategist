@@ -108,25 +108,38 @@ var _ = Describe("sanitizeCloudTaskID", func() {
 var _ = Describe("RoutingQueueClient", func() {
 	const testQueuePath = "projects/my-proj/locations/asia-northeast3/queues/activity-review"
 
-	It("creates a named sensor dispatch on its dedicated queue", func() {
-		const sensorQueue = "projects/p/locations/l/queues/sensor"
-		const taskID = "sensor:4:retry"
-		fullName := sensorQueue + "/tasks/" + sanitizeCloudTaskID(taskID)
+	const sensorQueue = "projects/p/locations/l/queues/sensor"
+	const summaryQueue = "projects/p/locations/l/queues/summary"
+
+	DescribeTable("creates a named dispatch on its dedicated queue", func(taskType, queue, taskID string) {
+		fullName := queue + "/tasks/" + sanitizeCloudTaskID(taskID)
 		transport := testhelpers.NewMockTransport()
-		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + sensorQueue + "/tasks").
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queue + "/tasks").
 			MatchBodyContains(fullName).Reply(http.StatusOK).JSON(cloudtasks.Task{Name: fullName})
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:    []string{TypeSensorTelemetry},
-			QueuePath:       testQueuePath,
-			SensorQueuePath: sensorQueue,
-			TargetURL:       "https://worker.run.app/tasks",
+			EnabledTypes:     []string{taskType},
+			QueuePath:        testQueuePath,
+			SensorQueuePath:  sensorQueue,
+			SummaryQueuePath: summaryQueue,
+			TargetURL:        "https://worker.run.app/tasks",
 		})
-		task := asynq.NewTask(TypeSensorTelemetry, []byte(`{"analysis_result_id":4}`))
+		task := asynq.NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
 		_, err = client.Enqueue(task, asynq.TaskID(taskID))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(transport.Verify()).To(Succeed())
+	},
+		Entry("sensor telemetry", TypeSensorTelemetry, sensorQueue, "sensor:4:retry"),
+		Entry("analysis summary", TypeAnalysisSummary, summaryQueue, "summary:run-1"),
+	)
+
+	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
+		fallback := &stubQueueClient{}
+		client := NewRoutingQueueClient(fallback, nil, CloudTasksConfig{SummaryQueuePath: summaryQueue})
+		_, err := client.Enqueue(asynq.NewTask(TypeAnalysisSummary, []byte(`{}`)))
+		Expect(err).To(MatchError(ErrCloudTasksConfigIncomplete))
+		Expect(fallback.tasks).To(BeEmpty())
 	})
 
 	It("forwards non-enabled task types directly to the Redis fallback without calling Cloud Tasks", func() {
@@ -322,16 +335,20 @@ var _ = Describe("IsUncertainEnqueueError", func() {
 
 var _ = Describe("CloudTaskExists", func() {
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
+	const summaryQueue = "projects/p/locations/l/queues/summary"
 
-	DescribeTable("checks the named task on its original queue after routing is disabled", func(code int, exists bool) {
-		const taskID = "sensor:4:retry"
+	DescribeTable("checks the named task on its original queue after routing is disabled", func(taskType, queue string, code int, exists bool) {
+		const taskID = "task:4:retry"
 		transport := testhelpers.NewMockTransport()
-		transport.New("https://cloudtasks.googleapis.com").Get("/v2/" + sensorQueue + "/tasks/" + sanitizeCloudTaskID(taskID)).
+		transport.New("https://cloudtasks.googleapis.com").Get("/v2/" + queue + "/tasks/" + sanitizeCloudTaskID(taskID)).
 			Reply(code).BodyString("{}")
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{SensorQueuePath: sensorQueue})
-		got, err := client.CloudTaskExists(context.Background(), TypeSensorTelemetry, taskID)
+		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+			SensorQueuePath:  sensorQueue,
+			SummaryQueuePath: summaryQueue,
+		})
+		got, err := client.CloudTaskExists(context.Background(), taskType, taskID)
 		if code == http.StatusForbidden {
 			var apiErr *googleapi.Error
 			Expect(errors.As(err, &apiErr)).To(BeTrue())
@@ -342,9 +359,11 @@ var _ = Describe("CloudTaskExists", func() {
 		Expect(got).To(Equal(exists))
 		Expect(transport.Verify()).To(Succeed())
 	},
-		Entry("active task", http.StatusOK, true),
-		Entry("deleted task", http.StatusNotFound, false),
-		Entry("unknown status due to IAM denial", http.StatusForbidden, false),
+		Entry("active sensor", TypeSensorTelemetry, sensorQueue, http.StatusOK, true),
+		Entry("deleted sensor", TypeSensorTelemetry, sensorQueue, http.StatusNotFound, false),
+		Entry("unknown status due to IAM denial", TypeSensorTelemetry, sensorQueue, http.StatusForbidden, false),
+		Entry("active summary", TypeAnalysisSummary, summaryQueue, http.StatusOK, true),
+		Entry("deleted summary", TypeAnalysisSummary, summaryQueue, http.StatusNotFound, false),
 	)
 
 	It("bounds the lookup even when the caller has no deadline", func() {
@@ -401,6 +420,18 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 		Expect(fields).To(HaveKey("duration"))
 		Expect(fields).NotTo(HaveKey("payload"))
 	})
+
+	DescribeTable("allows only the dedicated summary type for HTTP enrichment deliveries", func(taskType string, expected int) {
+		w := &Worker{logger: zap.NewNop()}
+		rec := sendEnvelope(w.NewHTTPTaskHandler(), CloudTasksTaskEnvelope{
+			Type:    taskType,
+			Payload: json.RawMessage(`"not-an-object"`),
+		}, nil, "")
+		Expect(rec.Code).To(Equal(expected))
+	},
+		Entry("summary delivery reaches the validation handler", TypeAnalysisSummary, http.StatusOK),
+		Entry("legacy enrichment stays on Redis", TypeAnalysisEnrichment, http.StatusBadRequest),
+	)
 
 	It("serves /health on GET and enforces allowed HTTP methods", func() {
 		w := &Worker{logger: zap.NewNop()}

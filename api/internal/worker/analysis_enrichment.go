@@ -27,6 +27,8 @@ import (
 )
 
 const TypeAnalysisEnrichment = "analysis:enrichment"
+const TypeAnalysisSummary = "analysis:summary"
+const enrichmentTaskTimeout = 12 * time.Minute
 const enrichmentPromptVersion = "highlight-observation-v2"
 const maxEnrichmentCleanupAttempts = 5
 
@@ -44,17 +46,20 @@ type SummaryContent struct {
 	Limitations  []string `json:"limitations"`
 }
 type AnalysisSummary struct {
-	Status       string          `json:"status"`
-	RunID        string          `json:"run_id"`
-	Fingerprint  string          `json:"fingerprint"`
-	Stage        string          `json:"stage"`
-	UpdatedAt    time.Time       `json:"updated_at"`
-	Result       *SummaryContent `json:"result,omitempty"`
-	LastSuccess  *SummaryContent `json:"last_success,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	AgenticRunID string          `json:"agentic_run_id,omitempty"`
-	Succeeded    int             `json:"succeeded"`
-	Failed       int             `json:"failed"`
+	Status           string          `json:"status"`
+	RunID            string          `json:"run_id"`
+	CloudTaskID      string          `json:"cloud_task_id,omitempty"`
+	CloudTaskCheckAt *time.Time      `json:"cloud_task_check_at,omitempty"`
+	ExecutionBackend string          `json:"execution_backend,omitempty"`
+	Fingerprint      string          `json:"fingerprint"`
+	Stage            string          `json:"stage"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+	Result           *SummaryContent `json:"result,omitempty"`
+	LastSuccess      *SummaryContent `json:"last_success,omitempty"`
+	Error            string          `json:"error,omitempty"`
+	AgenticRunID     string          `json:"agentic_run_id,omitempty"`
+	Succeeded        int             `json:"succeeded"`
+	Failed           int             `json:"failed"`
 }
 type AgenticEvidence struct {
 	Start       float64 `json:"start"`
@@ -185,7 +190,7 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 		now := time.Now().UTC()
 		updates := map[string]any{}
 		if !activeEnrichment(s.Status) && (s.Fingerprint != sfp || s.Status == "" || s.Status == "stale" || (s.Status == "interrupted" && force) || (!agentic && force)) {
-			s = AnalysisSummary{Status: "pending", RunID: uuid.NewString(), Fingerprint: sfp, Stage: "base", UpdatedAt: now, LastSuccess: s.LastSuccess, Result: s.LastSuccess}
+			s = w.pendingSummary(sfp, "base", now, s.LastSuccess)
 			if !agentic && force && b.Fingerprint == afp && !activeEnrichment(b.Status) {
 				for _, it := range b.Items {
 					if it.Status == "completed" {
@@ -216,7 +221,15 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 				var highlights []HighlightSegment
 				decodeErr := json.Unmarshal([]byte(a.HighlightSegments), &highlights)
 				previous := b
-				b = AgenticHighlights{RunID: uuid.NewString(), Fingerprint: afp, Status: "pending", StartedAt: now, UpdatedAt: now, Person: w.buildTargetPersonContext(a.ProfileID, a.SessionID), Items: []AgenticHighlight{}, Model: gemini.ModelHydrogen4, Thinking: "HIGH", Resolution: "LOW", PromptVersion: enrichmentPromptVersion}
+				// A summary and a review can already occupy both HTTP worker connections.
+				staged := *w
+				staged.DB = tx
+				b = AgenticHighlights{
+					RunID: uuid.NewString(), Fingerprint: afp, Status: "pending",
+					StartedAt: now, UpdatedAt: now, Person: staged.buildTargetPersonContext(a.ProfileID, a.SessionID),
+					Items: []AgenticHighlight{}, Model: gemini.ModelHydrogen4,
+					Thinking: "HIGH", Resolution: "LOW", PromptVersion: enrichmentPromptVersion,
+				}
 				for _, h := range highlights {
 					start, e1 := parseTimestampToSeconds(h.Start)
 					end, e2 := parseTimestampToSeconds(h.End)
@@ -281,7 +294,7 @@ func (w *Worker) enqueueEnrichment(p enrichmentTask) {
 		}
 		switch p.Phase {
 		case "summary":
-			if s.RunID != p.RunID || s.Status != "pending" {
+			if s.RunID != p.RunID || s.Status != "pending" || s.CloudTaskID != "" {
 				return nil
 			}
 		case "prepare":
@@ -301,17 +314,14 @@ func (w *Worker) enqueueEnrichment(p enrichmentTask) {
 		}
 		raw, _ := json.Marshal(p)
 		unique := 15 * time.Minute
-		opts := []asynq.Option{asynq.MaxRetry(0), asynq.Timeout(12 * time.Minute)}
+		opts := []asynq.Option{asynq.MaxRetry(0), asynq.Timeout(enrichmentTaskTimeout)}
 		if p.Phase == "cleanup" && p.Index > 0 {
 			delay := time.Duration(p.Index) * time.Minute
 			unique += delay
 			opts = append(opts, asynq.ProcessIn(delay))
 		}
 		opts = append(opts, asynq.Unique(unique))
-		queue := w.QueueClient
-		if guarded, ok := queue.(*sessionWorkQueue); ok {
-			queue = guarded.QueueClient
-		}
+		queue := recordingBaseQueue(w.QueueClient)
 		_, err := queue.Enqueue(asynq.NewTask(TypeAnalysisEnrichment, raw), opts...)
 		return err
 	})
@@ -379,8 +389,9 @@ func (w *Worker) PublishEnrichmentOutbox(ctx context.Context, sessionID string) 
 
 func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) bool {
 	var tasks []enrichmentTask
+	var cloudSummary AnalysisSummary
 	restart := false
-	_ = w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var a db.AnalysisResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", sessionID).First(&a).Error; err != nil {
 			return err
@@ -406,9 +417,6 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		if activeEnrichment(s.Status) && s.Fingerprint != sfp {
 			s.Status = "stale"
 			s.Error = "원본 분석이 변경되었습니다."
-		}
-		if s.Status == "pending" {
-			tasks = append(tasks, enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"})
 		}
 		if activeEnrichment(b.Status) && b.Fingerprint != afp {
 			draining := b.Status == "preparing" && now.Sub(b.UpdatedAt) <= 13*time.Minute
@@ -495,13 +503,20 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 				// Wait for the base summary to settle so its late response cannot overwrite enrichment.
 				if activeEnrichment(s.Status) {
 					b.Status = "running"
+				} else if s.CloudTaskID != "" && (s.Status == "failed" || s.Status == "interrupted") {
+					// Keep the failed run available for explicit regeneration, even
+					// if the last highlight finishes after the failure.
+					s.AgenticRunID = b.RunID
+					s.Failed = failed
 				} else if success > 0 {
-					s = AnalysisSummary{Status: "pending", RunID: uuid.NewString(), Fingerprint: sfp, Stage: "agentic", UpdatedAt: now, Result: s.LastSuccess, LastSuccess: s.LastSuccess, AgenticRunID: b.RunID, Succeeded: success, Failed: failed}
-					tasks = append(tasks, enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"})
+					s = w.pendingSummary(sfp, "agentic", now, s.LastSuccess)
+					s.AgenticRunID = b.RunID
+					s.Succeeded, s.Failed = success, failed
 				} else if s.Stage == "agentic" {
 					// The stored summary cites an earlier run's observations; fall back to the base summary.
-					s = AnalysisSummary{Status: "pending", RunID: uuid.NewString(), Fingerprint: sfp, Stage: "base", UpdatedAt: now, Result: s.LastSuccess, LastSuccess: s.LastSuccess, AgenticRunID: b.RunID, Failed: failed}
-					tasks = append(tasks, enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"})
+					s = w.pendingSummary(sfp, "base", now, s.LastSuccess)
+					s.AgenticRunID = b.RunID
+					s.Failed = failed
 				} else {
 					s.AgenticRunID = b.RunID
 					s.Failed = failed
@@ -523,6 +538,16 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		if b.CleanupPending && !activeEnrichment(b.Status) {
 			tasks = append(tasks, enrichmentTask{SessionID: sessionID, RunID: b.RunID, Phase: "cleanup", Index: b.CleanupAttempts})
 		}
+		if s.Status == "pending" {
+			if s.CloudTaskID == "" {
+				tasks = append(tasks, enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"})
+			} else if s.CloudTaskCheckAt == nil || !now.Before(*s.CloudTaskCheckAt) {
+				// Reserve the initial create or the next lookup before releasing the lock.
+				cloudSummary = s
+				nextCheck := now.Add(2 * time.Minute)
+				s.CloudTaskCheckAt = &nextCheck
+			}
+		}
 		updates := map[string]any{}
 		if raw := enrichmentJSON(s); !bytes.Equal(raw, oldS) {
 			updates["analysis_summary"] = raw
@@ -535,6 +560,15 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		}
 		return tx.Model(&a).UpdateColumns(updates).Error
 	})
+	if err != nil {
+		if w.logger != nil {
+			w.logger.Warn("enrichment reconciliation deferred", zap.String("session_id", sessionID), zap.Error(err))
+		}
+		return false
+	}
+	if cloudSummary.CloudTaskID != "" {
+		w.publishCloudSummary(ctx, sessionID, cloudSummary)
+	}
 	for _, task := range tasks {
 		w.enqueueEnrichment(task)
 	}
@@ -560,6 +594,10 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, t *asynq.Task
 		}
 		now := time.Now().UTC()
 		if p.Phase == "summary" {
+			cloudDelivery := t.Type() == TypeAnalysisSummary
+			if cloudDelivery != (s.CloudTaskID != "") || (cloudDelivery && s.CloudTaskCheckAt == nil) {
+				return nil
+			}
 			_, sfp, err := summarySource(tx, a)
 			if err != nil {
 				return err
@@ -568,6 +606,11 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, t *asynq.Task
 				return nil
 			}
 			s.Status = "running"
+			s.CloudTaskCheckAt = nil
+			s.ExecutionBackend = "redis"
+			if cloudDelivery {
+				s.ExecutionBackend = "cloud_tasks"
+			}
 			s.UpdatedAt = now
 			claimed = true
 			return tx.Model(&a).UpdateColumn("analysis_summary", enrichmentJSON(s)).Error
@@ -617,7 +660,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, t *asynq.Task
 	defer w.reconcileEnrichment(context.WithoutCancel(ctx), p.SessionID)
 	switch p.Phase {
 	case "summary":
-		w.generateAnalysisSummary(ctx, a, s, b)
+		return w.generateAnalysisSummary(ctx, a, s, b)
 	case "prepare":
 		w.prepareAgenticHighlights(ctx, a, b)
 	case "highlight":
@@ -947,7 +990,7 @@ func analysisSummaryInput(a db.AnalysisResult, workoutType string, s AnalysisSum
 	return inputMap
 }
 
-func (w *Worker) generateAnalysisSummary(ctx context.Context, a db.AnalysisResult, s AnalysisSummary, b AgenticHighlights) {
+func (w *Worker) generateAnalysisSummary(ctx context.Context, a db.AnalysisResult, s AnalysisSummary, b AgenticHighlights) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	workoutType, _, sourceErr := summarySource(w.DB.WithContext(ctx), a)
@@ -976,7 +1019,9 @@ func (w *Worker) generateAnalysisSummary(ctx context.Context, a db.AnalysisResul
 	if err == nil && strings.TrimSpace(result.Overview) == "" {
 		err = fmt.Errorf("empty summary")
 	}
-	_ = w.DB.WithContext(context.WithoutCancel(ctx)).Transaction(func(tx *gorm.DB) error {
+	saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer stop()
+	return w.DB.WithContext(saveCtx).Transaction(func(tx *gorm.DB) error {
 		var current db.AnalysisResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, a.ID).Error; err != nil {
 			return err
