@@ -58,7 +58,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
 			MatchHeader("X-Goog-Api-Key", apiKey).
 			MatchBodyContains(`"inlineData"`).
-			MatchBodyContains("프레임 그리드(Contact Sheet) 입력 안내").
+			MatchBodyContains("[Frame Grid (Contact Sheet) Input]").
 			MatchBodyContains("00:00:00.000").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -767,7 +767,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
 			MatchHeader("X-Goog-Api-Key", apiKey).
 			MatchBodyContains(`"inlineData"`).
-			MatchBodyContains("프레임 그리드(Contact Sheet) 입력 안내").
+			MatchBodyContains("[Frame Grid (Contact Sheet) Input]").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
 				"content": map[string]any{"parts": []map[string]any{{"text": analysisText}}},

@@ -16,6 +16,7 @@
 ## Commit protection
 - Run `make install-hooks` once per clone to enable `.githooks/pre-commit` (requires Node.js). The Git config is shared with linked worktrees; each checkout needs these hook files.
 - The hook blocks known private agent settings, MCP configs, credentials, and history paths in the commit index. The path list is in `scripts/check-private-files.cjs`; shared rules and templates remain allowed.
+- GUI Git clients (Cursor commit UI) often omit interactive-shell PATH. `.githooks/pre-commit` loads `NVM_DIR` / `~/.nvm/nvm.sh` (then common Homebrew node paths) before failing closed.
 - This is a local path check, not secret-content scanning; hooks can be bypassed. Installation refuses to hide existing hooks.
 
 ## Output requirements

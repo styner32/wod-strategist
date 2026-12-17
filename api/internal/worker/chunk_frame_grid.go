@@ -101,18 +101,18 @@ func buildChunkFrameGridPayload(
 		images = append(images, keyframe)
 		fmt.Fprintf(
 			&b,
-			"\n- 이어지는 단독 원본 프레임(1장)은 현재 클립의 대표 시점 t=%.2fs 프레임입니다. `target_person.boxes`의 `box_2d`([ymin, xmin, ymax, xmax], 0~1000 정규화 좌표)는 접촉 시트(Contact Sheet)가 아니라 반드시 이 단독 프레임 좌표계를 기준으로 기록하고 해당 항목의 `t`를 %.2f로 지정하세요.",
+			"\n- Next 1 attached image is a standalone raw frame at t=%.2fs. Record target_person.boxes box_2d ([ymin, xmin, ymax, xmax], 0-1000 normalized) strictly against this standalone frame (never the contact sheet) with t=%.2f.",
 			keyframeAt.Seconds(),
 			keyframeAt.Seconds(),
 		)
 	} else {
-		b.WriteString("\n- 단독 원본 프레임이 제공되지 않았으므로 `target_person.boxes`는 빈 배열(`[]`)로 두세요(접촉 시트 좌표 사용 금지).")
+		b.WriteString("\n- No standalone raw frame is provided; set target_person.boxes to [] (never use contact-sheet coordinates).")
 	}
 	if len(trackingImages) > 0 {
 		images = append(images, trackingImages...)
 		fmt.Fprintf(
 			&b,
-			"\n- 이어지는 마지막 %d장은 프레임 그리드가 아니라 대상 인물 추적 기준 이미지입니다(초록 박스, TARGET 표시).",
+			"\n- Last %d attached image(s) are target-tracking reference frames (green box, TARGET label), not contact sheets.",
 			len(trackingImages),
 		)
 	}
@@ -240,6 +240,7 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 		ResponseSchema:  schema,
 		SchemaName:      "chunk_analysis_response",
 		MaxOutputTokens: video_analysis.ChunkMaxOutputTokens,
+		PromptCacheKey:  openai.BuildPromptCacheKey("chunk", sessionID),
 	})
 	oaCancel()
 	if err == nil && strings.TrimSpace(analysis) != "" {

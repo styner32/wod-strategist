@@ -190,14 +190,14 @@ type QueueClient interface {
 type Worker struct {
 	AgenticHighlightsEnabled bool
 
-	DB                     *gorm.DB
-	StorageClient          *storage.Client
-	BucketName             string
-	GeminiClient           *gemini.Client
-	OpenAIClient           *openai.Client
-	PreferredClient        string
-	QueueClient            QueueClient
-	MediaRunner            *media.Runner
+	DB                             *gorm.DB
+	StorageClient                  *storage.Client
+	BucketName                     string
+	GeminiClient                   *gemini.Client
+	OpenAIClient                   *openai.Client
+	PreferredClient                string
+	QueueClient                    QueueClient
+	MediaRunner                    *media.Runner
 	QueueInspector                 *asynq.Inspector
 	ChunkFPS                       float64         // FPS used for Frame-Grid chunk fallback/OpenAI routing; <=0 defaults to 2.0
 	WarmupPass2FPS                 float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
@@ -209,10 +209,10 @@ type Worker struct {
 	OpenAIFrameGridModel           string          // optional OpenAI model override for Frame-Grid tasks (default gpt-6.2-sol)
 	OpenAIFrameGridReasoningEffort string          // optional OpenAI reasoning effort for Frame-Grid tasks (default low)
 	logger                         *zap.Logger
-	stretchHistoryRevision     *int64
-	activityReviewSleep             func(context.Context, time.Duration) error
-	activityReviewBatchPollDelay    func(pollCount int) time.Duration
-	openAIFrameGridPrimaryTimeout   time.Duration // optional override for tests; <=0 defaults to defaultOpenAIFrameGridPrimaryTimeout
+	stretchHistoryRevision         *int64
+	activityReviewSleep            func(context.Context, time.Duration) error
+	activityReviewBatchPollDelay   func(pollCount int) time.Duration
+	openAIFrameGridPrimaryTimeout  time.Duration // optional override for tests; <=0 defaults to defaultOpenAIFrameGridPrimaryTimeout
 }
 
 const (
@@ -317,13 +317,13 @@ func NewWorker(db *gorm.DB, storageClient *storage.Client, bucketName string, ge
 		log = zap.NewNop()
 	}
 	return &Worker{
-		DB:                               db,
-		StorageClient:                    storageClient,
-		BucketName:                       bucketName,
-		GeminiClient:                     geminiClient,
-		QueueClient:                      queueClient,
-		MediaRunner:                      media.NewRunner(true, log),
-		logger:                           log,
+		DB:            db,
+		StorageClient: storageClient,
+		BucketName:    bucketName,
+		GeminiClient:  geminiClient,
+		QueueClient:   queueClient,
+		MediaRunner:   media.NewRunner(true, log),
+		logger:        log,
 	}
 }
 
@@ -511,7 +511,7 @@ func createTempDir(prefix string) (string, error) {
 
 // lookupProfileString returns a human-readable profile string for the given profile ID.
 func (w *Worker) lookupProfileString(profileID uint) string {
-	personalProfile := "생년월일: 1984년 10월 17일, 성별: 남, 키: 164cm, 몸무게: 72kg, 피트니스 레벨: 중급"
+	personalProfile := "DOB: 1984-10-17, Gender: male, Height: 164cm, Weight: 72.0kg, Fitness Level: intermediate"
 	if profileID > 0 && w.DB != nil {
 		var profile db.Profile
 		if err := w.DB.First(&profile, profileID).Error; err == nil {

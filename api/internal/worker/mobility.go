@@ -52,26 +52,26 @@ var allowedJoints = map[string]string{
 }
 
 var allowedObservations = map[string]string{
-	"limited_hip_flexion":               "limited_hip_flexion",
-	"limited_hip_internal_rotation":     "limited_hip_internal_rotation",
-	"limited_ankle_dorsiflexion":        "limited_ankle_dorsiflexion",
-	"limited_overhead_flexion":          "limited_overhead_flexion",
+	"limited_hip_flexion":                "limited_hip_flexion",
+	"limited_hip_internal_rotation":      "limited_hip_internal_rotation",
+	"limited_ankle_dorsiflexion":         "limited_ankle_dorsiflexion",
+	"limited_overhead_flexion":           "limited_overhead_flexion",
 	"limited_shoulder_external_rotation": "limited_shoulder_external_rotation",
-	"limited_thoracic_extension":        "limited_thoracic_extension",
-	"tight_hamstrings":                  "tight_hamstrings",
-	"tight_hip_flexors":                 "tight_hip_flexors",
-	"limited_wrist_extension":           "limited_wrist_extension",
-	"general_stiffness":                 "general_stiffness",
+	"limited_thoracic_extension":         "limited_thoracic_extension",
+	"tight_hamstrings":                   "tight_hamstrings",
+	"tight_hip_flexors":                  "tight_hip_flexors",
+	"limited_wrist_extension":            "limited_wrist_extension",
+	"general_stiffness":                  "general_stiffness",
 }
 
 type rawMobilityObservation struct {
-	Joint       string   `json:"joint"`
-	Side        string   `json:"side,omitempty"`
-	Observation string   `json:"observation"`
-	Movement    string   `json:"movement,omitempty"`
-	Evidence    string   `json:"evidence"`
-	Confidence  float64  `json:"confidence"`
-	Assessable  *bool    `json:"assessable"`
+	Joint       string  `json:"joint"`
+	Side        string  `json:"side,omitempty"`
+	Observation string  `json:"observation"`
+	Movement    string  `json:"movement,omitempty"`
+	Evidence    string  `json:"evidence"`
+	Confidence  float64 `json:"confidence"`
+	Assessable  *bool   `json:"assessable"`
 }
 
 func parseMobilityObservations(text string) []MobilityObservation {

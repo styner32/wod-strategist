@@ -193,7 +193,7 @@ var _ = Describe("recognition review helpers", func() {
 
 		prompt, images := w.recognitionTrackingInputs(context.Background(), snap, recognitionreview.Batch{StartSecs: 473.0, EndSecs: 485.0})
 		Expect(storageTransport.Verify()).To(Succeed())
-		Expect(prompt).To(ContainSubstring("대상 인물 추적 기준"))
+		Expect(prompt).To(ContainSubstring("Target Person Tracking Reference"))
 		Expect(images).To(Equal([][]byte{[]byte("near-active-jpeg"), []byte("anchor-active-jpeg")}))
 	})
 	It("keeps missing token fields unknown across attempts and batches", func() {

@@ -81,7 +81,7 @@ var _ = Describe("callTextClient", func() {
 	It("prefers OpenAI when PreferredClient is openai and routes Luna vs Astra", func() {
 		oa, oaTransport, gc, gemTransport := newPreferredTestClients()
 		mockOpenAISuccess(oaTransport, openai.ModelGPT6Luna, "luna-out")
-		mockOpenAISuccess(oaTransport, openai.ModelGPT62Astra, "astra-out")
+		mockOpenAISuccess(oaTransport, openai.ModelGPT63Astra, "astra-out")
 
 		w := &Worker{
 			GeminiClient:    gc,
@@ -98,7 +98,7 @@ var _ = Describe("callTextClient", func() {
 		out, usage, err = w.parseTextReasoning(context.Background(), "heavy")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("astra-out"))
-		Expect(usage.Model).To(Equal(openai.ModelGPT62Astra))
+		Expect(usage.Model).To(Equal(openai.ModelGPT63Astra))
 
 		Expect(oaTransport.Verify()).To(Succeed())
 		Expect(gemTransport.Requests()).To(BeEmpty())
@@ -153,7 +153,7 @@ var _ = Describe("callTextClient", func() {
 			Post(preferredTestGeminiPath).
 			Reply(http.StatusInternalServerError).
 			JSON(map[string]any{"error": map[string]any{"message": "gemini unavailable"}})
-		mockOpenAISuccess(oaTransport, openai.ModelGPT62Astra, "astra-fallback")
+		mockOpenAISuccess(oaTransport, openai.ModelGPT63Astra, "astra-fallback")
 
 		w := &Worker{
 			GeminiClient:    gc,
@@ -171,7 +171,7 @@ var _ = Describe("callTextClient", func() {
 		out, usage, err = w.parseTextReasoning(context.Background(), "heavy-fallback")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("astra-fallback"))
-		Expect(usage.Model).To(Equal(openai.ModelGPT62Astra))
+		Expect(usage.Model).To(Equal(openai.ModelGPT63Astra))
 		Expect(gemTransport.Verify()).To(Succeed())
 		Expect(oaTransport.Verify()).To(Succeed())
 	})
@@ -197,10 +197,10 @@ var _ = Describe("callTextClient", func() {
 		oa, oaTransport, gc, gemTransport := newPreferredTestClients()
 		oaTransport.New(preferredTestOpenAIBase).
 			Post("/v1/responses").
-			MatchBodyContains(`"model":"`+openai.ModelGPT62Astra+`"`).
+			MatchBodyContains(`"model":"` + openai.ModelGPT63Astra + `"`).
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":  openai.ModelGPT62Astra,
+				"model":  openai.ModelGPT63Astra,
 				"status": "incomplete",
 				"incomplete_details": map[string]any{
 					"reason": "max_output_tokens",
@@ -242,7 +242,7 @@ var _ = Describe("callTextClient", func() {
 		Expect(out).To(Equal("gemini-fallback"))
 		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
 		Expect(recorded).To(HaveLen(1))
-		Expect(recorded[0].Model).To(Equal(openai.ModelGPT62Astra))
+		Expect(recorded[0].Model).To(Equal(openai.ModelGPT63Astra))
 		Expect(recorded[0].TotalTokens).To(Equal(int32(900)))
 
 		// Reverse direction: Gemini primary fails with usage, falls back to OpenAI.
@@ -258,7 +258,7 @@ var _ = Describe("callTextClient", func() {
 					"totalTokenCount":      333,
 				},
 			})
-		mockOpenAISuccess(oaTransport, openai.ModelGPT62Astra, "astra-fallback")
+		mockOpenAISuccess(oaTransport, openai.ModelGPT63Astra, "astra-fallback")
 		recorded = nil
 
 		out, usage, err = w.parseTextReasoning(context.Background(), "prompt", func(u *gemini.TokenUsage) {
@@ -266,7 +266,7 @@ var _ = Describe("callTextClient", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("astra-fallback"))
-		Expect(usage.Model).To(Equal(openai.ModelGPT62Astra))
+		Expect(usage.Model).To(Equal(openai.ModelGPT63Astra))
 		Expect(recorded).To(HaveLen(1))
 		Expect(recorded[0].Model).To(Equal(gemini.ModelHydrogen4))
 		Expect(recorded[0].TotalTokens).To(Equal(int32(333)))

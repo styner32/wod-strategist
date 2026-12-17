@@ -64,10 +64,10 @@ func (w *Worker) loadTrackingReferences(ctx context.Context, sessionID string, p
 
 const pass2TrackingPrompt = `
 
-## 대상 인물 추적 기준 (추적용 참고, 확정 아님)
-- 영상 뒤에 첨부된 기준 이미지에는 대상 인물이 초록 박스와 TARGET 라벨로 표시되어 있습니다(이 구간 부근과 세션 기준 정지 프레임).
-- 이 사람만 관찰하세요. 현재 영상에서 보이지 않으면 다른 사람으로 바꾸지 말고 unknown 또는 unassessed로 기록하세요.
-- 기준 이미지는 대상 식별용 정지 스냅샷이며 현재 구간의 운동·휴식 판정이나 자세·가동범위·템포 평가의 근거가 아닙니다.
+## Target Person Tracking Reference (Reference Only, Not Proof)
+- Attached trailing reference image(s) mark the target person with a green box and TARGET label (nearby interval and session anchor stills).
+- Observe ONLY this person; if absent in current interval, mark unknown or unassessed rather than substituting another athlete.
+- Reference images are still frames for target identity only—never evidence of current exercise/rest state, form, ROM, or tempo.
 `
 
 const maxPass2TransitionTrackingRefs = 2

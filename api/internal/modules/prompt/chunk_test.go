@@ -64,22 +64,22 @@ var _ = Describe("BuildChunkAnalysis", func() {
 		withDetails := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
 			WorkoutType:     "wod",
 			Injuries:        []string{"shoulder", " ", "lower back"},
-			PersonalProfile: "성별: 남, 피트니스 레벨: 중급",
+			PersonalProfile: "Gender: male, Fitness Level: intermediate",
 			AppearanceCues:  []string{"흰색 티셔츠", "", "검은색 반바지"},
 			HeartRateBPM:    152,
 		})
-		Expect(withDetails).To(ContainSubstring("## 알려진 부상 사항\nshoulder, lower back"))
-		Expect(withDetails).To(ContainSubstring("## 개인 프로필\n성별: 남, 피트니스 레벨: 중급"))
+		Expect(withDetails).To(ContainSubstring("## Known Injuries\nshoulder, lower back"))
+		Expect(withDetails).To(ContainSubstring("## Athlete Profile\nGender: male, Fitness Level: intermediate"))
 		Expect(withDetails).To(ContainSubstring("- 흰색 티셔츠, 검은색 반바지"))
 		Expect(withDetails).To(ContainSubstring("152 bpm"))
 
 		minimal := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
 			WorkoutType: "wod",
 		})
-		Expect(minimal).NotTo(ContainSubstring("## 알려진 부상 사항"))
-		Expect(minimal).NotTo(ContainSubstring("## 개인 프로필"))
-		Expect(minimal).To(ContainSubstring("별도로 지정된 외형 특징이 없습니다"))
-		Expect(minimal).NotTo(ContainSubstring("## 청크 심박수 참고값"))
+		Expect(minimal).NotTo(ContainSubstring("## Known Injuries"))
+		Expect(minimal).NotTo(ContainSubstring("## Athlete Profile"))
+		Expect(minimal).To(ContainSubstring("[Visual Cues] None provided."))
+		Expect(minimal).NotTo(ContainSubstring("## Chunk Heart Rate Reference"))
 	})
 
 	It("always appends live observation prompts and places tracking prompt last", func() {
@@ -91,15 +91,62 @@ var _ = Describe("BuildChunkAnalysis", func() {
 		Expect(liveTracking).To(ContainSubstring(prompt.ObservationOnlyOutputCheckPrompt))
 		Expect(liveTracking).To(ContainSubstring(prompt.CaptureAssessmentPrompt))
 		Expect(liveTracking).To(ContainSubstring(prompt.MovementObservationPrompt))
+		Expect(liveTracking).To(ContainSubstring("## Output Language Contract"))
 		Expect(liveTracking).To(HaveSuffix("\nTRACKING_TAIL"))
 
 		checkIdx := strings.Index(liveTracking, prompt.ObservationOnlyOutputCheckPrompt)
 		captureIdx := strings.Index(liveTracking, prompt.CaptureAssessmentPrompt)
 		obsIdx := strings.Index(liveTracking, prompt.MovementObservationPrompt)
+		langIdx := strings.Index(liveTracking, "## Output Language Contract")
+		targetIdx := strings.Index(liveTracking, "## Target Person Confirmation")
 		trackIdx := strings.Index(liveTracking, "\nTRACKING_TAIL")
 		Expect(checkIdx).To(BeNumerically("<", captureIdx))
 		Expect(captureIdx).To(BeNumerically("<", obsIdx))
-		Expect(obsIdx).To(BeNumerically("<", trackIdx))
+		Expect(obsIdx).To(BeNumerically("<", langIdx))
+		Expect(langIdx).To(BeNumerically("<", targetIdx))
+		Expect(targetIdx).To(BeNumerically("<", trackIdx))
+	})
+
+	It("keeps static rules and session context as an identical leading prefix before per-chunk HR and tracking", func() {
+		baseInput := prompt.ChunkAnalysisInput{
+			WorkoutType:     "wod",
+			FitnessLevel:    "intermediate",
+			OutputLanguage:  prompt.OutputLanguageKo,
+			WODDescription:  "Grace\nFor Time:\n30 Clean and Jerks (135/95 lb)",
+			MovementHints:   []string{"Clean & Jerk"},
+			Injuries:        []string{"lower back"},
+			PersonalProfile: "Gender: male, Fitness Level: intermediate",
+			AppearanceCues:  []string{"black tee, grey shorts"},
+		}
+		chunk1Input := baseInput
+		chunk1Input.HeartRateBPM = 145
+		chunk1Input.TrackingPrompt = "\n## Target Person Tracking Context (Reference Only, Not Proof)\nchunk1"
+
+		chunk2Input := baseInput
+		chunk2Input.HeartRateBPM = 172
+		chunk2Input.TrackingPrompt = "\n## Target Person Tracking Context (Reference Only, Not Proof)\nchunk2"
+
+		prompt1 := prompt.BuildChunkAnalysis(chunk1Input)
+		prompt2 := prompt.BuildChunkAnalysis(chunk2Input)
+
+		hrIdx1 := strings.Index(prompt1, "## Chunk Heart Rate Reference")
+		hrIdx2 := strings.Index(prompt2, "## Chunk Heart Rate Reference")
+		Expect(hrIdx1).To(BeNumerically(">", 0))
+		Expect(hrIdx2).To(Equal(hrIdx1))
+		Expect(prompt1[:hrIdx1]).To(Equal(prompt2[:hrIdx2]))
+
+		for _, stableSection := range []string{
+			"## Output Language Contract",
+			"## User WOD Description",
+			"## Candidate Movement Hints",
+			"## Known Injuries",
+			"## Athlete Profile",
+			"## Target Person Confirmation",
+		} {
+			idx := strings.Index(prompt1, stableSection)
+			Expect(idx).To(BeNumerically(">", 0))
+			Expect(idx).To(BeNumerically("<", hrIdx1))
+		}
 	})
 
 	Describe("structured JSON output instructions", func() {
@@ -123,9 +170,43 @@ var _ = Describe("BuildChunkAnalysis", func() {
 			Expect(out).NotTo(ContainSubstring("```capture_assessment"))
 			Expect(out).NotTo(ContainSubstring("```movement_observations"))
 
+			Expect(out).To(ContainSubstring("## Output Language Contract"))
 			Expect(out).To(ContainSubstring("존댓말"))
 			Expect(out).To(ContainSubstring("Standard English"))
-			Expect(out).To(ContainSubstring("관찰"))
+			Expect(out).To(ContainSubstring("4-8 words max"))
+		})
+	})
+
+	Describe("OutputLanguage contract", func() {
+		DescribeTable("normalizes language codes cleanly",
+			func(raw, want string) {
+				Expect(prompt.NormalizeOutputLanguage(raw)).To(Equal(want))
+			},
+			Entry("empty defaults to ko", "", prompt.OutputLanguageKo),
+			Entry("whitespace defaults to ko", "   ", prompt.OutputLanguageKo),
+			Entry("ko-KR normalizes to ko", "ko-KR", prompt.OutputLanguageKo),
+			Entry("unknown defaults to ko", "ja", prompt.OutputLanguageKo),
+			Entry("en normalizes to en", "en", prompt.OutputLanguageEn),
+			Entry("en-US normalizes to en", " EN-us ", prompt.OutputLanguageEn),
+		)
+
+		It("enforces polite Korean for user-facing fields by default while keeping evidence concisely English", func() {
+			out := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{WorkoutType: "wod"})
+			Expect(out).To(ContainSubstring("write strictly in natural polite Korean (존댓말 ~요, ~세요, ~습니다; never 반말)"))
+			Expect(out).To(ContainSubstring("NEVER write English prose in these fields"))
+			Expect(out).To(ContainSubstring("ALWAYS write concise English phrases (4-8 words max"))
+			Expect(out).To(ContainSubstring(`ALWAYS provide both "ko" (natural Korean) and "en" (natural English)`))
+		})
+
+		It("enforces English user-facing prose when OutputLanguage is en without leaking Korean rules", func() {
+			out := prompt.BuildChunkAnalysis(prompt.ChunkAnalysisInput{
+				WorkoutType:    "wod",
+				OutputLanguage: "en-US",
+			})
+			Expect(out).To(ContainSubstring("write strictly in natural, concise English matching the level tone"))
+			Expect(out).To(ContainSubstring("NEVER output Korean characters (only capture_assessment.advice.ko uses Korean when needs_adjustment)"))
+			Expect(out).To(ContainSubstring("ALWAYS write concise English phrases (4-8 words max"))
+			Expect(out).NotTo(ContainSubstring("존댓말"))
 		})
 	})
 })
@@ -141,13 +222,14 @@ var _ = Describe("BuildWODContext", func() {
 			}
 		},
 		Entry("empty", "   ", ""),
-		Entry("individual movements", "Individual Movements: Thruster, Pull-up", "## 운동 후보 힌트"),
-		Entry("for time with rounds", "For Time 5 rounds: 10 Thrusters", "5 rounds 구성 — 라운드 위치만으로 피로를 가정하지 말고"),
-		Entry("for time single", "For Time: 21-15-9 Fran", "For Time 구성 — 강도와 페이스를 중점 평가하세요."),
-		Entry("amrap", "AMRAP 12 min", "AMRAP 구성 — 완료 라운드/반복 수와 페이스 유지를 평가하세요."),
-		Entry("emom", "EMOM 10: 3 Power Cleans", "EMOM 구성 — 매 인터벌 내 자세 완성도와 미션 완료 여부를 평가하세요."),
-		Entry("strength/skill", "1RM Back Squat", "스킬/강도(Strength/Skill) WOD"),
-		Entry("generic WOD", "Chipper workout", "적절한 평가 기준을 적용하세요."),
+		Entry("individual movements", "Individual Movements: Thruster, Pull-up", "## Candidate Movement Hints (User Input, Non-Exclusive)"),
+		Entry("for time with rounds", "For Time 5 rounds: 10 Thrusters", "5 rounds — Never assume fatigue from round number alone"),
+		Entry("for time korean rounds", "For Time 5 라운드: 10 Thrusters", "5 rounds — Never assume fatigue from round number alone"),
+		Entry("for time single", "For Time: 21-15-9 Fran", "For Time — focus on execution intensity and pacing."),
+		Entry("amrap", "AMRAP 12 min", "AMRAP — focus on completed rounds/reps and pace sustainability."),
+		Entry("emom", "EMOM 10: 3 Power Cleans", "EMOM — focus on movement quality per interval and interval completion."),
+		Entry("strength/skill", "1RM Back Squat", "Strength/Skill WOD — prioritize form over pace."),
+		Entry("generic WOD", "Chipper workout", "Apply evaluation criteria suited to the WOD format."),
 	)
 })
 
@@ -180,10 +262,10 @@ var _ = Describe("FormatProfileSummary", func() {
 			HeightCm:     &h,
 			WeightKg:     &w,
 		})
-		Expect(full).To(Equal("생년월일: 1995년 4월 12일, 성별: 여, 키: 165cm, 몸무게: 58.5kg, 피트니스 레벨: 고급"))
+		Expect(full).To(Equal("DOB: 1995-04-12, Gender: female, Height: 165cm, Weight: 58.5kg, Fitness Level: advanced"))
 
 		minimal := prompt.FormatProfileSummary(prompt.ProfileSummary{})
-		Expect(minimal).To(Equal("성별: 기타, 피트니스 레벨: 중급"))
+		Expect(minimal).To(Equal("Gender: other, Fitness Level: intermediate"))
 	})
 })
 
@@ -191,9 +273,9 @@ var _ = Describe("FormatTargetPersonContext", func() {
 	It("formats appearance string into prompt context block and forbids substituting center bystanders when absent", func() {
 		res := prompt.FormatTargetPersonContext("검은 반팔, 회색 반바지, 빨간 나이키 신발")
 		Expect(res).To(ContainSubstring("검은 반팔, 회색 반바지, 빨간 나이키 신발"))
-		Expect(res).To(ContainSubstring("## 대상 인물 확정"))
-		Expect(res).To(ContainSubstring("지속적 외형 특징이 일치하는 인물이 화면에 한 명도 보이지 않으면"))
-		Expect(res).To(ContainSubstring("절대 대체하지 마세요"))
+		Expect(res).To(ContainSubstring("## Target Person Confirmation"))
+		Expect(res).To(ContainSubstring("If zero people match persistent cues"))
+		Expect(res).To(ContainSubstring("NEVER substitute a bystander"))
 		Expect(res).To(ContainSubstring("not_visible"))
 	})
 })
@@ -214,7 +296,7 @@ var _ = Describe("BuildMovementHintsContext", func() {
 	It("returns empty for nil/empty slices and formats non-exclusive candidates", func() {
 		Expect(prompt.BuildMovementHintsContext(nil)).To(BeEmpty())
 		ctx := prompt.BuildMovementHintsContext([]string{"Thruster", "Pull-up"})
-		Expect(ctx).To(ContainSubstring("## 운동 후보 힌트"))
+		Expect(ctx).To(ContainSubstring("## Candidate Movement Hints"))
 		Expect(ctx).To(ContainSubstring("Thruster, Pull-up"))
 	})
 })
@@ -224,7 +306,7 @@ var _ = Describe("BuildHeartRateContext", func() {
 		Expect(prompt.BuildHeartRateContext(0)).To(BeEmpty())
 		Expect(prompt.BuildHeartRateContext(-10)).To(BeEmpty())
 		hr := prompt.BuildHeartRateContext(168)
-		Expect(hr).To(ContainSubstring("## 청크 심박수 참고값"))
+		Expect(hr).To(ContainSubstring("## Chunk Heart Rate Reference"))
 		Expect(hr).To(ContainSubstring("168 bpm"))
 	})
 })

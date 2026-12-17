@@ -2,7 +2,9 @@ package openai
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -43,7 +45,7 @@ func (s *stubImageParser) ParseImage(context.Context, []byte, string, string) (s
 }
 
 var _ = Describe("NewClient", func() {
-	It("applies gpt-6-luna default, gpt-6.2-astra reasoning, and rejects missing key or reasoning effort none", func() {
+	It("applies gpt-6-luna default, gpt-6.3-astra reasoning, and rejects missing key or reasoning effort none", func() {
 		_, err := NewClient(nil, Options{})
 		Expect(err).To(HaveOccurred())
 
@@ -54,7 +56,7 @@ var _ = Describe("NewClient", func() {
 		c, err := NewClient(nil, Options{APIKey: "sk-test"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(c.DefaultModel()).To(Equal(ModelGPT6Luna))
-		Expect(c.ReasoningModel()).To(Equal(ModelGPT62Astra))
+		Expect(c.ReasoningModel()).To(Equal(ModelGPT63Astra))
 		Expect(c.reasoningEffort).To(Equal(DefaultReasoningEffort))
 	})
 })
@@ -165,13 +167,13 @@ var _ = Describe("ParseText", func() {
 var _ = Describe("ParseTextReasoning", func() {
 	const baseURL = "https://openai.example.test/v1"
 
-	It("sends gpt-6.2-astra with reasoning effort and subtracts reasoning_tokens from CandidateTokens", func() {
+	It("sends gpt-6.3-astra with reasoning effort and subtracts reasoning_tokens from CandidateTokens", func() {
 		transport := testhelpers.NewMockTransport()
 		transport.New(baseURL).
 			Post("/v1/responses").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":       ModelGPT62Astra,
+				"model":       ModelGPT63Astra,
 				"output_text": `{"form":88}`,
 				"usage": map[string]any{
 					"input_tokens":  1000,
@@ -195,7 +197,7 @@ var _ = Describe("ParseTextReasoning", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(text).To(Equal(`{"form":88}`))
 		Expect(usage).NotTo(BeNil())
-		Expect(usage.Model).To(Equal(ModelGPT62Astra))
+		Expect(usage.Model).To(Equal(ModelGPT63Astra))
 		Expect(usage.PromptTokens).To(Equal(int32(1000)))
 		Expect(usage.CandidateTokens).To(Equal(int32(200)))
 		Expect(usage.TotalTokens).To(Equal(int32(1500)))
@@ -203,7 +205,7 @@ var _ = Describe("ParseTextReasoning", func() {
 
 		var sent map[string]any
 		Expect(json.Unmarshal(transport.Requests()[0].Body, &sent)).To(Succeed())
-		Expect(sent["model"]).To(Equal(ModelGPT62Astra))
+		Expect(sent["model"]).To(Equal(ModelGPT63Astra))
 		Expect(sent["reasoning"]).To(Equal(map[string]any{"effort": "high"}))
 		Expect(transport.Verify()).To(Succeed())
 	})
@@ -271,7 +273,7 @@ var _ = Describe("Responses API completion status", func() {
 			Post("/v1/responses").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":  ModelGPT62Astra,
+				"model":  ModelGPT63Astra,
 				"status": "incomplete",
 				"incomplete_details": map[string]any{
 					"reason": "max_output_tokens",
@@ -326,7 +328,7 @@ var _ = Describe("Responses API completion status", func() {
 			Post("/v1/responses").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":       ModelGPT62Astra,
+				"model":       ModelGPT63Astra,
 				"status":      "completed",
 				"output_text": "Checking observations...{\"form\":88}",
 				"output": []map[string]any{
@@ -382,7 +384,7 @@ var _ = Describe("Responses API completion status", func() {
 			Post("/v1/responses").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":       ModelGPT62Astra,
+				"model":       ModelGPT63Astra,
 				"status":      "completed",
 				"output_text": "Still working...",
 				"output": []map[string]any{{
@@ -464,7 +466,7 @@ var _ = Describe("NewRoutedTextParser", func() {
 			Post("/v1/responses").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":       ModelGPT62Astra,
+				"model":       ModelGPT63Astra,
 				"output_text": "openai fallback output",
 				"usage": map[string]any{
 					"input_tokens":  10,
@@ -495,7 +497,7 @@ var _ = Describe("NewRoutedTextParser", func() {
 		out, usage, err := parser.ParseText(context.Background(), "strategy")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("openai fallback output"))
-		Expect(usage.Model).To(Equal(ModelGPT62Astra))
+		Expect(usage.Model).To(Equal(ModelGPT63Astra))
 		Expect(transport.Verify()).To(Succeed())
 	})
 
@@ -505,7 +507,7 @@ var _ = Describe("NewRoutedTextParser", func() {
 			Post("/v1/responses").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"model":              ModelGPT62Astra,
+				"model":              ModelGPT63Astra,
 				"status":             "incomplete",
 				"incomplete_details": map[string]any{"reason": "max_output_tokens"},
 				"output_text":        "truncated",
@@ -539,7 +541,7 @@ var _ = Describe("NewRoutedTextParser", func() {
 		Expect(out).To(Equal("gemini recovered"))
 		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
 		Expect(observed).To(HaveLen(1))
-		Expect(observed[0].Model).To(Equal(ModelGPT62Astra))
+		Expect(observed[0].Model).To(Equal(ModelGPT63Astra))
 		Expect(observed[0].TotalTokens).To(Equal(int32(1500)))
 		Expect(transport.Verify()).To(Succeed())
 	})
@@ -823,15 +825,15 @@ var _ = Describe("AnalyzeFrameGrids", func() {
 		inputArr := sent["input"].([]any)
 		content := inputArr[0].(map[string]any)["content"].([]any)
 		Expect(content).To(HaveLen(3))
-		firstImg := content[0].(map[string]any)
-		secondImg := content[1].(map[string]any)
+		Expect(content[0]).To(Equal(map[string]any{"type": "input_text", "text": "analyze contact sheets"}))
+		firstImg := content[1].(map[string]any)
+		secondImg := content[2].(map[string]any)
 		Expect(firstImg["type"]).To(Equal("input_image"))
 		Expect(firstImg["detail"]).To(Equal("high"))
 		Expect(firstImg["image_url"]).To(Equal("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img1)))
 		Expect(secondImg["type"]).To(Equal("input_image"))
 		Expect(secondImg["detail"]).To(Equal("high"))
 		Expect(secondImg["image_url"]).To(Equal("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img2)))
-		Expect(content[2]).To(Equal(map[string]any{"type": "input_text", "text": "analyze contact sheets"}))
 		Expect(transport.Verify()).To(Succeed())
 	})
 
@@ -1016,5 +1018,101 @@ var _ = Describe("summarizeIncompleteOutput", func() {
 		Expect(head).To(BeEmpty())
 		Expect(tail).To(BeEmpty())
 		Expect(outputItems).To(BeNil())
+	})
+})
+
+var _ = Describe("prompt_cache_key helpers and propagation", func() {
+	It("builds <= 64-char scoped keys and SHA-256 digests overlong keys", func() {
+		shortKey := BuildPromptCacheKey("chunk", "WOD-20261217-01MA1S3JY89VEVS3H1K732V7M5")
+		Expect(shortKey).To(Equal("chunk:WOD-20261217-01MA1S3JY89VEVS3H1K732V7M5"))
+		Expect(len(shortKey)).To(BeNumerically("<=", maxPromptCacheKeyLen))
+
+		Expect(BuildPromptCacheKey("chunk", "   ")).To(BeEmpty())
+		Expect(BuildPromptCacheKey("  ", " WOD-123 ")).To(Equal("WOD-123"))
+
+		longSession := strings.Repeat("A", 70)
+		raw := "chunk:" + longSession
+		wantHash := sha256.Sum256([]byte(raw))
+		got := BuildPromptCacheKey("chunk", longSession)
+		Expect(got).To(HaveLen(maxPromptCacheKeyLen))
+		Expect(got).To(Equal(hex.EncodeToString(wantHash[:])))
+	})
+
+	It("stores and reads normalized keys on context while ignoring blanks", func() {
+		Expect(PromptCacheKeyFromContext(nil)).To(BeEmpty())
+		Expect(PromptCacheKeyFromContext(context.Background())).To(BeEmpty())
+
+		ctx := WithPromptCacheKey(context.Background(), " review:WOD-1 ")
+		Expect(PromptCacheKeyFromContext(ctx)).To(Equal("review:WOD-1"))
+		Expect(PromptCacheKeyFromContext(WithPromptCacheKey(ctx, "   "))).To(Equal("review:WOD-1"))
+
+		longKey := strings.Repeat("x", 80)
+		wantHash := sha256.Sum256([]byte(longKey))
+		Expect(PromptCacheKeyFromContext(WithPromptCacheKey(nil, longKey))).To(Equal(hex.EncodeToString(wantHash[:])))
+	})
+
+	It("sends prompt_cache_key from options, falls back to context, and omits when empty", func() {
+		const testBaseURL = "https://api.openai.test/v1"
+		transport := testhelpers.NewMockTransport()
+		for i := 0; i < 3; i++ {
+			transport.New(testBaseURL).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"ok":true}`,
+					"usage": map[string]any{
+						"input_tokens":  1500,
+						"output_tokens": 50,
+						"total_tokens":  1550,
+						"input_tokens_details": map[string]any{
+							"cached_tokens": 1024,
+						},
+					},
+				})
+		}
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    testBaseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		img := [][]byte{{0xFF, 0xD8, 0xFF, 0xE0}}
+
+		// 1. Omitted when neither option nor context key is provided.
+		_, _, err = client.AnalyzeFrameGrids(context.Background(), img, "image/jpeg", "prompt", FrameGridOptions{Model: ModelGPT62Sol})
+		Expect(err).NotTo(HaveOccurred())
+
+		// 2. Context fallback when FrameGridOptions.PromptCacheKey is empty.
+		ctxWithKey := WithPromptCacheKey(context.Background(), "review:WOD-CTX")
+		_, usage, err := client.AnalyzeFrameGrids(ctxWithKey, img, "image/jpeg", "prompt", FrameGridOptions{Model: ModelGPT62Sol})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.Details).NotTo(BeNil())
+		Expect(usage.Details.Cached).NotTo(BeNil())
+		Expect(*usage.Details.Cached).To(Equal(int64(1024)))
+
+		// 3. Explicit option overrides context fallback.
+		_, _, err = client.AnalyzeFrameGrids(ctxWithKey, img, "image/jpeg", "prompt", FrameGridOptions{
+			Model:          ModelGPT62Sol,
+			PromptCacheKey: "chunk:WOD-OPT",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		reqs := transport.Requests()
+		Expect(reqs).To(HaveLen(3))
+
+		var body0, body1, body2 map[string]any
+		Expect(json.Unmarshal(reqs[0].Body, &body0)).To(Succeed())
+		Expect(json.Unmarshal(reqs[1].Body, &body1)).To(Succeed())
+		Expect(json.Unmarshal(reqs[2].Body, &body2)).To(Succeed())
+
+		Expect(body0).NotTo(HaveKey("prompt_cache_key"))
+		Expect(body1["prompt_cache_key"]).To(Equal("review:WOD-CTX"))
+		Expect(body2["prompt_cache_key"]).To(Equal("chunk:WOD-OPT"))
+		Expect(transport.Verify()).To(Succeed())
 	})
 })

@@ -51,7 +51,7 @@ type Common struct {
 	GeminiIncludeThoughts    bool   // GEMINI_INCLUDE_THOUGHTS — optional; stores Gemini thought summaries in gemini_thought_logs
 	OpenAIAPIKey             string // OPENAI_API_KEY — optional; enables OpenAI text & image parsing
 	OpenAIDefaultModel       string // OPENAI_DEFAULT_MODEL — default "gpt-6-luna"
-	OpenAIReasoningModel     string // OPENAI_REASONING_MODEL — default "gpt-6.2-astra"
+	OpenAIReasoningModel     string // OPENAI_REASONING_MODEL — default "gpt-6.3-astra"
 	OpenAIReasoningEffort    string // OPENAI_REASONING_EFFORT — default "medium" (low, medium, high, xhigh, max)
 	PreferredClient          string // PREFERRED_CLIENT — "openai" or "gemini" (defaults to "openai" if OPENAI_API_KEY is set, else "gemini")
 	DatabaseURL              string
@@ -496,7 +496,7 @@ func loadOpenAIConfig() (apiKey, defaultModel, reasoningModel, effort, preferred
 	}
 	reasoningModel = strings.TrimSpace(os.Getenv("OPENAI_REASONING_MODEL"))
 	if reasoningModel == "" {
-		reasoningModel = openai.ModelGPT62Astra
+		reasoningModel = openai.ModelGPT63Astra
 	}
 	effort = strings.ToLower(strings.TrimSpace(os.Getenv("OPENAI_REASONING_EFFORT")))
 	if effort == "" {

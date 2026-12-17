@@ -3,7 +3,9 @@ package openai
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,7 +59,7 @@ type Client struct {
 	reasoningEffort string
 }
 
-// ValidateReasoningEffort checks whether effort is supported by GPT-6.2 Astra.
+// ValidateReasoningEffort checks whether effort is supported by GPT-6.3 Astra.
 // Explicitly rejects "none", which Astra does not permit.
 func ValidateReasoningEffort(effort string) error {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
@@ -97,7 +99,7 @@ func NewClient(logger *zap.Logger, opts Options) (*Client, error) {
 
 	reasoningModel := strings.TrimSpace(opts.ReasoningModel)
 	if reasoningModel == "" {
-		reasoningModel = ModelGPT62Astra
+		reasoningModel = ModelGPT63Astra
 	}
 
 	effort := strings.ToLower(strings.TrimSpace(opts.ReasoningEffort))
@@ -159,7 +161,7 @@ func (c *Client) ParseText(ctx context.Context, prompt string) (string, *gemini.
 	return text, usage, nil
 }
 
-// ParseTextReasoning sends a text prompt using the configured heavy-reasoning model (gpt-6.2-astra).
+// ParseTextReasoning sends a text prompt using the configured heavy-reasoning model (gpt-6.3-astra).
 func (c *Client) ParseTextReasoning(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error) {
 	if c == nil {
 		return "", nil, errors.New("openai client is nil")
@@ -212,6 +214,60 @@ func (c *Client) ParseImage(ctx context.Context, imageBytes []byte, mimeType str
 	return text, usage, nil
 }
 
+const maxPromptCacheKeyLen = 64
+
+type promptCacheKeyContextKey struct{}
+
+// WithPromptCacheKey attaches a normalized OpenAI prompt_cache_key hint to ctx.
+// Blank keys leave ctx unchanged.
+func WithPromptCacheKey(ctx context.Context, key string) context.Context {
+	normalized := normalizePromptCacheKey(key)
+	if normalized == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, promptCacheKeyContextKey{}, normalized)
+}
+
+// PromptCacheKeyFromContext returns the normalized prompt_cache_key attached to ctx, or "".
+func PromptCacheKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if key, ok := ctx.Value(promptCacheKeyContextKey{}).(string); ok {
+		return normalizePromptCacheKey(key)
+	}
+	return ""
+}
+
+// BuildPromptCacheKey constructs a deterministic <= 64-char OpenAI prompt_cache_key
+// scoped to a workflow stage and session ID. Returns "" when sessionID is blank.
+func BuildPromptCacheKey(scope, sessionID string) string {
+	cleanScope := strings.TrimSpace(scope)
+	cleanSession := strings.TrimSpace(sessionID)
+	if cleanSession == "" {
+		return ""
+	}
+	if cleanScope == "" {
+		return normalizePromptCacheKey(cleanSession)
+	}
+	return normalizePromptCacheKey(cleanScope + ":" + cleanSession)
+}
+
+func normalizePromptCacheKey(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) <= maxPromptCacheKeyLen {
+		return trimmed
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
 // FrameGridOptions configures multi-image Frame-Grid inference via OpenAI's Responses API.
 type FrameGridOptions struct {
 	Model           string
@@ -220,6 +276,7 @@ type FrameGridOptions struct {
 	ResponseSchema  *genai.Schema // optional; converted via ConvertGenAISchemaToOpenAI
 	SchemaName      string        // default "frame_grid_response"
 	MaxOutputTokens int32         // optional; maps to max_output_tokens when > 0
+	PromptCacheKey  string        // optional; maps to prompt_cache_key (capped at 64 chars)
 }
 
 // AnalyzeFrameGrids analyzes one or more stitched contact-sheet or reference images
@@ -272,6 +329,7 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 	}
 
 	contents := make([]inputContent, 0, len(images)+1)
+	contents = append(contents, inputContent{Type: "input_text", Text: prompt})
 	totalBytes := 0
 	for i, imgBytes := range images {
 		if len(imgBytes) == 0 {
@@ -292,14 +350,19 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 		})
 		totalBytes += len(imgBytes)
 	}
-	contents = append(contents, inputContent{Type: "input_text", Text: prompt})
+
+	cacheKey := normalizePromptCacheKey(opts.PromptCacheKey)
+	if cacheKey == "" {
+		cacheKey = PromptCacheKeyFromContext(ctx)
+	}
 
 	c.logger.Info("Analyzing frame grids with OpenAI",
 		zap.String("model", model),
 		zap.String("image_detail", detail),
 		zap.Int("image_count", len(images)),
 		zap.Int("total_image_bytes", totalBytes),
-		zap.Bool("has_schema", textFmt != nil))
+		zap.Bool("has_schema", textFmt != nil),
+		zap.String("prompt_cache_key", cacheKey))
 
 	text, usage, err := c.createResponseWithOptions(
 		ctx,
@@ -309,14 +372,21 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 		contents,
 		textFmt,
 		opts.MaxOutputTokens,
+		cacheKey,
 	)
 	if err != nil {
 		return "", usage, fmt.Errorf("failed to analyze frame grids: %w", err)
 	}
+	var cachedTokens int64
+	if usage != nil && usage.Details != nil && usage.Details.Cached != nil {
+		cachedTokens = *usage.Details.Cached
+	}
 	c.logger.Info("OpenAI frame grids analyzed",
 		zap.String("model", usageModelOr(usage, model)),
 		zap.Int("image_count", len(images)),
-		zap.Int("response_length", len(text)))
+		zap.Int("response_length", len(text)),
+		zap.String("prompt_cache_key", cacheKey),
+		zap.Int64("cached_tokens", cachedTokens))
 	return text, usage, nil
 }
 
@@ -333,6 +403,7 @@ type responsesRequest struct {
 	Input           []inputMessage  `json:"input"`
 	Text            *textParam      `json:"text,omitempty"`
 	MaxOutputTokens int32           `json:"max_output_tokens,omitempty"`
+	PromptCacheKey  string          `json:"prompt_cache_key,omitempty"`
 }
 
 type textParam struct {
@@ -400,7 +471,7 @@ type responsesUsage struct {
 }
 
 func (c *Client) createResponse(ctx context.Context, model string, useReasoning bool, contents []inputContent) (string, *gemini.TokenUsage, error) {
-	return c.createResponseWithOptions(ctx, model, useReasoning, "", contents, nil, 0)
+	return c.createResponseWithOptions(ctx, model, useReasoning, "", contents, nil, 0, "")
 }
 
 func (c *Client) createResponseWithOptions(
@@ -411,9 +482,14 @@ func (c *Client) createResponseWithOptions(
 	contents []inputContent,
 	textFmt *textParam,
 	maxOutputTokens int32,
+	promptCacheKey string,
 ) (string, *gemini.TokenUsage, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
+	}
+	resolvedCacheKey := normalizePromptCacheKey(promptCacheKey)
+	if resolvedCacheKey == "" {
+		resolvedCacheKey = PromptCacheKeyFromContext(ctx)
 	}
 	reqBody := responsesRequest{
 		Model: model,
@@ -421,7 +497,8 @@ func (c *Client) createResponseWithOptions(
 			Role:    "user",
 			Content: contents,
 		}},
-		Text: textFmt,
+		Text:           textFmt,
+		PromptCacheKey: resolvedCacheKey,
 	}
 	if maxOutputTokens > 0 {
 		reqBody.MaxOutputTokens = maxOutputTokens

@@ -20,6 +20,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -367,6 +368,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 					FrameGridOptions{
 						ReferenceImages: images,
 						Task:            config.OpenAIFrameGridTaskReanalysis,
+						PromptCacheKey:  openai.BuildPromptCacheKey("reanalysis", run.SessionID),
 						PreferOpenAI:    &preferOA,
 						OnFallbackUsage: func(u *gemini.TokenUsage) {
 							fallbackUsage = u

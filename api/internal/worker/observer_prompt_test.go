@@ -15,8 +15,8 @@ var _ = Describe("buildActivityReviewWindowPrompt", func() {
 		live := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD})
 		review := buildActivityReviewWindowPrompt(db.Session{}, nil, activityReviewWindowSlot{}, "", "")
 		for _, prompt := range []string{live, review} {
-			Expect(prompt).To(ContainSubstring("'Clean & Jerk' 한 건으로 기록"))
-			Expect(prompt).To(ContainSubstring("독립된 클린과 저크는 합치지 마세요"))
+			Expect(prompt).To(ContainSubstring("record as ONE 'Clean & Jerk' event"))
+			Expect(prompt).To(ContainSubstring("never merge separate Clean and Jerk"))
 		}
 	})
 
@@ -38,8 +38,8 @@ var _ = Describe("buildActivityReviewWindowPrompt", func() {
 		live := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD})
 		review := buildActivityReviewWindowPrompt(db.Session{}, nil, activityReviewWindowSlot{}, "", "")
 		for _, prompt := range []string{live, review} {
-			Expect(prompt).To(ContainSubstring("'Jump Rope' 같은 포괄적 명칭을 쓰지 말고"))
-			Expect(prompt).To(ContainSubstring("'Double-under' 또는 'Single-under'"))
+			Expect(prompt).To(ContainSubstring("NEVER use generic 'Jump Rope'"))
+			Expect(prompt).To(ContainSubstring("'Double-under' or 'Single-under'"))
 		}
 
 		session := db.Session{
@@ -75,11 +75,11 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 	// Check assembled prompts: policy/context appended after a base prompt must
 	// not restore the old instruction to diagnose physiology from movement.
 	checkBoundary := func(prompt string) {
-		Expect(prompt).To(ContainSubstring("관찰 전용 경계: 보이는 현상과 원인을 분리"))
-		Expect(prompt).To(ContainSubstring("피로의 유무·수준·시작·원인"))
-		Expect(prompt).To(ContainSubstring("가능성"))
-		Expect(prompt).To(ContainSubstring("모든 JSON 문자열에 동일하게 적용"))
-		Expect(prompt).To(ContainSubstring("여러 세트를 하나의 긴 휴식으로 덮지 마세요"))
+		Expect(prompt).To(ContainSubstring("## Observation-Only Boundary: Facts vs Causes"))
+		Expect(prompt).To(ContainSubstring("never judge fatigue (presence/level/onset/cause)"))
+		Expect(prompt).To(ContainSubstring(`even hedged with "likely", "possible", "suspected"`))
+		Expect(prompt).To(ContainSubstring("all JSON strings"))
+		Expect(prompt).To(ContainSubstring("never merge multiple sets under one long rest"))
 		Expect(prompt).To(ContainSubstring(promptpkg.ObservationOnlyOutputCheckPrompt))
 		for _, obsolete := range []string{
 			"피로가 자세에 어떤 영향을", "힘의 누수(Force Leakage)",
@@ -101,7 +101,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			Expect(prompt).To(ContainSubstring("form_observations"))
 			Expect(prompt).To(ContainSubstring("rom_observations"))
 			Expect(prompt).To(ContainSubstring("pace_observations"))
-			Expect(prompt).To(ContainSubstring("완료된 반복별 시각"))
+			Expect(prompt).To(ContainSubstring("completed rep timestamp and visual evidence intact"))
 			Expect(prompt).To(ContainSubstring("fatigue_onset와 fatigue_point는 관찰 단계에서 출력하지 마세요"))
 			Expect(prompt).To(ContainSubstring("type: positive_form("))
 			Expect(prompt).To(ContainSubstring("limited_*는 현재 동작에서 보인 범위만"))
@@ -127,7 +127,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			Expect(prompt).To(ContainSubstring("168 bpm"))
 			Expect(prompt).To(ContainSubstring(`"exertion_estimate": "unknown"`))
 			Expect(prompt).To(ContainSubstring(`"fatigue_evidence_types": []`))
-			Expect(prompt).To(ContainSubstring("이는 피로가 없다는 뜻이 아니라 관찰 단계에서 피로를 판정하지 않았다는 뜻"))
+			Expect(prompt).To(ContainSubstring("means fatigue is not judged here, not absence of fatigue"))
 		},
 		Entry("chunk", "chunk"),
 		Entry("debug chunk", "debug chunk"),
@@ -166,9 +166,9 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 	It("keeps observable equipment-free warmup exercise distinct from no exercise", func() {
 		prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWarmup})
 		checkBoundary(prompt)
-		Expect(prompt).To(ContainSubstring("기구 없이 수행하는 맨몸 동작"))
-		Expect(prompt).To(ContainSubstring("기구를 들고 있지 않다는 이유로 has_exercise를 false로 출력하지"))
-		Expect(prompt).To(ContainSubstring(`운동은 보이지만 정확한 종목이 불명확하면 has_exercise를 true, exercise_type을 "Unknown"으로`))
+		Expect(prompt).To(ContainSubstring("Bodyweight drills, joint circles, dynamic mobility"))
+		Expect(prompt).To(ContainSubstring("never set has_exercise: false solely for lack of equipment"))
+		Expect(prompt).To(ContainSubstring(`has_exercise: true, exercise_type: "Unknown"`))
 	})
 
 	It("enforces visual takeoff distinction for Box Jump vs Box Step-up and boundary incomplete_cycle rules", func() {
@@ -181,7 +181,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		)
 		checkBoundary(segPrompt)
 		Expect(segPrompt).To(ContainSubstring("Box Step-up / Box Step-over"))
-		Expect(segPrompt).To(ContainSubstring("두 발이 바닥에서 동시에 떨어져"))
+		Expect(segPrompt).To(ContainSubstring("simultaneous two-foot floor takeoff"))
 		Expect(segPrompt).To(ContainSubstring(`emit activity "rest" with target_confirmed true`))
 
 		basePrompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD, WODDescription: "Box Jump Over"})
@@ -198,7 +198,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			MovementHints:  []string{"DB Overhead Lunge", "Pull-up"},
 		})
 		checkBoundary(stationaryChunk)
-		Expect(stationaryChunk).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
+		Expect(stationaryChunk).NotTo(ContainSubstring("## Traveling Movement Rules"))
 
 		travelingChunk := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
 			WorkoutType:    WorkoutTypeWOD,
@@ -206,7 +206,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			MovementHints:  []string{"Dumbbell Overhead Lunge", "Pull-up"},
 		})
 		checkBoundary(travelingChunk)
-		Expect(travelingChunk).To(ContainSubstring("이동형 종목 관찰 규칙"))
+		Expect(travelingChunk).To(ContainSubstring("## Traveling Movement Rules"))
 		Expect(travelingChunk).To(ContainSubstring("DB Overhead Walking Lunge"))
 		Expect(travelingChunk).To(ContainSubstring(`unit: "seconds"`))
 
@@ -218,11 +218,11 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		}
 		thrusterSegPrompt := w.buildSegmentAnalysisPrompt(mixedPayload, Segment{Start: "0:00", End: "0:40", Type: "Thruster"}, "")
 		checkBoundary(thrusterSegPrompt)
-		Expect(thrusterSegPrompt).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
+		Expect(thrusterSegPrompt).NotTo(ContainSubstring("## Traveling Movement Rules"))
 
 		lungeSegPrompt := w.buildSegmentAnalysisPrompt(mixedPayload, Segment{Start: "0:45", End: "1:30", Type: "Dumbbell Overhead Lunge"}, "")
 		checkBoundary(lungeSegPrompt)
-		Expect(lungeSegPrompt).To(ContainSubstring("이동형 종목 관찰 규칙"))
+		Expect(lungeSegPrompt).To(ContainSubstring("## Traveling Movement Rules"))
 
 		bbjSegPrompt := w.buildSegmentAnalysisPrompt(
 			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD, Movements: []string{"Burpee Broad Jump"}},
@@ -230,7 +230,7 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			"",
 		)
 		checkBoundary(bbjSegPrompt)
-		Expect(bbjSegPrompt).To(ContainSubstring("이동형 종목 관찰 규칙"))
+		Expect(bbjSegPrompt).To(ContainSubstring("## Traveling Movement Rules"))
 		Expect(bbjSegPrompt).To(ContainSubstring("Burpee Broad Jump"))
 	})
 
@@ -242,10 +242,10 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 			"", "",
 		)
 		Expect(reviewPrompt).To(ContainSubstring(promptpkg.MovementObservationPrompt))
-		Expect(reviewPrompt).To(ContainSubstring("두 발이 바닥에서 동시에 떨어져 양발로 점프 도약하는 순간이 직접 보일 때만 분류"))
-		Expect(reviewPrompt).To(ContainSubstring("양발 동시 이륙 없이 한 발을 먼저 박스 위에 딛고 체중을 실어 올라서면"))
-		Expect(reviewPrompt).To(ContainSubstring("반드시 Box Step-up / Box Step-over로 분류"))
-		Expect(reviewPrompt).To(ContainSubstring("팔꿈치 완전 락아웃과 양발 회수·정렬까지 완료했을 때만 complete: true"))
-		Expect(reviewPrompt).To(ContainSubstring("발 회수 전에 바벨을 내리거나 떨어뜨리면 미완료이므로 complete: false로 unassessed(reason: incomplete_cycle) 기록"))
+		Expect(reviewPrompt).To(ContainSubstring("ONLY when simultaneous two-foot takeoff is directly visible"))
+		Expect(reviewPrompt).To(ContainSubstring("whenever one foot steps onto box first without two-foot takeoff"))
+		Expect(reviewPrompt).To(ContainSubstring("'Box Step-up' / 'Box Step-over'"))
+		Expect(reviewPrompt).To(ContainSubstring("ONLY when elbows reach full overhead lockout AND both feet recover to standing alignment"))
+		Expect(reviewPrompt).To(ContainSubstring("dropping/lowering bar early -> complete: false in unassessed with reason: incomplete_cycle"))
 	})
 })

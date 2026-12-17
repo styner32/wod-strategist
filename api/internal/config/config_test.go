@@ -671,7 +671,7 @@ var _ = Describe("InitWorker", func() {
 			cfg, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.OpenAIDefaultModel).To(Equal("gpt-6-luna"))
-			Expect(cfg.OpenAIReasoningModel).To(Equal("gpt-6.2-astra"))
+			Expect(cfg.OpenAIReasoningModel).To(Equal("gpt-6.3-astra"))
 			Expect(cfg.OpenAIReasoningEffort).To(Equal("medium"))
 			Expect(cfg.PreferredClient).To(Equal("gemini"))
 
@@ -683,6 +683,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgCustom.OpenAIAPIKey).To(Equal("sk-override"))
 			Expect(cfgCustom.OpenAIDefaultModel).To(Equal("gpt-6.2-sol"))
+			Expect(cfgCustom.OpenAIReasoningModel).To(Equal("gpt-6.2-astra"))
 			Expect(cfgCustom.OpenAIReasoningEffort).To(Equal("high"))
 			Expect(cfgCustom.PreferredClient).To(Equal("openai"))
 

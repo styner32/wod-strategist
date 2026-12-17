@@ -106,13 +106,13 @@ var _ = Describe("buildTrackingInputPrompt", func() {
 		Expect(buildTrackingInputPrompt(TrackingHandoff{}, false, false)).To(BeEmpty())
 
 		anchorOnly := buildTrackingInputPrompt(TrackingHandoff{MatchedCues: []string{"cap"}}, false, true)
-		Expect(anchorOnly).To(ContainSubstring("첨부 이미지 1: 이 세션에서 처음 대상 인물을 확인한 기준 정지 프레임"))
+		Expect(anchorOnly).To(ContainSubstring("Reference image 1: session-anchor still frame with target marked by a green box"))
 		Expect(anchorOnly).To(ContainSubstring(`"matched_cues":["cap"]`))
 
 		traveling := buildTrackingInputPrompt(TrackingHandoff{Station: "moving", MovementHint: "Walking Lunge"}, true, true)
-		Expect(traveling).To(ContainSubstring("첨부 이미지 1: 직전 구간에서 대상 인물에 초록 박스"))
-		Expect(traveling).To(ContainSubstring("첨부 이미지 2: 이 세션에서 처음 대상 인물을 확인한 기준 정지 프레임"))
-		Expect(traveling).To(ContainSubstring("이동형 동작이므로"))
+		Expect(traveling).To(ContainSubstring("Reference image 1: previous-chunk still frame with target marked by a green box"))
+		Expect(traveling).To(ContainSubstring("Reference image 2: session-anchor still frame with target marked by a green box"))
+		Expect(traveling).To(ContainSubstring("traveling movement (not a fixed station)"))
 	})
 })
 
@@ -275,7 +275,7 @@ var _ = Describe("BuildTrackingInputs", func() {
 		})
 		Expect(fullPrompt).To(ContainSubstring(`"boxes"`))
 		Expect(fullPrompt).NotTo(ContainSubstring("confidence는 0.5로 두세요"))
-		Expect(bytes.Count([]byte(fullPrompt), []byte("## 대상 인물 식별"))).To(Equal(1))
+		Expect(bytes.Count([]byte(fullPrompt), []byte("## Target Person Identification"))).To(Equal(1))
 		Expect(fullPrompt).NotTo(ContainSubstring("```target_person"))
 	})
 })
@@ -310,7 +310,7 @@ var _ = Describe("buildTrackingHandoff", func() {
 		Expect(travelingHandoff.FrameRegion).To(BeEmpty())
 		Expect(travelingHandoff.Station).To(Equal("moving"))
 		travelingPrompt := buildTrackingInputPrompt(travelingHandoff, true, true)
-		Expect(travelingPrompt).To(ContainSubstring("고정 스테이션이 아닌 이동형 동작"))
+		Expect(travelingPrompt).To(ContainSubstring("traveling movement (not a fixed station)"))
 		Expect(travelingPrompt).To(ContainSubstring("ambiguous: true"))
 
 		stationaryHandoff := buildTrackingHandoff(db.ChunkAnalysisResult{

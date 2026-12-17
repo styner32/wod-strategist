@@ -386,7 +386,7 @@ var _ = Describe("buildChunkPromptInput", func() {
 
 		Expect(in.MovementHints).To(Equal([]string{"Thruster", "Pull-up"}))
 		Expect(in.Injuries).To(Equal([]string{"right shoulder"}))
-		Expect(in.PersonalProfile).To(Equal("성별: 남, 피트니스 레벨: 고급"))
+		Expect(in.PersonalProfile).To(Equal("Gender: male, Fitness Level: advanced"))
 		Expect(in.HasPriorTravelingMovement).To(BeTrue())
 		Expect(in.HeartRateBPM).To(Equal(162))
 		Expect(in.TrackingPrompt).To(Equal("\nTRACKING"))

@@ -428,9 +428,9 @@ var _ = Describe("Independent workout progress helpers", func() {
 		Expect(workoutObservationPrompt).To(ContainSubstring("Do not produce a session score"))
 		Expect(workoutObservationPrompt).To(ContainSubstring(`continuous observed active span with unit "seconds"`))
 		Expect(workoutObservationPrompt).NotTo(ContainSubstring("Walking Lunge"))
-		Expect(workoutObservationPrompt).NotTo(ContainSubstring("이동형 종목 관찰 규칙"))
+		Expect(workoutObservationPrompt).NotTo(ContainSubstring("## Traveling Movement Rules"))
 		Expect(workoutProgressAssessmentPrompt(VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, progress, "", "")).To(ContainSubstring("controlled progressive ROM/depth expansion"))
-		Expect(promptpkg.BaseChunkAnalysis()).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
+		Expect(promptpkg.BaseChunkAnalysis()).To(ContainSubstring("## Current-Segment Spinal & Pelvic Observation Boundaries"))
 	})
 	It("does not treat different labels for one observed repetition as a temporal comparison", func() {
 		in := interval()

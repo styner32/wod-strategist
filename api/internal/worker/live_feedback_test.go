@@ -785,7 +785,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Expect(body).To(ContainSubstring(`"inlineData"`))
 				Expect(body).To(ContainSubstring(`"mimeType":"image/jpeg"`))
 				Expect(body).To(ContainSubstring(`"thinkingLevel":"LOW"`))
-				Expect(body).To(ContainSubstring("절대 media 초"))
+				Expect(body).To(ContainSubstring("absolute media seconds"))
 				Expect(body).NotTo(ContainSubstring("videoMetadata"))
 			}
 		})
@@ -1323,9 +1323,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Unassessed: []activity.Interval{{Start: 20, End: 38, Reason: "target_not_visible"}},
 			})
 			mockGeneration("```movement_observations\n" + string(batch1Obs) + "\n```").
-				MatchBodyContains("문맥 구간 0.000000~30.000000초")
+				MatchBodyContains("Context window: 0.000000-30.000000s")
 			mockGeneration("```movement_observations\n" + string(batch2Obs) + "\n```").
-				MatchBodyContains("문맥 구간 20.000000~50.000000초")
+				MatchBodyContains("Context window: 20.000000-50.000000s")
 
 			payload, _ := json.Marshal(ActivityReviewPayload{
 				SessionID:     session.SessionID,
@@ -1396,7 +1396,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				mockGeneration("```movement_observations\n" + string(batchObs) + "\n```").
 					MatchBodyContains(`"thinkingLevel":"LOW"`).
 					MatchBodyContains(`"mimeType":"image/jpeg"`).
-					MatchBodyContains("초록 박스와 TARGET 라벨")
+					MatchBodyContains("green box and TARGET label")
 			}
 
 			payload, _ := json.Marshal(ActivityReviewPayload{

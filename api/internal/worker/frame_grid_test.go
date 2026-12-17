@@ -299,7 +299,7 @@ var _ = Describe("frame_grid", func() {
 
 			reqBody := string(transport.Requests()[0].Body)
 			Expect(reqBody).To(ContainSubstring("2.00s ~ 10.00s"))
-			Expect(reqBody).To(ContainSubstring("절대 media 초"))
+			Expect(reqBody).To(ContainSubstring("absolute media seconds"))
 			Expect(reqBody).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
 		})
 	})
@@ -403,7 +403,9 @@ var _ = Describe("frame_grid", func() {
 			Expect(sent["model"]).To(Equal(openai.ModelGPT62Sol))
 			Expect(sent["max_output_tokens"]).To(Equal(float64(video_analysis.ActivityReviewMaxOutputTokens)))
 			content := sent["input"].([]any)[0].(map[string]any)["content"].([]any)
-			Expect(content[0].(map[string]any)["detail"]).To(Equal("high"))
+			Expect(content).To(HaveLen(2))
+			Expect(content[0].(map[string]any)["type"]).To(Equal("input_text"))
+			Expect(content[1].(map[string]any)["detail"]).To(Equal("high"))
 			fmtCfg := sent["text"].(map[string]any)["format"].(map[string]any)
 			Expect(fmtCfg["type"]).To(Equal("json_schema"))
 			Expect(fmtCfg["name"]).To(Equal("activity_review_observations"))
@@ -635,8 +637,8 @@ var _ = Describe("frame_grid", func() {
 				FormatSecondsBadge: true,
 				TimestampOffset:    &zero,
 			})
-			Expect(chunkText).To(ContainSubstring("청크 기준 경과 초(예: 0.00s, 4.50s)"))
-			Expect(chunkText).NotTo(ContainSubstring("절대 media 초"))
+			Expect(chunkText).To(ContainSubstring("chunk-relative seconds (e.g., 0.00s, 4.50s)"))
+			Expect(chunkText).NotTo(ContainSubstring("absolute media seconds"))
 
 			reviewText := buildFrameGridPromptContext(sheet, FrameGridOptions{
 				FPS:                2.0,
@@ -644,7 +646,7 @@ var _ = Describe("frame_grid", func() {
 				Rows:               4,
 				FormatSecondsBadge: true,
 			})
-			Expect(reviewText).To(ContainSubstring("절대 media 초(예: 124.25s)"))
+			Expect(reviewText).To(ContainSubstring("absolute media seconds (e.g., 124.25s)"))
 
 			images, emptyKeyframePrompt := buildChunkFrameGridPayload(sheet, FrameGridOptions{
 				FPS:                2.0,
@@ -654,8 +656,8 @@ var _ = Describe("frame_grid", func() {
 				TimestampOffset:    &zero,
 			}, "Analyze.", nil, 5*time.Second, nil)
 			Expect(images).To(HaveLen(1))
-			Expect(emptyKeyframePrompt).To(ContainSubstring("`target_person.boxes`는 빈 배열(`[]`)로 두세요"))
-			Expect(emptyKeyframePrompt).NotTo(ContainSubstring("단독 원본 프레임(1장)은 현재 클립의 대표 시점"))
+			Expect(emptyKeyframePrompt).To(ContainSubstring("set target_person.boxes to []"))
+			Expect(emptyKeyframePrompt).NotTo(ContainSubstring("standalone raw frame at t="))
 		})
 	})
 
@@ -872,12 +874,13 @@ var _ = Describe("frame_grid", func() {
 			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
 			Expect(sent["max_output_tokens"]).To(Equal(float64(video_analysis.ChunkMaxOutputTokens)))
 			content := sent["input"].([]any)[0].(map[string]any)["content"].([]any)
-			// 1 contact sheet (20 frames at 2 FPS on 5x4 grid) + 1 mid-chunk keyframe + 1 prompt text.
+			// 1 prompt text + 1 contact sheet (20 frames at 2 FPS on 5x4 grid) + 1 mid-chunk keyframe.
 			Expect(content).To(HaveLen(3))
-			Expect(content[0].(map[string]any)["detail"]).To(Equal("high"))
+			Expect(content[0].(map[string]any)["type"]).To(Equal("input_text"))
 			Expect(content[1].(map[string]any)["detail"]).To(Equal("high"))
-			promptText := content[2].(map[string]any)["text"].(string)
-			Expect(promptText).To(ContainSubstring("단독 원본 프레임"))
+			Expect(content[2].(map[string]any)["detail"]).To(Equal("high"))
+			promptText := content[0].(map[string]any)["text"].(string)
+			Expect(promptText).To(ContainSubstring("standalone raw frame"))
 			Expect(promptText).To(ContainSubstring("box_2d"))
 		})
 
@@ -983,6 +986,111 @@ var _ = Describe("frame_grid", func() {
 			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
 			Expect(oaTransport.Verify()).To(Succeed())
 			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("attaches session-scoped prompt_cache_key on OpenAI chunk frame-grid requests", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for analyzeChunkWithFrameGridOrGemini test")
+			}
+
+			videoPath := makeChunkVideo()
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": validChunkJSON,
+					"usage": map[string]any{
+						"input_tokens":  1900,
+						"output_tokens": 160,
+						"total_tokens":  2060,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				OpenAIClient:         oaClient,
+				ChunkFPS:             2.0,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			sessionID := "WARMUP-20261217-01MA1CACHETEST000000000"
+			_, _, err = w.analyzeChunkWithFrameGridOrGemini(
+				context.Background(),
+				sessionID,
+				1,
+				WorkoutTypeWarmup,
+				videoPath,
+				"Analyze warmup chunk.",
+				nil,
+				nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(oaTransport.Verify()).To(Succeed())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_key"]).To(Equal("chunk:" + sessionID))
+		})
+
+		It("forwards PromptCacheKey on AnalyzePreparedFrameGrids requests", func() {
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`,
+					"usage": map[string]any{
+						"input_tokens":  1200,
+						"output_tokens": 45,
+						"total_tokens":  1245,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+			_, _, err = w.AnalyzePreparedFrameGrids(context.Background(), sheets, "review", gemini.ModelHydrogen4, FrameGridOptions{
+				Task:           config.OpenAIFrameGridTaskActivityReview,
+				SchemaName:     "activity_review_observations",
+				PromptCacheKey: "review:WOD-20261217-TESTKEY",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(oaTransport.Verify()).To(Succeed())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_key"]).To(Equal("review:WOD-20261217-TESTKEY"))
 		})
 	})
 })

@@ -78,6 +78,8 @@ type FrameGridOptions struct {
 	Task string
 	// SchemaName overrides the OpenAI strict JSON Schema name when ResponseSchema is attached.
 	SchemaName string
+	// PromptCacheKey overrides the OpenAI prompt_cache_key routing hint when non-empty.
+	PromptCacheKey string
 	// PreferOpenAI overrides task-based OpenAI routing when non-nil.
 	PreferOpenAI *bool
 	// OnFallbackUsage records primary-provider usage when falling back after an error.
@@ -421,24 +423,24 @@ func buildFrameGridPromptContext(sheets []FrameGridSheet, opts FrameGridOptions)
 	if opts.FormatSecondsBadge {
 		startLabel := formatFrameSecondsTimestamp(sheets[0].Start)
 		endLabel := formatFrameSecondsTimestamp(sheets[len(sheets)-1].End)
-		timeBasis := "절대 media 초(예: 124.25s)"
+		timeBasis := "absolute media seconds (e.g., 124.25s)"
 		if opts.TimestampOffset != nil && *opts.TimestampOffset == 0 {
-			timeBasis = "청크 기준 경과 초(예: 0.00s, 4.50s)"
+			timeBasis = "chunk-relative seconds (e.g., 0.00s, 4.50s)"
 		}
 		return fmt.Sprintf(
-			"\n\n[프레임 그리드(Contact Sheet) 입력 안내]\n"+
-				"- 제공된 %d장의 이미지는 영상 구간(%s ~ %s)을 %.2g FPS(%.0fms 간격)로 추출한 총 %d개 프레임의 연속 타일(가로 %d열 × 세로 최대 %d행, 좌→우 후 상→하 순서)입니다.\n"+
-				"- 각 타일 좌측 상단에 각인된 %s를 직접 읽어 동작 시작·종료 시각(start_secs, end_secs)과 반복(Rep) 횟수를 정확히 기록하세요.",
-			len(sheets), startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, totalFrames, opts.Cols, opts.Rows, timeBasis,
+			"\n\n[Frame Grid (Contact Sheet) Input]\n"+
+				"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%.0fms step), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
+				"- Read the top-left %s stamp on each tile directly for start_secs, end_secs, and rep counts.",
+			len(sheets), totalFrames, startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, opts.Cols, opts.Rows, timeBasis,
 		)
 	}
 	startLabel := formatFrameTimestamp(sheets[0].Start)
 	endLabel := formatFrameTimestamp(sheets[len(sheets)-1].End)
 	return fmt.Sprintf(
-		"\n\n[프레임 그리드(Contact Sheet) 입력 안내]\n"+
-			"- 제공된 %d장의 이미지는 영상 구간(%s ~ %s)을 %.2g FPS(%.0fms 간격)로 추출한 총 %d개 프레임의 연속 타일(가로 %d열 × 세로 최대 %d행, 좌→우 후 상→하 순서)입니다.\n"+
-			"- 각 타일 좌측 상단에 각인된 타임스탬프(HH:MM:SS.mmm)를 직접 읽어 동작 시작·종료 시각과 반복(Rep) 횟수를 정확히 기록하세요.",
-		len(sheets), startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, totalFrames, opts.Cols, opts.Rows,
+		"\n\n[Frame Grid (Contact Sheet) Input]\n"+
+			"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%.0fms step), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
+			"- Read the top-left HH:MM:SS.mmm timestamp stamp on each tile directly for event timestamps and rep counts.",
+		len(sheets), totalFrames, startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, opts.Cols, opts.Rows,
 	)
 }
 
@@ -480,7 +482,7 @@ func buildPreparedFrameGridPayload(sheets []FrameGridSheet, prompt string, opts 
 	fullPrompt := prompt + buildFrameGridPromptContext(sheets, opts)
 	if len(opts.ReferenceImages) > 0 {
 		images = append(images, opts.ReferenceImages...)
-		fullPrompt += fmt.Sprintf("\n- 이어지는 마지막 %d장은 프레임 그리드가 아니라 대상 인물 추적 기준 이미지입니다(초록 박스, TARGET 표시).", len(opts.ReferenceImages))
+		fullPrompt += fmt.Sprintf("\n- Last %d attached image(s) are target-tracking reference frames (green box, TARGET label), not contact sheets.", len(opts.ReferenceImages))
 	}
 	return images, fullPrompt
 }
@@ -573,6 +575,7 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 			ResponseSchema:  gemini.ResponseSchemaFromContext(ctx),
 			SchemaName:      opts.SchemaName,
 			MaxOutputTokens: maxOut,
+			PromptCacheKey:  opts.PromptCacheKey,
 		})
 		oaCancel()
 		if err == nil {
