@@ -1116,8 +1116,11 @@ export function SessionDetailPage() {
         key={sessionId}
         activePanelId={activePanelId}
         onSelectPanel={setActivePanelId}
-        player={<>
-          <div className="bg-bg-elevated border border-border rounded-xl overflow-hidden">
+        player={({ isDocked, isMinimized }) => <>
+          <div
+            data-player-video-card="true"
+            className="bg-bg-elevated border border-border rounded-xl overflow-hidden"
+          >
             {videoUrl?.download_url ? (
               <>
                 <div className="relative">
@@ -1126,6 +1129,7 @@ export function SessionDetailPage() {
                     src={videoUrl.download_url}
                     controls
                     muted
+                    playsInline
                     preload="metadata"
                     onLoadedMetadata={handleLoadedMetadata}
                     onTimeUpdate={handleTimeUpdate}
@@ -1204,6 +1208,7 @@ export function SessionDetailPage() {
             canControl={!!videoUrl?.download_url}
             chunks={timelineOrderedChunks}
             highlights={highlights}
+            docked={isDocked ? (isMinimized ? "minimized" : "expanded") : undefined}
             onSeek={handleTimelineSeek}
             onTogglePlay={handleTogglePlay}
             onRateChange={handleRateChange}
@@ -1211,7 +1216,7 @@ export function SessionDetailPage() {
 
           {/* Video kind selector */}
           {!!sessionId && !!profileId && (
-            <div className="flex flex-wrap gap-2">
+            <div className={isDocked ? "hidden" : "flex flex-wrap gap-2"}>
               {VIDEO_KINDS.map((kind) => {
                 const cfg = VIDEO_KIND_LABELS[kind];
                 const isSelected = kind === effectiveVideoKind;
@@ -1639,6 +1644,7 @@ export function SessionDetailPage() {
                                   src={resolved.video_url}
                                   controls
                                   muted
+                                  playsInline
                                   preload="metadata"
                                   className="w-full h-40 object-contain rounded-lg"
                                 />

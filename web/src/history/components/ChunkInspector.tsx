@@ -430,6 +430,7 @@ export function ChunkInspector({
                 src={playUrl}
                 controls
                 muted
+                playsInline
                 onLoadedMetadata={handleLoadedMetadata}
                 onPlay={handlePlay}
                 onPause={handlePause}

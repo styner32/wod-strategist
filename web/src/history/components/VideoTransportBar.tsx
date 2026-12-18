@@ -74,6 +74,7 @@ export interface VideoTransportBarProps {
   chunks?: ChunkAnalysisResult[];
   highlights?: HighlightSegment[];
   compact?: boolean;
+  docked?: "expanded" | "minimized";
   onSeek: (seconds: number) => void;
   onTogglePlay: () => void;
   onRateChange: (rate: number) => void;
@@ -88,6 +89,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
   chunks = [],
   highlights = [],
   compact = false,
+  docked,
   onSeek,
   onTogglePlay,
   onRateChange,
@@ -198,15 +200,25 @@ export const VideoTransportBar = memo(function VideoTransportBar({
       ? Math.max(0, Math.min(100, (currentTime / effectiveDuration) * 100))
       : 0;
 
-  const stepOffsets = compact ? [-5, -1, 1, 5] : [-10, -5, -1, 1, 5, 10];
+  const isDocked = docked != null;
+  const isMinimized = docked === "minimized";
+  const stepOffsets = isDocked
+    ? [-5, 5]
+    : compact
+      ? [-5, -1, 1, 5]
+      : [-10, -5, -1, 1, 5, 10];
 
   return (
     <div
       data-testid="video-transport-bar"
-      className="rounded-xl border border-border bg-bg-secondary/90 p-2.5 space-y-2"
+      className={
+        isDocked
+          ? "space-y-1.5"
+          : "rounded-xl border border-border bg-bg-secondary/90 p-2.5 space-y-2"
+      }
     >
       {/* Mini timeline scrubber */}
-      {effectiveDuration > 0 && (
+      {effectiveDuration > 0 && !isMinimized && (
         <div className="space-y-1">
           <div
             ref={trackRef}
@@ -250,7 +262,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
             onPointerLeave={() => {
               if (!isDragging) setHoverTime(null);
             }}
-            className={`relative h-4 w-full rounded-md bg-bg-tertiary overflow-hidden select-none ${
+            className={`relative ${isDocked ? "h-2" : "h-4"} w-full rounded-md bg-bg-tertiary overflow-hidden select-none touch-none ${
               canControl ? "cursor-pointer" : "opacity-50 cursor-not-allowed"
             }`}
           >
@@ -299,7 +311,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
             />
           </div>
 
-          {!compact && (
+          {!compact && !isDocked && (
             <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
               <span>
                 {hoverContext
@@ -334,9 +346,13 @@ export const VideoTransportBar = memo(function VideoTransportBar({
             disabled={!canControl}
             onClick={onTogglePlay}
             aria-label={isPaused ? "영상 재생" : "영상 일시정지"}
-            className="rounded-md bg-accent/15 border border-accent/40 px-2.5 py-1 text-xs font-semibold text-accent hover:bg-accent/25 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+            className={
+              isDocked
+                ? "min-h-7 min-w-7 rounded-md bg-accent/15 border border-accent/40 px-2 py-0.5 text-[11px] font-semibold text-accent hover:bg-accent/25 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+                : "rounded-md bg-accent/15 border border-accent/40 px-2.5 py-1 text-xs font-semibold text-accent hover:bg-accent/25 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+            }
           >
-            {isPaused ? "▶ 재생" : "⏸ 일시정지"}
+            {isDocked ? (isPaused ? "▶" : "⏸") : isPaused ? "▶ 재생" : "⏸ 일시정지"}
           </button>
 
           {stepOffsets.map((offset) => (
@@ -346,7 +362,11 @@ export const VideoTransportBar = memo(function VideoTransportBar({
               disabled={!canControl}
               onClick={() => stepBy(offset)}
               aria-label={`${offset > 0 ? `+${offset}` : offset}초 이동`}
-              className="rounded-md border border-border bg-bg-tertiary/60 px-2 py-1 font-mono text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+              className={
+                isDocked
+                  ? "min-h-7 min-w-7 rounded-md border border-border bg-bg-tertiary/60 px-1.5 py-0.5 font-mono text-[11px] font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+                  : "rounded-md border border-border bg-bg-tertiary/60 px-2 py-1 font-mono text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+              }
             >
               {offset > 0 ? `+${offset}s` : `${offset}s`}
             </button>
@@ -355,30 +375,40 @@ export const VideoTransportBar = memo(function VideoTransportBar({
 
         <div className="flex items-center gap-2">
           <span
-            className="font-mono text-xs text-text-secondary"
+            className={
+              isDocked
+                ? "font-mono text-[11px] tabular-nums text-text-secondary"
+                : "font-mono text-xs text-text-secondary"
+            }
             aria-label="현재 영상 위치"
           >
             {formatPreciseTime(currentTime)}
-            {effectiveDuration > 0 && !compact ? ` / ${formatPreciseTime(effectiveDuration)}` : ""}
-            <span className="ml-1 text-text-muted">({currentTime.toFixed(1)}s)</span>
+            {!isDocked && (
+              <>
+                {effectiveDuration > 0 && !compact ? ` / ${formatPreciseTime(effectiveDuration)}` : ""}
+                <span className="ml-1 text-text-muted">({currentTime.toFixed(1)}s)</span>
+              </>
+            )}
           </span>
 
-          <label className="inline-flex items-center gap-1 text-xs text-text-muted">
-            <span className="sr-only">재생 배속</span>
-            <select
-              aria-label="재생 배속"
-              disabled={!canControl}
-              value={playbackRate}
-              onChange={(event) => onRateChange(Number(event.target.value))}
-              className="rounded-md border border-border bg-bg-tertiary px-1.5 py-1 font-mono text-xs text-text-primary focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-40"
-            >
-              {PLAYBACK_RATES.map((rate) => (
-                <option key={rate} value={rate}>
-                  {rate}x
-                </option>
-              ))}
-            </select>
-          </label>
+          {!isDocked && (
+            <label className="inline-flex items-center gap-1 text-xs text-text-muted">
+              <span className="sr-only">재생 배속</span>
+              <select
+                aria-label="재생 배속"
+                disabled={!canControl}
+                value={playbackRate}
+                onChange={(event) => onRateChange(Number(event.target.value))}
+                className="rounded-md border border-border bg-bg-tertiary px-1.5 py-1 font-mono text-xs text-text-primary focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-40"
+              >
+                {PLAYBACK_RATES.map((rate) => (
+                  <option key={rate} value={rate}>
+                    {rate}x
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
       </div>
     </div>

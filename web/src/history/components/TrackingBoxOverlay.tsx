@@ -100,6 +100,7 @@ export function TrackingBoxOverlay({
       </div>
       <div
         data-tracking-overlay="true"
+        data-tracking-overlay-controls="true"
         className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5"
       >
         {status.notice && (
