@@ -107,12 +107,13 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 	defer prepared.WaitMotionScore()
 
 	var probedDuration float64
-	analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
+	analysis, usage, err := w.analyzeChunkWithFrameGridOrGeminiSplit(
 		ctx,
 		p.SessionID,
 		p.ProfileID,
 		sess.WorkoutType,
 		localFilePath,
+		prepared.StaticPrompt,
 		prepared.Prompt,
 		prepared.TrackingImages,
 		&probedDuration,

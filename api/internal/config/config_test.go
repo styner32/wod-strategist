@@ -273,6 +273,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -307,10 +308,11 @@ var _ = Describe("InitServer", func() {
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 			setEnv(missing, "")
@@ -319,6 +321,7 @@ var _ = Describe("InitServer", func() {
 		},
 			Entry("activity queue", "CLOUD_TASKS_QUEUE_PATH"),
 			Entry("summary queue", "CLOUD_TASKS_SUMMARY_QUEUE_PATH"),
+			Entry("enrichment queue", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"),
 			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
 		)
@@ -346,6 +349,45 @@ var _ = Describe("InitServer", func() {
 			Entry("malformed", "projects/p/queues/q"),
 			Entry("same as activity review", "projects/p/locations/l/queues/review"),
 			Entry("same as sensor telemetry", "projects/p/locations/l/queues/sensor"),
+		)
+
+		It("accepts an independent enrichment queue while summaries stay on Redis", func() {
+			const path = "projects/p/locations/l/queues/enrichment"
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "analysis:enrichment")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", path)
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskAnalysisEnrichment}))
+			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal(path))
+		})
+
+		It("requires OIDC to drain previously reserved summaries with only the summary queue configured", func() {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_SERVICE_ACCOUNT")))
+		})
+
+		DescribeTable("requires valid dispatch settings to drain enrichment runs after rollback", func(name, value string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+			setEnv(name, value)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring(name)))
+		},
+			Entry("malformed queue", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "bad"),
+			Entry("same queue as summary", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/summary"),
+			Entry("missing OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT", ""),
+			Entry("missing target URL", "CLOUD_TASKS_TARGET_URL", ""),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -766,6 +808,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -776,14 +819,16 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksEnabledTypes).To(BeEmpty())
 			Expect(cfg.CloudTasksQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksSummaryQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksEnrichmentQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
 		})
 
 		It("allows the HTTP worker to derive its target URL on dispatch", func() {
 			setEnv("WORKER_MODE", "http")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,analysis:enrichment")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			_, err := config.InitWorker()
@@ -793,9 +838,10 @@ var _ = Describe("InitWorker", func() {
 		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary ")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment ")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -805,10 +851,12 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeHTTP))
 			Expect(cfg.Port).To(Equal("9090"))
 			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{
-				config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry, config.CloudTasksTaskAnalysisSummary,
+				config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry,
+				config.CloudTasksTaskAnalysisSummary, config.CloudTasksTaskAnalysisEnrichment,
 			}))
 			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
 			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
+			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/enrichment"))
 			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -818,6 +866,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgNone.CloudTasksEnabledTypes).To(BeEmpty())
 			Expect(cfgNone.CloudTasksSummaryQueuePath).To(Equal(cfg.CloudTasksSummaryQueuePath))
+			Expect(cfgNone.CloudTasksEnrichmentQueuePath).To(Equal(cfg.CloudTasksEnrichmentQueuePath))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",

@@ -80,6 +80,9 @@ type FrameGridOptions struct {
 	SchemaName string
 	// PromptCacheKey overrides the OpenAI prompt_cache_key routing hint when non-empty.
 	PromptCacheKey string
+	// DeveloperPrompt separates a stable session prefix into OpenAI's role:"developer"
+	// block with an explicit cache breakpoint; Gemini fallback receives the combined prompt.
+	DeveloperPrompt string
 	// PreferOpenAI overrides task-based OpenAI routing when non-nil.
 	PreferOpenAI *bool
 	// OnFallbackUsage records primary-provider usage when falling back after an error.
@@ -540,6 +543,33 @@ func openAIFallbackUsageFields(usage *gemini.TokenUsage) []zap.Field {
 	return fields
 }
 
+func splitPreparedFrameGridPrompts(
+	sheets []FrameGridSheet,
+	prompt string,
+	opts FrameGridOptions,
+) (images [][]byte, devPrompt, userPrompt, fullPrompt string) {
+	devPrompt = strings.TrimSpace(opts.DeveloperPrompt)
+	if devPrompt == "" {
+		images, fullPrompt = buildPreparedFrameGridPayload(sheets, prompt, opts)
+		return images, "", fullPrompt, fullPrompt
+	}
+	if strings.HasPrefix(prompt, opts.DeveloperPrompt) {
+		dyn := strings.TrimPrefix(prompt, opts.DeveloperPrompt)
+		images, rawUser := buildPreparedFrameGridPayload(sheets, dyn, opts)
+		userPrompt = strings.TrimLeft(rawUser, "\n")
+		fullPrompt = opts.DeveloperPrompt + rawUser
+		return images, devPrompt, userPrompt, fullPrompt
+	}
+	images, rawUser := buildPreparedFrameGridPayload(sheets, prompt, opts)
+	userPrompt = strings.TrimLeft(rawUser, "\n")
+	if userPrompt != "" {
+		fullPrompt = devPrompt + "\n\n" + userPrompt
+	} else {
+		fullPrompt = devPrompt
+	}
+	return images, devPrompt, userPrompt, fullPrompt
+}
+
 // AnalyzePreparedFrameGrids runs OpenAI or Gemini inference on pre-extracted contact
 // sheets and optional tracking reference images without touching FFmpeg or disk.
 func (w *Worker) AnalyzePreparedFrameGrids(
@@ -552,7 +582,7 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 		return "", nil, errors.New("worker is nil")
 	}
 	opts = normalizeFrameGridOptions(opts)
-	images, fullPrompt := buildPreparedFrameGridPayload(sheets, prompt, opts)
+	images, devPrompt, userPrompt, fullPrompt := splitPreparedFrameGridPrompts(sheets, prompt, opts)
 
 	useOpenAI := opts.Task != "" && w.useOpenAIFrameGridForTask(opts.Task)
 	if opts.PreferOpenAI != nil {
@@ -568,7 +598,7 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 		effort := w.openAIFrameGridReasoningEffort()
 		oaStart := time.Now()
 		oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, w.effectiveOpenAIFrameGridPrimaryTimeout())
-		text, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", fullPrompt, openai.FrameGridOptions{
+		text, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", userPrompt, openai.FrameGridOptions{
 			Model:           oaModel,
 			ReasoningEffort: effort,
 			ImageDetail:     "high",
@@ -576,6 +606,7 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 			SchemaName:      opts.SchemaName,
 			MaxOutputTokens: maxOut,
 			PromptCacheKey:  opts.PromptCacheKey,
+			DeveloperPrompt: devPrompt,
 		})
 		oaCancel()
 		if err == nil {

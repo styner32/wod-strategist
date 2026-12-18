@@ -74,26 +74,29 @@ func main() {
 	defer client.Close()
 
 	var queueClient controllers.QueueClient = client
-	// Outstanding reviews and summaries can outlive their producer flags.
-	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" || cfg.CloudTasksSummaryQueuePath != "" {
+	// Outstanding reviews, summaries and enrichment runs outlive their producer flags.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" ||
+		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
-			EnabledTypes:     cfg.CloudTasksEnabledTypes,
-			QueuePath:        cfg.CloudTasksQueuePath,
-			SensorQueuePath:  cfg.CloudTasksSensorQueuePath,
-			SummaryQueuePath: cfg.CloudTasksSummaryQueuePath,
-			TargetURL:        cfg.CloudTasksTargetURL,
-			ServiceAccount:   cfg.CloudTasksServiceAccount,
-			Logger:           logger.Log,
+			EnabledTypes:        cfg.CloudTasksEnabledTypes,
+			QueuePath:           cfg.CloudTasksQueuePath,
+			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
+			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
+			TargetURL:           cfg.CloudTasksTargetURL,
+			ServiceAccount:      cfg.CloudTasksServiceAccount,
+			Logger:              logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured for API",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
 			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
 			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
+			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

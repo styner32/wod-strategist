@@ -173,7 +173,7 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated subset of activity:review, sensor:telemetry and analysis:summary routed to Cloud Tasks. Empty or none keeps producers on Redis Asynq."
+  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary and analysis:enrichment routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
   type        = string
   default     = ""
 }

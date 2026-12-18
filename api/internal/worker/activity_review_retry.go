@@ -1135,12 +1135,14 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 		if wi.inBounds {
 			trackingPrompt, images := w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
-			wi.prompt = buildActivityReviewWindowPrompt(session, rows, slot, target, trackingPrompt)
+			staticPrefix, dynamicSuffix := buildActivityReviewWindowPromptSplit(session, rows, slot, target, trackingPrompt)
+			wi.prompt = staticPrefix + dynamicSuffix
 			wi.start = time.Duration(slot.WinStart * float64(time.Second))
 			wi.end = time.Duration(slot.WinEnd * float64(time.Second))
 			wi.gridOpts = resolveFrameGridOptionsForDuration(wi.end-wi.start, w.activityReviewFrameGridOptions())
 			wi.gridOpts.ReferenceImages = images
 			wi.gridOpts.PromptCacheKey = openai.BuildPromptCacheKey("review", p.SessionID)
+			wi.gridOpts.DeveloperPrompt = staticPrefix
 			wi.gridEligible = localProbed && frameGridEligible(wi.end-wi.start, wi.gridOpts)
 		}
 		if slot.SyncOnly {
@@ -1388,6 +1390,11 @@ func isActivityReviewMovementHint(canonical string) bool {
 }
 
 func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysisResult, slot activityReviewWindowSlot, target, trackingPrompt string) string {
+	staticPrefix, dynamicSuffix := buildActivityReviewWindowPromptSplit(session, rows, slot, target, trackingPrompt)
+	return staticPrefix + dynamicSuffix
+}
+
+func buildActivityReviewWindowPromptSplit(session db.Session, rows []db.ChunkAnalysisResult, slot activityReviewWindowSlot, target, trackingPrompt string) (staticPrefix, dynamicSuffix string) {
 	batchPolicy := ""
 	if hasActivityBatchTravelingPolicyContext(session, rows, slot.Indices) {
 		batchPolicy = promptpkg.TravelingMovementPolicyPrompt
@@ -1399,7 +1406,8 @@ func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysis
 		}
 	}
 	batchPolicy += promptpkg.BuildMovementHintsContext(hints)
-	return promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt + fmt.Sprintf(
+	staticPrefix = promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt
+	dynamicSuffix = fmt.Sprintf(
 		"\n\n## Review Window\n"+
 			"- Use absolute media seconds for all timestamps.\n"+
 			"- Context window: %.6f-%.6fs; primary ownership window: (%.6f, %.6f]s.\n"+
@@ -1407,6 +1415,7 @@ func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysis
 			"- If target or exercise is confirmed in part of the window while a sub-interval is occluded/off-frame/unreadable, keep target_state: \"identified\" and record only the unreadable sub-interval in unassessed; output \"unknown\" only if target is unidentifiable across the entire window.",
 		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
 	)
+	return staticPrefix, dynamicSuffix
 }
 
 func parseAndOwnActivityReviewWindow(raw string, slot activityReviewWindowSlot, rows []db.ChunkAnalysisResult) ([]activity.ReviewedChunk, error) {

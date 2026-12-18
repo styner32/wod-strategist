@@ -101,12 +101,13 @@ func commandIO(args []string, in io.Reader, out io.Writer) error {
 		return prepareFixture(ctx, opts)
 	case "run":
 		opts := RunOptions{
-			APIBase:                os.Getenv("LIVE_TEST_API_URL"),
-			Token:                  os.Getenv("LIVE_TEST_JWT"),
-			Username:               os.Getenv("LIVE_TEST_USERNAME"),
-			Password:               os.Getenv("LIVE_TEST_PASSWORD"),
-			WebURL:                 os.Getenv("LIVE_TEST_WEB_URL"),
-			ExpectedSummaryBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_SUMMARY_BACKEND")),
+			APIBase:                   os.Getenv("LIVE_TEST_API_URL"),
+			Token:                     os.Getenv("LIVE_TEST_JWT"),
+			Username:                  os.Getenv("LIVE_TEST_USERNAME"),
+			Password:                  os.Getenv("LIVE_TEST_PASSWORD"),
+			WebURL:                    os.Getenv("LIVE_TEST_WEB_URL"),
+			ExpectedSummaryBackend:    strings.TrimSpace(os.Getenv("LIVE_TEST_SUMMARY_BACKEND")),
+			ExpectedEnrichmentBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_ENRICHMENT_BACKEND")),
 		}
 		if opts.APIBase == "" {
 			opts.APIBase = os.Getenv("EXPO_PUBLIC_API_URL")

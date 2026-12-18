@@ -24,6 +24,7 @@ import (
 type RunOptions struct {
 	APIBase, Token, Username, Password, WebURL   string
 	ExpectedSummaryBackend                       string
+	ExpectedEnrichmentBackend                    string
 	FixtureDir, OutputDir                        string
 	PollInterval, SensorTimeout, AnalysisTimeout time.Duration
 	// Concrete clock functions keep scheduling specs fast without changing run speed.
@@ -57,6 +58,18 @@ type SensorUploadIdentity struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
+// Limit the replay report to routing and completion evidence from the public endpoint.
+type EnrichmentProgress struct {
+	Status           string `json:"status"`
+	RunID            string `json:"run_id"`
+	ExecutionBackend string `json:"execution_backend"`
+	CleanupPending   bool   `json:"cleanup_pending"`
+	CleanupFailed    bool   `json:"cleanup_failed"`
+	Items            []struct {
+		Status string `json:"status"`
+	} `json:"items"`
+}
+
 type RunReport struct {
 	Version            int                         `json:"version"`
 	Status             string                      `json:"status"`
@@ -79,6 +92,7 @@ type RunReport struct {
 	SensorTimeline     *sensor.SensorTimelineData  `json:"sensor_timeline,omitempty"`
 	Activity           *activity.Summary           `json:"activity,omitempty"`
 	Analysis           *db.AnalysisResult          `json:"analysis,omitempty"`
+	Enrichment         *EnrichmentProgress         `json:"enrichment,omitempty"`
 	ChunkResults       []db.ChunkAnalysisResult    `json:"chunk_results,omitempty"`
 	MergedDurationSecs float64                     `json:"merged_duration_secs,omitempty"`
 	QualityReview      string                      `json:"quality_review"`
@@ -133,6 +147,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if opts.ExpectedSummaryBackend != "" && opts.ExpectedSummaryBackend != "cloud_tasks" && opts.ExpectedSummaryBackend != "redis" {
 		return fmt.Errorf("LIVE_TEST_SUMMARY_BACKEND must be cloud_tasks or redis when set")
+	}
+	if want := opts.ExpectedEnrichmentBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_ENRICHMENT_BACKEND must be cloud_tasks or redis when set")
 	}
 	api, err := newReplayClient(opts.APIBase, opts.Token, client)
 	if err != nil {
@@ -604,18 +621,18 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 	path := "/sessions/" + r.report.SessionID + "/agentic-highlights?profile_id=10"
 	return r.poll(ctx, remaining, "analysis summary", func(ctx context.Context) (bool, error) {
 		var response struct {
-			Enabled  bool `json:"enabled"`
-			Analysis struct {
-				Status string `json:"status"`
-				RunID  string `json:"run_id"`
-			} `json:"analysis"`
-			Summary db.JSONDocument `json:"summary"`
+			Enabled  bool               `json:"enabled"`
+			Analysis EnrichmentProgress `json:"analysis"`
+			Summary  db.JSONDocument    `json:"summary"`
 		}
 		if err := r.client.json(ctx, http.MethodGet, path, nil, &response); err != nil {
 			return false, err
 		}
 		// The original /analysis snapshot can still contain the running base summary.
 		r.report.Analysis.AnalysisSummary = response.Summary
+		if r.opts.ExpectedEnrichmentBackend != "" {
+			r.report.Enrichment = &response.Analysis
+		}
 		var summary struct {
 			Status           string `json:"status"`
 			RunID            string `json:"run_id"`
@@ -628,6 +645,10 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 		}
 		if err := json.Unmarshal(response.Summary, &summary); err != nil {
 			return false, fmt.Errorf("decode analysis summary: %w", err)
+		}
+		ready, err := validateEnrichmentProgress(response.Enabled, response.Analysis, summary.AgenticRunID, r.opts.ExpectedEnrichmentBackend)
+		if err != nil {
+			return false, err
 		}
 		switch summary.Status {
 		case "", "pending", "running", "stale":
@@ -642,16 +663,15 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 		if want := r.opts.ExpectedSummaryBackend; want != "" && summary.ExecutionBackend != want {
 			return false, fmt.Errorf("analysis summary %s used backend %q, expected %q", summary.RunID, summary.ExecutionBackend, want)
 		}
-		// Successful highlight processing replaces the base summary with a new run.
-		if response.Enabled {
-			switch response.Analysis.Status {
-			case "pending", "preparing", "running", "stale":
-				return false, nil
-			case "completed", "partial":
-				if summary.AgenticRunID != response.Analysis.RunID {
-					return false, nil
-				}
+		if !ready {
+			return false, nil
+		}
+		if r.opts.ExpectedEnrichmentBackend != "" {
+			if summary.Stage != "agentic" {
+				return false, fmt.Errorf("analysis summary %s did not include agentic observations", summary.RunID)
 			}
+			fmt.Fprintf(r.out, "[enrichment] run_id=%s highlights=%d execution_backend=%q\n",
+				response.Analysis.RunID, len(response.Analysis.Items), response.Analysis.ExecutionBackend)
 		}
 		fmt.Fprintf(r.out, "[analysis_summary] status=%s run_id=%s stage=%s execution_backend=%q\n",
 			summary.Status, summary.RunID, summary.Stage, summary.ExecutionBackend)

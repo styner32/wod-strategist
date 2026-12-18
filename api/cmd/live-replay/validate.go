@@ -402,6 +402,42 @@ func sameOptionalTimelineValue(a, b *sensor.TimelineValue) bool {
 	return sameTimelineValue(*a, *b)
 }
 
+func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAgenticRunID, want string) (bool, error) {
+	if !enabled {
+		if want != "" {
+			return false, fmt.Errorf("agentic enrichment is disabled")
+		}
+		return true, nil
+	}
+	switch batch.Status {
+	case "pending", "preparing", "running", "stale":
+		return false, nil
+	}
+	if want == "" {
+		// The base summary may still be visible while observations are incorporated.
+		needsFinalSummary := batch.Status == "completed" || batch.Status == "partial"
+		return !needsFinalSummary || linkedAgenticRunID == batch.RunID, nil
+	}
+	if batch.Status != "completed" {
+		return false, fmt.Errorf("enrichment %s: unexpected status %q", batch.RunID, batch.Status)
+	}
+	if strings.TrimSpace(batch.RunID) == "" || len(batch.Items) == 0 {
+		return false, fmt.Errorf("completed enrichment requires run_id and at least one highlight")
+	}
+	if batch.ExecutionBackend != want {
+		return false, fmt.Errorf("enrichment %s used backend %q, expected %q", batch.RunID, batch.ExecutionBackend, want)
+	}
+	if batch.CleanupFailed {
+		return false, fmt.Errorf("enrichment %s cleanup failed", batch.RunID)
+	}
+	for i, item := range batch.Items {
+		if item.Status != "completed" {
+			return false, fmt.Errorf("enrichment %s highlight %d: unexpected status %q", batch.RunID, i, item.Status)
+		}
+	}
+	return !batch.CleanupPending && linkedAgenticRunID == batch.RunID, nil
+}
+
 func validateActivityResult(rows []db.ChunkAnalysisResult, summary activity.Summary) (bool, error) {
 	switch summary.ReviewState {
 	case "provisional", "queued", "running", "":

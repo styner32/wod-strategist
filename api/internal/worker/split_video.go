@@ -273,7 +273,7 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 	if !IsRecoveryWorkoutType(p.WorkoutType) {
 		fitnessLevel = w.lookupFitnessLevel(p.ProfileID)
 	}
-	prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+	staticPrompt, dynamicPrompt := promptpkg.BuildChunkAnalysisSplit(promptpkg.ChunkAnalysisInput{
 		WorkoutType:               p.WorkoutType,
 		FitnessLevel:              fitnessLevel,
 		WODDescription:            p.WODDescription,
@@ -286,13 +286,14 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		TrackingPrompt:            video_analysis.TrackingOutputPrompt,
 	})
 
-	analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
+	analysis, usage, err := w.analyzeChunkWithFrameGridOrGeminiSplit(
 		ctx,
 		p.SessionID,
 		p.ProfileID,
 		p.WorkoutType,
 		localPath,
-		prompt,
+		staticPrompt,
+		staticPrompt+dynamicPrompt,
 		nil,
 		nil,
 	)

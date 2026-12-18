@@ -176,6 +176,10 @@ resource "google_cloud_run_v2_service" "api" {
         value = google_cloud_tasks_queue.analysis_summary.id
       }
       env {
+        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_enrichment.id
+      }
+      env {
         name  = "CLOUD_TASKS_TARGET_URL"
         value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
       }
@@ -342,6 +346,10 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
         value = google_cloud_tasks_queue.analysis_summary.id
+      }
+      env {
+        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_enrichment.id
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"

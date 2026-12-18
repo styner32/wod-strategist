@@ -38,9 +38,10 @@ resource "google_project_iam_custom_role" "task_lookup" {
 
 resource "google_cloud_tasks_queue_iam_member" "run_sa_task_lookup" {
   for_each = {
-    activity_review  = google_cloud_tasks_queue.activity_review.name
-    sensor_telemetry = google_cloud_tasks_queue.sensor_telemetry.name
-    analysis_summary = google_cloud_tasks_queue.analysis_summary.name
+    activity_review     = google_cloud_tasks_queue.activity_review.name
+    sensor_telemetry    = google_cloud_tasks_queue.sensor_telemetry.name
+    analysis_summary    = google_cloud_tasks_queue.analysis_summary.name
+    analysis_enrichment = google_cloud_tasks_queue.analysis_enrichment.name
   }
   project  = var.project_id
   location = var.region

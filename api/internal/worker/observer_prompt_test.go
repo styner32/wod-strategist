@@ -149,8 +149,26 @@ var _ = Describe("Observation-only prompt boundaries", func() {
 		checkBoundary(prompt)
 		Expect(prompt).To(ContainSubstring("one JSON object, without markdown fences"))
 		Expect(prompt).To(ContainSubstring("Prior labels and judgments are deliberately omitted"))
+		Expect(prompt).To(ContainSubstring("Occluded apparatus rule:"))
+		Expect(prompt).NotTo(ContainSubstring("Session candidate movements"))
 		Expect(prompt).To(ContainSubstring("Evidence must be inside the context window"))
 		Expect(prompt).To(ContainSubstring(`"direct_observation"`))
+	})
+
+	It("includes canonical SessionMovements as non-exclusive context without prescriptions in Agentic highlight prompts", func() {
+		prompt := agenticHighlightPrompt(
+			AgenticHighlights{
+				Duration:         1020,
+				Person:           "black tee, red shoes",
+				SessionMovements: []string{"Wallball Shot", "Row"},
+			},
+			AgenticHighlight{Highlight: HighlightSegment{Start: "11:24.2", End: "11:44.2"}},
+		)
+		checkBoundary(prompt)
+		Expect(prompt).To(ContainSubstring("Prior labels and judgments are deliberately omitted."))
+		Expect(prompt).To(ContainSubstring("Occluded apparatus rule:"))
+		Expect(prompt).To(ContainSubstring("Session candidate movements (non-exclusive plan reference, not visual proof; counts/loads omitted): Wallball Shot, Row."))
+		Expect(prompt).To(ContainSubstring("Never assert a listed movement without direct visual motion evidence"))
 	})
 
 	It("keeps injury-focused supplementary video analysis observational after profile and timestamp context", func() {

@@ -58,9 +58,9 @@ Follow the **4-layer real-client strategy** (see [backend-testing.md](../docs/ag
 * *Note: Wrap ffmpeg-dependent tests with `if !hasFfmpeg() { Skip(...) }`.*
 
 ## Live Verification & Deployment
-* **Deploy before `make test-live`:** `make test-live` always targets the deployed dev environment (`LIVE_TEST_API_URL`, profile 10). After changing `api/` server or worker code, deploy the affected targets before running live verification (`make -C api update-image-worker`, `deploy-worker`, and `deploy-worker-http` for worker/pipeline changes; `update-image-api` and `deploy-api` for API server changes; `terraform -chdir=infra apply` for env/variable changes).
+* **Deploy dev targets, hand off `make test-live` to the user:** `make test-live` targets the deployed dev environment (`LIVE_TEST_API_URL`, profile 10) and incurs real Gemini/OpenAI API costs. After changing `api/` server or worker code, run local tests, deploy affected dev targets (`make -C api update-image-worker`, `deploy-worker`, and `deploy-worker-http` for worker/pipeline changes; `update-image-api` and `deploy-api` for API server changes; `terraform -chdir=infra apply` for env/variable changes), and hand off the exact `make test-live` command for the user to execute manually. Local unit tests (`go test ./cmd/live-replay -count=1`) and `make -C api test-live-list` remain free and safe to run.
 * **Keep `live-replay` validator in sync:** Whenever `merge_chunks.go` changes concat/trimming tolerances (e.g., leading black-flash trim bounds), update `api/cmd/live-replay/validate.go` and `validate_test.go` in the same change.
-* **Post-run telemetry check:** `make test-live` always creates `workout_type: "wod"` sessions and verifies completion/integrity, not which AI model/provider ran. After model or routing changes, check `token_usages` and Cloud Run logs (`worker` / `worker_http`) for actual model usage and fallback warnings, and test `warmup`-only switches via temporary override or a real `WARMUP` session.
+* **Post-run telemetry check (after user runs live replay):** `make test-live` always creates `workout_type: "wod"` sessions and verifies completion/integrity, not which AI model/provider ran. Once the user runs live replay and shares the `session_id`, audit `token_usages` and Cloud Run logs (`worker` / `worker_http`) for actual model usage and fallback warnings; `warmup`-only switches require either a temporary override or a real `WARMUP` session.
 
 ## Database Migrations
 * Use `golang-migrate`. Files live in `internal/db/migrations/`, named `000NNN_description.{up,down}.sql`.
@@ -82,3 +82,4 @@ Follow the **4-layer real-client strategy** (see [backend-testing.md](../docs/ag
 * **NEVER** drop columns without `IF EXISTS` in `down.sql`. Use `ALTER TABLE ... ADD COLUMN ... DEFAULT` to protect existing rows.
 * **NEVER** use the Gemini `CachedContent` API with `VideoMetadata` (they are incompatible). Use the Files API upload as the cache layer.
 * **NEVER** write `func TestXxx(t *testing.T)` test functions. Write Ginkgo specs with Gomega `Expect`. The only exceptions are the `RunSpecs` suite runner in `*_suite_test.go` and `Benchmark...` functions.
+* **NEVER** run `make test-live`, `make live-test`, or `go run ./cmd/live-replay run` autonomously without an explicit per-request instruction from the user (paid AI API calls). Hand off the command to the user instead.

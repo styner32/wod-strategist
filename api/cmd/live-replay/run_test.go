@@ -228,6 +228,77 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 		}`)
 		Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(Succeed())
 	})
+
+	Context("with enrichment verification", func() {
+		reply := func(enabled bool, analysis, stage, runID string) {
+			transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
+				"enabled":  enabled,
+				"analysis": json.RawMessage(analysis),
+				"summary": map[string]any{
+					"status": "completed", "run_id": "summary", "stage": stage,
+					"agentic_run_id": runID, "execution_backend": "redis",
+					"result": map[string]string{"overview": "done"},
+				},
+			})
+		}
+		BeforeEach(func() {
+			run.opts.ExpectedEnrichmentBackend = "cloud_tasks"
+		})
+
+		DescribeTable("requires evidence of the full run",
+			func(enabled bool, analysis, message string) {
+				reply(enabled, analysis, "agentic", "a")
+				Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(MatchError(ContainSubstring(message)))
+			},
+			Entry("disabled", false, `{}`, "disabled"),
+			Entry("missing", true, `{}`, "unexpected status"),
+			Entry("partial", true, `{"status":"partial"}`, "partial"),
+			Entry("failed", true, `{"status":"failed"}`, "failed"),
+			Entry("no highlights", true, `{"status":"completed","run_id":"a","items":[]}`, "at least one highlight"),
+			Entry("no backend", true, `{"status":"completed","run_id":"a","items":[{"status":"completed"}]}`, "expected \"cloud_tasks\""),
+			Entry("unexpected backend", true, `{
+				"status":"completed","run_id":"a","execution_backend":"redis","items":[{"status":"completed"}]
+			}`, "expected \"cloud_tasks\""),
+			Entry("failed item", true, `{
+				"status":"completed","run_id":"a","execution_backend":"cloud_tasks",
+				"items":[{"status":"completed"},{"status":"failed"}]
+			}`, "highlight 1"),
+			Entry("cleanup abandoned", true, `{
+				"status":"completed","run_id":"a","execution_backend":"cloud_tasks",
+				"items":[{"status":"completed"}],"cleanup_failed":true
+			}`, "cleanup failed"),
+		)
+
+		It("waits for the matching summary and cleanup without retaining upload details", func() {
+			run.opts.ExpectedSummaryBackend = "redis"
+			const completed = `{
+				"status":"completed","run_id":"a","execution_backend":"cloud_tasks",
+				"items":[{"status":"completed","result":{"evidence":"private"}}],"file_name":"private"
+			}`
+			reply(true, `{"status":"preparing","run_id":"a"}`, "base", "")
+			reply(true, completed, "agentic", "previous")
+			reply(true, `{
+				"status":"completed","run_id":"a","execution_backend":"cloud_tasks",
+				"items":[{"status":"completed"}],"cleanup_pending":true
+			}`, "agentic", "a")
+			reply(true, completed, "agentic", "a")
+			Expect(run.waitAnalysisSummary(context.Background(), 5*time.Second)).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
+			Expect(run.report.Enrichment.ExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(run.report.Enrichment.CleanupPending).To(BeFalse())
+			data, err := json.Marshal(run.report)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(data)).NotTo(ContainSubstring("private"))
+		})
+
+		It("requires the agentic stage even when a base summary references this batch", func() {
+			run.opts.ExpectedEnrichmentBackend = "redis"
+			reply(true, `{
+				"status":"completed","run_id":"a","execution_backend":"redis","items":[{"status":"completed"}]
+			}`, "base", "a")
+			Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(MatchError(ContainSubstring("agentic observations")))
+		})
+	})
 })
 
 var _ = Describe("Live replay execution", func() {
@@ -235,6 +306,11 @@ var _ = Describe("Live replay execution", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedSummaryBackend = "cloud"
 		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_SUMMARY_BACKEND")))
+	})
+	It("rejects invalid enrichment routing expectations before starting a session", func() {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedEnrichmentBackend = "cloud"
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_ENRICHMENT_BACKEND")))
 	})
 	It("applies the stage deadline to requests and rejects success arriving after it", func() {
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}

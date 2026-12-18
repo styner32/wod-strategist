@@ -1,0 +1,130 @@
+package worker
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/wod-strategist/api/internal/db"
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// A non-nil dispatch pins the run to Cloud Tasks, even between phases.
+// Only one prepare, highlight or cleanup may be outstanding per run.
+type agenticCloudDispatch struct {
+	TaskID  string    `json:"task_id"`
+	CheckAt time.Time `json:"check_at"`
+}
+
+type agenticDelivery struct {
+	task   enrichmentTask
+	lookup bool
+}
+
+func (p enrichmentTask) cloudTaskID() string {
+	return fmt.Sprintf("enrichment-%s-%s-%d", p.RunID, p.Phase, p.Index)
+}
+
+func (p enrichmentTask) cleanupDelay() time.Duration {
+	if p.Phase != "cleanup" {
+		return 0
+	}
+	return time.Duration(p.Index) * time.Minute
+}
+
+func (d *agenticCloudDispatch) reserve(p enrichmentTask, now time.Time) *agenticDelivery {
+	id := p.cloudTaskID()
+	lookup := d.TaskID == id
+	if lookup && now.Before(d.CheckAt) {
+		return nil
+	}
+	d.TaskID = id
+	d.CheckAt = now.Add(2 * time.Minute)
+	if !lookup {
+		d.CheckAt = d.CheckAt.Add(p.cleanupDelay())
+	}
+	return &agenticDelivery{task: p, lookup: lookup}
+}
+
+func (w *Worker) publishCloudAgentic(ctx context.Context, delivery agenticDelivery) {
+	p := delivery.task
+	id := p.cloudTaskID()
+	if !w.cloudEnrichmentDispatchFailed(ctx, TypeAnalysisEnrichment, id, p, delivery.lookup) {
+		return
+	}
+
+	// A late rejection or 404 must not overwrite a claim, cancellation,
+	// subsequent phase or manual rerun that won the race with the RPC.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := w.DB.WithContext(saveCtx).Transaction(func(tx *gorm.DB) error {
+		var a db.AnalysisResult
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
+			return err
+		}
+		_, b := decodeEnrichment(a)
+		if b.RunID != p.RunID || b.CloudDispatch == nil || b.CloudDispatch.TaskID != id {
+			return nil
+		}
+		now := time.Now().UTC()
+		const message = "추가 분석 작업을 시작할 수 없습니다. 다시 분석해 주세요."
+		switch p.Phase {
+		case "prepare":
+			if b.Status != "pending" || a.ArchivedAt != nil {
+				return nil
+			}
+			b.Status, b.Error, b.CompletedAt = "failed", message, &now
+			for i := range b.Items {
+				item := &b.Items[i]
+				item.Status, item.Error, item.CompletedAt = "failed", message, &now
+			}
+		case "highlight":
+			if b.Status != "running" || a.ArchivedAt != nil || p.Index >= len(b.Items) || b.Items[p.Index].Status != "pending" {
+				return nil
+			}
+			item := &b.Items[p.Index]
+			item.Status, item.Error, item.CompletedAt = "failed", message, &now
+		case "cleanup":
+			if !b.CleanupPending || b.CleanupAttempts != p.Index || b.CleanupStartedAt != nil {
+				return nil
+			}
+			b.CleanupAttempts++
+			b.finishCleanupAttempt(false)
+		}
+		*b.CloudDispatch = agenticCloudDispatch{}
+		b.UpdatedAt = now
+		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
+	})
+	if err != nil {
+		w.logger.Error("could not mark enrichment dispatch failed", zap.String("task_id", id), zap.Error(err))
+	}
+}
+
+func (b *AgenticHighlights) cleanupReady(now time.Time) bool {
+	if !b.CleanupPending || activeEnrichment(b.Status) {
+		return false
+	}
+	// DeleteFile is bounded to one minute. Leave a grace period for its
+	// result to commit before treating a crashed attempt as failed.
+	if b.CleanupStartedAt != nil {
+		if now.Sub(*b.CleanupStartedAt) < 2*time.Minute {
+			return false
+		}
+		b.finishCleanupAttempt(false)
+	}
+	return b.CleanupPending
+}
+
+func (b *AgenticHighlights) finishCleanupAttempt(deleted bool) {
+	b.CleanupStartedAt = nil
+	if !deleted && b.CleanupAttempts < maxEnrichmentCleanupAttempts {
+		return
+	}
+	// Files API uploads expire after 48 hours. Permit a new run after the cap.
+	b.CleanupFailed = !deleted
+	b.CleanupPending = false
+	b.OwnedUpload = false
+	b.FileName, b.FileURI, b.MIMEType = "", "", ""
+}

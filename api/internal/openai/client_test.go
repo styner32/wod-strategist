@@ -1115,4 +1115,104 @@ var _ = Describe("prompt_cache_key helpers and propagation", func() {
 		Expect(body2["prompt_cache_key"]).To(Equal("chunk:WOD-OPT"))
 		Expect(transport.Verify()).To(Succeed())
 	})
+
+	It("sends developer message with explicit prompt_cache_breakpoint when DeveloperPrompt is set and omits it when empty", func() {
+		const testBaseURL = "https://api.openai.test/v1"
+		transport := testhelpers.NewMockTransport()
+		for i := 0; i < 2; i++ {
+			transport.New(testBaseURL).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"ok":true}`,
+					"usage": map[string]any{
+						"input_tokens":  4500,
+						"output_tokens": 80,
+						"total_tokens":  4580,
+						"input_tokens_details": map[string]any{
+							"cached_tokens":      3500,
+							"cache_write_tokens": 3600,
+						},
+					},
+				})
+		}
+
+		client, err := NewClient(zap.NewNop(), Options{
+			APIKey:     "sk-test",
+			BaseURL:    testBaseURL,
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		img := [][]byte{{0xFF, 0xD8, 0xFF, 0xE0}}
+
+		_, usageExplicit, err := client.AnalyzeFrameGrids(
+			context.Background(),
+			img,
+			"image/jpeg",
+			"## Dynamic Chunk\nHR: 165 bpm",
+			FrameGridOptions{
+				Model:           ModelGPT62Sol,
+				PromptCacheKey:  "chunk:WOD-EXP",
+				DeveloperPrompt: "Static system instructions exceeding 1024 tokens...",
+			},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(usageExplicit).NotTo(BeNil())
+		Expect(usageExplicit.PromptTokens).To(Equal(int32(4500)))
+		Expect(usageExplicit.Details).NotTo(BeNil())
+		Expect(usageExplicit.Details.Cached).NotTo(BeNil())
+		Expect(*usageExplicit.Details.Cached).To(Equal(int64(3500)))
+
+		_, _, err = client.AnalyzeFrameGrids(
+			context.Background(),
+			img,
+			"image/jpeg",
+			"single-turn prompt",
+			FrameGridOptions{Model: ModelGPT62Sol},
+		)
+		Expect(err).NotTo(HaveOccurred())
+
+		reqs := transport.Requests()
+		Expect(reqs).To(HaveLen(2))
+
+		var bodyExplicit, bodyPlain map[string]any
+		Expect(json.Unmarshal(reqs[0].Body, &bodyExplicit)).To(Succeed())
+		Expect(json.Unmarshal(reqs[1].Body, &bodyPlain)).To(Succeed())
+
+		Expect(bodyExplicit["prompt_cache_options"]).To(Equal(map[string]any{"mode": "explicit"}))
+		inputExplicit, ok := bodyExplicit["input"].([]any)
+		Expect(ok).To(BeTrue())
+		Expect(inputExplicit).To(HaveLen(2))
+
+		devMsg := inputExplicit[0].(map[string]any)
+		Expect(devMsg["role"]).To(Equal("developer"))
+		devContent := devMsg["content"].([]any)
+		Expect(devContent).To(HaveLen(1))
+		Expect(devContent[0]).To(Equal(map[string]any{
+			"type": "input_text",
+			"text": "Static system instructions exceeding 1024 tokens...",
+			"prompt_cache_breakpoint": map[string]any{
+				"mode": "explicit",
+			},
+		}))
+
+		userMsg := inputExplicit[1].(map[string]any)
+		Expect(userMsg["role"]).To(Equal("user"))
+		userContent := userMsg["content"].([]any)
+		Expect(userContent).To(HaveLen(2))
+		Expect(userContent[0].(map[string]any)["type"]).To(Equal("input_text"))
+		Expect(userContent[0].(map[string]any)["text"]).To(Equal("## Dynamic Chunk\nHR: 165 bpm"))
+		Expect(userContent[0]).NotTo(HaveKey("prompt_cache_breakpoint"))
+		Expect(userContent[1].(map[string]any)["type"]).To(Equal("input_image"))
+
+		Expect(bodyPlain).NotTo(HaveKey("prompt_cache_options"))
+		inputPlain, ok := bodyPlain["input"].([]any)
+		Expect(ok).To(BeTrue())
+		Expect(inputPlain).To(HaveLen(1))
+		Expect(inputPlain[0].(map[string]any)["role"]).To(Equal("user"))
+		Expect(transport.Verify()).To(Succeed())
+	})
 })

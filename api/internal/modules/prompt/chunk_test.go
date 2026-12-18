@@ -310,3 +310,30 @@ var _ = Describe("BuildHeartRateContext", func() {
 		Expect(hr).To(ContainSubstring("168 bpm"))
 	})
 })
+
+var _ = Describe("BuildChunkAnalysisSplit", func() {
+	It("matches BuildChunkAnalysis byte-for-byte when concatenated and isolates per-chunk HR and tracking", func() {
+		in := prompt.ChunkAnalysisInput{
+			WorkoutType:               "wod",
+			FitnessLevel:              "advanced",
+			OutputLanguage:            "ko",
+			WODDescription:            "AMRAP 15 min: 19 Wallball Shots, 19-cal Row",
+			MovementHints:             []string{"Wallball Shot", "Row"},
+			Injuries:                  []string{"Left knee"},
+			PersonalProfile:           "Gender: male, Fitness Level: advanced",
+			AppearanceCues:            []string{"black t-shirt", "red shoes"},
+			HeartRateBPM:              164,
+			HasPriorTravelingMovement: false,
+			TrackingPrompt:            "\nTRACKING_REFERENCE_PROMPT",
+		}
+
+		staticPrefix, dynamicSuffix := prompt.BuildChunkAnalysisSplit(in)
+		Expect(staticPrefix + dynamicSuffix).To(Equal(prompt.BuildChunkAnalysis(in)))
+		Expect(staticPrefix).To(ContainSubstring("## User WOD Description"))
+		Expect(staticPrefix).To(ContainSubstring("black t-shirt"))
+		Expect(staticPrefix).NotTo(ContainSubstring("164 bpm"))
+		Expect(staticPrefix).NotTo(ContainSubstring("TRACKING_REFERENCE_PROMPT"))
+		Expect(dynamicSuffix).To(ContainSubstring("164 bpm"))
+		Expect(dynamicSuffix).To(ContainSubstring("TRACKING_REFERENCE_PROMPT"))
+	})
+})

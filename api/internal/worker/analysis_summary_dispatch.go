@@ -26,28 +26,32 @@ func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *
 	return s
 }
 
-// A nil check time in the pre-reservation snapshot means this is the only
-// CreateTask attempt. After an ambiguous result or a crash, only look it up.
-func (w *Worker) publishCloudSummary(ctx context.Context, sessionID string, s AnalysisSummary) {
+// Both outboxes reserve one CreateTask before releasing the row lock. After
+// an ambiguous result or a crash, only look up the reserved name.
+func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id string, p enrichmentTask, lookup bool) bool {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	if s.CloudTaskCheckAt == nil {
-		payload := enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"}
-		task := asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(payload))
-		_, err := router.Enqueue(task, asynq.TaskID(s.CloudTaskID), asynq.MaxRetry(0), asynq.Timeout(enrichmentTaskTimeout))
-		if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || IsUncertainEnqueueError(err) {
-			return
-		}
-	} else {
+	if lookup {
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		exists, err := router.CloudTaskExists(lookupCtx, TypeAnalysisSummary, s.CloudTaskID)
-		cancel()
+		defer cancel()
+		exists, err := router.CloudTaskExists(lookupCtx, kind, id)
 		if err != nil {
-			w.logger.Warn("cannot verify pending summary Cloud Task", zap.String("task_id", s.CloudTaskID), zap.Error(err))
-			return
+			w.logger.Warn("cannot verify pending Cloud Task", zap.String("task_id", id), zap.Error(err))
+			return false
 		}
-		if exists {
-			return
-		}
+		return !exists
+	}
+	opts := []asynq.Option{asynq.TaskID(id), asynq.MaxRetry(0), asynq.Timeout(enrichmentTaskTimeout)}
+	if delay := p.cleanupDelay(); delay > 0 {
+		opts = append(opts, asynq.ProcessIn(delay))
+	}
+	_, err := router.enqueueCloudTask(asynq.NewTask(kind, enrichmentJSON(p)), opts...)
+	return err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) && !IsUncertainEnqueueError(err)
+}
+
+func (w *Worker) publishCloudSummary(ctx context.Context, sessionID string, s AnalysisSummary) {
+	p := enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"}
+	if !w.cloudEnrichmentDispatchFailed(ctx, TypeAnalysisSummary, s.CloudTaskID, p, s.CloudTaskCheckAt != nil) {
+		return
 	}
 
 	// A delivery, cancellation or regeneration can win the race with the RPC.

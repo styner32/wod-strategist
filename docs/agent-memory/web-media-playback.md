@@ -63,8 +63,10 @@ paused, never-played video.
   `requestVideoFrameCallback` (rAF fallback) plus read-only
   `seeked`/`loadedmetadata`/`loadeddata`/`canplay`/`timeupdate`/resize
   repaints; it never seeks or changes playback. Both the `TARGET` box and
-  controls render at `z-10` and hide when the docked mini-player is minimized
-  (`data-tracking-overlay`). When toggled on for a legacy session without stored
+  controls (`data-tracking-overlay`, with controls also marked `data-tracking-overlay-controls`)
+  render at `z-10` and hide when the docked mini-player is minimized, while
+  expanded docking hides only `data-tracking-overlay-controls` so the small
+  preview stays unobstructed. When toggled on for a legacy session without stored
   `boxes` (`저장된 추적 박스 없음`) or at an untracked timestamp (`현재 구간 박스 없음`),
   it displays a status pill (`describeTrackingOverlayState`) rather than leaving
   a silently unresponsive button. Pure rules live in
@@ -86,21 +88,30 @@ paused, never-played video.
   and `device` (온디바이스 AI + `OnDeviceAiPanel`). At `lg` widths the player stays sticky below
   the app header; analysis content scrolls in the right column. Narrow screens stack
   the player above the tabs. Preserve portrait video proportions and cap its height
-  to the viewport rather than forcing a landscape player.
+  to the viewport rather than forcing a landscape player. Session review `<video>` elements
+  (`SessionDetailPage` main/stretch videos and `ChunkInspector`) must set `playsInline`
+  so iOS Safari plays inline inside the main player, docked mini-player, and `ChunkInspector`
+  (keeping `TrackingBoxOverlay` visible) rather than forcing native fullscreen.
 - When the original player slot scrolls out of the viewport (observed via `IntersectionObserver`),
-  `SessionReviewWorkspace` docks the single `<video>` wrapper into a floating mini-player card
-  (`fixed bottom-4 right-4 z-50`) while holding a height-matched placeholder in the document flow
-  to prevent scroll-height oscillation. Never mount a second main `<video>` element when docking.
+  `SessionReviewWorkspace` docks the single `<video>` wrapper into a compact floating mini-player card
+  (`fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-40 w-56 sm:w-64`,
+  video capped at `max-h-32 sm:max-h-36`) while holding a height-matched placeholder (`slotRef.offsetHeight`, `min-h-48` fallback)
+  in the document flow to prevent scroll-height oscillation. It passes `{ isDocked, isMinimized }` to a `player`
+  render prop (hiding the video kind selector via CSS `hidden` and switching `VideoTransportBar` to
+  `docked="expanded" | "minimized"`, while marking the video card `data-player-video-card="true"`).
+  Users can disable/re-enable auto-docking persistently via `localStorage` key `wod.miniPlayer`
+  (`readMiniPlayerPreference`/`writeMiniPlayerPreference` in `web/src/history/miniPlayer.ts`, default on;
+  toggled via the docked header's "끄기" button or the undocked footer toggle). Never mount a second main `<video>` element when docking.
 - `VideoTransportBar` renders directly beneath the player with a mini timeline scrubber
-  (chunk interval bands + highlight markers), step seek buttons (`±1s`, `±5s`, `±10s`),
-  play/pause, playback rate (`0.5x`–`2x`), and keyboard shortcuts (`←/→` ±5s, `Shift+←/→` ±1s,
+  (chunk interval bands + highlight markers), step seek buttons (`±1s`, `±5s`, `±10s`, or `±5s` when `docked`),
+  play/pause, playback rate (`0.5x`–`2x`, omitted when `docked`), and keyboard shortcuts (`←/→` ±5s, `Shift+←/→` ±1s,
   `J/L` ±10s, `K` play/pause, suppressed when typing inside interactive controls).
 - Tab panels remain mounted with `hidden`, preserving performance editor drafts,
   query polling budgets and the player's playback position. Keyboard arrows/Home/End
   select and focus tabs. Do not place a second main player in each tab.
 - Analysis, highlight, workout progress, chunk inspector, and on-device AI seeks must not scroll
   the document away from the selected evidence (`scrollIntoView` is reserved solely for the
-  explicit "원래 위치로" button on the docked mini-player). `seeked`, `pause`, `loadedmetadata`,
+  explicit "원래 위치" button (`aria-label="원래 위치로 이동"`) on the docked mini-player). `seeked`, `pause`, `loadedmetadata`,
   `play`, and `ratechange` only read media state without writing a new seek from those events.
 - Keep `relative` (`position: relative`) on `SessionReviewWorkspace`'s `lg:overflow-y-auto` tab
   content container and on any `<label>` wrapping `sr-only` (`position: absolute`) form controls

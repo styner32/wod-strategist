@@ -338,6 +338,15 @@ func nonEmptyTrimmed(values []string) []string {
 // BuildChunkAnalysis assembles the complete prompt for a single chunk analysis request,
 // ordering static rules first, then session context, then per-chunk dynamic inputs for prefix caching.
 func BuildChunkAnalysis(in ChunkAnalysisInput) string {
+	staticPrefix, dynamicSuffix := BuildChunkAnalysisSplit(in)
+	return staticPrefix + dynamicSuffix
+}
+
+// BuildChunkAnalysisSplit returns the session-stable static prefix and per-chunk dynamic
+// suffix separately so multimodal callers (e.g. OpenAI explicit prompt caching) can cache
+// staticPrefix across all chunks of a session while keeping staticPrefix + dynamicSuffix
+// byte-for-byte identical to BuildChunkAnalysis.
+func BuildChunkAnalysisSplit(in ChunkAnalysisInput) (staticPrefix, dynamicSuffix string) {
 	var sb strings.Builder
 	sb.WriteString(BaseChunkAnalysis())
 
@@ -374,8 +383,10 @@ func BuildChunkAnalysis(in ChunkAnalysisInput) string {
 
 	cues := nonEmptyTrimmed(in.AppearanceCues)
 	sb.WriteString(FormatTargetPersonContext(strings.Join(cues, ", ")))
-	sb.WriteString(BuildHeartRateContext(in.HeartRateBPM))
-	sb.WriteString(in.TrackingPrompt)
 
-	return sb.String()
+	var dyn strings.Builder
+	dyn.WriteString(BuildHeartRateContext(in.HeartRateBPM))
+	dyn.WriteString(in.TrackingPrompt)
+
+	return sb.String(), dyn.String()
 }

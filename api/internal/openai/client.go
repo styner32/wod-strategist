@@ -277,6 +277,7 @@ type FrameGridOptions struct {
 	SchemaName      string        // default "frame_grid_response"
 	MaxOutputTokens int32         // optional; maps to max_output_tokens when > 0
 	PromptCacheKey  string        // optional; maps to prompt_cache_key (capped at 64 chars)
+	DeveloperPrompt string        // optional; stable >=1024-token prefix sent as role:"developer" with explicit cache breakpoint
 }
 
 // AnalyzeFrameGrids analyzes one or more stitched contact-sheet or reference images
@@ -328,8 +329,11 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 		}
 	}
 
+	devPrompt := strings.TrimSpace(opts.DeveloperPrompt)
 	contents := make([]inputContent, 0, len(images)+1)
-	contents = append(contents, inputContent{Type: "input_text", Text: prompt})
+	if devPrompt == "" || strings.TrimSpace(prompt) != "" {
+		contents = append(contents, inputContent{Type: "input_text", Text: prompt})
+	}
 	totalBytes := 0
 	for i, imgBytes := range images {
 		if len(imgBytes) == 0 {
@@ -351,6 +355,31 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 		totalBytes += len(imgBytes)
 	}
 
+	var inputMessages []inputMessage
+	var cacheOpts *promptCacheOptions
+	if devPrompt != "" {
+		inputMessages = []inputMessage{
+			{
+				Role: "developer",
+				Content: []inputContent{{
+					Type:                  "input_text",
+					Text:                  devPrompt,
+					PromptCacheBreakpoint: &promptCacheBreakpoint{Mode: "explicit"},
+				}},
+			},
+			{
+				Role:    "user",
+				Content: contents,
+			},
+		}
+		cacheOpts = &promptCacheOptions{Mode: "explicit"}
+	} else {
+		inputMessages = []inputMessage{{
+			Role:    "user",
+			Content: contents,
+		}}
+	}
+
 	cacheKey := normalizePromptCacheKey(opts.PromptCacheKey)
 	if cacheKey == "" {
 		cacheKey = PromptCacheKeyFromContext(ctx)
@@ -362,17 +391,20 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 		zap.Int("image_count", len(images)),
 		zap.Int("total_image_bytes", totalBytes),
 		zap.Bool("has_schema", textFmt != nil),
-		zap.String("prompt_cache_key", cacheKey))
+		zap.String("prompt_cache_key", cacheKey),
+		zap.Bool("explicit_cache", devPrompt != ""),
+		zap.Int("developer_prompt_chars", len(devPrompt)))
 
-	text, usage, err := c.createResponseWithOptions(
+	text, usage, cacheWriteTokens, err := c.createResponseWithOptions(
 		ctx,
 		model,
 		false,
 		effort,
-		contents,
+		inputMessages,
 		textFmt,
 		opts.MaxOutputTokens,
 		cacheKey,
+		cacheOpts,
 	)
 	if err != nil {
 		return "", usage, fmt.Errorf("failed to analyze frame grids: %w", err)
@@ -386,7 +418,9 @@ func (c *Client) AnalyzeFrameGrids(ctx context.Context, images [][]byte, mimeTyp
 		zap.Int("image_count", len(images)),
 		zap.Int("response_length", len(text)),
 		zap.String("prompt_cache_key", cacheKey),
-		zap.Int64("cached_tokens", cachedTokens))
+		zap.Bool("explicit_cache", devPrompt != ""),
+		zap.Int64("cached_tokens", cachedTokens),
+		zap.Int64("cache_write_tokens", cacheWriteTokens))
 	return text, usage, nil
 }
 
@@ -397,13 +431,22 @@ func usageModelOr(usage *gemini.TokenUsage, fallback string) string {
 	return fallback
 }
 
+type promptCacheOptions struct {
+	Mode string `json:"mode,omitempty"`
+}
+
+type promptCacheBreakpoint struct {
+	Mode string `json:"mode,omitempty"`
+}
+
 type responsesRequest struct {
-	Model           string          `json:"model"`
-	Reasoning       *reasoningParam `json:"reasoning,omitempty"`
-	Input           []inputMessage  `json:"input"`
-	Text            *textParam      `json:"text,omitempty"`
-	MaxOutputTokens int32           `json:"max_output_tokens,omitempty"`
-	PromptCacheKey  string          `json:"prompt_cache_key,omitempty"`
+	Model              string              `json:"model"`
+	Reasoning          *reasoningParam     `json:"reasoning,omitempty"`
+	Input              []inputMessage      `json:"input"`
+	Text               *textParam          `json:"text,omitempty"`
+	MaxOutputTokens    int32               `json:"max_output_tokens,omitempty"`
+	PromptCacheKey     string              `json:"prompt_cache_key,omitempty"`
+	PromptCacheOptions *promptCacheOptions `json:"prompt_cache_options,omitempty"`
 }
 
 type textParam struct {
@@ -427,10 +470,11 @@ type inputMessage struct {
 }
 
 type inputContent struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
-	Detail   string `json:"detail,omitempty"`
+	Type                  string                 `json:"type"`
+	Text                  string                 `json:"text,omitempty"`
+	ImageURL              string                 `json:"image_url,omitempty"`
+	Detail                string                 `json:"detail,omitempty"`
+	PromptCacheBreakpoint *promptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
 }
 
 type responsesReply struct {
@@ -463,7 +507,8 @@ type responsesUsage struct {
 	OutputTokens       int64 `json:"output_tokens"`
 	TotalTokens        int64 `json:"total_tokens"`
 	InputTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
+		CachedTokens     int64 `json:"cached_tokens"`
+		CacheWriteTokens int64 `json:"cache_write_tokens"`
 	} `json:"input_tokens_details"`
 	OutputTokensDetails *struct {
 		ReasoningTokens int64 `json:"reasoning_tokens"`
@@ -471,7 +516,11 @@ type responsesUsage struct {
 }
 
 func (c *Client) createResponse(ctx context.Context, model string, useReasoning bool, contents []inputContent) (string, *gemini.TokenUsage, error) {
-	return c.createResponseWithOptions(ctx, model, useReasoning, "", contents, nil, 0, "")
+	text, usage, _, err := c.createResponseWithOptions(ctx, model, useReasoning, "", []inputMessage{{
+		Role:    "user",
+		Content: contents,
+	}}, nil, 0, "", nil)
+	return text, usage, err
 }
 
 func (c *Client) createResponseWithOptions(
@@ -479,26 +528,25 @@ func (c *Client) createResponseWithOptions(
 	model string,
 	useReasoning bool,
 	effortOverride string,
-	contents []inputContent,
+	inputMessages []inputMessage,
 	textFmt *textParam,
 	maxOutputTokens int32,
 	promptCacheKey string,
-) (string, *gemini.TokenUsage, error) {
+	promptCacheOpts *promptCacheOptions,
+) (string, *gemini.TokenUsage, int64, error) {
 	if err := ctx.Err(); err != nil {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	resolvedCacheKey := normalizePromptCacheKey(promptCacheKey)
 	if resolvedCacheKey == "" {
 		resolvedCacheKey = PromptCacheKeyFromContext(ctx)
 	}
 	reqBody := responsesRequest{
-		Model: model,
-		Input: []inputMessage{{
-			Role:    "user",
-			Content: contents,
-		}},
-		Text:           textFmt,
-		PromptCacheKey: resolvedCacheKey,
+		Model:              model,
+		Input:              inputMessages,
+		Text:               textFmt,
+		PromptCacheKey:     resolvedCacheKey,
+		PromptCacheOptions: promptCacheOpts,
 	}
 	if maxOutputTokens > 0 {
 		reqBody.MaxOutputTokens = maxOutputTokens
@@ -519,12 +567,12 @@ func (c *Client) createResponseWithOptions(
 
 	encoded, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", nil, fmt.Errorf("encode openai request: %w", err)
+		return "", nil, 0, fmt.Errorf("encode openai request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/responses", bytes.NewReader(encoded))
 	if err != nil {
-		return "", nil, fmt.Errorf("build openai request: %w", err)
+		return "", nil, 0, fmt.Errorf("build openai request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -532,13 +580,13 @@ func (c *Client) createResponseWithOptions(
 	startedAt := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return "", nil, fmt.Errorf("read openai response: %w", err)
+		return "", nil, 0, fmt.Errorf("read openai response: %w", err)
 	}
 
 	var reply responsesReply
@@ -553,14 +601,14 @@ func (c *Client) createResponseWithOptions(
 			errMsg = http.StatusText(resp.StatusCode)
 		}
 		retryAfter, _ := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
-		return "", nil, &gemini.RetryAfterError{
+		return "", nil, 0, &gemini.RetryAfterError{
 			Err:        fmt.Errorf("openai API error (%d): %s", resp.StatusCode, errMsg),
 			RetryAfter: retryAfter,
 			StatusCode: resp.StatusCode,
 		}
 	}
 	if unmarshalErr != nil {
-		return "", nil, fmt.Errorf("decode openai response: %w", unmarshalErr)
+		return "", nil, 0, fmt.Errorf("decode openai response: %w", unmarshalErr)
 	}
 
 	usedModel := strings.TrimSpace(reply.Model)
@@ -568,6 +616,10 @@ func (c *Client) createResponseWithOptions(
 		usedModel = model
 	}
 	usage := tokenUsageFromReply(reply.Usage, usedModel)
+	var cacheWriteTokens int64
+	if reply.Usage != nil && reply.Usage.InputTokensDetails != nil {
+		cacheWriteTokens = reply.Usage.InputTokensDetails.CacheWriteTokens
+	}
 
 	if status := strings.ToLower(strings.TrimSpace(reply.Status)); status != "" && status != "completed" {
 		reason := ""
@@ -578,16 +630,16 @@ func (c *Client) createResponseWithOptions(
 		}
 		c.logNonCompletedResponse(&reply, usedModel, status, reason, schemaName, appliedEffort, maxOutputTokens, time.Since(startedAt))
 		if reason != "" {
-			return "", usage, fmt.Errorf("openai response not completed (status=%s, reason=%s)", status, reason)
+			return "", usage, cacheWriteTokens, fmt.Errorf("openai response not completed (status=%s, reason=%s)", status, reason)
 		}
-		return "", usage, fmt.Errorf("openai response not completed (status=%s)", status)
+		return "", usage, cacheWriteTokens, fmt.Errorf("openai response not completed (status=%s)", status)
 	}
 
 	text := extractOutputText(&reply)
 	if text == "" {
-		return "", usage, errors.New("no content from openai response")
+		return "", usage, cacheWriteTokens, errors.New("no content from openai response")
 	}
-	return text, usage, nil
+	return text, usage, cacheWriteTokens, nil
 }
 
 func extractOutputText(reply *responsesReply) string {

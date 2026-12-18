@@ -421,16 +421,17 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 		Expect(fields).NotTo(HaveKey("payload"))
 	})
 
-	DescribeTable("allows only the dedicated summary type for HTTP enrichment deliveries", func(taskType string, expected int) {
+	DescribeTable("validates malformed HTTP enrichment deliveries without processing them", func(taskType string) {
 		w := &Worker{logger: zap.NewNop()}
 		rec := sendEnvelope(w.NewHTTPTaskHandler(), CloudTasksTaskEnvelope{
 			Type:    taskType,
 			Payload: json.RawMessage(`"not-an-object"`),
 		}, nil, "")
-		Expect(rec.Code).To(Equal(expected))
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		Expect(rec.Body.String()).To(ContainSubstring(`"status":"skipped"`))
 	},
-		Entry("summary delivery reaches the validation handler", TypeAnalysisSummary, http.StatusOK),
-		Entry("legacy enrichment stays on Redis", TypeAnalysisEnrichment, http.StatusBadRequest),
+		Entry("summary", TypeAnalysisSummary),
+		Entry("agentic enrichment", TypeAnalysisEnrichment),
 	)
 
 	It("serves /health on GET and enforces allowed HTTP methods", func() {

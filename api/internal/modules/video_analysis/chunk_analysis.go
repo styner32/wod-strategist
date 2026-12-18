@@ -74,6 +74,7 @@ func loadCompletedPriorChunks(ctx context.Context, dbConn *gorm.DB, profileID ui
 // and OpenAI Frame-Grid chunk inference.
 type PreparedChunkInputs struct {
 	Prompt          string
+	StaticPrompt    string
 	TrackingImages  [][]byte
 	WaitMotionScore func() *float64
 }
@@ -109,12 +110,13 @@ func PrepareChunkInputs(
 		CaptureStart: startSecs,
 	})
 
-	chunkPrompt := prompt.BuildChunkAnalysis(
+	staticPrompt, dynamicPrompt := prompt.BuildChunkAnalysisSplit(
 		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, trackingPrompt),
 	)
 
 	return &PreparedChunkInputs{
-		Prompt:          chunkPrompt,
+		Prompt:          staticPrompt + dynamicPrompt,
+		StaticPrompt:    staticPrompt,
 		TrackingImages:  trackingImages,
 		WaitMotionScore: waitMotionScore,
 	}, nil

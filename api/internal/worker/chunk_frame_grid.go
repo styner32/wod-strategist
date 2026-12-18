@@ -129,6 +129,30 @@ func (w *Worker) analyzeChunkWithFrameGridOrGemini(
 	trackingImages [][]byte,
 	probedDuration *float64,
 ) (string, *gemini.TokenUsage, error) {
+	return w.analyzeChunkWithFrameGridOrGeminiSplit(
+		ctx,
+		sessionID,
+		profileID,
+		workoutType,
+		localPath,
+		"",
+		prompt,
+		trackingImages,
+		probedDuration,
+	)
+}
+
+func (w *Worker) analyzeChunkWithFrameGridOrGeminiSplit(
+	ctx context.Context,
+	sessionID string,
+	profileID uint,
+	workoutType string,
+	localPath string,
+	staticPrompt string,
+	prompt string,
+	trackingImages [][]byte,
+	probedDuration *float64,
+) (string, *gemini.TokenUsage, error) {
 	if w == nil {
 		return "", nil, errors.New("worker is nil")
 	}
@@ -140,7 +164,7 @@ func (w *Worker) analyzeChunkWithFrameGridOrGemini(
 
 	if w.useOpenAIFrameGridForChunk(workoutType) {
 		if analysis, usage, handled, err := w.tryChunkFrameGridOpenAI(
-			callCtx, sessionID, profileID, workoutType, localPath, prompt, trackingImages, schema, probedDuration,
+			callCtx, sessionID, profileID, workoutType, localPath, staticPrompt, prompt, trackingImages, schema, probedDuration,
 		); handled {
 			return analysis, usage, err
 		}
@@ -178,6 +202,7 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 	profileID uint,
 	workoutType string,
 	localPath string,
+	staticPrompt string,
 	prompt string,
 	trackingImages [][]byte,
 	schema *genai.Schema,
@@ -228,12 +253,25 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 		keyframe = nil
 	}
 
-	images, fullPrompt := buildChunkFrameGridPayload(sheets, resolvedOpts, prompt, keyframe, keyframeAt, trackingImages)
+	devPrompt := strings.TrimSpace(staticPrompt)
+	var (
+		images     [][]byte
+		userPrompt string
+	)
+	if devPrompt != "" && strings.HasPrefix(prompt, staticPrompt) {
+		dynPrompt := strings.TrimPrefix(prompt, staticPrompt)
+		var rawUser string
+		images, rawUser = buildChunkFrameGridPayload(sheets, resolvedOpts, dynPrompt, keyframe, keyframeAt, trackingImages)
+		userPrompt = strings.TrimLeft(rawUser, "\n")
+	} else {
+		devPrompt = ""
+		images, userPrompt = buildChunkFrameGridPayload(sheets, resolvedOpts, prompt, keyframe, keyframeAt, trackingImages)
+	}
 	oaModel := w.openAIFrameGridModel()
 	effort := w.openAIFrameGridReasoningEffort()
 	oaStart := time.Now()
 	oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, w.effectiveOpenAIFrameGridPrimaryTimeout())
-	analysis, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", fullPrompt, openai.FrameGridOptions{
+	analysis, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", userPrompt, openai.FrameGridOptions{
 		Model:           oaModel,
 		ReasoningEffort: effort,
 		ImageDetail:     "high",
@@ -241,6 +279,7 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 		SchemaName:      "chunk_analysis_response",
 		MaxOutputTokens: video_analysis.ChunkMaxOutputTokens,
 		PromptCacheKey:  openai.BuildPromptCacheKey("chunk", sessionID),
+		DeveloperPrompt: devPrompt,
 	})
 	oaCancel()
 	if err == nil && strings.TrimSpace(analysis) != "" {

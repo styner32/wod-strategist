@@ -1092,5 +1092,177 @@ var _ = Describe("frame_grid", func() {
 			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
 			Expect(sent["prompt_cache_key"]).To(Equal("review:WOD-20261217-TESTKEY"))
 		})
+
+		It("splits DeveloperPrompt into explicit developer cache block for OpenAI and preserves full prompt on Gemini fallback", func() {
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`,
+					"usage": map[string]any{
+						"input_tokens":  2000,
+						"output_tokens": 45,
+						"total_tokens":  2045,
+						"input_tokens_details": map[string]any{
+							"cached_tokens":      1200,
+							"cache_write_tokens": 1300,
+						},
+					},
+				})
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusInternalServerError).
+				JSON(map[string]any{"error": map[string]any{"message": "upstream failure"}})
+
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemTransport.New(gemBase).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []any{map[string]any{
+						"content": map[string]any{"parts": []any{map[string]string{"text": `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`}}},
+					}},
+					"usageMetadata": map[string]any{"promptTokenCount": 500, "candidatesTokenCount": 20, "totalTokenCount": 520},
+				})
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:     gemKey,
+				BaseURL:    gemBase,
+				HTTPClient: &http.Client{Transport: gemTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:         gemClient,
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+			staticPrefix := "## Static Activity Rules"
+			dynamicWindow := "\n\n## Review Window\n0-10s"
+
+			_, usage, err := w.AnalyzePreparedFrameGrids(context.Background(), sheets, staticPrefix+dynamicWindow, gemini.ModelHydrogen4, FrameGridOptions{
+				Task:            config.OpenAIFrameGridTaskActivityReview,
+				SchemaName:      "activity_review_observations",
+				PromptCacheKey:  "review:WOD-SPLIT",
+				DeveloperPrompt: staticPrefix,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*usage.Details.Cached).To(Equal(int64(1200)))
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_options"]).To(Equal(map[string]any{"mode": "explicit"}))
+			inputArr := sent["input"].([]any)
+			Expect(inputArr).To(HaveLen(2))
+			devMsg := inputArr[0].(map[string]any)
+			Expect(devMsg["role"]).To(Equal("developer"))
+			Expect(devMsg["content"].([]any)[0].(map[string]any)["text"]).To(Equal(staticPrefix))
+			Expect(devMsg["content"].([]any)[0].(map[string]any)["prompt_cache_breakpoint"]).To(Equal(map[string]any{"mode": "explicit"}))
+			userMsg := inputArr[1].(map[string]any)
+			Expect(userMsg["role"]).To(Equal("user"))
+			userText := userMsg["content"].([]any)[0].(map[string]any)["text"].(string)
+			Expect(userText).To(ContainSubstring("## Review Window"))
+			Expect(userText).NotTo(ContainSubstring("## Static Activity Rules"))
+
+			// Second request fails OpenAI and must forward full combined prompt to Gemini fallback.
+			_, gemUsage, err := w.AnalyzePreparedFrameGrids(context.Background(), sheets, staticPrefix+dynamicWindow, gemini.ModelHydrogen4, FrameGridOptions{
+				Task:            config.OpenAIFrameGridTaskActivityReview,
+				DeveloperPrompt: staticPrefix,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gemUsage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(gemTransport.Requests()).To(HaveLen(1))
+			gemBody := string(gemTransport.Requests()[0].Body)
+			Expect(gemBody).To(ContainSubstring("## Static Activity Rules"))
+			Expect(gemBody).To(ContainSubstring("## Review Window"))
+			Expect(oaTransport.Verify()).To(Succeed())
+			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("splits static and dynamic chunk prompts in analyzeChunkWithFrameGridOrGeminiSplit", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for analyzeChunkWithFrameGridOrGemini test")
+			}
+
+			videoPath := makeChunkVideo()
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": validChunkJSON,
+					"usage": map[string]any{
+						"input_tokens":  3900,
+						"output_tokens": 160,
+						"total_tokens":  4060,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				OpenAIClient:         oaClient,
+				ChunkFPS:             2.0,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			staticPrefix := "## Static Chunk Session Instructions"
+			dynamicSuffix := "\n\n## Chunk Heart Rate Reference\n- Received HR: 155 bpm"
+			sessionID := "WARMUP-20261218-01MA3SPLITCACHE0000000"
+			_, _, err = w.analyzeChunkWithFrameGridOrGeminiSplit(
+				context.Background(),
+				sessionID,
+				1,
+				WorkoutTypeWarmup,
+				videoPath,
+				staticPrefix,
+				staticPrefix+dynamicSuffix,
+				nil,
+				nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(oaTransport.Verify()).To(Succeed())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_key"]).To(Equal("chunk:" + sessionID))
+			Expect(sent["prompt_cache_options"]).To(Equal(map[string]any{"mode": "explicit"}))
+			inputArr := sent["input"].([]any)
+			Expect(inputArr).To(HaveLen(2))
+			Expect(inputArr[0].(map[string]any)["role"]).To(Equal("developer"))
+			Expect(inputArr[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]).To(Equal(staticPrefix))
+			userText := inputArr[1].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+			Expect(userText).To(ContainSubstring("Received HR: 155 bpm"))
+			Expect(userText).NotTo(ContainSubstring("## Static Chunk Session Instructions"))
+		})
 	})
 })

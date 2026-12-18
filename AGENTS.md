@@ -10,7 +10,8 @@
 - Reuse existing helpers, clients, and package boundaries.
 
 ## Live verification & deployment
-- Backend and worker changes are always verified live via `make test-live` against the deployed dev Cloud Run environment. Treat deployment as a required step before live verification (`worker` + `worker_http` for worker/pipeline changes, `api` for server changes, `terraform -chdir=infra apply` for env/config changes). Only local-only CLI edits under `api/cmd/live-replay/` run without redeploying Cloud Run.
+- Backend and worker changes that need live verification target the deployed dev Cloud Run environment via `make test-live`. Deploy affected dev targets first (`worker` + `worker_http` for worker/pipeline changes, `api` for server changes, `terraform -chdir=infra apply` for env/config changes), then hand off the `make test-live` command to the user to run manually. Only local-only CLI edits under `api/cmd/live-replay/` skip Cloud Run redeployment.
+- **User-executed live replay:** `make test-live` / `make live-test` / `go run ./cmd/live-replay run` incurs real paid AI API costs. Do **NOT** execute it autonomously; wait for the user to run it and share the `session_id` (or explicitly instruct you to run it in the current request) before auditing `token_usages` and Cloud Logging.
 - When changing media merge/trim rules in `api/internal/worker/merge_chunks.go`, update `api/cmd/live-replay/validate.go` in the same change so `make test-live` stays in sync.
 
 ## Commit protection
@@ -50,6 +51,7 @@ Never do these unless explicitly requested:
 - **NEVER** embed the `profile_id` directly inside the Session ID string — use it only as a GCS path prefix.
 - **NEVER** place new session file types in a separate top-level prefix — always under `videos/{pid}/{sid}/`.
 - **NEVER** write Go tests in `api/` as `func TestXxx(t *testing.T)`. Use Ginkgo/Gomega specs; only the `RunSpecs` runner in `*_suite_test.go` is allowed. See [api/AGENTS.md](api/AGENTS.md#testing-philosophy).
+- **NEVER** run `make test-live`, `make live-test`, or `go run ./cmd/live-replay run` autonomously (it incurs real paid AI API costs). Always let the user execute live replay manually unless explicitly instructed to run it in the current request.
 
 ## Scoped rules
 - [api/AGENTS.md](api/AGENTS.md) — Backend Go rules (testing, migrations, error handling, video analysis)
