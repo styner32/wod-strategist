@@ -1007,7 +1007,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-text-primary">{item.movement}</span>
-                      <span className="rounded bg-bg-tertiary px-1.5 py-0.5 text-[11px] text-text-muted">
+                      <span className="rounded bg-bg-tertiary px-1.5 py-0.5 text-xs text-text-muted">
                         {`${item.intervalCount}구간`}
                       </span>
                     </div>
@@ -1034,7 +1034,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
                   <button
                     type="button"
                     onClick={() => setMovement(item.movement)}
-                    className="shrink-0 rounded-md border border-border bg-bg-secondary px-2 py-1 text-[11px] font-medium text-text-secondary hover:border-accent/40 hover:text-accent"
+                    className="shrink-0 rounded-md border border-border bg-bg-secondary px-2 py-1 text-xs font-medium text-text-secondary hover:border-accent/40 hover:text-accent"
                   >
                     비교 이력 보기
                   </button>
@@ -1223,7 +1223,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <button
-                  className="rounded border border-border/60 bg-bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-text-secondary hover:bg-bg-tertiary disabled:opacity-40 transition-colors"
+                  className="rounded border border-border/60 bg-bg-secondary/40 px-2 py-0.5 text-xs font-medium text-text-secondary hover:bg-bg-tertiary disabled:opacity-40 transition-colors"
                   disabled={!isOriginal}
                   title={isOriginal ? undefined : words.originalOnly}
                   onClick={() => seek(interval.start_secs)}
@@ -1231,7 +1231,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
                   {words.play}
                 </button>
                 {hasRestObservations && (
-                  <details className="text-[11px]">
+                  <details className="text-xs">
                     <summary className="cursor-pointer text-text-muted">{words.evidence}</summary>
                     <div className="mt-1 space-y-1">
                       {([["form", interval.form_observations], ["rom", interval.rom_observations], ["pace", interval.pace_observations]] as const).flatMap(([kind, observations]) =>

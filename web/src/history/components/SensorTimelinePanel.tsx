@@ -607,7 +607,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
                   h10HoverValue.status === "valid" &&
                   hoverValues.heartRate.value !== null &&
                   h10HoverValue.value !== null && (
-                    <span className="text-text-muted ml-0.5 font-sans text-[11px]">
+                    <span className="text-text-muted ml-0.5 font-sans text-xs">
                       ({(() => {
                         const delta = h10HoverValue.value - hoverValues.heartRate.value;
                         const absDelta = Math.abs(delta);

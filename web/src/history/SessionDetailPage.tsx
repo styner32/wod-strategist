@@ -54,6 +54,7 @@ import { GuidanceTimeline } from "./components/GuidanceTimeline";
 import { formatDurationMs, SessionCostCard } from "./components/SessionCostCard";
 import { SessionReanalysisPanel } from "./components/SessionReanalysisPanel";
 import { VideoTransportBar } from "./components/VideoTransportBar";
+import { GuidedVideoStatus } from "./components/GuidedVideoStatus";
 import { TrackingBoxOverlay } from "./components/TrackingBoxOverlay";
 import { WorkoutFatiguePanel } from "./components/WorkoutFatiguePanel";
 import { getHighlightSeekTime, parseHighlightSegments } from "./highlights";
@@ -203,6 +204,7 @@ export function SessionDetailPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const [searchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab");
+  const returnMissing = searchParams.get("missing");
   const searchProfileId = searchParams.get("profile_id")
     ? Number(searchParams.get("profile_id"))
     : undefined;
@@ -1090,7 +1092,11 @@ export function SessionDetailPage() {
       <div className="max-w-7xl mx-auto space-y-6">
         <div className="flex items-center gap-3">
           <Link
-            to={historyLocation(searchProfileId, searchParams.get("archived") === "true")}
+            to={historyLocation(
+              searchProfileId,
+              searchParams.get("archived") === "true",
+              returnMissing,
+            )}
             aria-label="운동 기록으로 돌아가기"
             className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-secondary transition-colors"
           >
@@ -1144,7 +1150,11 @@ export function SessionDetailPage() {
     <div className="max-w-7xl mx-auto">
       <div className="flex items-center gap-2 sm:gap-3 mb-6">
         <Link
-          to={historyLocation(searchProfileId ?? analysis?.profile_id, searchParams.get("archived") === "true")}
+          to={historyLocation(
+            searchProfileId ?? analysis?.profile_id,
+            searchParams.get("archived") === "true",
+            returnMissing,
+          )}
           aria-label="운동 기록으로 돌아가기"
           className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-secondary transition-colors shrink-0"
         >
@@ -1266,6 +1276,10 @@ export function SessionDetailPage() {
                 </div>
               </div>
             )}
+            {isCompleted && analysis && (analysis.analysis_type ?? "wod") === "wod" &&
+              analysis.session_id === sessionId && analysis.profile_id === profileId && (
+                <GuidedVideoStatus key={`${sessionId}:${profileId}`} analysis={analysis} />
+              )}
           </div>
 
           <VideoTransportBar

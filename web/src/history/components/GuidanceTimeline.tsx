@@ -78,7 +78,7 @@ function StatusBadge({ status }: { status: string }) {
       ? 'bg-error/10 text-error'
       : 'bg-warning/10 text-warning';
   return (
-    <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${classes}`}>
+    <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${classes}`}>
       {historyStatusLabel(normalized).replaceAll('_', ' ')}
     </span>
   );

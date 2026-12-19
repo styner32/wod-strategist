@@ -337,7 +337,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
                       type="button"
                       disabled={!canControl}
                       onClick={() => onSeek(clampSeekTime(hl.startSeconds, effectiveDuration))}
-                      className="min-h-8 md:min-h-6 rounded border border-border bg-bg-tertiary/70 px-2 py-0.5 font-mono text-xs md:text-[11px] text-text-secondary hover:border-accent/40 hover:text-accent disabled:opacity-40"
+                      className="min-h-8 md:min-h-6 rounded border border-border bg-bg-tertiary/70 px-2 py-0.5 font-mono text-xs text-text-secondary hover:border-accent/40 hover:text-accent disabled:opacity-40"
                     >
                       {hl.startLabel}
                     </button>

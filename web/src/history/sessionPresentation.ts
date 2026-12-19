@@ -78,6 +78,112 @@ export function formatSessionTitle(input: {
   return { title, subtitle };
 }
 
+const KOREAN_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"] as const;
+
+const GENERIC_WORKOUT_TYPES = new Set([
+  "WOD",
+  "WARMUP",
+  "ACCESSORY",
+  "COOLDOWN",
+  "CROSSFIT",
+  "WEIGHT_TRAINING",
+  "SURFING",
+  "YOGA",
+]);
+
+export function extractReadableWorkoutHint(workoutType?: string): string | undefined {
+  const trimmed = workoutType?.trim();
+  if (!trimmed) return undefined;
+  if (GENERIC_WORKOUT_TYPES.has(trimmed.toUpperCase())) return undefined;
+  return trimmed;
+}
+
+export function formatHistoryTime(dateStr?: string | null): string {
+  if (!dateStr) return "";
+  const date = new Date(dateStr);
+  if (Number.isNaN(date.getTime())) return "";
+  const hh = String(date.getHours()).padStart(2, "0");
+  const min = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${min}`;
+}
+
+export function formatHistoryDateGroupLabel(
+  dateStr?: string | null,
+  now: Date = new Date(),
+): { key: string; label: string } {
+  if (!dateStr) return { key: "unknown", label: "날짜 미상" };
+  const date = new Date(dateStr);
+  if (Number.isNaN(date.getTime())) {
+    return { key: "unknown", label: "날짜 미상" };
+  }
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const key = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const weekday = KOREAN_WEEKDAYS[date.getDay()];
+  const label =
+    year === now.getFullYear()
+      ? `${month}월 ${day}일 (${weekday})`
+      : `${year}년 ${month}월 ${day}일 (${weekday})`;
+  return { key, label };
+}
+
+export interface DateGroupCounts {
+  main: number;
+  warmup: number;
+  accessory: number;
+  cooldown: number;
+}
+
+export interface HistoryDateGroup<T> {
+  key: string;
+  label: string;
+  items: T[];
+  counts: DateGroupCounts;
+}
+
+export function groupHistoryByDate<
+  T extends Pick<AnalysisResult, "session_id" | "workout_type" | "workout_at" | "created_at">,
+>(items: T[], now: Date = new Date()): HistoryDateGroup<T>[] {
+  const groups: HistoryDateGroup<T>[] = [];
+  const byKey = new Map<string, HistoryDateGroup<T>>();
+
+  for (const item of items) {
+    const { key, label } = formatHistoryDateGroupLabel(
+      item.workout_at || item.created_at,
+      now,
+    );
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key,
+        label,
+        items: [],
+        counts: { main: 0, warmup: 0, accessory: 0, cooldown: 0 },
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.items.push(item);
+    const kind = sessionKindLabel(item.session_id, item.workout_type);
+    if (kind === "준비운동") group.counts.warmup += 1;
+    else if (kind === "보조운동") group.counts.accessory += 1;
+    else if (kind === "마무리") group.counts.cooldown += 1;
+    else group.counts.main += 1;
+  }
+
+  return groups;
+}
+
+export function formatDateGroupSummary(counts: DateGroupCounts): string {
+  const parts: string[] = [];
+  if (counts.main > 0) parts.push(`본운동 ${counts.main}건`);
+  if (counts.warmup > 0) parts.push(`준비운동 ${counts.warmup}건`);
+  if (counts.accessory > 0) parts.push(`보조운동 ${counts.accessory}건`);
+  if (counts.cooldown > 0) parts.push(`마무리 ${counts.cooldown}건`);
+  return parts.join(" · ");
+}
+
 export function extractLeadCoaching(
   analysis?: AnalysisResult | null,
 ): string | null {

@@ -326,7 +326,7 @@ export function StretchFormPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. Pigeon Pose"
-                className="w-full bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+                className="w-full min-h-11 sm:min-h-10 bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
               />
             </div>
 
@@ -341,7 +341,7 @@ export function StretchFormPage() {
                 value={targetArea}
                 onChange={(e) => setTargetArea(e.target.value)}
                 placeholder="e.g. Hips & Glutes"
-                className="w-full bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+                className="w-full min-h-11 sm:min-h-10 bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
               />
               <datalist id="category-options">
                 {CATEGORY_OPTIONS.map((cat) => (
@@ -361,7 +361,7 @@ export function StretchFormPage() {
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Explain correct positioning, stretch targets, and posture cues..."
-              className="w-full bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+              className="w-full bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
             />
           </div>
 
@@ -376,7 +376,7 @@ export function StretchFormPage() {
                 value={durationHint}
                 onChange={(e) => setDurationHint(e.target.value)}
                 placeholder="e.g. 90s per side"
-                className="w-full bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+                className="w-full min-h-11 sm:min-h-10 bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
               />
             </div>
 
@@ -390,7 +390,7 @@ export function StretchFormPage() {
                 value={caution}
                 onChange={(e) => setCaution(e.target.value)}
                 placeholder="e.g. Protect knee — avoid sharp rotational force"
-                className="w-full bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+                className="w-full min-h-11 sm:min-h-10 bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
               />
             </div>
           </div>
@@ -412,12 +412,12 @@ export function StretchFormPage() {
                   }
                 }}
                 placeholder="Type an alias and press Enter..."
-                className="flex-1 bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+                className="flex-1 min-h-11 sm:min-h-10 bg-bg-secondary border border-border rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
               />
               <button
                 type="button"
                 onClick={addAlias}
-                className="px-3.5 py-2.5 bg-bg-tertiary hover:bg-border text-text-primary rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                className="min-h-11 sm:min-h-10 px-3.5 py-2.5 bg-bg-tertiary hover:bg-border text-text-primary rounded-xl text-xs font-semibold transition-colors cursor-pointer"
               >
                 Add Alias
               </button>
@@ -455,7 +455,7 @@ export function StretchFormPage() {
               <div className="p-4 rounded-xl bg-bg-secondary border border-border space-y-3">
                 <label className="block text-xs font-medium text-text-primary flex items-center justify-between">
                   <span>🖼️ Instruction Image</span>
-                  <span className="text-[10px] text-text-muted">Max 10 MB</span>
+                  <span className="text-xs text-text-muted">Max 10 MB</span>
                 </label>
 
                 {editingStretch?.image_url && !selectedImageFile && (
@@ -482,7 +482,7 @@ export function StretchFormPage() {
                   className="block w-full text-xs text-text-secondary file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-accent/10 file:text-accent hover:file:bg-accent/20 cursor-pointer"
                 />
                 {selectedImageFile && (
-                  <div className="text-[11px] text-accent font-medium">
+                  <div className="text-xs text-accent font-medium">
                     Selected: {selectedImageFile.name}
                   </div>
                 )}
@@ -492,7 +492,7 @@ export function StretchFormPage() {
               <div className="p-4 rounded-xl bg-bg-secondary border border-border space-y-3">
                 <label className="block text-xs font-medium text-text-primary flex items-center justify-between">
                   <span>🎥 Instruction Video</span>
-                  <span className="text-[10px] text-text-muted">Max 200 MB</span>
+                  <span className="text-xs text-text-muted">Max 200 MB</span>
                 </label>
 
                 {editingStretch?.video_url && !selectedVideoFile && (
@@ -522,7 +522,7 @@ export function StretchFormPage() {
                   className="block w-full text-xs text-text-secondary file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-accent/10 file:text-accent hover:file:bg-accent/20 cursor-pointer"
                 />
                 {selectedVideoFile && (
-                  <div className="text-[11px] text-accent font-medium">
+                  <div className="text-xs text-accent font-medium">
                     Selected: {selectedVideoFile.name}
                   </div>
                 )}
@@ -551,14 +551,14 @@ export function StretchFormPage() {
               type="button"
               onClick={() => navigate('/stretches/manage')}
               disabled={isSaving}
-              className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-bg-secondary border border-border text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors cursor-pointer"
+              className="min-h-11 sm:min-h-9 px-4 py-2.5 rounded-xl text-xs font-semibold bg-bg-secondary border border-border text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={isSaving}
-              className="px-6 py-2.5 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-white transition-all shadow-md shadow-accent/20 disabled:opacity-50 cursor-pointer"
+              className="min-h-11 sm:min-h-9 px-6 py-2.5 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-white transition-all shadow-md shadow-accent/20 disabled:opacity-50 cursor-pointer"
             >
               {isSaving ? 'Saving...' : isEditMode ? 'Update Stretch' : 'Create Stretch'}
             </button>
