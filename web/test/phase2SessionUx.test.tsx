@@ -328,6 +328,7 @@ describe("phase 2 session UX helpers and panels", () => {
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     });
 
+    const seekMock = jest.fn();
     let tree: ReturnType<typeof create>;
     await act(async () => {
       tree = create(
@@ -338,7 +339,7 @@ describe("phase 2 session UX helpers and panels", () => {
             sessionId: "s1",
             profileId: 1,
             isOriginal: true,
-            seek: jest.fn(),
+            seek: seekMock,
           }),
         ),
         {
@@ -370,6 +371,7 @@ describe("phase 2 session UX helpers and panels", () => {
       .find((b: any) => b.children.join("") === "다음 미확정으로 이동");
     await act(async () => jumpBtn.props.onClick());
     expect(tree!.root.findAllByProps({ "data-testid": "performance-editor" })).toHaveLength(1);
+    expect(seekMock).toHaveBeenCalledWith(10);
 
     // Batch confirm
     const batchBtn = tree!.root

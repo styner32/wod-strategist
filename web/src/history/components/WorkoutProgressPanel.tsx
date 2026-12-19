@@ -235,6 +235,15 @@ function PerformanceEditor({
     { value: "incomplete", icon: "△", label: words.incomplete },
     { value: "rest", icon: "⏸", label: words.reclassifyRest },
   ];
+  const submitAndAdvance = () => {
+    if (saving) return;
+    const reviewedDraft = { ...draft, reviewed: true };
+    setDraft(reviewedDraft);
+    onDraftChange?.(reviewedDraft);
+    if (confirmedPerformanceInput(interval, reviewedDraft, progress) != null) {
+      onSave(reviewedDraft, true);
+    }
+  };
   return (
     <div
       ref={editorRef}
@@ -252,17 +261,15 @@ function PerformanceEditor({
         if (target.isContentEditable || target.closest("button, select, a, textarea")) return;
         event.preventDefault();
         event.stopPropagation();
-        if (saving) return;
-        const reviewedDraft = { ...draft, reviewed: true };
-        setDraft(reviewedDraft);
-        onDraftChange?.(reviewedDraft);
-        if (confirmedPerformanceInput(interval, reviewedDraft, progress) != null) {
-          onSave(reviewedDraft, true);
-        }
+        submitAndAdvance();
       }}
     >
       <p className="text-xs leading-relaxed text-text-secondary">{words.reviewHelp}</p>
-      <p className="text-xs text-accent">값이 맞으면 Enter로 확인·저장하고 다음 미확정 운동 구간으로 이동합니다.</p>
+      <p className="text-xs text-accent">
+        {onReviewVideo
+          ? "값이 맞으면 Enter 또는 '저장 후 다음으로'로 확인·저장하고 다음 미확정 운동 구간으로 이동하며 영상도 함께 점프합니다."
+          : "값이 맞으면 Enter 또는 '저장 후 다음으로'로 확인·저장하고 다음 미확정 운동 구간으로 이동합니다."}
+      </p>
 
       <fieldset className="space-y-1.5 rounded-lg border border-border/70 bg-bg-elevated/60 px-3 py-2.5">
         <legend className="px-1 text-xs font-medium text-text-secondary">{words.outcome}</legend>
@@ -617,6 +624,14 @@ function PerformanceEditor({
         >
           {saving ? words.saving : words.save}
         </button>
+        <button
+          type="button"
+          className="min-h-10 sm:min-h-8 inline-flex items-center justify-center rounded-lg border border-success/40 bg-success/15 px-3.5 py-2 text-xs font-semibold text-success hover:bg-success/25 disabled:opacity-40 transition-colors"
+          disabled={saving}
+          onClick={submitAndAdvance}
+        >
+          저장 후 다음으로
+        </button>
         <button className={button} disabled={saving} onClick={close}>
           {words.cancel}
         </button>
@@ -700,6 +715,9 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
         : undefined;
       client.setQueryData(queryKey, result);
       setSelected(nextInterval?.id);
+      if (nextInterval && isOriginal && Number.isFinite(nextInterval.start_secs)) {
+        seek(nextInterval.start_secs);
+      }
       setNotice(advance && !nextInterval
         ? `${words.saved} 다음 미확정 운동 구간이 없습니다.`
         : words.saved);
@@ -836,6 +854,9 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
     const target = nextAfterSelected ?? unconfirmedExerciseIntervals[0];
     setSelected(target.id);
     if (target.movement?.trim()) setMovement(target.movement.trim());
+    if (isOriginal && Number.isFinite(target.start_secs)) {
+      seek(target.start_secs);
+    }
     setNotice("");
   };
   const timelineItems = useMemo(() => {
