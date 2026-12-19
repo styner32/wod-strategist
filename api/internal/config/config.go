@@ -40,6 +40,7 @@ const (
 	CloudTasksTaskSensorTelemetry    = "sensor:telemetry"
 	CloudTasksTaskAnalysisSummary    = "analysis:summary"
 	CloudTasksTaskAnalysisEnrichment = "analysis:enrichment"
+	CloudTasksTaskGenerateHardSub    = "hardsub:generate"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -67,6 +68,7 @@ type Common struct {
 	CloudTasksSensorQueuePath     string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
 	CloudTasksSummaryQueuePath    string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
 	CloudTasksEnrichmentQueuePath string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
+	CloudTasksHardSubQueuePath    string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
 	CloudTasksTargetURL           string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
 	CloudTasksServiceAccount      string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
@@ -139,6 +141,7 @@ func InitServer() (Server, error) {
 			CloudTasksSensorQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
 			CloudTasksSummaryQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
 			CloudTasksEnrichmentQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
+			CloudTasksHardSubQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
 			CloudTasksTargetURL:           cloudTasksTargetURL,
 			CloudTasksServiceAccount:      cloudTasksServiceAccount,
 		},
@@ -271,6 +274,7 @@ func InitWorker() (Worker, error) {
 			CloudTasksSensorQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
 			CloudTasksSummaryQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
 			CloudTasksEnrichmentQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
+			CloudTasksHardSubQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
 			CloudTasksTargetURL:           cloudTasksTargetURL,
 			CloudTasksServiceAccount:      cloudTasksServiceAccount,
 		},
@@ -561,6 +565,7 @@ func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
 	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{
 		CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
 		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
+		CloudTasksTaskGenerateHardSub,
 	})
 }
 
@@ -628,6 +633,7 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		{CloudTasksTaskSensorTelemetry, "CLOUD_TASKS_SENSOR_QUEUE_PATH", cfg.CloudTasksSensorQueuePath},
 		{CloudTasksTaskAnalysisSummary, "CLOUD_TASKS_SUMMARY_QUEUE_PATH", cfg.CloudTasksSummaryQueuePath},
 		{CloudTasksTaskAnalysisEnrichment, "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", cfg.CloudTasksEnrichmentQueuePath},
+		{CloudTasksTaskGenerateHardSub, "CLOUD_TASKS_HARDSUB_QUEUE_PATH", cfg.CloudTasksHardSubQueuePath},
 	}
 	seen := make(map[string]string, len(queues))
 	for _, queue := range queues {

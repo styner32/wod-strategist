@@ -74,9 +74,10 @@ func main() {
 	defer client.Close()
 
 	var queueClient controllers.QueueClient = client
-	// Outstanding reviews, summaries and enrichment runs outlive their producer flags.
+	// Outstanding Cloud Tasks can still need reconciliation after rollback.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" ||
-		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" {
+		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
+		cfg.CloudTasksHardSubQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
@@ -87,6 +88,7 @@ func main() {
 			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
 			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
 			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
 			TargetURL:           cfg.CloudTasksTargetURL,
 			ServiceAccount:      cfg.CloudTasksServiceAccount,
 			Logger:              logger.Log,
@@ -97,6 +99,7 @@ func main() {
 			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
 			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
+			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

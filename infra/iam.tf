@@ -42,6 +42,7 @@ resource "google_cloud_tasks_queue_iam_member" "run_sa_task_lookup" {
     sensor_telemetry    = google_cloud_tasks_queue.sensor_telemetry.name
     analysis_summary    = google_cloud_tasks_queue.analysis_summary.name
     analysis_enrichment = google_cloud_tasks_queue.analysis_enrichment.name
+    hardsub_generate    = google_cloud_tasks_queue.hardsub_generate.name
   }
   project  = var.project_id
   location = var.region

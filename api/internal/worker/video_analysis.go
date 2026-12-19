@@ -242,6 +242,11 @@ func (w *Worker) resolveVideoAnalysisProfile(ctx context.Context, sessionID stri
 }
 
 func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnalysisPayload, result *db.AnalysisResult) error {
+	var hardSub *HardSubPayload
+	prepareFollowups := func(tx *gorm.DB) {
+		hardSub = w.prepareAutomaticHardSub(tx, p)
+		w.PrepareEnrichmentOutbox(ctx, tx, p.SessionID)
+	}
 	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 		if w.stretchHistoryRevision != nil {
 			var profile db.Profile
@@ -285,7 +290,7 @@ func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnaly
 			if err := tx.Create(result).Error; err != nil {
 				return err
 			}
-			w.PrepareEnrichmentOutbox(ctx, tx, p.SessionID)
+			prepareFollowups(tx)
 			return nil
 		}
 		if err != nil {
@@ -330,14 +335,20 @@ func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnaly
 		if err := db.InvalidatePerformanceRecords(tx, p.ProfileID, p.SessionID, progress.SourceVersion); err != nil {
 			return err
 		}
-		w.PrepareEnrichmentOutbox(ctx, tx, p.SessionID)
+		prepareFollowups(tx)
 		return nil
 	})
 
-	if err == nil {
-		w.PublishEnrichmentOutbox(ctx, p.SessionID)
+	if err != nil {
+		return err
 	}
-	return err
+	if hardSub != nil {
+		if err := dispatchHardSub(ctx, w.DB, w.QueueClient, *hardSub); err != nil {
+			w.logger.Warn("Failed to enqueue hardsub task", zap.String("session_id", p.SessionID), zap.Error(err))
+		}
+	}
+	w.PublishEnrichmentOutbox(ctx, p.SessionID)
+	return nil
 }
 
 func (w *Worker) persistVideoAnalysisFailed(ctx context.Context, p VideoAnalysisPayload, failedResult *db.AnalysisResult) error {
@@ -1241,10 +1252,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	w.logger.Info("Two-pass analysis completed",
 		zap.String("session_id", p.SessionID),
 		zap.Int("segments_analyzed", len(segments)))
-
-	// Auto-enqueue hardsub generation now that the final analysis is available.
-	// The hardsub worker will fetch this analysis and burn it as subtitles.
-	w.enqueueHardSub(p.SessionID, p.ProfileID, p.EnableTTS)
 
 	// Agentic follow-up: pass fileURI/fileName so injury analysis can reuse the uploaded video
 	if hasInjuries {

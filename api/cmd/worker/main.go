@@ -82,7 +82,8 @@ func main() {
 	var queueClient worker.QueueClient = redisQueueClient
 	// Recovery and in-flight enrichment runs outlive their producer flags.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" ||
-		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" {
+		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
+		cfg.CloudTasksHardSubQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
@@ -93,6 +94,7 @@ func main() {
 			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
 			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
 			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
 			TargetURL:           cfg.CloudTasksTargetURL,
 			ServiceAccount:      cfg.CloudTasksServiceAccount,
 			Logger:              logger.Log,
@@ -103,6 +105,7 @@ func main() {
 			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
 			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
+			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -266,6 +269,7 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 	recoveryMgr := worker.NewSensorRecoveryManager(w.DB, queueClient, logger.Log)
 	go recoveryMgr.Start(recoveryCtx, 10*time.Second)
 	go w.RunEnrichmentRecovery(recoveryCtx)
+	go w.RunHardSubRecovery(recoveryCtx)
 	go w.RunRecordingMediaRecovery(recoveryCtx)
 
 	logger.Log.Info("Starting worker server",

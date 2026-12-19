@@ -301,7 +301,124 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 	})
 })
 
-var _ = Describe("Live replay execution", func() {
+var _ = Describe("waitHardSub", Ordered, ContinueOnFailure, func() {
+	const path = "/api/v1/sessions/" + runTestSessionID + "/hardsub-status?profile_id=10"
+	var transport *testhelpers.MockTransport
+	var run *replayRun
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+	})
+	BeforeEach(func() {
+		transport.Reset()
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedHardSubBackend = "cloud_tasks"
+		client, err := newReplayClient(opts.APIBase, opts.Token, &http.Client{Transport: transport})
+		Expect(err).NotTo(HaveOccurred())
+		run = &replayRun{
+			opts: opts, client: client, out: io.Discard, dir: opts.OutputDir,
+			report: &RunReport{SessionID: runTestSessionID},
+		}
+	})
+
+	DescribeTable("requires a completed, available subtitle-only video from the requested worker",
+		func(response, message string) {
+			transport.New(runTestAPI).Get(path).Reply(200).BodyString(response)
+			err := run.waitHardSub(context.Background(), time.Second)
+			Expect(err).To(MatchError(ContainSubstring(message)))
+			Expect(err.Error()).NotTo(ContainSubstring("private-signature"))
+			data, err := json.Marshal(run.report)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(data)).NotTo(ContainSubstring("private-signature"))
+		},
+		Entry("failed despite an older artifact", `{
+			"status":"failed","run_id":"a","available":true,"error":"https://storage.test/?signature=private-signature"
+		}`, "failed"),
+		Entry("skipped", `{"status":"skipped","run_id":"a"}`, "skipped"),
+		Entry("missing run", `{"status":"completed","available":true,"execution_backend":"cloud_tasks"}`, "run_id"),
+		Entry("missing artifact", `{"status":"completed","run_id":"a","execution_backend":"cloud_tasks"}`, "available"),
+		Entry("missing backend", `{"status":"completed","run_id":"a","available":true}`, "expected \"cloud_tasks\""),
+		Entry("wrong worker", `{
+			"status":"completed","run_id":"a","available":true,"execution_backend":"redis"
+		}`, "expected \"cloud_tasks\""),
+		Entry("unexpected narration", `{
+			"status":"completed","run_id":"a","available":true,"execution_backend":"cloud_tasks","enable_tts":true
+		}`, "TTS"),
+		Entry("pending at the shared deadline", `{"status":"pending","run_id":"a"}`, "hardsub timed out"),
+	)
+
+	It("waits for the automatically dispatched Redis run", func() {
+		run.opts.ExpectedHardSubBackend = "redis"
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"none"}`)
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"pending","run_id":"a"}`)
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
+			"status":"completed","run_id":"a","execution_backend":"redis","available":true,"enable_tts":false
+		}`)
+		Expect(run.waitHardSub(context.Background(), 3*time.Second)).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(run.report.HardSub.ExecutionBackend).To(Equal("redis"))
+	})
+
+	It("rejects a manually replaced run", func() {
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"running","run_id":"a"}`)
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
+			"status":"completed","run_id":"b","execution_backend":"cloud_tasks","available":true
+		}`)
+		Expect(run.waitHardSub(context.Background(), 2*time.Second)).To(MatchError(ContainSubstring("run_id changed")))
+	})
+})
+
+var _ = Describe("checkVideo", Ordered, ContinueOnFailure, func() {
+	const path = "/api/v1/video-download/" + runTestSessionID + "?profile_id=10&kind=hardsubbed"
+	var transport *testhelpers.MockTransport
+	var run *replayRun
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+	})
+	BeforeEach(func() {
+		transport.Reset()
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		client, err := newReplayClient(opts.APIBase, opts.Token, &http.Client{Transport: transport})
+		Expect(err).NotTo(HaveOccurred())
+		run = &replayRun{
+			client: client, dir: opts.OutputDir,
+			report: &RunReport{SessionID: runTestSessionID, Fixture: FixtureManifest{FPS: 25}, MergedDurationSecs: 3},
+		}
+	})
+
+	reply := func(kind string) {
+		transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]string{
+			"session_id": runTestSessionID, "kind": kind,
+			"download_url": runTestStorage + "/hardsubbed?signature=private-signature",
+		})
+	}
+	It("rejects a merged video returned in place of a hardsubbed video", func() {
+		reply("merged")
+		Expect(run.checkVideo(context.Background(), "hardsubbed")).To(MatchError(ContainSubstring("identity mismatch")))
+	})
+	It("omits the signed URL when a storage request fails", func() {
+		reply("hardsubbed")
+		Expect(run.checkVideo(context.Background(), "hardsubbed")).To(MatchError("download hardsubbed video failed"))
+	})
+	It("rejects a video shorter than the verified merge", func() {
+		_, _, media := runTestFixture(true)
+		reply("hardsubbed")
+		transport.New(runTestStorage).Get("/hardsubbed").Reply(200).Body(media)
+		Expect(run.checkVideo(context.Background(), "hardsubbed")).To(MatchError(ContainSubstring("hardsubbed duration")))
+		Expect(run.report.MergedDurationSecs).To(Equal(3.0))
+	})
+})
+
+var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
+	var transport *testhelpers.MockTransport
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+	})
+	BeforeEach(func() {
+		transport.Reset()
+	})
+
 	It("rejects invalid summary routing expectations before starting a session", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedSummaryBackend = "cloud"
@@ -311,6 +428,11 @@ var _ = Describe("Live replay execution", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedEnrichmentBackend = "cloud"
 		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_ENRICHMENT_BACKEND")))
+	})
+	It("rejects invalid hardsub routing expectations before starting a session", func() {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedHardSubBackend = "cloud"
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_HARDSUB_BACKEND")))
 	})
 	It("applies the stage deadline to requests and rejects success arriving after it", func() {
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
@@ -323,12 +445,12 @@ var _ = Describe("Live replay execution", func() {
 		})
 		Expect(err).To(MatchError(ContainSubstring("sensor processing timed out")))
 	})
-	It("replays capture deadlines through real HTTP clients and retains a validated merged result", func() {
+	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(hardSubBackend string) {
 		dir, manifest, merged := runTestFixture(true)
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
 		opts.ExpectedSummaryBackend = "cloud_tasks"
-		transport := testhelpers.NewMockTransport()
+		opts.ExpectedHardSubBackend = hardSubBackend
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
@@ -378,6 +500,18 @@ var _ = Describe("Live replay execution", func() {
 		})
 		transport.New(runTestAPI).Get("/api/v1/video-download/" + runTestSessionID + "?profile_id=10&kind=merged").Reply(200).JSON(map[string]string{"session_id": runTestSessionID, "kind": "merged", "download_url": runTestStorage + "/merged?signature=private-signature"})
 		transport.New(runTestStorage).Get("/merged").Reply(200).Body(merged)
+		if hardSubBackend != "" {
+			transport.New(runTestAPI).Get(prefix+"/hardsub-status?profile_id=10").
+				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).BodyString(`{
+					"status":"completed","run_id":"sub","execution_backend":"cloud_tasks","available":true,"enable_tts":false
+				}`)
+			transport.New(runTestAPI).Get("/api/v1/video-download/"+runTestSessionID+"?profile_id=10&kind=hardsubbed").
+				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).JSON(map[string]string{
+				"session_id": runTestSessionID, "kind": "hardsubbed",
+				"download_url": runTestStorage + "/hardsubbed?signature=private-signature",
+			})
+			transport.New(runTestStorage).Get("/hardsubbed").Reply(200).Body(merged)
+		}
 		transport.New(runTestAPI).Get("/api/v1/profiles/10").Reply(200).JSON(map[string]any{"id": 10, "name": "Live test"})
 		var output bytes.Buffer
 		Expect(runReplay(context.Background(), opts, &http.Client{Transport: transport}, &output)).To(Succeed())
@@ -388,6 +522,16 @@ var _ = Describe("Live replay execution", func() {
 		Expect(report.APICommit).To(Equal("release-under-test"))
 		Expect(string(report.Analysis.AnalysisSummary)).To(MatchJSON(string(finalSummary)))
 		Expect(report.MergedDurationSecs).To(BeNumerically("~", 2, 0.001))
+		if hardSubBackend == "" {
+			Expect(report.HardSub).To(BeNil())
+			Expect(string(data)).NotTo(ContainSubstring("hardsub"))
+		} else {
+			Expect(report.HardSub).To(HaveValue(Equal(HardSubProgress{
+				Status: "completed", RunID: "sub", ExecutionBackend: hardSubBackend, Available: true,
+			})))
+			Expect(report.HardSubDurationSecs).To(BeNumerically("~", 2, 0.001))
+			Expect(filepath.Join(opts.OutputDir, runTestSessionID, "hardsubbed.mp4")).To(BeAnExistingFile())
+		}
 		Expect(report.Chunks).To(HaveLen(2))
 		Expect(report.Chunks[0].SubmittedAt.Sub(report.StartedAt)).To(Equal(time.Second))
 		Expect(report.Chunks[1].SubmittedAt.Sub(report.StartedAt)).To(Equal(2 * time.Second))
@@ -439,19 +583,22 @@ var _ = Describe("Live replay execution", func() {
 		Expect(sensorTimeline).To(BeNumerically("<", mergeIndex))
 		var mergeBody map[string]any
 		Expect(json.Unmarshal(requests[mergeIndex].Body, &mergeBody)).To(Succeed())
+		Expect(mergeBody["enable_tts"]).NotTo(Equal(true))
 		Expect(mergeBody["expected_chunk_count"]).To(Equal(float64(2)))
 		Expect(mergeBody["chunks"]).To(Equal([]any{
 			map[string]any{"chunk_id": "1", "source_generation": "100"},
 			map[string]any{"chunk_id": "2", "source_generation": "101"},
 		}))
-	})
+	},
+		Entry("default merge only", ""),
+		Entry("including Cloud Tasks hardsub", "cloud_tasks"),
+	)
 
 	DescribeTable("stops before uploading when profile access is rejected",
 		func(status int) {
 			dir, _, _ := runTestFixture(false)
 			clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 			opts := runTestOptions(dir, clock)
-			transport := testhelpers.NewMockTransport()
 			transport.New(runTestAPI).Get("/api/v1/profiles/10").Reply(status).JSON(map[string]string{"error": "access denied"})
 			err := runReplay(context.Background(), opts, &http.Client{Transport: transport}, io.Discard)
 			Expect(err).To(MatchError(ContainSubstring(fmt.Sprintf("HTTP %d", status))))
@@ -471,7 +618,6 @@ var _ = Describe("Live replay execution", func() {
 		dir, manifest, _ := runTestFixture(false)
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
-		transport := testhelpers.NewMockTransport()
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
@@ -497,7 +643,6 @@ var _ = Describe("Live replay execution", func() {
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
 		opts.SensorTimeout = 2 * time.Second
-		transport := testhelpers.NewMockTransport()
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
@@ -528,7 +673,6 @@ var _ = Describe("Live replay execution", func() {
 			}
 			return clock.wait(ctx, delay)
 		}
-		transport := testhelpers.NewMockTransport()
 		runTestChunkUpload(transport, manifest)
 		client, err := newReplayClient(opts.APIBase, opts.Token, &http.Client{Transport: transport})
 		Expect(err).NotTo(HaveOccurred())

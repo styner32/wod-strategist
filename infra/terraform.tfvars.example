@@ -35,6 +35,6 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment" for all four.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate" for all five.
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 cloud_tasks_enabled_types = ""

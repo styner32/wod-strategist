@@ -29,3 +29,7 @@ output "sensor_telemetry_queue_path" {
 output "analysis_summary_queue_path" {
   value = google_cloud_tasks_queue.analysis_summary.id
 }
+
+output "hardsub_generate_queue_path" {
+  value = google_cloud_tasks_queue.hardsub_generate.id
+}

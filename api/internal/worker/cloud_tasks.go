@@ -52,6 +52,7 @@ type CloudTasksConfig struct {
 	SensorQueuePath     string
 	SummaryQueuePath    string
 	EnrichmentQueuePath string
+	HardSubQueuePath    string
 	TargetURL           string
 	ServiceAccount      string
 	Logger              *zap.Logger
@@ -69,6 +70,7 @@ type RoutingQueueClient struct {
 	sensorQueuePath     string
 	summaryQueuePath    string
 	enrichmentQueuePath string
+	hardSubQueuePath    string
 	serviceAccount      string
 	enqueueTimeout      time.Duration
 	logger              *zap.Logger
@@ -105,6 +107,7 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 		sensorQueuePath:     strings.TrimSpace(cfg.SensorQueuePath),
 		summaryQueuePath:    strings.TrimSpace(cfg.SummaryQueuePath),
 		enrichmentQueuePath: strings.TrimSpace(cfg.EnrichmentQueuePath),
+		hardSubQueuePath:    strings.TrimSpace(cfg.HardSubQueuePath),
 		targetURL:           strings.TrimSpace(cfg.TargetURL),
 		serviceAccount:      strings.TrimSpace(cfg.ServiceAccount),
 		enqueueTimeout:      enqueueTimeout,
@@ -130,6 +133,8 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.summaryQueuePath
 	case TypeAnalysisEnrichment:
 		return r.enrichmentQueuePath
+	case TypeGenerateHardSub:
+		return r.hardSubQueuePath
 	default:
 		return ""
 	}

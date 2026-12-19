@@ -27,6 +27,7 @@ func (w *Worker) NewHTTPTaskHandler() http.Handler {
 		TypeSensorTelemetry:    w.HandleSensorTelemetryTask,
 		TypeAnalysisSummary:    w.HandleAnalysisEnrichmentTask,
 		TypeAnalysisEnrichment: w.handleCloudEnrichmentTask,
+		TypeGenerateHardSub:    w.handleCloudHardSubTask,
 	})
 }
 

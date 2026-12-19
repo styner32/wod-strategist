@@ -244,17 +244,7 @@ func (w *Worker) HandleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 }
 
 func (w *Worker) HandleGenerateHardSubTask(ctx context.Context, t *asynq.Task) error {
-	var p HardSubPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleGenerateHardSubTask(workCtx, t))
+	return w.executeHardSub(ctx, t, "redis")
 }
 
 func (w *Worker) HandleSensorTelemetryTask(ctx context.Context, t *asynq.Task) error {
