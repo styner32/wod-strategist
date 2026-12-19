@@ -1,7 +1,9 @@
 jest.mock("react", () => jest.requireActual("../../node_modules/react"));
+let mockLastRemarkPlugins: unknown;
 jest.mock("react-markdown", () => {
   const React = require("react");
-  return ({ children, components }: any) => {
+  return ({ children, components, remarkPlugins }: any) => {
+    mockLastRemarkPlugins = remarkPlugins;
     const P = components?.p ?? "p";
     return React.createElement(P, null, children);
   };
@@ -549,6 +551,182 @@ describe("mini player preference and compact docking", () => {
 
     const controls = tree.root.findByProps({ "data-tracking-overlay-controls": "true" });
     expect(controls.props["data-tracking-overlay"]).toBe("true");
+    await act(async () => tree.unmount());
+  });
+
+  it("defaults mini player off on mobile viewports while honoring explicit overrides", () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+    };
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: {
+          matchMedia: jest.fn(() => ({ matches: true })),
+        },
+      });
+      expect(readMiniPlayerPreference(storage)).toBe(false);
+      writeMiniPlayerPreference(true, storage);
+      expect(readMiniPlayerPreference(storage)).toBe(true);
+      store.clear();
+      expect(readMiniPlayerPreference(storage, true)).toBe(true);
+      expect(readMiniPlayerPreference(storage, false)).toBe(false);
+    } finally {
+      if (originalWindow) {
+        Object.defineProperty(globalThis, "window", originalWindow);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+  });
+
+  it("groups tool panels under 검토·도구 sub-tabs while keeping video and state mounted", async () => {
+    const mounted = jest.fn();
+    const unmounted = jest.fn();
+    function Player() {
+      useEffect(() => {
+        mounted();
+        return unmounted;
+      }, []);
+      return createElement("video", { src: "original.mp4" });
+    }
+    function DraftInput() {
+      const [val, setVal] = useState("10");
+      return createElement("input", {
+        value: val,
+        onChange: (e: { target: { value: string } }) => setVal(e.target.value),
+      });
+    }
+
+    const panels = [
+      { id: "summary", label: "요약", group: "primary" as const, content: createElement("p", {}, "요약 본문") },
+      { id: "performance", label: "수행 확정", group: "primary" as const, badge: "2/5", content: createElement(DraftInput) },
+      { id: "timeline", label: "시계열", group: "primary" as const, content: createElement("p", {}, "차트") },
+      { id: "guidance", label: "구간 피드백", group: "tools" as const, badge: "108", content: createElement("p", {}, "청크 목록") },
+      { id: "details", label: "세션 정보·재분석", group: "tools" as const, content: createElement("p", {}, "재분석") },
+      { id: "device", label: "온디바이스 AI", group: "tools" as const, content: createElement("p", {}, "온디바이스") },
+    ];
+
+    let tree: ReturnType<typeof create>;
+    await act(async () => {
+      tree = create(
+        createElement(SessionReviewWorkspace, {
+          player: createElement(Player),
+          panels,
+        }),
+      );
+    });
+
+    const primaryTablist = tree.root.findByProps({ "aria-label": "확인할 분석" });
+    const topTabButtons = primaryTablist.findAllByProps({ role: "tab" });
+    expect(
+      topTabButtons.map((btn: any) => btn.findAllByType("span")[0].children.join("")),
+    ).toEqual([
+      "요약",
+      "수행 확정",
+      "시계열",
+      "검토·도구",
+    ]);
+    expect(tree.root.findAllByProps({ "aria-label": "검토 및 고급 도구" })).toHaveLength(0);
+
+    // Edit input on primary panel
+    await act(async () => topTabButtons[1].props.onClick());
+    await act(async () => tree.root.findByType("input").props.onChange({ target: { value: "42" } }));
+
+    // Open 검토·도구 -> activates first tool panel ("guidance") and reveals sub-tabs
+    await act(async () => topTabButtons[3].props.onClick());
+    const toolsTablist = tree.root.findByProps({ "aria-label": "검토 및 고급 도구" });
+    const subTabs = toolsTablist.findAllByProps({ role: "tab" });
+    expect(
+      subTabs.map((btn: any) => btn.findAllByType("span")[0].children.join("")),
+    ).toEqual([
+      "구간 피드백",
+      "세션 정보·재분석",
+      "온디바이스 AI",
+    ]);
+    expect(subTabs[0].props["aria-selected"]).toBe(true);
+
+    // Switch to details sub-tab, then back to performance
+    await act(async () => subTabs[1].props.onClick());
+    expect(
+      tree.root.findAllByProps({ role: "tabpanel" }).map((p: any) => p.props.hidden),
+    ).toEqual([true, true, true, true, false, true]);
+
+    await act(async () => topTabButtons[1].props.onClick());
+    expect(tree.root.findByType("input").props.value).toBe("42");
+
+    // Controlled activePanelId targeting a tool tab opens sub-tabs automatically
+    await act(async () => {
+      tree.update(
+        createElement(SessionReviewWorkspace, {
+          player: createElement(Player),
+          activePanelId: "details",
+          panels,
+        }),
+      );
+    });
+    expect(
+      tree.root.findByProps({ "aria-label": "검토 및 고급 도구" })
+        .findAllByProps({ role: "tab" })[1].props["aria-selected"],
+    ).toBe(true);
+
+    expect(tree.root.findAllByType("video")).toHaveLength(1);
+    expect(mounted).toHaveBeenCalledTimes(1);
+    expect(unmounted).not.toHaveBeenCalled();
+
+    await act(async () => tree.unmount());
+  });
+
+  it("toggles VideoTransportBar mobile playback options and renders optionsSlot", async () => {
+    let tree: ReturnType<typeof create>;
+    await act(async () => {
+      tree = create(
+        createElement(VideoTransportBar, {
+          currentTime: 10,
+          duration: 100,
+          isPaused: true,
+          playbackRate: 1.25,
+          canControl: true,
+          optionsSummary: "1.25x · Original",
+          optionsSlot: createElement("div", { "data-testid": "video-kind-slot" }, "Original"),
+          onSeek: jest.fn(),
+          onTogglePlay: jest.fn(),
+          onRateChange: jest.fn(),
+        }),
+      );
+    });
+
+    const toggleBtn = tree.root.findByProps({ "aria-label": "영상 재생 옵션" });
+    expect(toggleBtn.props["aria-expanded"]).toBe(false);
+    expect(tree.root.findByProps({ "data-testid": "video-kind-slot" })).toBeDefined();
+
+    await act(async () => toggleBtn.props.onClick());
+    expect(
+      tree.root.findByProps({ "aria-label": "영상 재생 옵션" }).props["aria-expanded"],
+    ).toBe(true);
+
+    await act(async () => tree.unmount());
+  });
+
+  it("configures remarkGfm with singleTilde: false in AnalysisMarkdown", async () => {
+    mockLastRemarkPlugins = undefined;
+    let tree: ReturnType<typeof create>;
+    await act(async () => {
+      tree = create(
+        createElement(AnalysisMarkdown, {
+          text: "10~15회 후 20~30초 휴식",
+        }),
+      );
+    });
+
+    expect(Array.isArray(mockLastRemarkPlugins)).toBe(true);
+    const plugins = mockLastRemarkPlugins as unknown[][];
+    expect(plugins[0][1]).toEqual({ singleTilde: false });
     await act(async () => tree.unmount());
   });
 });

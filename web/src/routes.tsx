@@ -8,6 +8,7 @@ import { StretchesPage } from './stretches/StretchesPage';
 import { StretchCatalogManagePage } from './stretches/StretchCatalogManagePage';
 import { StretchFormPage } from './stretches/StretchFormPage';
 import { UploadPage } from './upload/UploadPage';
+import { MorePage } from './more/MorePage';
 import { AppLayout } from './AppLayout';
 
 export const router = createBrowserRouter([
@@ -49,6 +50,10 @@ export const router = createBrowserRouter([
           {
             path: '/upload',
             element: <UploadPage />,
+          },
+          {
+            path: '/more',
+            element: <MorePage />,
           },
         ],
       },

@@ -66,7 +66,11 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
   const [hoverMs, setHoverMs] = useState<number | null>(null);
   const [dragState, setDragState] = useState<{ startMs: number; currentMs: number } | null>(null);
   const [showH10Memory, setShowH10Memory] = useState(true);
+  const [metricView, setMetricView] = useState<"both" | "hr" | "acc">("both");
   const filterId = useId();
+
+  const showHr = metricView === "both" || metricView === "hr";
+  const showAcc = metricView === "both" || metricView === "acc";
 
   const parsedH10 = useMemo(
     () => (h10MemoryData ? parseH10MemoryData(h10MemoryData) : null),
@@ -86,15 +90,17 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
 
   // SVG dimensions
   const svgWidth = 800;
-  const svgHeight = 290;
+  const svgHeight = metricView === "both" ? 290 : 230;
   const margin = { top: 20, right: 30, bottom: 25, left: 55 };
   const chartWidth = svgWidth - margin.left - margin.right;
 
   const topChartY = margin.top;
-  const topChartH = 100;
+  const topChartH = metricView === "both" ? 100 : 170;
 
-  const botChartY = 150;
-  const botChartH = 100;
+  const botChartY = metricView === "both" ? 150 : margin.top;
+  const botChartH = metricView === "both" ? 100 : 170;
+  const contentTopY = topChartY;
+  const contentBottomY = metricView === "hr" ? topChartY + topChartH : botChartY + botChartH;
 
   // Comparison summary
   const comparison = useMemo(
@@ -493,12 +499,35 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             {formatTimelineTime(activeStartMs)} – {formatTimelineTime(activeEndMs)}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-border bg-bg-secondary p-0.5" role="group" aria-label="차트 지표 선택">
+            {(
+              [
+                { id: "both", label: "전체" },
+                { id: "hr", label: "심박수" },
+                { id: "acc", label: "움직임" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={metricView === opt.id}
+                onClick={() => setMetricView(opt.id)}
+                className={`min-h-9 sm:min-h-7 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  metricView === opt.id
+                    ? "bg-accent/20 text-accent"
+                    : "text-text-secondary hover:text-text-primary"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           {zoomRange && (
             <button
               type="button"
               onClick={() => setZoomRange(null)}
-              className="rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-bg-secondary focus:outline-none focus:ring-2 focus:ring-accent"
+              className="min-h-9 sm:min-h-7 rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-bg-secondary focus:outline-none focus:ring-2 focus:ring-accent"
             >
               {labels.resetZoom}
             </button>
@@ -603,17 +632,17 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
           </>
         ) : (
           <span className="text-text-muted font-sans text-xs">
-            차트 위를 가리키거나 클릭하여 해당 시점의 영상을 탐색하세요.
+            차트를 탭하거나 드래그해 해당 시점의 수치를 보고 영상을 이동하세요.
           </span>
         )}
       </div>
 
       {/* Interactive Dual SVG Chart */}
-      <div className="relative select-none overflow-hidden rounded-lg bg-bg-secondary/40 border border-border/50">
+      <div className="relative select-none overflow-x-auto rounded-lg bg-bg-secondary/40 border border-border/50">
         <svg
           ref={svgRef}
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-          className="w-full h-auto cursor-crosshair touch-none"
+          className="min-w-[520px] md:min-w-0 w-full h-auto cursor-crosshair touch-none"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -626,15 +655,15 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             <clipPath id={`${filterId}-clip`}>
               <rect
                 x={margin.left}
-                y={margin.top}
+                y={contentTopY}
                 width={chartWidth}
-                height={botChartY + botChartH - margin.top}
+                height={contentBottomY - contentTopY}
               />
             </clipPath>
           </defs>
 
           {/* Grid lines and ticks for Heart Rate */}
-          {hrTicks.map((tick) => (
+          {showHr && hrTicks.map((tick) => (
             <g key={`hr-${tick.val}`}>
               <line
                 x1={margin.left}
@@ -649,7 +678,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
                 x={margin.left - 8}
                 y={tick.y + 4}
                 textAnchor="end"
-                className="fill-text-muted text-[10px] font-mono"
+                className="fill-text-muted text-xs font-mono"
               >
                 {tick.val}
               </text>
@@ -657,7 +686,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
           ))}
 
           {/* Grid lines and ticks for Movement Variance */}
-          {accTicks.map((tick) => (
+          {showAcc && accTicks.map((tick) => (
             <g key={`acc-${tick.val}`}>
               <line
                 x1={margin.left}
@@ -672,7 +701,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
                 x={margin.left - 8}
                 y={tick.y + 4}
                 textAnchor="end"
-                className="fill-text-muted text-[10px] font-mono"
+                className="fill-text-muted text-xs font-mono"
               >
                 {tick.val}
               </text>
@@ -680,25 +709,29 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
           ))}
 
           {/* Subchart Labels */}
-          <text
-            x={margin.left + 8}
-            y={topChartY + 14}
-            className="fill-rose-400 text-[11px] font-semibold"
-          >
-            ♥ {labels.heartRate} ({labels.heartRateUnit})
-            {showH10Memory && h10LinePath && (
-              <tspan dx="12" className="fill-emerald-400 font-normal">
-                💾 H10 저장 (점선)
-              </tspan>
-            )}
-          </text>
-          <text
-            x={margin.left + 8}
-            y={botChartY + 14}
-            className="fill-sky-400 text-[11px] font-semibold"
-          >
-            ⚡ {labels.movementVariance} ({labels.movementVarianceUnit})
-          </text>
+          {showHr && (
+            <text
+              x={margin.left + 8}
+              y={topChartY + 14}
+              className="fill-rose-400 text-xs font-semibold"
+            >
+              ♥ {labels.heartRate} ({labels.heartRateUnit})
+              {showH10Memory && h10LinePath && (
+                <tspan dx="12" className="fill-emerald-400 font-normal">
+                  💾 H10 저장 (점선)
+                </tspan>
+              )}
+            </text>
+          )}
+          {showAcc && (
+            <text
+              x={margin.left + 8}
+              y={botChartY + 14}
+              className="fill-sky-400 text-xs font-semibold"
+            >
+              ⚡ {labels.movementVariance} ({labels.movementVarianceUnit})
+            </text>
+          )}
 
           {/* Data content group with clipping */}
           <g clipPath={`url(#${filterId}-clip)`}>
@@ -714,18 +747,18 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
                 <g key={`pause-${idx}`}>
                   <rect
                     x={x1}
-                    y={topChartY}
+                    y={contentTopY}
                     width={w}
-                    height={botChartY + botChartH - topChartY}
+                    height={contentBottomY - contentTopY}
                     fill="currentColor"
                     className="text-zinc-500/20"
                   />
                   {w > 40 && (
                     <text
                       x={x1 + w / 2}
-                      y={(topChartY + botChartY + botChartH) / 2}
+                      y={(contentTopY + contentBottomY) / 2}
                       textAnchor="middle"
-                      className="fill-text-muted text-[10px]"
+                      className="fill-text-muted text-xs"
                     >
                       {labels.paused}
                     </text>
@@ -743,8 +776,8 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
               const x2 = xScale(gEnd);
               const w = Math.max(1, x2 - x1);
 
-              const inTop = gap.channel === "heart_rate" || gap.channel === "both";
-              const inBot = gap.channel === "acc" || gap.channel === "both";
+              const inTop = showHr && (gap.channel === "heart_rate" || gap.channel === "both");
+              const inBot = showAcc && (gap.channel === "acc" || gap.channel === "both");
 
               return (
                 <g key={`gap-${idx}`}>
@@ -773,7 +806,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             })}
 
             {/* Top Chart Line (Heart Rate) */}
-            {hrLinePath && (
+            {showHr && hrLinePath && (
               <path
                 d={hrLinePath}
                 fill="none"
@@ -785,7 +818,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             )}
 
             {/* Top Chart Line (H10 Memory Heart Rate) */}
-            {showH10Memory && h10LinePath && (
+            {showHr && showH10Memory && h10LinePath && (
               <path
                 d={h10LinePath}
                 fill="none"
@@ -798,7 +831,7 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             )}
 
             {/* Bottom Chart Line (Movement Variance) */}
-            {accLinePath && (
+            {showAcc && accLinePath && (
               <path
                 d={accLinePath}
                 fill="none"
@@ -814,14 +847,14 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
               <g>
                 <line
                   x1={playheadX}
-                  y1={topChartY}
+                  y1={contentTopY}
                   x2={playheadX}
-                  y2={botChartY + botChartH}
+                  y2={contentBottomY}
                   stroke="#ef4444"
                   strokeWidth={2}
                 />
                 <polygon
-                  points={`${playheadX - 4},${topChartY} ${playheadX + 4},${topChartY} ${playheadX},${topChartY + 6}`}
+                  points={`${playheadX - 4},${contentTopY} ${playheadX + 4},${contentTopY} ${playheadX},${contentTopY + 6}`}
                   fill="#ef4444"
                 />
               </g>
@@ -831,9 +864,9 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             {hoverX != null && (
               <line
                 x1={hoverX}
-                y1={topChartY}
+                y1={contentTopY}
                 x2={hoverX}
-                y2={botChartY + botChartH}
+                y2={contentBottomY}
                 stroke="currentColor"
                 className="text-text-primary"
                 strokeWidth={1}
@@ -845,9 +878,9 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             {dragState && (
               <rect
                 x={Math.min(xScale(dragState.startMs), xScale(dragState.currentMs))}
-                y={topChartY}
+                y={contentTopY}
                 width={Math.abs(xScale(dragState.currentMs) - xScale(dragState.startMs))}
-                height={botChartY + botChartH - topChartY}
+                height={contentBottomY - contentTopY}
                 fill="rgba(56, 189, 248, 0.2)"
                 stroke="#38bdf8"
                 strokeWidth={1}
@@ -861,17 +894,17 @@ export const SensorTimelinePanel = memo(function SensorTimelinePanel({
             <g key={`x-${t.ms}-${i}`}>
               <line
                 x1={t.x}
-                y1={botChartY + botChartH}
+                y1={contentBottomY}
                 x2={t.x}
-                y2={botChartY + botChartH + 5}
+                y2={contentBottomY + 5}
                 stroke="currentColor"
                 className="text-border"
               />
               <text
                 x={t.x}
-                y={botChartY + botChartH + 16}
+                y={contentBottomY + 16}
                 textAnchor="middle"
-                className="fill-text-muted text-[10px] font-mono"
+                className="fill-text-muted text-xs font-mono"
               >
                 {t.label}
               </text>

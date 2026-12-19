@@ -558,52 +558,98 @@ export function ChunkInspector({
         ) : sortedRuns.length === 0 ? (
           <p className="mt-2 text-sm text-text-muted">No attempts for this chunk.</p>
         ) : (
-          <div className="mt-2 overflow-x-auto rounded-lg border border-border">
-            <table className="w-full min-w-[760px] text-left text-xs">
-              <thead className="bg-bg-secondary text-text-muted">
-                <tr>
-                  <th className="px-3 py-2 font-medium">Attempt</th>
-                  <th className="px-3 py-2 font-medium">Status</th>
-                  <th className="px-3 py-2 font-medium">Analyzer</th>
-                  <th className="px-3 py-2 font-medium">Tokens</th>
-                  <th className="px-3 py-2 font-medium">Duration</th>
-                  <th className="px-3 py-2 font-medium">Created</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {sortedRuns.map((run) => {
-                  const id = runId(run);
-                  const totalTokens = run.token_usage?.total_tokens
-                    ?? ((run.input_tokens ?? 0) + (run.output_tokens ?? 0));
-                  return (
-                    <tr key={id ?? `${run.created_at}-${run.status}`} className={id === selectedRunId ? 'bg-accent/5' : 'bg-bg-elevated'}>
-                      <td className="px-3 py-2">
-                        {id != null ? (
-                          <button
-                            type="button"
-                            onClick={() => setExplicitRunId(id)}
-                            aria-pressed={id === selectedRunId}
-                            className="font-mono text-accent hover:underline focus:outline-none focus:ring-2 focus:ring-accent"
-                          >
-                            #{id}
-                          </button>
-                        ) : '—'}
-                      </td>
-                      <td className="px-3 py-2">
-                        <span className={`rounded border px-1.5 py-0.5 font-medium ${statusClasses(run.status)}`}>
-                          {historyStatusLabel(run.status).replaceAll('_', ' ')}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 text-text-secondary">{run.model ?? 'Current'}{run.prompt_version ? ` · ${run.prompt_version}` : ''}</td>
-                      <td className="px-3 py-2 font-mono text-text-secondary">{totalTokens || '—'}</td>
-                      <td className="px-3 py-2 font-mono text-text-secondary">{run.duration_ms != null ? `${run.duration_ms} ms` : '—'}</td>
-                      <td className="px-3 py-2 text-text-secondary">{formatDate(run.created_at)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div className="md:hidden mt-2 space-y-2">
+              {sortedRuns.map((run) => {
+                const id = runId(run);
+                const totalTokens = run.token_usage?.total_tokens
+                  ?? ((run.input_tokens ?? 0) + (run.output_tokens ?? 0));
+                return (
+                  <div
+                    key={`card-${id ?? `${run.created_at}-${run.status}`}`}
+                    className={`rounded-lg border p-3 text-xs space-y-1.5 ${
+                      id === selectedRunId
+                        ? 'border-accent/50 bg-accent/5'
+                        : 'border-border bg-bg-elevated'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      {id != null ? (
+                        <button
+                          type="button"
+                          onClick={() => setExplicitRunId(id)}
+                          aria-pressed={id === selectedRunId}
+                          className="min-h-10 inline-flex items-center font-mono font-semibold text-accent hover:underline focus:outline-none focus:ring-2 focus:ring-accent"
+                        >
+                          #{id}
+                        </button>
+                      ) : (
+                        <span>—</span>
+                      )}
+                      <span className={`rounded border px-2 py-0.5 font-medium ${statusClasses(run.status)}`}>
+                        {historyStatusLabel(run.status).replaceAll('_', ' ')}
+                      </span>
+                    </div>
+                    <p className="text-text-secondary">
+                      {run.model ?? 'Current'}{run.prompt_version ? ` · ${run.prompt_version}` : ''}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-text-muted">
+                      <span className="font-mono">
+                        Tokens: {totalTokens || '—'} · {run.duration_ms != null ? `${run.duration_ms} ms` : '—'}
+                      </span>
+                      <span>{formatDate(run.created_at)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="hidden md:block mt-2 overflow-x-auto rounded-lg border border-border">
+              <table className="w-full min-w-[760px] text-left text-xs">
+                <thead className="bg-bg-secondary text-text-muted">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Attempt</th>
+                    <th className="px-3 py-2 font-medium">Status</th>
+                    <th className="px-3 py-2 font-medium">Analyzer</th>
+                    <th className="px-3 py-2 font-medium">Tokens</th>
+                    <th className="px-3 py-2 font-medium">Duration</th>
+                    <th className="px-3 py-2 font-medium">Created</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {sortedRuns.map((run) => {
+                    const id = runId(run);
+                    const totalTokens = run.token_usage?.total_tokens
+                      ?? ((run.input_tokens ?? 0) + (run.output_tokens ?? 0));
+                    return (
+                      <tr key={id ?? `${run.created_at}-${run.status}`} className={id === selectedRunId ? 'bg-accent/5' : 'bg-bg-elevated'}>
+                        <td className="px-3 py-2">
+                          {id != null ? (
+                            <button
+                              type="button"
+                              onClick={() => setExplicitRunId(id)}
+                              aria-pressed={id === selectedRunId}
+                              className="font-mono text-accent hover:underline focus:outline-none focus:ring-2 focus:ring-accent"
+                            >
+                              #{id}
+                            </button>
+                          ) : '—'}
+                        </td>
+                        <td className="px-3 py-2">
+                          <span className={`rounded border px-1.5 py-0.5 font-medium ${statusClasses(run.status)}`}>
+                            {historyStatusLabel(run.status).replaceAll('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-text-secondary">{run.model ?? 'Current'}{run.prompt_version ? ` · ${run.prompt_version}` : ''}</td>
+                        <td className="px-3 py-2 font-mono text-text-secondary">{totalTokens || '—'}</td>
+                        <td className="px-3 py-2 font-mono text-text-secondary">{run.duration_ms != null ? `${run.duration_ms} ms` : '—'}</td>
+                        <td className="px-3 py-2 text-text-secondary">{formatDate(run.created_at)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
         {selectedRun?.error && (
           <p role="alert" className="mt-3 rounded-lg border border-error/30 bg-error/10 px-3 py-2 text-sm text-error">

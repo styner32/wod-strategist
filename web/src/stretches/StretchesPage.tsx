@@ -9,6 +9,10 @@ import {
   type Stretch,
 } from '../api/stretches';
 import { useAuth } from '../auth/useAuth';
+import {
+  resolveSelectedProfileId,
+  writeSelectedProfileId,
+} from '../auth/selectedProfile';
 
 interface EnrichedStretchRecommendation extends StretchRecommendation {
   session_id?: string;
@@ -132,6 +136,7 @@ function StretchTimerModal({
                   src={resolvedInstruction.video_url}
                   controls
                   muted
+                  playsInline
                   preload="metadata"
                   className="w-full h-48 object-contain rounded-xl"
                 />
@@ -222,8 +227,9 @@ export function StretchesPage() {
   const { user } = useAuth();
   const profiles = user?.profiles || [];
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(
-    profiles.length > 0 ? profiles[0].id : null,
+    () => resolveSelectedProfileId(profiles),
   );
+  const effectiveProfileId = resolveSelectedProfileId(profiles, selectedProfileId);
   const [activeCategory, setActiveCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeTimerStretch, setActiveTimerStretch] = useState<EnrichedStretchRecommendation | null>(null);
@@ -238,14 +244,14 @@ export function StretchesPage() {
   const stretchLookup = useMemo(() => buildStretchLookup(dbCatalog), [dbCatalog]);
 
   const { data, isLoading, error } = useInfiniteQuery({
-    queryKey: ['history-stretches', selectedProfileId],
-    queryFn: ({ pageParam }) => historyApi.list(selectedProfileId!, pageParam, 50),
+    queryKey: ['history-stretches', effectiveProfileId],
+    queryFn: ({ pageParam }) => historyApi.list(effectiveProfileId!, pageParam, 50),
     initialPageParam: undefined as number | undefined,
     getNextPageParam: (lastPage) => {
       if (!lastPage || lastPage.length < 50) return undefined;
       return lastPage[lastPage.length - 1].id;
     },
-    enabled: !!selectedProfileId,
+    enabled: !!effectiveProfileId,
   });
 
   const allSessions: AnalysisResult[] = useMemo(() => {
@@ -381,8 +387,12 @@ export function StretchesPage() {
                 <label htmlFor="profile-select" className="text-xs text-text-muted">Profile:</label>
                 <select
                   id="profile-select"
-                  value={selectedProfileId ?? ''}
-                  onChange={(e) => setSelectedProfileId(Number(e.target.value))}
+                  value={effectiveProfileId ?? ''}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setSelectedProfileId(next);
+                    writeSelectedProfileId(next);
+                  }}
                   className="bg-bg-secondary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent/50"
                 >
                   {profiles.map((p) => (
@@ -496,7 +506,7 @@ export function StretchesPage() {
       )}
 
       {/* Stretches Grid */}
-      {filteredStretches.length > 0 && (
+      {!isLoading && filteredStretches.length > 0 && (
         <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
           {filteredStretches.map((rec, idx) => {
             const colors = getCategoryColor(rec.target_area);
@@ -526,6 +536,7 @@ export function StretchesPage() {
                             src={resolved.video_url}
                             controls
                             muted
+                            playsInline
                             preload="metadata"
                             className="w-full h-48 object-contain rounded-xl"
                           />
@@ -583,7 +594,7 @@ export function StretchesPage() {
                 <div className="mt-5 pt-3 border-t border-border-subtle flex items-center justify-between text-xs">
                   {rec.session_id ? (
                     <Link
-                      to={`/sessions/${rec.session_id}?profile_id=${rec.profile_id ?? selectedProfileId}`}
+                      to={`/sessions/${rec.session_id}?profile_id=${rec.profile_id ?? effectiveProfileId}`}
                       className="text-text-muted hover:text-accent transition-colors flex items-center gap-1 font-medium text-[11px]"
                     >
                       <span>🔗</span>

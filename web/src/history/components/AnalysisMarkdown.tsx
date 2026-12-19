@@ -54,7 +54,7 @@ export function AnalysisMarkdown({
   return (
     <div className="analysis-markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[[remarkGfm, { singleTilde: false }]]}
         skipHtml
         components={{
           h1: ({ children }) => (

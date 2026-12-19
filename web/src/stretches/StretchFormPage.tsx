@@ -501,6 +501,7 @@ export function StretchFormPage() {
                       src={editingStretch.video_url}
                       controls
                       muted
+                      playsInline
                       preload="metadata"
                       className="w-full h-36 object-contain rounded-lg border border-border bg-black"
                     />

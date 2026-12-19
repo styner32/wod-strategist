@@ -1,6 +1,10 @@
 import { useState, useRef, type FormEvent, type ChangeEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/useAuth';
+import {
+  resolveSelectedProfileId,
+  writeSelectedProfileId,
+} from '../auth/selectedProfile';
 import { uploadApi, uploadToGCS, validateFileSize } from '../api/upload';
 
 export function UploadPage() {
@@ -9,8 +13,12 @@ export function UploadPage() {
   const navigate = useNavigate();
 
   const [selectedProfileId, setSelectedProfileId] = useState<number>(
-    profiles.length > 0 ? profiles[0].id : 0,
+    () => resolveSelectedProfileId(profiles) ?? 0,
   );
+  const effectiveProfileId = resolveSelectedProfileId(
+    profiles,
+    selectedProfileId || null,
+  ) ?? 0;
   const [file, setFile] = useState<File | null>(null);
   const [workoutType, setWorkoutType] = useState('wod');
   const [wodDescription, setWodDescription] = useState('');
@@ -40,7 +48,7 @@ export function UploadPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!file || !selectedProfileId) return;
+    if (!file || !effectiveProfileId) return;
 
     setError('');
     setUploading(true);
@@ -53,7 +61,7 @@ export function UploadPage() {
 
       // 0. Register session on the backend
       const { session_id: sessionId } = await uploadApi.createSession({
-        profile_id: selectedProfileId,
+        profile_id: effectiveProfileId,
         idempotency_key: idempotencyKey,
         workout_type: workoutType,
         wod_description: wodDescription.trim() || undefined,
@@ -67,7 +75,7 @@ export function UploadPage() {
       const { upload_url, gcs_uri } = await uploadApi.getUploadUrl(
         sessionId,
         file.name,
-        selectedProfileId,
+        effectiveProfileId,
       );
 
       // 2. Upload file to GCS
@@ -78,7 +86,7 @@ export function UploadPage() {
       await uploadApi.completeUpload({
         session_id: sessionId,
         gcs_uri,
-        profile_id: selectedProfileId,
+        profile_id: effectiveProfileId,
         workout_type: workoutType,
         movements: [],
         injuries: [],
@@ -89,7 +97,7 @@ export function UploadPage() {
       uploadIdempotencyKeyRef.current = null;
 
       // 4. Navigate to session detail
-      navigate(`/sessions/${sessionId}?profile_id=${selectedProfileId}`);
+      navigate(`/sessions/${sessionId}?profile_id=${effectiveProfileId}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed');
       setPhase('idle');
@@ -175,8 +183,12 @@ export function UploadPage() {
             </label>
             <select
               id="upload-profile"
-              value={selectedProfileId}
-              onChange={(e) => setSelectedProfileId(Number(e.target.value))}
+              value={effectiveProfileId}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setSelectedProfileId(next);
+                writeSelectedProfileId(next);
+              }}
               className="w-full bg-bg-secondary border border-border rounded-lg px-3 py-2.5 text-text-primary focus:outline-none focus:ring-2 focus:ring-accent/50"
             >
               {profiles.map((p) => (
@@ -255,7 +267,7 @@ export function UploadPage() {
 
         <button
           type="submit"
-          disabled={!file || uploading || !selectedProfileId}
+          disabled={!file || uploading || !effectiveProfileId}
           className="w-full bg-accent hover:bg-accent-hover text-white font-medium rounded-lg px-4 py-3 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
         >
           {uploading ? 'Uploading...' : 'Upload & Analyze'}

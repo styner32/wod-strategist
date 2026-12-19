@@ -82,10 +82,11 @@ paused, never-played video.
 
 ## Session review layout
 
-- `SessionReviewWorkspace` keeps a single main player beside 6 workspace tabs:
-  `summary` (영상 요약), `performance` (수행 이력), `timeline` (운동 분석 + `H10MemoryPanel`),
-  `guidance` (세그먼트·가이드 + `ChunkInspector`), `details` (상세 정보 + `SessionReanalysisPanel`),
-  and `device` (온디바이스 AI + `OnDeviceAiPanel`). At `lg` widths the player stays sticky below
+- `SessionReviewWorkspace` keeps a single main player beside 6 workspace panels grouped into
+  3 primary tabs (`summary` 요약, `performance` 수행 확정, `timeline` 시계열 + `H10MemoryPanel`)
+  and a visible `검토·도구` sub-tab group (`guidance` 구간 피드백 + `ChunkInspector`,
+  `details` 세션 정보·재분석 + `SessionReanalysisPanel`, `device` 온디바이스 AI + `OnDeviceAiPanel`).
+  Top tablist stays single-row (`overflow-x-auto whitespace-nowrap`). At `lg` widths the player stays sticky below
   the app header; analysis content scrolls in the right column. Narrow screens stack
   the player above the tabs. Preserve portrait video proportions and cap its height
   to the viewport rather than forcing a landscape player. Session review `<video>` elements
@@ -94,25 +95,30 @@ paused, never-played video.
   (keeping `TrackingBoxOverlay` visible) rather than forcing native fullscreen.
 - When the original player slot scrolls out of the viewport (observed via `IntersectionObserver`),
   `SessionReviewWorkspace` docks the single `<video>` wrapper into a compact floating mini-player card
-  (`fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-40 w-56 sm:w-64`,
+  (`fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-40 w-56 sm:w-64`,
   video capped at `max-h-32 sm:max-h-36`) while holding a height-matched placeholder (`slotRef.offsetHeight`, `min-h-48` fallback)
   in the document flow to prevent scroll-height oscillation. It passes `{ isDocked, isMinimized }` to a `player`
-  render prop (hiding the video kind selector via CSS `hidden` and switching `VideoTransportBar` to
-  `docked="expanded" | "minimized"`, while marking the video card `data-player-video-card="true"`).
+  render prop (switching `VideoTransportBar` to `docked="expanded" | "minimized"`, hiding `optionsSlot`,
+  while marking the video card `data-player-video-card="true"`).
   Users can disable/re-enable auto-docking persistently via `localStorage` key `wod.miniPlayer`
-  (`readMiniPlayerPreference`/`writeMiniPlayerPreference` in `web/src/history/miniPlayer.ts`, default on;
-  toggled via the docked header's "끄기" button or the undocked footer toggle). Never mount a second main `<video>` element when docking.
+  (`readMiniPlayerPreference`/`writeMiniPlayerPreference` in `web/src/history/miniPlayer.ts` — defaults to
+  OFF on mobile viewports `isMobileViewport()` and ON on desktop `lg+`; toggled via the docked header's "끄기" button
+  or the undocked footer toggle). Never mount a second main `<video>` element when docking.
 - `VideoTransportBar` renders directly beneath the player with a mini timeline scrubber
-  (chunk interval bands + highlight markers), step seek buttons (`±1s`, `±5s`, `±10s`, or `±5s` when `docked`),
-  play/pause, playback rate (`0.5x`–`2x`, omitted when `docked`), and keyboard shortcuts (`←/→` ±5s, `Shift+←/→` ±1s,
-  `J/L` ±10s, `K` play/pause, suppressed when typing inside interactive controls).
+  (chunk interval bands + highlight markers), step seek buttons (`±1s`, `±5s`, `±10s`, or `±5s` on mobile/`docked`),
+  play/pause, playback rate (`0.5x`–`2x`, inside `"영상 재생 옵션"` on mobile and omitted when `docked`),
+  responsive `optionsSlot` (for video kind selection on desktop inline and mobile options), and keyboard shortcuts
+  (`←/→` ±5s, `Shift+←/→` ±1s, `J/L` ±10s, `K` play/pause, suppressed when typing inside interactive controls).
 - Tab panels remain mounted with `hidden`, preserving performance editor drafts,
   query polling budgets and the player's playback position. Keyboard arrows/Home/End
   select and focus tabs. Do not place a second main player in each tab.
 - Analysis, highlight, workout progress, chunk inspector, and on-device AI seeks must not scroll
   the document away from the selected evidence (`scrollIntoView` is reserved solely for the
-  explicit "원래 위치" button (`aria-label="원래 위치로 이동"`) on the docked mini-player). `seeked`, `pause`, `loadedmetadata`,
-  `play`, and `ratechange` only read media state without writing a new seek from those events.
+  explicit "원래 위치" button (`aria-label="원래 위치로 이동"`) on the docked mini-player). `handleSeek` and
+  `handleTimelineSeek` optimistically update `currentTime` state, and `<video>` attaches read-only `onSeeking`
+  alongside `seeked`, `pause`, `loadedmetadata`, `play`, and `ratechange` without writing `video.currentTime` from those events.
+- `AnalysisMarkdown` configures `[remarkGfm, { singleTilde: false }]` so Korean numeric ranges (`10~15회`) never render as `<del>` strikethroughs.
+- Non-original video seek guards: `AnalysisOverview`, `GuidanceTimeline`, `ChunkMetricsChart`, and `SessionDetailPage` hero representative-highlight buttons disable timestamp/highlight seeks whenever `effectiveVideoKind !== "merged"` (`isOriginal = false`) or verified media offsets are absent (never falling back to capture-clock `Jump`), showing an explicit explanation and an option to switch back to the original (`merged`) video.
 - Keep `relative` (`position: relative`) on `SessionReviewWorkspace`'s `lg:overflow-y-auto` tab
   content container and on any `<label>` wrapping `sr-only` (`position: absolute`) form controls
   (such as `PerformanceEditor`'s outcome radios with `left-1/2 top-1/2`). Without a positioned

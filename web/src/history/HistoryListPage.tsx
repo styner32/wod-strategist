@@ -5,6 +5,10 @@ import { Link, useSearchParams } from "react-router-dom";
 import { suggestWODEffort } from "../../../shared/wodTraining";
 import { historyApi, type AnalysisResult, type HistoryMissingFilter } from "../api/history";
 import { useAuth } from "../auth/useAuth";
+import {
+  resolveSelectedProfileId,
+  writeSelectedProfileId,
+} from "../auth/selectedProfile";
 import { HistoryArchiveAction } from "./components/HistoryArchiveAction";
 import { historyStatusLabel } from "./historyArchive";
 
@@ -341,8 +345,17 @@ export function HistoryListPage() {
       ? rawMissing
       : undefined;
   const requestedProfileId = Number(searchParams.get("profile_id"));
-  const selectedProfileId = profiles.find(profile => profile.id === requestedProfileId)?.id ?? profiles[0]?.id ?? null;
+  const selectedProfileId = resolveSelectedProfileId(
+    profiles,
+    Number.isFinite(requestedProfileId) ? requestedProfileId : null,
+  );
+  useEffect(() => {
+    if (selectedProfileId != null) {
+      writeSelectedProfileId(selectedProfileId);
+    }
+  }, [selectedProfileId]);
   const selectView = (profileId: number | null, archived: boolean) => {
+    if (profileId != null) writeSelectedProfileId(profileId);
     const next = new URLSearchParams(searchParams);
     if (profileId) next.set("profile_id", String(profileId));
     if (archived) {

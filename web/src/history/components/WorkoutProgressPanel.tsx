@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { historyApi } from "../../api/history";
 import { RecognitionReviewPanel } from "./RecognitionReviewPanel";
+import { buildBatchConfirmableRecords } from "../workoutProgressBatch";
 import ko from "../../../../features/i18n/locales/ko.json";
 import {
   activePerformanceRecords,
@@ -42,7 +43,7 @@ function text(key: string, values: Record<string, unknown> = {}) {
   if (key.startsWith("differences.")) value = (words.differences as Record<string, string>)[key.slice(12)];
   return String(value ?? words.unknown).replace(/%\{(\w+)\}/g, (_, name: string) => String(values[name] ?? words.unknown));
 }
-const button = "rounded-lg border border-border bg-bg-secondary/60 px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-bg-tertiary disabled:opacity-40 transition-colors";
+const button = "min-h-10 sm:min-h-8 inline-flex items-center justify-center rounded-lg border border-border bg-bg-secondary/60 px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-bg-tertiary disabled:opacity-40 transition-colors";
 const fieldControlClass = "h-10 w-full rounded-lg border border-border bg-bg-base px-3 text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40";
 const labelClass = "flex flex-col gap-1.5 text-xs font-medium text-text-secondary";
 const loadText = (r: { load: PerformanceRecord["load"] }) => r.load ? `${r.load.value} ${r.load.unit} · ${text(r.load.basis)}` : words.none;
@@ -633,6 +634,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
   const currentScope = useRef(requestScope); currentScope.current = requestScope;
   const [selected, setSelected] = useState<string>();
   const [movement, setMovement] = useState("");
+  const [hideRest, setHideRest] = useState(false);
   const [saving, setSaving] = useState(false);
   const saveInFlight = useRef(false);
   const [error, setError] = useState("");
@@ -644,7 +646,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
   const data = progressQuery.data;
   const currentSource = useRef(data?.progress?.source_version); currentSource.current = data?.progress?.source_version;
   const benchmarks = useQuery({ queryKey: ["performance-benchmarks", profileId, movement], queryFn: () => historyApi.getPerformanceBenchmarks(profileId, movement), enabled: !!movement, retry: false });
-  useEffect(() => { draftsRef.current = {}; movementDefaultsRef.current = {}; saveInFlight.current = false; setSelected(undefined); setMovement(""); setSaving(false); setError(""); setNotice(""); }, [requestScope]);
+  useEffect(() => { draftsRef.current = {}; movementDefaultsRef.current = {}; saveInFlight.current = false; setSelected(undefined); setMovement(""); setHideRest(false); setSaving(false); setError(""); setNotice(""); }, [requestScope]);
   useEffect(() => { draftsRef.current = {}; setSelected(undefined); setMovement(""); }, [data?.progress?.source_version]);
   const save = async (interval: WorkoutProgressInterval, draft: PerformanceDraft, advance = false) => {
     const record = confirmedPerformanceInput(interval, draft, data?.progress ?? undefined);
@@ -746,13 +748,103 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
     () => buildUnassessedIntervals(data?.progress, activeRecords),
     [data?.progress, activeRecords],
   );
+  const progressIntervals = useMemo(
+    () => (data?.progress ? timelineProgressIntervals(data.progress, activeRecords) : []),
+    [data?.progress, activeRecords],
+  );
+  const exerciseIntervals = useMemo(
+    () => progressIntervals.filter(row => row.activity === "exercise").sort((a, b) => a.start_secs - b.start_secs),
+    [progressIntervals],
+  );
+  const confirmedExerciseCount = useMemo(
+    () => exerciseIntervals.filter(row => findCoveringConfirmedRecord(row, activeRecords) != null).length,
+    [exerciseIntervals, activeRecords],
+  );
+  const unconfirmedExerciseIntervals = useMemo(
+    () => exerciseIntervals.filter(row => findCoveringConfirmedRecord(row, activeRecords) == null),
+    [exerciseIntervals, activeRecords],
+  );
+  const restIntervalCount = useMemo(
+    () => progressIntervals.filter(row => row.activity === "rest").length,
+    [progressIntervals],
+  );
+  const batchConfirmCandidates = useMemo(
+    () => buildBatchConfirmableRecords(data?.progress, activeRecords, wodDescription, movementDefaultsRef.current),
+    [data?.progress, activeRecords, wodDescription],
+  );
+  const saveBatch = async () => {
+    if (!data?.progress || batchConfirmCandidates.length === 0 || saving || saveInFlight.current) return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function" &&
+      !window.confirm(`AI가 관찰한 ${batchConfirmCandidates.length}개 운동 구간을 현재 관찰 반복수·중량으로 일괄 확정하시겠습니까?`)
+    ) {
+      return;
+    }
+    const submittedSource = data.progress.source_version;
+    saveInFlight.current = true;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await historyApi.confirmPerformanceRecords(sessionId, {
+        source_version: submittedSource,
+        records: batchConfirmCandidates,
+      });
+      if (currentScope.current !== requestScope || currentSource.current !== submittedSource) return;
+      draftsRef.current = {};
+      client.setQueryData(queryKey, result);
+      setSelected(undefined);
+      setNotice(`${batchConfirmCandidates.length}개 구간을 일괄 확정했습니다.`);
+      void client.invalidateQueries({ queryKey: ["performance-benchmarks", profileId] });
+      void client.invalidateQueries({ queryKey: ["history-infinite"] });
+      void client.invalidateQueries({ queryKey: ["recognition-evaluation", sessionId, profileId] });
+      void client.invalidateQueries({ queryKey: ["recognition-reviews", sessionId, profileId] });
+      void client.invalidateQueries({ queryKey: ["recognition-review", sessionId, profileId] });
+    } catch (e) {
+      if (currentScope.current !== requestScope) return;
+      if ((e as { status?: number })?.status === 409) {
+        draftsRef.current = {};
+        setSelected(undefined);
+        setMovement("");
+        await progressQuery.refetch();
+        if (currentScope.current === requestScope) setError(words.stale);
+      } else {
+        const detail =
+          e instanceof Error &&
+          e.message &&
+          e.message !== "offline" &&
+          !e.message.startsWith("Request failed:")
+            ? ` (${e.message})`
+            : "";
+        setError(`${words.failed}${detail}`);
+      }
+    } finally {
+      if (currentScope.current === requestScope) {
+        saveInFlight.current = false;
+        setSaving(false);
+      }
+    }
+  };
+  const jumpToNextUnconfirmed = () => {
+    if (unconfirmedExerciseIntervals.length === 0) return;
+    const currentIndex = selected ? exerciseIntervals.findIndex(row => row.id === selected) : -1;
+    const nextAfterSelected =
+      currentIndex >= 0
+        ? unconfirmedExerciseIntervals.find(row => row.start_secs > exerciseIntervals[currentIndex].start_secs)
+        : undefined;
+    const target = nextAfterSelected ?? unconfirmedExerciseIntervals[0];
+    setSelected(target.id);
+    if (target.movement?.trim()) setMovement(target.movement.trim());
+    setNotice("");
+  };
   const timelineItems = useMemo(() => {
     if (!data?.progress) return [];
     const items: (
       | { kind: "interval"; start_secs: number; interval: WorkoutProgressInterval }
       | { kind: "unassessed"; start_secs: number; gap: (typeof unassessedIntervals)[number] }
     )[] = [
-      ...timelineProgressIntervals(data.progress, activeRecords).map(interval => ({
+      ...progressIntervals.map(interval => ({
         kind: "interval" as const,
         start_secs: interval.start_secs,
         interval,
@@ -764,7 +856,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
       })),
     ];
     return items.sort((a, b) => a.start_secs - b.start_secs);
-  }, [data?.progress, unassessedIntervals, activeRecords]);
+  }, [data?.progress, progressIntervals, unassessedIntervals]);
   const movementSummaries = useMemo(
     () => summarizeWorkoutMovements(data?.progress, activeRecords),
     [data?.progress, activeRecords],
@@ -805,6 +897,60 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
       )}
       {!!notice && <p role="status" className="text-sm text-success">{notice}</p>}
       {data && !data.progress && <p className="text-sm">{words.unavailable}</p>}
+
+      {exerciseIntervals.length > 0 && (
+        <div
+          data-testid="confirmation-progress-bar"
+          className="sticky top-0 z-10 rounded-xl border border-border bg-bg-elevated/95 p-3 backdrop-blur-md space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-text-primary">
+              확정 진행률 {confirmedExerciseCount}/{exerciseIntervals.length}
+            </span>
+            <span className="text-text-secondary">
+              {unconfirmedExerciseIntervals.length === 0
+                ? "모든 운동 구간 확정 완료"
+                : `미확정 ${unconfirmedExerciseIntervals.length}개`}
+            </span>
+          </div>
+          <div className="h-2 w-full rounded-full bg-bg-tertiary overflow-hidden">
+            <div
+              className="h-full rounded-full bg-success transition-all"
+              style={{ width: `${Math.round((confirmedExerciseCount / exerciseIntervals.length) * 100)}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={unconfirmedExerciseIntervals.length === 0 || saving}
+              onClick={jumpToNextUnconfirmed}
+              className={button}
+            >
+              다음 미확정으로 이동
+            </button>
+            {restIntervalCount > 0 && (
+              <button
+                type="button"
+                aria-pressed={hideRest}
+                onClick={() => setHideRest(prev => !prev)}
+                className={button}
+              >
+                {hideRest ? `휴식 표시 (${restIntervalCount})` : `휴식 숨기기 (${restIntervalCount})`}
+              </button>
+            )}
+            {batchConfirmCandidates.length > 0 && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void saveBatch()}
+                className="min-h-10 sm:min-h-8 inline-flex items-center justify-center rounded-lg border border-success/40 bg-success/15 px-3 py-1.5 text-xs font-semibold text-success hover:bg-success/25 disabled:opacity-40 transition-colors"
+              >
+                관찰 구간 일괄 확정 ({batchConfirmCandidates.length})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {wodDescription?.trim() && (
         <div
@@ -1057,6 +1203,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
 
         const { interval } = item;
         if (interval.activity === "rest") {
+          if (hideRest) return null;
           const restDuration = Math.max(0, interval.end_secs - interval.start_secs);
           const hasRestObservations = Boolean(
             interval.rep_events?.length ||
@@ -1068,7 +1215,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
             <div
               key={interval.id}
               data-testid={`rest-interval-${interval.id}`}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/40 bg-bg-secondary/10 px-3 py-1.5 text-xs text-text-muted"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/40 bg-transparent px-3 py-1 text-xs text-text-muted"
             >
               <span className="text-text-secondary">
                 {progressTime(interval.start_secs)}–{progressTime(interval.end_secs)} · {words.rest}
@@ -1160,7 +1307,7 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
                 {isConfirmed && coveringConfirmed && (
                   <span
                     data-testid={`confirmed-badge-${interval.id}`}
-                    className="rounded-md border border-success/40 bg-success/15 px-2 py-0.5 text-xs font-semibold text-success"
+                    className="rounded-md border border-success bg-success/20 px-2 py-0.5 text-xs font-semibold text-success"
                   >
                     {record?.status === "confirmed"
                       ? `✓ ${words.confirmed}${formatConfirmedBadgeDetail(record)}`
@@ -1170,6 +1317,11 @@ export function WorkoutProgressPanel({ sessionId, profileId, isOriginal, seek, s
                 {isNeedsConfirmation && (
                   <span className="rounded-md border border-warning/40 bg-warning/15 px-2 py-0.5 text-xs font-semibold text-warning">
                     {words.needsConfirmation}
+                  </span>
+                )}
+                {!isConfirmed && !isNeedsConfirmation && (
+                  <span className="rounded-md border border-dashed border-border bg-bg-secondary/60 px-2 py-0.5 text-xs font-medium text-text-secondary">
+                    AI 관찰 · 미확정
                   </span>
                 )}
               </div>

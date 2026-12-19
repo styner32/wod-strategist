@@ -1,13 +1,22 @@
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import type { ChunkAnalysisResult } from '../../api/history';
 
 interface Props {
   chunks: ChunkAnalysisResult[];
   currentTime?: number;
+  isOriginal?: boolean;
   onSeek?: (time: number) => void;
 }
 
-export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, currentTime, onSeek }: Props) {
+const CHUNK_METRICS_PREVIEW_COUNT = 8;
+
+export const ChunkMetricsChart = memo(function ChunkMetricsChart({
+  chunks,
+  currentTime,
+  isOriginal = true,
+  onSeek,
+}: Props) {
+  const [showAll, setShowAll] = useState(false);
   const chunkStart = (chunk: ChunkAnalysisResult) => chunk.media_start_secs ?? null;
   const chunkEnd = (chunk: ChunkAnalysisResult) => chunk.media_end_secs ?? null;
   const sorted = [...chunks].sort((a, b) => {
@@ -24,6 +33,33 @@ export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, curre
   );
 
   const hasHeartRate = sorted.some((c) => c.heart_rate_bpm > 0);
+  const activeIndex = sorted.findIndex((chunk) => {
+    const start = chunkStart(chunk);
+    const end = chunkEnd(chunk);
+    return (
+      start != null &&
+      end != null &&
+      end > start &&
+      currentTime != null &&
+      currentTime >= start &&
+      currentTime < end
+    );
+  });
+  const startIndex = showAll || sorted.length <= CHUNK_METRICS_PREVIEW_COUNT
+    ? 0
+    : Math.max(
+        0,
+        Math.min(
+          sorted.length - CHUNK_METRICS_PREVIEW_COUNT,
+          (activeIndex >= 0 ? activeIndex : 0) - 2,
+        ),
+      );
+  const visibleEntries = sorted
+    .map((chunk, idx) => ({ chunk, originalIndex: idx }))
+    .slice(
+      startIndex,
+      showAll ? sorted.length : startIndex + CHUNK_METRICS_PREVIEW_COUNT,
+    );
 
   function formatTime(secs: number | null) {
     if (secs == null || !Number.isFinite(secs)) return '—';
@@ -33,17 +69,24 @@ export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, curre
   }
 
   return (
-    <div className="bg-bg-elevated border border-border rounded-xl p-5">
-      <h2 className="text-lg font-semibold text-text-primary mb-4">
-        Chunk Timeline
-        <span className="text-sm font-normal text-text-muted ml-2">
-          {sorted.length} chunks
-        </span>
-      </h2>
+    <div className="bg-bg-elevated border border-border rounded-xl p-4 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+        <h2 className="text-lg font-semibold text-text-primary">
+          청크 구간 차트
+          <span className="text-sm font-normal text-text-muted ml-2">
+            {sorted.length}개 구간
+          </span>
+        </h2>
+        {sorted.length > CHUNK_METRICS_PREVIEW_COUNT && (
+          <span className="rounded bg-bg-tertiary px-2 py-0.5 text-xs text-text-secondary">
+            {visibleEntries.length}/{sorted.length} 표시
+          </span>
+        )}
+      </div>
 
       {/* Simple bar chart of chunks */}
       <div className="space-y-2">
-        {sorted.map((chunk, i) => {
+        {visibleEntries.map(({ chunk, originalIndex }) => {
           const start = chunkStart(chunk);
           const end = chunkEnd(chunk);
           const hasMediaInterval = start != null && end != null && end > start;
@@ -75,7 +118,7 @@ export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, curre
                   {formatTime(start)}
                 </span>
 
-                <div className="flex-1 relative">
+                <div className="flex-1 min-w-0 relative">
                   <div className="h-8 bg-bg-secondary rounded-md overflow-hidden relative">
                     <div
                       className={`h-full rounded-md flex items-center px-2 transition-colors ${
@@ -86,7 +129,7 @@ export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, curre
                       style={{ width: `${Math.max(widthPercent, 10)}%` }}
                     >
                       <span className="text-xs text-text-secondary truncate">
-                        {movement || `Chunk ${i + 1}`}
+                        {movement || `구간 ${originalIndex + 1}`}
                       </span>
                     </div>
 
@@ -137,41 +180,34 @@ export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, curre
                   )}
                 </div>
 
-                <div className="flex w-16 shrink-0 flex-col items-end gap-1">
+                <div className="flex w-20 shrink-0 flex-col items-end gap-1">
                   <span className="text-xs text-text-muted font-mono">
                     {formatTime(end)}
                   </span>
                   {onSeek && (
-                    hasMediaInterval ? (
+                    hasMediaInterval && isOriginal ? (
                       <button
                         type="button"
                         onClick={() => {
                           if (start != null) onSeek(start);
                         }}
-                        aria-label={`Seek to chunk ${i + 1} at ${formatTime(start)}`}
-                        className="rounded border border-border px-1.5 py-0.5 text-[11px] font-medium text-text-secondary hover:bg-bg-tertiary focus:outline-none focus:ring-2 focus:ring-accent"
+                        aria-label={`구간 ${originalIndex + 1} (${formatTime(start)}) 영상 이동`}
+                        className="min-h-8 rounded border border-border px-2 py-0.5 text-xs font-medium text-text-secondary hover:bg-bg-tertiary focus:outline-none focus:ring-2 focus:ring-accent"
                       >
-                        Seek
-                      </button>
-                    ) : chunk.start_secs != null && Number.isFinite(chunk.start_secs) && chunk.start_secs >= 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (chunk.start_secs != null) onSeek(chunk.start_secs);
-                        }}
-                        title="Jump using capture-clock start time (may be inaccurate)"
-                        className="rounded border border-warning/30 bg-warning/5 px-1.5 py-0.5 text-[11px] font-medium text-warning hover:bg-warning/10 focus:outline-none focus:ring-2 focus:ring-warning"
-                      >
-                        Jump
+                        영상 이동
                       </button>
                     ) : (
                       <button
                         type="button"
                         disabled
-                        aria-label={`Verified media interval unavailable for chunk ${i + 1}`}
-                        className="rounded border border-border px-1.5 py-0.5 text-[11px] font-medium text-text-secondary opacity-40 cursor-not-allowed"
+                        aria-label={
+                          hasMediaInterval
+                            ? `구간 ${originalIndex + 1} 원본 영상에서 확인 가능`
+                            : `구간 ${originalIndex + 1} 위치 미확인`
+                        }
+                        className="min-h-8 rounded border border-border px-2 py-0.5 text-xs font-medium text-text-secondary opacity-50 cursor-not-allowed"
                       >
-                        Seek
+                        {hasMediaInterval ? '원본 확인' : '위치 미확인'}
                       </button>
                     )
                   )}
@@ -182,9 +218,20 @@ export const ChunkMetricsChart = memo(function ChunkMetricsChart({ chunks, curre
         })}
       </div>
 
+      {sorted.length > CHUNK_METRICS_PREVIEW_COUNT && (
+        <button
+          type="button"
+          onClick={() => setShowAll((prev) => !prev)}
+          aria-expanded={showAll}
+          className="mt-4 min-h-10 w-full rounded-lg border border-border px-3 py-2 text-sm font-semibold text-accent transition-colors hover:border-accent/40 hover:bg-accent/10 focus:outline-none focus:ring-2 focus:ring-accent"
+        >
+          {showAll ? '요약 보기' : `전체 ${sorted.length}개 구간 보기`}
+        </button>
+      )}
+
       {/* Legend */}
       {hasHeartRate && (
-        <div className="flex items-center gap-4 mt-4 text-xs text-text-muted">
+        <div className="flex flex-wrap items-center gap-4 mt-4 text-xs text-text-muted">
           <div className="flex items-center gap-1.5">
             <span className="w-3 h-1.5 rounded-full bg-success" />
             &lt;130 bpm

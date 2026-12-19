@@ -126,6 +126,7 @@ export function StretchCatalogManagePage() {
                           src={stretch.video_url}
                           controls
                           muted
+                          playsInline
                           preload="metadata"
                           className="w-full h-40 object-contain rounded-xl"
                         />
