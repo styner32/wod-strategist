@@ -76,12 +76,7 @@ export default function HistoryScreen() {
           <Text style={styles.subtitle}>{t("history.subtitle")}</Text>
         </View>
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.filterRow}
-          accessibilityRole="tablist"
-        >
+        <View style={styles.filterRow} accessibilityRole="tablist">
           {FILTER_OPTIONS.map((option) => {
             const active = missingFilter === option.value;
             return (
@@ -103,7 +98,7 @@ export default function HistoryScreen() {
               </Pressable>
             );
           })}
-        </ScrollView>
+        </View>
 
         <HistoryList
           data={data}
@@ -148,9 +143,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.electricBlue,
   },
   eyebrowText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 1.0,
     color: T.electricBlue,
     textTransform: "uppercase",
     flexShrink: 1,
@@ -178,18 +173,20 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: 13,
     fontWeight: "600",
-    color: T.inkMuted,
+    color: T.inkSecondary,
     marginTop: 2,
   },
   filterRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 8,
-    paddingBottom: 14,
+    marginBottom: 14,
   },
   filterChip: {
-    minHeight: 38,
+    minHeight: 44,
     justifyContent: "center",
-    paddingHorizontal: 14,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
     borderRadius: 8,
     borderWidth: 1,
     borderColor: T.border,

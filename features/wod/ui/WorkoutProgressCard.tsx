@@ -59,7 +59,7 @@ function RestCycleComparisons({ record }: { record: PerformanceRecord }) {
 function ObservationEvidence({ interval }: { interval: WorkoutProgressInterval }) {
   const [visible, setVisible] = useState(false);
   const groups = [["form", interval.form_observations], ["rom", interval.rom_observations], ["pace", interval.pace_observations]] as const;
-  return <View style={styles.gap}><Pressable accessibilityRole="button" accessibilityState={{ expanded: visible }} onPress={() => setVisible(v => !v)}><Text style={styles.text}>{label("evidence")} · {visible ? "−" : "+"}</Text></Pressable>{visible && <>
+  return <View style={styles.gap}><Pressable accessibilityRole="button" accessibilityState={{ expanded: visible }} onPress={() => setVisible(v => !v)} style={styles.evidenceToggle}><Text style={styles.text}>{label("evidence")} · {visible ? "−" : "+"}</Text></Pressable>{visible && <>
     {(interval.rep_events ?? []).map((event, i) => <Text key={`rep:${i}`} style={styles.text}>{progressTime(event.start_secs)}–{progressTime(event.end_secs)} · {label(event.complete ? "completeCycle" : "incompleteCycle")} · {event.evidence}</Text>)}
     {groups.flatMap(([kind, observations]) => (observations ?? []).map((o, i) => <Text key={`${kind}:${i}`} style={styles.text}>{label(kind)} · {progressTime(o.start_secs)}–{progressTime(o.end_secs)} · {o.evidence}</Text>))}
     {!(interval.rep_events?.length || groups.some(([, observations]) => observations?.length)) && <Text style={styles.text}>{label("unknown")}</Text>}
@@ -634,6 +634,7 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
+    minHeight: 44,
     gap: 8,
   },
   headerStatusChip: {
@@ -651,7 +652,7 @@ const styles = StyleSheet.create({
     borderColor: T.statusFreshBorder,
   },
   headerStatusChipText: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: "700",
     flexShrink: 1,
   },
@@ -694,19 +695,19 @@ const styles = StyleSheet.create({
     backgroundColor: T.statusFresh,
   },
   progressActionButton: {
-    minHeight: 40,
+    minHeight: 44,
     justifyContent: "center",
-    paddingVertical: 8,
-    paddingHorizontal: 11,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: 8,
     backgroundColor: T.surface,
   },
   batchButton: {
-    minHeight: 40,
+    minHeight: 44,
     justifyContent: "center",
-    paddingVertical: 8,
+    paddingVertical: 9,
     paddingHorizontal: 12,
     borderWidth: 1,
     borderColor: T.statusFreshBorder,
@@ -741,14 +742,22 @@ const styles = StyleSheet.create({
     backgroundColor: T.surface,
     gap: 8,
   },
-  restText: { color: T.inkMuted, fontSize: 11, flexShrink: 1 },
+  restText: { color: T.inkSecondary, fontSize: 12, flexShrink: 1 },
   compactButton: {
-    paddingVertical: 4,
-    paddingHorizontal: 8,
+    minHeight: 44,
+    justifyContent: "center",
+    paddingVertical: 8,
+    paddingHorizontal: 12,
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: 6,
     backgroundColor: T.surfaceMuted,
+  },
+  evidenceToggle: {
+    minHeight: 44,
+    justifyContent: "center",
+    alignSelf: "flex-start",
+    paddingRight: 8,
   },
   headerRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 },
   confirmedBadge: { color: T.statusFresh, fontSize: 12, fontWeight: "700" },
@@ -760,7 +769,7 @@ const styles = StyleSheet.create({
     borderColor: T.statusWarningBorder,
     backgroundColor: T.statusWarningBg,
   },
-  needsConfirmText: { color: T.statusWarning, fontSize: 11, fontWeight: "700", flexShrink: 1 },
+  needsConfirmText: { color: T.statusWarning, fontSize: 12, fontWeight: "700", flexShrink: 1 },
   aiObservedBadge: {
     paddingHorizontal: 8,
     paddingVertical: 3,
@@ -770,7 +779,7 @@ const styles = StyleSheet.create({
     borderColor: T.borderStrong,
     backgroundColor: T.surfaceMuted,
   },
-  aiObservedText: { color: T.inkSecondary, fontSize: 11, fontWeight: "600", flexShrink: 1 },
+  aiObservedText: { color: T.inkSecondary, fontSize: 12, fontWeight: "600", flexShrink: 1 },
   gap: { gap: 8 },
   title: { color: T.ink, fontWeight: "800", fontSize: 14, flexShrink: 1 },
   text: { color: T.inkSecondary, fontSize: 12, flexShrink: 1 },
@@ -786,7 +795,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.surfaceMuted,
   },
   button: {
-    paddingVertical: 9,
+    minHeight: 44,
+    justifyContent: "center",
+    paddingVertical: 10,
     paddingHorizontal: 12,
     borderWidth: 1,
     borderColor: T.borderStrong,
@@ -794,9 +805,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.surface,
   },
   saveNextButton: {
-    minHeight: 40,
+    minHeight: 44,
     justifyContent: "center",
-    paddingVertical: 9,
+    paddingVertical: 10,
     paddingHorizontal: 12,
     borderWidth: 1,
     borderColor: T.statusFreshBorder,

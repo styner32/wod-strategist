@@ -199,9 +199,9 @@ const styles = StyleSheet.create({
   },
   voltLabel: {
     color: T.voltInk,
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: "900",
-    letterSpacing: 0.6,
+    letterSpacing: 0.4,
     textTransform: "uppercase",
     flexShrink: 1,
   },

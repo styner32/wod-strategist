@@ -87,6 +87,7 @@
     "train": "훈련",
     "history": "기록",
     "stretches": "스트레칭",
+    "stretchesTab": "스트레칭",
     "profile": "프로필"
   },
   "home": {
@@ -189,7 +190,9 @@
     "videoCacheClear": "캐시 전체 비우기",
     "videoCacheClearConfirm": "캐시된 운동 영상을 모두 삭제하시겠습니까? 원본은 서버에 안전하게 보관되어 있습니다.",
     "videoCacheCleared": "동영상 캐시가 성공적으로 정리되었습니다.",
-    "videoCacheClearing": "캐시 정리 중..."
+    "videoCacheClearing": "캐시 정리 중...",
+    "developerTools": "개발자 · 저장소 진단",
+    "developerToolsHint": "디버깅용 로컬 저장소 점검 도구"
   },
   "profileEdit": {
     "editProfile": "프로필 수정",
@@ -468,6 +471,7 @@
     "archiveFailed": "보관에 실패했습니다. 다시 시도해주세요.",
     "archiveInProgress": "진행 중인 분석이 완료된 후 보관할 수 있습니다.",
     "mergePreparing": "병합 준비 중... 곧 세션이 표시됩니다.",
+    "generatedInKorean": "원문: 한국어",
     "fatigueBadge": "⚡ 피로도 %{score}%",
     "fatigueSummary": "피로도 %{score}% (%{state})",
     "fatigueCardTitle": "신체 부위별 피로도 / 부하",

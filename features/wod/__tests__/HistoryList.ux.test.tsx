@@ -10,10 +10,11 @@ import {
 } from "../historyPresentation";
 import type { AnalysisResult } from "../history";
 
+let mockLocale = "ko";
 jest.mock("@/features/i18n", () => ({
   t: (key: string, args?: Record<string, unknown>) =>
     args ? `${key}${JSON.stringify(args)}` : key,
-  useLocale: () => "ko",
+  useLocale: () => mockLocale,
 }));
 jest.mock("@/store/useProfileStore", () => ({ useProfileId: () => 1 }));
 jest.mock("@/store/useVideoQueue", () => ({
@@ -188,6 +189,7 @@ describe("mobile history presentation helpers", () => {
 
 describe("HistoryList UX enhancements", () => {
   beforeEach(() => {
+    mockLocale = "ko";
     jest.clearAllMocks();
   });
 
@@ -267,5 +269,16 @@ describe("HistoryList UX enhancements", () => {
     expect(view.getByText("history.noMatchingHistory")).toBeTruthy();
     fireEvent.press(view.getByText("history.clearFilter"));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Original: KO badge only in EN locale when AI text contains Korean", () => {
+    const main = makeItem();
+    const koView = render(<HistoryList data={[main]} loading={false} />);
+    expect(koView.queryByTestId(`content-lang-badge-${main.session_id}`)).toBeNull();
+
+    mockLocale = "en";
+    const enView = render(<HistoryList data={[main]} loading={false} />);
+    expect(enView.getByTestId(`content-lang-badge-${main.session_id}`)).toBeTruthy();
+    expect(enView.getByText("historyList.generatedInKorean")).toBeTruthy();
   });
 });

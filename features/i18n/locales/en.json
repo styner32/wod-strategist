@@ -87,6 +87,7 @@
     "train": "Train",
     "history": "History",
     "stretches": "Stretches",
+    "stretchesTab": "Stretch",
     "profile": "Profile"
   },
   "home": {
@@ -189,7 +190,9 @@
     "videoCacheClear": "Clear All Video Cache",
     "videoCacheClearConfirm": "Delete all cached workout videos? Originals remain safe on the server.",
     "videoCacheCleared": "All video cache cleared successfully.",
-    "videoCacheClearing": "Clearing cache..."
+    "videoCacheClearing": "Clearing cache...",
+    "developerTools": "Developer & Storage Diagnostics",
+    "developerToolsHint": "Local container inspection tools for debugging"
   },
   "profileEdit": {
     "editProfile": "Edit Profile",
@@ -468,6 +471,7 @@
     "archiveFailed": "Failed to archive. Please try again.",
     "archiveInProgress": "Cannot archive while analysis is in progress. Please try again after it finishes.",
     "mergePreparing": "Preparing merge... Your session will appear shortly.",
+    "generatedInKorean": "Original: KO",
     "fatigueBadge": "⚡ Fatigue %{score}%",
     "fatigueSummary": "Fatigue %{score}% (%{state})",
     "fatigueCardTitle": "Muscle Fatigue & Strain",

@@ -6,7 +6,7 @@ import { newWODScore } from "../../../shared/wodTraining";
 import { EnvironmentHistoryCard } from "../../environment/EnvironmentCard";
 import { ActivitySummaryCard } from "./ActivitySummaryCard";
 import { HeartRateSummaryCard } from "./HeartRateSummaryCard";
-import { t } from "@/features/i18n";
+import { t, useLocale } from "@/features/i18n";
 import { OriginalVideosPending } from "@/features/video/OriginalVideosPending";
 import * as FileSystem from "expo-file-system/legacy";
 import * as MediaLibrary from "expo-media-library/legacy";
@@ -169,6 +169,10 @@ const HIGHLIGHT_VARIANT_CONFIG: Record<
   "Key Moments": { emoji: "⭐", color: T.electricBlue },
 };
 
+function hasKoreanText(text?: string | null): boolean {
+  return Boolean(text && /[\uAC00-\uD7A3]/.test(text));
+}
+
 function HistoryCard({
   item,
   onArchive,
@@ -182,6 +186,7 @@ function HistoryCard({
   scrollViewRef?: React.RefObject<ScrollView | null>;
   currentOffsetRef?: React.MutableRefObject<number>;
 }) {
+  const locale = useLocale();
   const isFocused = Boolean(
     focusSessionId && item.session_id === focusSessionId,
   );
@@ -731,21 +736,35 @@ function HistoryCard({
         {/* Result-first summary hero: AI score strip, 1-line coaching, key scene jumps */}
         {isCompleted && (scoreMetrics.length > 0 || leadCoaching || repHighlights.length > 0) && (
           <View testID={`result-hero-${item.session_id}`} style={styles.resultHero}>
-            {scoreMetrics.length > 0 && (
+            {(scoreMetrics.length > 0 || (locale === "en" && hasKoreanText(leadCoaching || item.output))) && (
               <View style={styles.scoreStrip}>
-                <View style={styles.aiEvalPill}>
-                  <Text style={styles.aiEvalPillText}>
-                    {t("historyList.aiEvaluationBadge")}
-                  </Text>
-                </View>
-                {scoreMetrics.map((metric) => (
-                  <View key={metric.key} style={styles.scoreCell}>
-                    <Text style={styles.scoreCellLabel}>{t(metric.labelKey)}</Text>
-                    <Text style={styles.scoreCellValue}>
-                      {Math.round(metric.value)}
+                {scoreMetrics.length > 0 && (
+                  <>
+                    <View style={styles.aiEvalPill}>
+                      <Text style={styles.aiEvalPillText}>
+                        {t("historyList.aiEvaluationBadge")}
+                      </Text>
+                    </View>
+                    {scoreMetrics.map((metric) => (
+                      <View key={metric.key} style={styles.scoreCell}>
+                        <Text style={styles.scoreCellLabel}>{t(metric.labelKey)}</Text>
+                        <Text style={styles.scoreCellValue}>
+                          {Math.round(metric.value)}
+                        </Text>
+                      </View>
+                    ))}
+                  </>
+                )}
+                {locale === "en" && hasKoreanText(leadCoaching || item.output) && (
+                  <View
+                    testID={`content-lang-badge-${item.session_id}`}
+                    style={styles.contentLangBadge}
+                  >
+                    <Text style={styles.contentLangBadgeText}>
+                      {t("historyList.generatedInKorean")}
                     </Text>
                   </View>
-                ))}
+                )}
               </View>
             )}
             {leadCoaching && (
@@ -834,6 +853,18 @@ function HistoryCard({
             activeOpacity={0.8}
             onPress={() => setExpanded((p) => !p)}
           >
+            {!(isCompleted && (scoreMetrics.length > 0 || leadCoaching || repHighlights.length > 0)) &&
+              locale === "en" &&
+              hasKoreanText(item.output) && (
+                <View
+                  testID={`content-lang-badge-${item.session_id}`}
+                  style={[styles.contentLangBadge, { alignSelf: "flex-start", marginBottom: 6 }]}
+                >
+                  <Text style={styles.contentLangBadgeText}>
+                    {t("historyList.generatedInKorean")}
+                  </Text>
+                </View>
+              )}
             {expanded ? (
               <View style={styles.contentBody}>
                 <MarkdownText>{withoutWorkoutEvidence(item.output)}</MarkdownText>
@@ -2337,11 +2368,24 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 6,
   },
+  contentLangBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: T.borderStrong,
+    backgroundColor: T.surfaceMuted,
+  },
+  contentLangBadgeText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: T.inkSecondary,
+  },
   keyScenePill: {
-    minHeight: 36,
+    minHeight: 44,
     justifyContent: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     borderRadius: 8,
     borderWidth: 1,
     borderColor: T.electricBlueBorder,
@@ -2368,9 +2412,11 @@ const styles = StyleSheet.create({
 
   // Expand toggle
   expandHint: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: "800",
-    marginTop: 10,
+    minHeight: 44,
+    paddingVertical: 12,
+    marginTop: 6,
     textAlign: "center",
     letterSpacing: 0.3,
   },

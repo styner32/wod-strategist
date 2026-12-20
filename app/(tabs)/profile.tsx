@@ -63,6 +63,7 @@ export default function ProfileTab() {
   const [containerDirs, setContainerDirs] = useState<
     { name: string; path: string }[]
   >([]);
+  const [showDevTools, setShowDevTools] = useState(false);
   const [dirItems, setDirItems] = useState<Record<string, CacheItem[]>>({});
   const [showDir, setShowDir] = useState<Record<string, boolean>>({});
   const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
@@ -764,91 +765,118 @@ export default function ProfileTab() {
           </TacticalCard>
         </View>
 
-        {/* Debug: Storage Scanner */}
+        {/* Debug: Storage Scanner (collapsed by default) */}
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>🔧 DEBUG — STORAGE</Text>
-
           <TouchableOpacity
-            style={[styles.menuItem, scanning && { opacity: 0.5 }]}
-            onPress={handleScanStorage}
-            disabled={scanning || extracting}
+            testID="profile-developer-toggle"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showDevTools }}
+            style={[styles.menuItem, { minHeight: 48 }]}
+            onPress={() => setShowDevTools((prev) => !prev)}
+            activeOpacity={0.75}
           >
-            <View style={[styles.menuIconBox, { backgroundColor: T.statusFreshBg }]}>
-              <Text style={{ fontSize: 18 }}>🔍</Text>
-            </View>
-            <Text style={styles.menuItemText}>
-              {scanning ? "Scanning…" : "Scan Storage"}
-            </Text>
-            {scanning && <ActivityIndicator color={T.statusFresh} size="small" />}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.menuItem, extracting && { opacity: 0.5 }]}
-            onPress={handleExtractCache}
-            disabled={scanning || extracting}
-          >
-            <View style={[styles.menuIconBox, { backgroundColor: T.statusWarningBg }]}>
-              <Text style={{ fontSize: 18 }}>📦</Text>
-            </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.menuItemText}>
-                {extracting ? "Extracting…" : "Extract Cache → Documents"}
+                {t("profileTab.developerTools")}
               </Text>
-              {extracting && extractProgress ? (
-                <Text
-                  style={{ color: T.inkMuted, fontSize: 11, marginTop: 4 }}
-                  numberOfLines={1}
-                >
-                  {extractProgress}
-                </Text>
-              ) : null}
+              <Text
+                style={{
+                  color: T.inkSecondary,
+                  fontSize: 12,
+                  marginTop: 2,
+                }}
+              >
+                {t("profileTab.developerToolsHint")}
+              </Text>
             </View>
-            {extracting && <ActivityIndicator color={T.statusWarning} size="small" />}
+            <Text style={styles.chevron}>{showDevTools ? "▼" : "›"}</Text>
           </TouchableOpacity>
 
-          {/* Default directories */}
-          {renderDirManager("Documents")}
-          {renderDirManager("Library/Caches")}
-
-          {/* Discover all container directories */}
-          {containerDirs.length === 0 ? (
-            <TouchableOpacity
-              style={styles.menuItem}
-              onPress={async () => {
-                const dirs = await getContainerDirs();
-                setContainerDirs(dirs);
-              }}
-            >
-              <View
-                style={[styles.menuIconBox, { backgroundColor: T.surfaceMuted }]}
-              >
-                <Text style={{ fontSize: 18 }}>🔎</Text>
-              </View>
-              <Text style={styles.menuItemText}>Discover All Directories</Text>
-              <Text style={styles.chevron}>›</Text>
-            </TouchableOpacity>
-          ) : (
+          {showDevTools && (
             <>
-              {containerDirs
-                .filter(
-                  (d) => d.name !== "Documents" && d.name !== "Library/Caches",
-                )
-                .map((d) => renderDirManager(d.name))}
+              <TouchableOpacity
+                style={[styles.menuItem, scanning && { opacity: 0.5 }]}
+                onPress={handleScanStorage}
+                disabled={scanning || extracting}
+              >
+                <View style={[styles.menuIconBox, { backgroundColor: T.statusFreshBg }]}>
+                  <Text style={{ fontSize: 18 }}>🔍</Text>
+                </View>
+                <Text style={styles.menuItemText}>
+                  {scanning ? "Scanning…" : "Scan Storage"}
+                </Text>
+                {scanning && <ActivityIndicator color={T.statusFresh} size="small" />}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.menuItem, extracting && { opacity: 0.5 }]}
+                onPress={handleExtractCache}
+                disabled={scanning || extracting}
+              >
+                <View style={[styles.menuIconBox, { backgroundColor: T.statusWarningBg }]}>
+                  <Text style={{ fontSize: 18 }}>📦</Text>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.menuItemText}>
+                    {extracting ? "Extracting…" : "Extract Cache → Documents"}
+                  </Text>
+                  {extracting && extractProgress ? (
+                    <Text
+                      style={{ color: T.inkMuted, fontSize: 11, marginTop: 4 }}
+                      numberOfLines={1}
+                    >
+                      {extractProgress}
+                    </Text>
+                  ) : null}
+                </View>
+                {extracting && <ActivityIndicator color={T.statusWarning} size="small" />}
+              </TouchableOpacity>
+
+              {/* Default directories */}
+              {renderDirManager("Documents")}
+              {renderDirManager("Library/Caches")}
+
+              {/* Discover all container directories */}
+              {containerDirs.length === 0 ? (
+                <TouchableOpacity
+                  style={styles.menuItem}
+                  onPress={async () => {
+                    const dirs = await getContainerDirs();
+                    setContainerDirs(dirs);
+                  }}
+                >
+                  <View
+                    style={[styles.menuIconBox, { backgroundColor: T.surfaceMuted }]}
+                  >
+                    <Text style={{ fontSize: 18 }}>🔎</Text>
+                  </View>
+                  <Text style={styles.menuItemText}>Discover All Directories</Text>
+                  <Text style={styles.chevron}>›</Text>
+                </TouchableOpacity>
+              ) : (
+                <>
+                  {containerDirs
+                    .filter(
+                      (d) => d.name !== "Documents" && d.name !== "Library/Caches",
+                    )
+                    .map((d) => renderDirManager(d.name))}
+                </>
+              )}
+
+              <Text
+                style={{
+                  color: T.inkSecondary,
+                  fontSize: 12,
+                  marginTop: 8,
+                  lineHeight: 17,
+                }}
+              >
+                Step 1: Scan to see where hidden data lives.{"\n"}
+                Step 2: Extract to copy cache → Documents.{"\n"}
+                Step 3: Manage items to selectively or bulk delete.
+              </Text>
             </>
           )}
-
-          <Text
-            style={{
-              color: T.inkMuted,
-              fontSize: 11,
-              marginTop: 8,
-              lineHeight: 16,
-            }}
-          >
-            Step 1: Scan to see where hidden data lives.{"\n"}
-            Step 2: Extract to copy cache → Documents.{"\n"}
-            Step 3: Manage items to selectively or bulk delete.
-          </Text>
         </View>
 
         {/* Session & Account Deletion Actions */}
@@ -893,9 +921,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.electricBlue,
   },
   eyebrowText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 1.0,
     color: T.electricBlue,
     textTransform: "uppercase",
     flexShrink: 1,

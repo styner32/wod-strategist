@@ -92,7 +92,7 @@ describe("Home Dashboard", () => {
       recent_workouts: [],
     });
 
-    const { getByTestId, getByText, queryByText } = render(<Dashboard />);
+    const { getByTestId, getByText, queryByText, toJSON } = render(<Dashboard />);
 
     await waitFor(() =>
       expect(mockFetchProfileReadiness).toHaveBeenCalledWith(
@@ -116,6 +116,25 @@ describe("Home Dashboard", () => {
     );
     expect(getByText("home.startWorkout")).toBeTruthy();
     expect(getByText("home.launchAction")).toBeTruthy();
+    expect(queryByText("home.fastEntry")).toBeNull();
+
+    // Start Workout hero appears before BLE HR card in the rendered tree
+    const order: string[] = [];
+    const visit = (node: any) => {
+      if (!node) return;
+      if (typeof node === "string") {
+        order.push(node);
+        return;
+      }
+      if (node.props?.testID) order.push(node.props.testID);
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    };
+    visit(toJSON());
+    expect(order.indexOf("home-start-workout-cta")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("mock-ble-hr-card")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("home-start-workout-cta")).toBeLessThan(
+      order.indexOf("mock-ble-hr-card"),
+    );
 
     fireEvent.press(startCta);
     expect(mockRouterPush).toHaveBeenCalledWith("/workout/setup");

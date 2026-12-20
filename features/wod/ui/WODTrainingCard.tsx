@@ -32,7 +32,7 @@ export function WODTrainingCard({ sessionId, profileId, scoreJSON }: { sessionId
   };
   const comparison = loads?.comparison;
   return <View style={styles.card}>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)}><Text style={styles.title}>{t("wodTraining.title")} · {expanded ? "−" : "+"}</Text></Pressable>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)} style={styles.accordionHeader}><Text style={styles.title}>{t("wodTraining.title")} · {expanded ? "−" : "+"}</Text></Pressable>
     <Text style={styles.text}>{t("wodTraining.start", { time: wodSeconds(score.wod_start.seconds) })}</Text>
     <Text style={styles.text}>{t("wodTraining.intensity", { score: score.intensity ?? t("wodTraining.unknown") })}</Text>
     {expanded && <>
@@ -64,10 +64,18 @@ const styles = StyleSheet.create({
     marginVertical: 8,
     gap: 8,
   },
+  accordionHeader: {
+    minHeight: 44,
+    justifyContent: "center",
+  },
   title: { color: T.ink, fontWeight: "800", fontSize: 14, flexShrink: 1 },
   text: { color: T.inkSecondary, fontSize: 12, flexShrink: 1 },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   choice: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderRadius: 8,
@@ -85,6 +93,8 @@ const styles = StyleSheet.create({
   },
   saveButton: {
     alignSelf: "flex-start",
+    minHeight: 44,
+    justifyContent: "center",
     paddingVertical: 10,
     paddingHorizontal: 16,
     borderRadius: 10,

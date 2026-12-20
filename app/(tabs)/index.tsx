@@ -209,9 +209,6 @@ export default function Dashboard() {
             <IconSymbol name="chevron.down" size={18} color={T.inkMuted} />
           </TacticalPressable>
 
-          {/* BLE Heart Rate Telemetry Strip */}
-          <HomeBleHeartRateCard />
-
           {/* Primary Action HERO Bento */}
           <TacticalCard style={styles.heroCard}>
             <View style={styles.heroAccentGlow} pointerEvents="none" />
@@ -230,11 +227,17 @@ export default function Dashboard() {
             <VoltButton
               testID="home-start-workout-cta"
               label={t("home.launchAction")}
-              rightBadgeText={t("home.fastEntry")}
               leftIcon={
                 <IconSymbol
                   name="play.circle.fill"
                   size={20}
+                  color={T.voltInk}
+                />
+              }
+              rightIcon={
+                <IconSymbol
+                  name="arrow.right"
+                  size={18}
                   color={T.voltInk}
                 />
               }
@@ -294,6 +297,9 @@ export default function Dashboard() {
             hasProfile={Boolean(activeProfile)}
             onPressHistory={() => router.push("/history")}
           />
+
+          {/* BLE Heart Rate Telemetry Strip */}
+          <HomeBleHeartRateCard />
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -334,10 +340,10 @@ const styles = StyleSheet.create({
   },
   eyebrowText: {
     fontFamily: Fonts?.mono,
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "700",
-    letterSpacing: 1.2,
-    color: T.inkMuted,
+    letterSpacing: 1.0,
+    color: T.inkSecondary,
     textTransform: "uppercase",
   },
   brandTitleRow: {
@@ -378,8 +384,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: T.borderStrong,
     borderRadius: 12,
+    minHeight: 44,
+    minWidth: 44,
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 8,
+    justifyContent: "center",
+    alignItems: "center",
   },
   langToggleText: {
     color: T.ink,
@@ -394,8 +404,9 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     borderWidth: 1,
     borderColor: T.border,
+    minHeight: 48,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 8,
     flexDirection: "row",
     alignItems: "center",
     shadowColor: "#0F172A",
@@ -454,8 +465,8 @@ const styles = StyleSheet.create({
   },
   profileMeta: {
     fontFamily: Fonts?.mono,
-    color: T.inkMuted,
-    fontSize: 11,
+    color: T.inkSecondary,
+    fontSize: 12,
     fontWeight: "600",
     marginTop: 2,
     flexShrink: 1,
@@ -507,7 +518,7 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
   },
   heroSubtitle: {
-    color: T.inkMuted,
+    color: T.inkSecondary,
     fontSize: 13,
     fontWeight: "500",
     marginTop: 4,
@@ -523,6 +534,7 @@ const styles = StyleSheet.create({
   },
   quickSplitBtn: {
     flex: 1,
+    minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
