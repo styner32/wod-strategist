@@ -76,8 +76,8 @@ npx jest --runInBand --silent --runTestsByPath \
   features/wod/__tests__/HistoryList.highlightPolling.test.tsx \
   app/workout/__tests__/setup.redesign.test.tsx \
   'app/(tabs)/__tests__/index.test.tsx' \
-  app/workout/__tests__/visionTestPage.original.test.tsx \
-  app/workout/__tests__/visionTestPage.feedbackOverlay.test.tsx \
+  app/workout/__tests__/record.original.test.tsx \
+  app/workout/__tests__/record.feedbackOverlay.test.tsx \
   features/wod/__tests__/ProcessingSection.test.tsx \
   features/wod/api.test.ts \
   features/environment/__tests__/observation.test.ts \

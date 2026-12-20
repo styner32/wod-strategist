@@ -1,4 +1,5 @@
 import { IconSymbol } from "@/components/ui/icon-symbol";
+import { TacticalSkeletonList } from "@/components/ui/TacticalSkeleton";
 import {
   animateTacticalLayout,
   triggerLightHaptic,
@@ -88,6 +89,7 @@ export function HomeReadinessCard({
           <ActivityIndicator color={T.electricBlue} size="small" />
           <Text style={styles.loadingText}>{t("home.readinessLoading")}</Text>
         </View>
+        <TacticalSkeletonList variant="readiness" />
       </View>
     );
   }

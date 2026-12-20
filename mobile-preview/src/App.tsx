@@ -8,6 +8,7 @@ import HomeTab from "@/app/(tabs)/index";
 import ProfileTab from "@/app/(tabs)/profile";
 import StretchesTab from "@/app/(tabs)/stretches";
 import TrainTab from "@/app/(tabs)/train";
+import HistorySessionDetailScreen from "@/app/history/[sessionId]";
 import StretchDetailScreen from "@/app/stretch/[key]";
 import WorkoutPlayerPage from "@/app/workout/player";
 import { TacticalTheme } from "@/constants/theme";
@@ -85,7 +86,8 @@ export function App() {
 
   const isPlayerRoute = route.pathname === "/workout/player";
   const isStretchDetail = route.pathname === "/stretch/[key]";
-  const isTabRoute = !isPlayerRoute && !isStretchDetail;
+  const isHistoryDetail = route.pathname === "/history/[sessionId]";
+  const isTabRoute = !isPlayerRoute && !isStretchDetail && !isHistoryDetail;
 
   let content: React.ReactNode;
   if (bootState === "loading") {
@@ -113,6 +115,14 @@ export function App() {
             <TabLayout />
           </View>
         </FocusContext.Provider>
+
+        {isHistoryDetail ? (
+          <FocusContext.Provider value>
+            <View style={styles.overlayScreen}>
+              <HistorySessionDetailScreen />
+            </View>
+          </FocusContext.Provider>
+        ) : null}
 
         {isStretchDetail ? (
           <FocusContext.Provider value>

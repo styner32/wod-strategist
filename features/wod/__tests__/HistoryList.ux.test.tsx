@@ -1,7 +1,7 @@
 import React from "react";
 import { fireEvent, render } from "@testing-library/react-native";
 import { router } from "expo-router";
-import { HistoryList } from "../ui/HistoryList";
+import { HistoryList, HistorySessionDetail } from "../ui/HistoryList";
 import {
   countSectionKinds,
   extractMobileLeadCoaching,
@@ -280,5 +280,43 @@ describe("HistoryList UX enhancements", () => {
     const enView = render(<HistoryList data={[main]} loading={false} />);
     expect(enView.getByTestId(`content-lang-badge-${main.session_id}`)).toBeTruthy();
     expect(enView.getByText("historyList.generatedInKorean")).toBeTruthy();
+  });
+
+  it("renders compact history rows and routes to dedicated session detail and confirm tab", () => {
+    const main = makeItem();
+    const view = render(
+      <HistoryList data={[main]} loading={false} variant="compact" />,
+    );
+
+    expect(view.getByTestId(`compact-history-row-${main.session_id}`)).toBeTruthy();
+    expect(view.getByText("78")).toBeTruthy();
+    fireEvent.press(view.getByText("historyList.confirmIntervalsCta"));
+    expect(router.push).toHaveBeenCalledWith({
+      pathname: "/history/[sessionId]",
+      params: { sessionId: main.session_id, tab: "confirm" },
+    });
+
+    fireEvent.press(view.getByTestId(`compact-history-row-${main.session_id}`));
+    expect(router.push).toHaveBeenCalledWith({
+      pathname: "/history/[sessionId]",
+      params: { sessionId: main.session_id },
+    });
+  });
+
+  it("renders HistorySessionDetail with hero score bars and tab switching", () => {
+    const main = makeItem();
+    const view = render(<HistorySessionDetail item={main} initialTab="summary" />);
+
+    expect(view.getByTestId(`session-detail-${main.session_id}`)).toBeTruthy();
+    expect(view.getByText("78")).toBeTruthy();
+    expect(view.getByText("history.coachNotesTitle")).toBeTruthy();
+
+    fireEvent.press(view.getByTestId("detail-tab-confirm"));
+    expect(
+      view.getByTestId("detail-tab-confirm").props.accessibilityState.selected,
+    ).toBe(true);
+
+    fireEvent.press(view.getByTestId("detail-tab-metrics"));
+    expect(view.getByText(main.session_id)).toBeTruthy();
   });
 });

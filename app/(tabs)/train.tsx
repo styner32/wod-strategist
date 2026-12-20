@@ -2,11 +2,18 @@ import { IconSymbol } from "@/components/ui/icon-symbol";
 import { TacticalPressable } from "@/components/ui/TacticalBento";
 import { Fonts, TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
+import { subscribeHistoryChanges } from "@/features/wod/archiveStates";
+import {
+  fetchAnalysisHistory,
+  type AnalysisResult,
+} from "@/features/wod/history";
+import { resolveHistoryTitle } from "@/features/wod/historyPresentation";
+import { useProfileId } from "@/store/useProfileStore";
 import { useVideoQueue } from "@/store/useVideoQueue";
 import { router } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import React from "react";
-import { ScrollView, StyleSheet, Text, View } from "react-native";
+import React, { useCallback, useEffect, useState } from "react";
+import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 const T = TacticalTheme.light;
@@ -14,7 +21,37 @@ const monoFont = Fonts?.mono ?? "monospace";
 
 export default function TrainScreen() {
   useLocale();
+  const profileId = useProfileId();
   const queueCount = useVideoQueue((s) => s.items.length);
+  const [recentSessions, setRecentSessions] = useState<AnalysisResult[]>([]);
+
+  const loadRecent = useCallback(async () => {
+    if (!profileId) {
+      setRecentSessions([]);
+      return;
+    }
+    try {
+      const items = await fetchAnalysisHistory(profileId, 3);
+      setRecentSessions(
+        items.filter((entry) => entry.status === "COMPLETED").slice(0, 2),
+      );
+    } catch {
+      // Optional quick-resume section; keep Train actions usable offline
+    }
+  }, [profileId]);
+
+  useEffect(() => {
+    void loadRecent();
+  }, [loadRecent]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeHistoryChanges((pid) => {
+      if (pid === profileId) {
+        void loadRecent();
+      }
+    });
+    return unsubscribe;
+  }, [profileId, loadRecent]);
 
   return (
     <SafeAreaView style={styles.container} edges={["top", "left", "right"]}>
@@ -110,6 +147,87 @@ export default function TrainScreen() {
             <Text style={styles.chevron}>›</Text>
           </TacticalPressable>
         </View>
+        {/* Recent Sessions Quick Resume */}
+        {recentSessions.length > 0 && (
+          <View style={styles.section}>
+            <View style={styles.sectionHeaderRow}>
+              <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>
+                {t("train.recentSessions")}
+              </Text>
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.viewAllBtn}
+                onPress={() => router.push("/(tabs)/history" as any)}
+              >
+                <Text style={styles.viewAllBtnText}>
+                  {t("train.viewAllHistory")}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {recentSessions.map((session) => {
+              const needsConfirm = Boolean(session.input_status?.performance_missing);
+              const dateObj = new Date(session.workout_at || session.created_at);
+              const dateLabel = Number.isNaN(dateObj.getTime())
+                ? ""
+                : dateObj.toLocaleDateString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                  });
+              return (
+                <TacticalPressable
+                  key={session.session_id}
+                  testID={`train-recent-session-${session.session_id}`}
+                  haptic
+                  style={styles.recentCard}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/history/[sessionId]" as any,
+                      params: needsConfirm
+                        ? { sessionId: session.session_id, tab: "confirm" }
+                        : { sessionId: session.session_id },
+                    })
+                  }
+                >
+                  <View style={styles.cardBody}>
+                    <Text style={styles.recentTitle} numberOfLines={1}>
+                      {resolveHistoryTitle(session)}
+                    </Text>
+                    <Text style={styles.recentMeta}>
+                      {dateLabel}
+                      {dateLabel ? " · " : ""}
+                      {needsConfirm
+                        ? t("train.continueConfirm")
+                        : t("train.reviewSession")}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.recentPill,
+                      needsConfirm
+                        ? styles.recentPillWarn
+                        : styles.recentPillDone,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.recentPillText,
+                        needsConfirm
+                          ? styles.recentPillWarnText
+                          : styles.recentPillDoneText,
+                      ]}
+                    >
+                      {needsConfirm
+                        ? t("workoutProgress.legendNeedsCheck")
+                        : `✓ ${t("workoutProgress.legendConfirmed")}`}
+                    </Text>
+                  </View>
+                  <Text style={styles.chevron}>›</Text>
+                </TacticalPressable>
+              );
+            })}
+          </View>
+        )}
       </ScrollView>
     </SafeAreaView>
   );
@@ -136,9 +254,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.electricBlue,
   },
   eyebrowText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 1.0,
     color: T.electricBlue,
     textTransform: "uppercase",
     flexShrink: 1,
@@ -278,4 +396,68 @@ const styles = StyleSheet.create({
     fontFamily: monoFont,
   },
   chevron: { color: T.inkMuted, fontSize: 22, fontWeight: "600", marginLeft: 4 },
+  sectionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 10,
+  },
+  viewAllBtn: {
+    minHeight: 44,
+    justifyContent: "center",
+    paddingHorizontal: 4,
+  },
+  viewAllBtnText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: T.electricBlue,
+  },
+  recentCard: {
+    backgroundColor: T.surface,
+    borderWidth: 1,
+    borderColor: T.border,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    minHeight: 56,
+    borderRadius: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginBottom: 8,
+  },
+  recentTitle: {
+    color: T.ink,
+    fontSize: 14,
+    fontWeight: "800",
+    flexShrink: 1,
+  },
+  recentMeta: {
+    color: T.inkSecondary,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  recentPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  recentPillWarn: {
+    backgroundColor: T.statusWarningBg,
+    borderColor: T.statusWarningBorder,
+  },
+  recentPillDone: {
+    backgroundColor: T.volt,
+    borderColor: T.voltBorder,
+  },
+  recentPillText: {
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  recentPillWarnText: {
+    color: T.statusWarning,
+  },
+  recentPillDoneText: {
+    color: T.voltInk,
+  },
 });

@@ -31,7 +31,7 @@ export default function RootLayout() {
     // Hydrate auth first — profile hydration happens after auth is confirmed
     useAuthStore.getState().hydrate();
     // Lock the entire app to portrait by default.
-    // Individual screens (e.g. visionTestPage) can override this.
+    // Individual screens (e.g. workout/record) can override this.
     ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
   }, []);
 
@@ -115,7 +115,7 @@ export default function RootLayout() {
           }}
         />
         <Stack.Screen
-          name="workout/visionTestPage"
+          name="workout/record"
           options={{
             headerShown: false,
             presentation: "fullScreenModal",
@@ -161,6 +161,15 @@ export default function RootLayout() {
           name="stretch/[key]"
           options={{
             title: t("stretches.detailTitle"),
+            presentation: "card",
+            animation: "slide_from_right",
+            contentStyle: { backgroundColor: TacticalTheme.light.canvas },
+          }}
+        />
+        <Stack.Screen
+          name="history/[sessionId]"
+          options={{
+            headerShown: false,
             presentation: "card",
             animation: "slide_from_right",
             contentStyle: { backgroundColor: TacticalTheme.light.canvas },

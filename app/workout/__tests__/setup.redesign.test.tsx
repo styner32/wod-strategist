@@ -445,6 +445,7 @@ describe("WorkoutSetup redesign", () => {
       fireEvent.press(view.getByTestId("setup-start-workout-btn"));
     });
     expect(mockRouterPush).toHaveBeenCalledTimes(1);
+    expect(mockRouterPush.mock.calls[0][0].pathname).toBe("/workout/record");
     const rawParam = mockRouterPush.mock.calls[0][0].params.recordingSetup as string;
     await expect(
       validateRecordingSetup(decodeURIComponent(rawParam), { ownerUserId: 1, profileId: 7 }),

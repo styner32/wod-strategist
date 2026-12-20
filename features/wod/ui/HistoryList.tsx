@@ -22,6 +22,7 @@ import {
   ActivityIndicator,
   Alert,
   AppState,
+  Pressable,
   ScrollView,
   SectionList,
   StyleSheet,
@@ -31,6 +32,7 @@ import {
 } from "react-native";
 
 import { MarkdownText } from "@/components/ui/MarkdownText";
+import { TacticalSkeletonList } from "@/components/ui/TacticalSkeleton";
 import { TacticalTheme, getTacticalFatigueTone } from "@/constants/theme";
 import { normalizeStretchKey } from "@/features/stretch/normalize";
 import { useHasPendingMerge, useMergeStatus } from "@/store/useMergeStatus";
@@ -173,27 +175,38 @@ function hasKoreanText(text?: string | null): boolean {
   return Boolean(text && /[\uAC00-\uD7A3]/.test(text));
 }
 
+export type HistoryDetailTab = "summary" | "confirm" | "metrics";
+
 function HistoryCard({
   item,
   onArchive,
   focusSessionId,
   scrollViewRef,
   currentOffsetRef,
+  detailMode = false,
+  initialTab = "summary",
 }: {
   item: AnalysisResult;
   onArchive?: (id: number) => void;
   focusSessionId?: string;
   scrollViewRef?: React.RefObject<ScrollView | null>;
   currentOffsetRef?: React.MutableRefObject<number>;
+  detailMode?: boolean;
+  initialTab?: HistoryDetailTab;
 }) {
   const locale = useLocale();
   const isFocused = Boolean(
-    focusSessionId && item.session_id === focusSessionId,
+    !detailMode && focusSessionId && item.session_id === focusSessionId,
   );
   const [expanded, setExpanded] = useState(isFocused);
+  const [activeTab, setActiveTab] = useState<HistoryDetailTab>(initialTab);
   const [showOriginal, setShowOriginal] = useState(false);
   const [highlighted, setHighlighted] = useState(false);
   const cardRef = useRef<View>(null);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab, item.session_id]);
 
   useEffect(() => {
     if (isFocused) {
@@ -263,9 +276,11 @@ function HistoryCard({
   const [relatedWods, setRelatedWods] = useState<any[]>([]);
   const [relatedFetched, setRelatedFetched] = useState(false);
 
+  const shouldFetchRelated = detailMode ? activeTab === "summary" : expanded;
+
   useEffect(() => {
     if (
-      expanded &&
+      shouldFetchRelated &&
       isCompleted &&
       item.analysis_type === "wod" &&
       !relatedFetched &&
@@ -285,7 +300,7 @@ function HistoryCard({
         .catch(() => {});
     }
   }, [
-    expanded,
+    shouldFetchRelated,
     isCompleted,
     item.analysis_type,
     item.profile_id,
@@ -561,6 +576,710 @@ function HistoryCard({
       ? selectMobileRepresentativeHighlights(item.highlight_segments, 2)
       : [];
   const dateSource = item.workout_at || item.created_at;
+  const showKoreanOriginBadge =
+    locale === "en" && hasKoreanText(leadCoaching || item.output);
+
+  if (detailMode) {
+    const overallScore =
+      wodScore && typeof wodScore.overall === "number" && Number.isFinite(wodScore.overall)
+        ? Math.round(wodScore.overall)
+        : null;
+    const subScoreBars = scoreMetrics.filter((m) => m.key !== "overall");
+    const preferredVideoKind = availableVideos.includes("hardsubbed")
+      ? "hardsubbed"
+      : availableVideos.includes("merged")
+        ? "merged"
+        : "encoded";
+    const canWatch =
+      isCompleted &&
+      item.analysis_type !== "injury_supplement" &&
+      (availableVideos.includes("merged") ||
+        availableVideos.includes("hardsubbed") ||
+        availableVideos.includes("encoded"));
+    const confirmTabBadge =
+      inputStatus && inputStatus.exercise_interval_count > 0
+        ? inputStatus.performance_missing
+          ? `${inputStatus.confirmed_interval_count}/${inputStatus.exercise_interval_count}`
+          : `✓`
+        : null;
+
+    return (
+      <View style={styles.detailWrap} testID={`session-detail-${item.session_id}`}>
+        {/* Hero Summary Card */}
+        <View style={styles.detailHeroCard}>
+          <View style={styles.detailHeroTop}>
+            <View style={styles.detailHeroBadges}>
+              <View style={styles.aiEvalPill}>
+                <Text style={styles.aiEvalPillText}>
+                  {t("historyList.aiEvaluationBadge")}
+                </Text>
+              </View>
+              {showKoreanOriginBadge && (
+                <View
+                  testID={`content-lang-badge-${item.session_id}`}
+                  style={styles.contentLangBadge}
+                >
+                  <Text style={styles.contentLangBadgeText}>
+                    {t("historyList.generatedInKorean")}
+                  </Text>
+                </View>
+              )}
+              {item.session_fatigue && fatigueTone && (
+                <View
+                  style={[
+                    styles.fatiguePill,
+                    styles.aiDashedPill,
+                    item.session_fatigue.status === "insufficient_evidence"
+                      ? {
+                          backgroundColor: T.surfaceContainer,
+                          borderColor: T.borderStrong,
+                        }
+                      : {
+                          backgroundColor: fatigueTone.bg,
+                          borderColor: fatigueTone.border,
+                        },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.fatiguePillText,
+                      item.session_fatigue.status === "insufficient_evidence"
+                        ? { color: T.inkSecondary }
+                        : { color: fatigueTone.fg },
+                    ]}
+                  >
+                    {item.session_fatigue.status === "insufficient_evidence"
+                      ? `⚡ ${t("historyList.insufficientEvidence")}`
+                      : `⚡ ${item.session_fatigue.state_ko || item.session_fatigue.state} ${
+                          item.session_fatigue.status === "available"
+                            ? `${item.session_fatigue.overall_score}/100`
+                            : `${item.session_fatigue.overall_score}%`
+                        }`}
+                  </Text>
+                </View>
+              )}
+            </View>
+            {overallScore != null && (
+              <View style={styles.detailHeadlineScoreBox}>
+                <Text style={styles.detailHeadlineScoreValue}>{overallScore}</Text>
+                <Text style={styles.detailHeadlineScoreUnit}>/100</Text>
+              </View>
+            )}
+          </View>
+
+          {subScoreBars.length > 0 && (
+            <View style={styles.detailSubScoreList}>
+              {subScoreBars.map((metric) => {
+                const val = Math.min(100, Math.max(0, Math.round(metric.value)));
+                return (
+                  <View key={metric.key} style={styles.detailSubScoreRow}>
+                    <Text style={styles.detailSubScoreLabel}>{t(metric.labelKey)}</Text>
+                    <View style={styles.detailSubScoreTrack}>
+                      <View style={[styles.detailSubScoreFill, { width: `${val}%` }]} />
+                    </View>
+                    <Text style={styles.detailSubScoreVal}>{val}</Text>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+
+          {leadCoaching && (
+            <Text style={styles.detailLeadCoaching} numberOfLines={3}>
+              {leadCoaching}
+            </Text>
+          )}
+
+          {(canWatch || repHighlights.length > 0) && (
+            <View style={styles.detailActionGroup}>
+              {canWatch && (
+                <TouchableOpacity
+                  style={styles.watchBtn}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/workout/player",
+                      params: {
+                        sessionId: item.session_id,
+                        profileId: String(item.profile_id ?? 0),
+                        videoKind: preferredVideoKind,
+                      },
+                    })
+                  }
+                  activeOpacity={0.85}
+                >
+                  <Text style={styles.watchBtnText}>
+                    {t("historyList.watchWorkout")}
+                  </Text>
+                </TouchableOpacity>
+              )}
+              {repHighlights.length > 0 && (
+                <View style={styles.keyScenesRow}>
+                  {repHighlights.map((hl, idx) => (
+                    <TouchableOpacity
+                      key={`${hl.startSeconds}-${idx}`}
+                      accessibilityRole="button"
+                      style={styles.keyScenePill}
+                      activeOpacity={0.8}
+                      onPress={() =>
+                        router.push({
+                          pathname: "/workout/player",
+                          params: {
+                            sessionId: item.session_id,
+                            profileId: String(item.profile_id ?? 0),
+                            videoKind: "merged",
+                            startSecs: String(
+                              getHighlightSeekTime(
+                                hl.startSeconds,
+                                undefined,
+                                hl.version,
+                              ),
+                            ),
+                            endSecs: String(hl.endSeconds),
+                          },
+                        })
+                      }
+                    >
+                      <Text style={styles.keyScenePillText}>
+                        ▶ {t("historyList.jumpToScene", { time: hl.start })}
+                        {hl.movement ? ` · ${hl.movement}` : ""}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              )}
+            </View>
+          )}
+        </View>
+
+        {/* 3-Tab Segmented Bar */}
+        <View style={styles.detailTabBar} accessibilityRole="tablist">
+          {(
+            [
+              { id: "summary", label: t("history.detailTabSummary") },
+              {
+                id: "confirm",
+                label: t("history.detailTabConfirm"),
+                badge: confirmTabBadge,
+              },
+              { id: "metrics", label: t("history.detailTabMetrics") },
+            ] as { id: HistoryDetailTab; label: string; badge?: string | null }[]
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                testID={`detail-tab-${tab.id}`}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setActiveTab(tab.id)}
+                style={[styles.detailTabItem, active && styles.detailTabItemActive]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.detailTabText, active && styles.detailTabTextActive]}
+                >
+                  {tab.label}
+                </Text>
+                {tab.badge && (
+                  <View
+                    style={[
+                      styles.detailTabBadge,
+                      inputStatus?.performance_missing
+                        ? styles.detailTabBadgeWarn
+                        : styles.detailTabBadgeDone,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.detailTabBadgeText,
+                        inputStatus?.performance_missing
+                          ? styles.detailTabBadgeWarnText
+                          : styles.detailTabBadgeDoneText,
+                      ]}
+                    >
+                      {tab.badge}
+                    </Text>
+                  </View>
+                )}
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* Tab: Summary */}
+        {activeTab === "summary" && (
+          <View style={styles.detailTabPane}>
+            {!hasOutput && item.status === "FAILED" && (
+              <View style={styles.failedBanner}>
+                <Text style={styles.failedText}>
+                  {t("historyList.analysisFailed")}
+                </Text>
+              </View>
+            )}
+            {item.status === "FAILED" && item.profile_id && (
+              <TouchableOpacity
+                style={[styles.retryBtn, retrying && { opacity: 0.5 }]}
+                disabled={retrying}
+                onPress={async () => {
+                  try {
+                    setRetrying(true);
+                    await retryAnalysis(item.session_id, item.profile_id!);
+                    Alert.alert(t("upload.success"), t("historyList.retryStarted"));
+                  } catch {
+                    Alert.alert(t("common.error"), t("historyList.retryFailed"));
+                  } finally {
+                    setRetrying(false);
+                  }
+                }}
+                activeOpacity={0.8}
+              >
+                {retrying ? (
+                  <ActivityIndicator size="small" color={T.statusFatigued} />
+                ) : (
+                  <Text style={styles.retryBtnText}>
+                    {t("historyList.retryAnalysis")}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            )}
+            {!hasOutput && item.status === "PENDING" && (
+              <View style={styles.pendingBanner}>
+                <ActivityIndicator size="small" color={T.statusWarning} />
+                <Text style={styles.pendingText}>
+                  {t("historyList.analysisInProgress")}
+                </Text>
+              </View>
+            )}
+
+            <WODTrainingCard
+              key={item.session_id}
+              sessionId={item.session_id}
+              profileId={item.profile_id}
+              scoreJSON={item.session_score}
+            />
+
+            {hasOutput && (
+              <View style={styles.detailSectionCard}>
+                <Text style={styles.detailSectionTitle}>
+                  {t("history.coachNotesTitle")}
+                </Text>
+                {expanded ? (
+                  <View style={styles.contentBody}>
+                    <MarkdownText>{withoutWorkoutEvidence(item.output)}</MarkdownText>
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      style={styles.detailInlineBtn}
+                      onPress={() => setShowOriginal((v) => !v)}
+                    >
+                      <Text style={styles.detailInlineBtnText}>
+                        {t("workoutProgress.originalAnalysis")}
+                      </Text>
+                    </TouchableOpacity>
+                    {showOriginal && (
+                      <Text selectable style={styles.detailOriginalText}>
+                        {item.output}
+                      </Text>
+                    )}
+                    {item.session_fatigue && (
+                      <WorkoutFatigueCard fatigue={item.session_fatigue} />
+                    )}
+                    {hasInjuryOutput && (
+                      <View
+                        style={[
+                          styles.injurySection,
+                          { borderTopColor: hrDividerColor },
+                        ]}
+                      >
+                        <View style={styles.injurySectionHeader}>
+                          <Text style={styles.injurySectionLabel}>
+                            {t("historyList.injuryAnalysis")}
+                          </Text>
+                        </View>
+                        <MarkdownText color={T.heartRose} accentColor={T.heartRose}>
+                          {item.injury_output!}
+                        </MarkdownText>
+                      </View>
+                    )}
+                    <StretchRecommendationsCard
+                      recommendations={stretchRecommendations}
+                      onPressItem={(rec) => {
+                        router.push({
+                          pathname: "/stretch/[key]" as any,
+                          params: {
+                            key: normalizeStretchKey(rec.stretch),
+                            name: rec.stretch,
+                          },
+                        });
+                      }}
+                    />
+                    <RelatedWodsCard related={relatedWods} />
+                  </View>
+                ) : (
+                  <Text
+                    style={[styles.previewText, { color: previewColor }]}
+                    numberOfLines={3}
+                  >
+                    {stripMarkdown(withoutWorkoutEvidence(item.output))}
+                  </Text>
+                )}
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  style={styles.detailExpandBtn}
+                  onPress={() => setExpanded((p) => !p)}
+                >
+                  <Text style={styles.detailExpandBtnText}>
+                    {expanded
+                      ? t("historyList.collapseFullReport")
+                      : t("historyList.openFullReport")}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {isCompleted &&
+              item.analysis_type === "wod" &&
+              !item.archived_at &&
+              !!item.profile_id && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  style={styles.detailSecondaryBtn}
+                  onPress={() => setShareVisible(true)}
+                  activeOpacity={0.85}
+                >
+                  <Text style={styles.detailSecondaryBtnText}>
+                    {t("workoutShare.askAI")}
+                  </Text>
+                </TouchableOpacity>
+              )}
+          </View>
+        )}
+
+        {/* Tab: Confirm Intervals */}
+        {activeTab === "confirm" && (
+          <View style={styles.detailTabPane}>
+            {isCompleted ? (
+              <WorkoutProgressCard
+                key={`progress:${item.profile_id}:${item.session_id}`}
+                sessionId={item.session_id}
+                profileId={item.profile_id}
+                wodDescription={item.wod_description}
+                inputStatus={item.input_status}
+                defaultExpanded
+                standalone
+                onConfirmed={() => {
+                  if (item.profile_id) notifyHistoryChanged(item.profile_id);
+                }}
+                onReviewVideo={
+                  availableVideos.includes("merged")
+                    ? (start, end) =>
+                        router.push({
+                          pathname: "/workout/player",
+                          params: {
+                            sessionId: item.session_id,
+                            profileId: String(item.profile_id),
+                            videoKind: "merged",
+                            startSecs: String(start),
+                            endSecs: String(end),
+                          },
+                        })
+                    : undefined
+                }
+              />
+            ) : (
+              <View style={styles.detailSectionCard}>
+                <Text style={styles.previewText}>
+                  {t("historyList.analysisInProgress")}
+                </Text>
+              </View>
+            )}
+          </View>
+        )}
+
+        {/* Tab: Metrics & Media */}
+        {activeTab === "metrics" && (
+          <View style={styles.detailTabPane}>
+            <HeartRateSummaryCard summary={item.heart_rate} />
+            <ActivitySummaryCard
+              sessionId={item.session_id}
+              profileId={item.profile_id}
+              initialSummary={item.activity_summary}
+            />
+
+            {isCompleted &&
+              item.analysis_type === "wod" &&
+              hasHighlightSegments && (
+                <View
+                  style={[
+                    styles.highlightSection,
+                    { backgroundColor: highlightSectionBg },
+                  ]}
+                >
+                  <Text style={styles.highlightSectionTitle}>
+                    {t("historyList.highlights")}
+                  </Text>
+                  {highlights.length > 0 && (
+                    <>
+                      <View style={styles.highlightVariantList}>
+                        {highlights.map((hl) => {
+                          const variantCfg = HIGHLIGHT_VARIANT_CONFIG[hl.title] ?? {
+                            emoji: "🎥",
+                            color: T.inkSecondary,
+                          };
+                          const isLoadingPlay = loadingPlayId === hl.id;
+                          const isPlaying = playingHighlight?.hl.id === hl.id;
+                          return (
+                            <TouchableOpacity
+                              key={hl.id}
+                              style={[
+                                styles.highlightVariantBtn,
+                                { borderColor: variantCfg.color + "45" },
+                                isPlaying && {
+                                  borderColor: variantCfg.color,
+                                  backgroundColor: variantCfg.color + "18",
+                                },
+                              ]}
+                              onPress={() => handlePlayHighlight(hl)}
+                              onLongPress={() => handleHighlightDownload(hl)}
+                              disabled={
+                                loadingPlayId !== null && loadingPlayId !== hl.id
+                              }
+                            >
+                              {isLoadingPlay ? (
+                                <ActivityIndicator
+                                  size="small"
+                                  color={variantCfg.color}
+                                />
+                              ) : (
+                                <>
+                                  <Text style={styles.highlightVariantEmoji}>
+                                    {isPlaying ? "⏸" : "▶"}
+                                  </Text>
+                                  <Text
+                                    style={[
+                                      styles.highlightVariantLabel,
+                                      { color: variantCfg.color },
+                                    ]}
+                                  >
+                                    {hl.title}
+                                  </Text>
+                                  <Text style={styles.highlightVariantDuration}>
+                                    {Math.round(hl.duration_sec)}s
+                                  </Text>
+                                </>
+                              )}
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+                      {playingHighlight && (
+                        <HighlightVideoPlayer
+                          highlight={playingHighlight.hl}
+                          videoUrl={playingHighlight.url}
+                          onClose={() => setPlayingHighlight(null)}
+                        />
+                      )}
+                      {highlights.length > 1 && (
+                        <TouchableOpacity
+                          style={styles.saveAllBtn}
+                          onPress={handleSaveAllHighlights}
+                          disabled={highlightDownloading !== null}
+                        >
+                          {highlightDownloading === -1 ? (
+                            <ActivityIndicator size="small" color={T.electricBlue} />
+                          ) : (
+                            <Text style={styles.saveAllBtnText}>
+                              {t("historyList.saveAllGallery", {
+                                count: highlights.length,
+                              })}
+                            </Text>
+                          )}
+                        </TouchableOpacity>
+                      )}
+                    </>
+                  )}
+                  {highlightPolling && highlights.length === 0 && (
+                    <View style={styles.highlightPollingBanner}>
+                      <ActivityIndicator size="small" color={T.electricBlue} />
+                      <Text style={styles.highlightPollingText}>
+                        {t("historyList.generatingHighlights")}
+                      </Text>
+                    </View>
+                  )}
+                  {highlights.length === 0 && !highlightPolling && (
+                    <TouchableOpacity
+                      style={styles.createHighlightBtn}
+                      onPress={handleCreateHighlights}
+                      disabled={highlightLoading}
+                    >
+                      {highlightLoading ? (
+                        <ActivityIndicator size="small" color="#FFF" />
+                      ) : (
+                        <Text style={styles.createHighlightBtnText}>
+                          {t("historyList.createHighlights")}
+                        </Text>
+                      )}
+                    </TouchableOpacity>
+                  )}
+                  {highlights.length > 0 && !highlightPolling && (
+                    <TouchableOpacity
+                      style={styles.regenerateBtn}
+                      onPress={handleCreateHighlights}
+                      disabled={highlightLoading}
+                    >
+                      {highlightLoading ? (
+                        <ActivityIndicator size="small" color={T.electricBlue} />
+                      ) : (
+                        <Text style={styles.regenerateBtnText}>
+                          {t("historyList.regenerate")}
+                        </Text>
+                      )}
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )}
+
+            {isCompleted &&
+              item.analysis_type !== "injury_supplement" &&
+              availableVideos.length > 0 && (
+                <View style={styles.detailSectionCard}>
+                  <Text style={styles.detailSectionTitle}>
+                    {t("originalVideos.serverVersions")}
+                  </Text>
+                  <View style={styles.downloadRow}>
+                    {availableVideos.includes("merged") && (
+                      <TouchableOpacity
+                        style={styles.downloadBtn}
+                        onPress={() => handleDownload("merged")}
+                        disabled={downloading !== null}
+                      >
+                        {downloading === "merged" ? (
+                          <ActivityIndicator size="small" color={T.electricBlue} />
+                        ) : (
+                          <Text style={styles.downloadBtnText}>
+                            {t("historyList.videoBtn")}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    )}
+                    {availableVideos.includes("hardsubbed") && (
+                      <TouchableOpacity
+                        style={[styles.downloadBtn, styles.downloadBtnGuided]}
+                        onPress={() => handleDownload("hardsubbed")}
+                        disabled={downloading !== null}
+                      >
+                        {downloading === "hardsubbed" ? (
+                          <ActivityIndicator size="small" color={T.oliveAccent} />
+                        ) : (
+                          <Text
+                            style={[
+                              styles.downloadBtnText,
+                              styles.downloadBtnGuidedText,
+                            ]}
+                          >
+                            {t("historyList.guidedBtn")}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    )}
+                    {availableVideos.includes("encoded") && (
+                      <TouchableOpacity
+                        style={[styles.downloadBtn, styles.downloadBtnEncoded]}
+                        onPress={() => handleDownload("encoded")}
+                        disabled={downloading !== null}
+                      >
+                        {downloading === "encoded" ? (
+                          <ActivityIndicator size="small" color={T.inkSecondary} />
+                        ) : (
+                          <Text
+                            style={[
+                              styles.downloadBtnText,
+                              styles.downloadBtnEncodedText,
+                            ]}
+                          >
+                            {t("historyList.encodedBtn")}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                  {item.profile_id &&
+                    !availableVideos.includes("hardsubbed") &&
+                    availableVideos.includes("merged") && (
+                      <TouchableOpacity
+                        style={[styles.hardsubBtn, generatingHardsub && { opacity: 0.5 }]}
+                        disabled={generatingHardsub}
+                        onPress={async () => {
+                          try {
+                            setGeneratingHardsub(true);
+                            await generateHardSub(item.session_id, item.profile_id!);
+                            Alert.alert(
+                              t("upload.success"),
+                              t("historyList.hardsubStarted"),
+                            );
+                          } catch {
+                            Alert.alert(
+                              t("common.error"),
+                              t("historyList.hardsubFailed"),
+                            );
+                          } finally {
+                            setGeneratingHardsub(false);
+                          }
+                        }}
+                        activeOpacity={0.8}
+                      >
+                        {generatingHardsub ? (
+                          <ActivityIndicator size="small" color={T.electricBlue} />
+                        ) : (
+                          <Text style={styles.hardsubBtnText}>
+                            {t("historyList.createHardsub")}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    )}
+                </View>
+              )}
+
+            <EnvironmentHistoryCard
+              sessionId={item.session_id}
+              profileId={item.profile_id}
+            />
+
+            <View style={styles.detailMetaCard}>
+              <Text style={styles.detailMetaLabel}>
+                {t("history.sessionMetaLabel")}
+              </Text>
+              <Text selectable style={styles.detailMetaValue}>
+                {item.session_id}
+              </Text>
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.detailArchiveBtn}
+                onPress={handleArchive}
+              >
+                <Text style={styles.detailArchiveBtnText}>
+                  {t("historyList.archive")}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+
+        {!!item.profile_id && (
+          <WorkoutShareSheet
+            visible={
+              shareVisible &&
+              isCompleted &&
+              item.analysis_type === "wod" &&
+              !item.archived_at
+            }
+            sessionId={item.session_id}
+            profileId={item.profile_id}
+            onClose={() => setShareVisible(false)}
+          />
+        )}
+      </View>
+    );
+  }
 
   return (
     <View ref={cardRef} onLayout={handleCardLayout}>
@@ -1906,6 +2625,222 @@ const mergeBannerStyles = StyleSheet.create({
 // HistoryList (presentation)
 // ---------------------
 
+export function HistorySessionDetail({
+  item,
+  initialTab = "summary",
+  onArchived,
+}: {
+  item: AnalysisResult;
+  initialTab?: HistoryDetailTab;
+  onArchived?: (id: number) => void;
+}) {
+  return (
+    <HistoryCard
+      item={item}
+      detailMode
+      initialTab={initialTab}
+      onArchive={onArchived}
+    />
+  );
+}
+
+function CompactHistoryRow({
+  item,
+  onArchive,
+}: {
+  item: AnalysisResult;
+  onArchive?: (id: number) => void;
+}) {
+  const locale = useLocale();
+  const isCompleted = item.status === "COMPLETED";
+  const statusConfig = getStatusConfig(item.status);
+  const title = resolveHistoryTitle(item);
+  const dateSource = item.workout_at || item.created_at;
+  const inputStatus = !item.archived_at ? item.input_status : undefined;
+  const wodScore = isCompleted ? newWODScore(item.session_score) : undefined;
+  const overallScore =
+    wodScore && typeof wodScore.overall === "number" && Number.isFinite(wodScore.overall)
+      ? Math.round(wodScore.overall)
+      : null;
+  const leadCoaching = isCompleted ? extractMobileLeadCoaching(item) : null;
+  const showKoreanOriginBadge =
+    locale === "en" && hasKoreanText(leadCoaching || item.output);
+  const needsConfirm = Boolean(isCompleted && inputStatus?.performance_missing);
+
+  const openDetail = (tab?: HistoryDetailTab) => {
+    router.push({
+      pathname: "/history/[sessionId]" as any,
+      params: tab ? { sessionId: item.session_id, tab } : { sessionId: item.session_id },
+    });
+  };
+
+  const handleArchive = () => {
+    Alert.alert(
+      t("historyList.archiveTitle"),
+      t("historyList.archiveConfirm"),
+      [
+        { text: t("common.cancel"), style: "cancel" },
+        {
+          text: t("historyList.archive"),
+          style: "destructive",
+          onPress: async () => {
+            try {
+              await archiveHistory(item.id);
+              onArchive?.(item.id);
+              if (item.profile_id) notifyHistoryChanged(item.profile_id);
+            } catch (err: any) {
+              const message =
+                err?.status === 409
+                  ? t("historyList.archiveInProgress")
+                  : t("historyList.archiveFailed");
+              Alert.alert(t("common.error"), message);
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  return (
+    <TouchableOpacity
+      testID={`compact-history-row-${item.session_id}`}
+      activeOpacity={0.85}
+      onPress={() => openDetail()}
+      onLongPress={handleArchive}
+      delayLongPress={600}
+      style={styles.compactCard}
+    >
+      <View style={styles.compactTopRow}>
+        <View style={styles.compactTitleCol}>
+          <Text style={styles.compactTitle} numberOfLines={1}>
+            {title}
+          </Text>
+          <Text style={styles.compactDate}>{formatDate(dateSource)}</Text>
+        </View>
+        {overallScore != null ? (
+          <View style={styles.compactScoreBadge}>
+            <Text style={styles.compactScoreEyebrow}>AI</Text>
+            <Text style={styles.compactScoreValue}>{overallScore}</Text>
+          </View>
+        ) : !isCompleted ? (
+          <View
+            style={[
+              styles.badge,
+              {
+                backgroundColor: statusConfig.bgColor,
+                borderColor: statusConfig.borderColor,
+              },
+            ]}
+          >
+            <Text style={[styles.badgeText, { color: statusConfig.color }]}>
+              {statusConfig.label}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      {(isCompleted && inputStatus) || showKoreanOriginBadge ? (
+        <View style={styles.compactPillRow}>
+          {isCompleted && inputStatus && inputStatus.exercise_interval_count > 0 && (
+            <View
+              style={[
+                styles.statusChip,
+                inputStatus.performance_missing
+                  ? styles.statusChipWarning
+                  : styles.compactConfirmedChip,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.statusChipText,
+                  inputStatus.performance_missing
+                    ? styles.statusChipWarningText
+                    : styles.compactConfirmedChipText,
+                ]}
+              >
+                {inputStatus.performance_missing
+                  ? inputStatus.needs_confirmation_count > 0
+                    ? t("historyList.performanceNeedsRecheck", {
+                        confirmed: inputStatus.confirmed_interval_count,
+                        total: inputStatus.exercise_interval_count,
+                      })
+                    : t("historyList.performanceUnconfirmed", {
+                        confirmed: inputStatus.confirmed_interval_count,
+                        total: inputStatus.exercise_interval_count,
+                      })
+                  : t("historyList.performanceConfirmed", {
+                      confirmed: inputStatus.confirmed_interval_count,
+                      total: inputStatus.exercise_interval_count,
+                    })}
+              </Text>
+            </View>
+          )}
+          {isCompleted && inputStatus && inputStatus.effort_eligible && (
+            <View
+              style={[
+                styles.statusChip,
+                inputStatus.effort_missing
+                  ? styles.statusChipWarning
+                  : styles.statusChipNeutral,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.statusChipText,
+                  inputStatus.effort_missing
+                    ? styles.statusChipWarningText
+                    : styles.statusChipNeutralText,
+                ]}
+              >
+                {inputStatus.effort_missing
+                  ? t("historyList.effortMissing")
+                  : t("historyList.effortValue", { score: inputStatus.effort })}
+              </Text>
+            </View>
+          )}
+          {showKoreanOriginBadge && (
+            <View
+              testID={`content-lang-badge-${item.session_id}`}
+              style={styles.contentLangBadge}
+            >
+              <Text style={styles.contentLangBadgeText}>
+                {t("historyList.generatedInKorean")}
+              </Text>
+            </View>
+          )}
+        </View>
+      ) : null}
+
+      {leadCoaching && (
+        <Text style={styles.compactLead} numberOfLines={1}>
+          {leadCoaching}
+        </Text>
+      )}
+
+      <View style={styles.compactFooter}>
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={needsConfirm ? styles.compactConfirmBtn : styles.compactDetailBtn}
+          onPress={() => openDetail(needsConfirm ? "confirm" : undefined)}
+          activeOpacity={0.85}
+        >
+          <Text
+            style={
+              needsConfirm
+                ? styles.compactConfirmBtnText
+                : styles.compactDetailBtnText
+            }
+          >
+            {needsConfirm
+              ? t("historyList.confirmIntervalsCta")
+              : `${t("historyList.viewDetailsCta")} ›`}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </TouchableOpacity>
+  );
+}
+
 interface HistoryListProps {
   data: AnalysisResult[];
   loading: boolean;
@@ -1916,6 +2851,7 @@ interface HistoryListProps {
   currentOffsetRef?: React.MutableRefObject<number>;
   missingFilter?: HistoryMissingFilter;
   onClearMissingFilter?: () => void;
+  variant?: "inline" | "compact";
 }
 
 /** Extract date key (YYYY-MM-DD) from a created_at timestamp */
@@ -2008,6 +2944,7 @@ export function HistoryList({
   currentOffsetRef,
   missingFilter,
   onClearMissingFilter,
+  variant = "inline",
 }: HistoryListProps) {
   // Split pending items into processing section vs completed list
   const pendingItems = data.filter((item) => item.status === "PENDING");
@@ -2051,18 +2988,22 @@ export function HistoryList({
       }
 
       nodes.push(
-        <HistoryCard
-          key={item.id}
-          item={item}
-          onArchive={onArchive}
-          focusSessionId={focusSessionId}
-          scrollViewRef={scrollViewRef}
-          currentOffsetRef={currentOffsetRef}
-        />,
+        variant === "compact" ? (
+          <CompactHistoryRow key={item.id} item={item} onArchive={onArchive} />
+        ) : (
+          <HistoryCard
+            key={item.id}
+            item={item}
+            onArchive={onArchive}
+            focusSessionId={focusSessionId}
+            scrollViewRef={scrollViewRef}
+            currentOffsetRef={currentOffsetRef}
+          />
+        ),
       );
       return <>{nodes}</>;
     },
-    [onArchive, focusSessionId, scrollViewRef, currentOffsetRef],
+    [variant, onArchive, focusSessionId, scrollViewRef, currentOffsetRef],
   );
 
   const renderSectionHeader = useCallback(
@@ -2084,11 +3025,8 @@ export function HistoryList({
     return (
       <>
         <OriginalVideosPending />
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color={T.electricBlue} />
-          <Text style={styles.loadingText}>
-            {t("historyList.loadingHistory")}
-          </Text>
+        <View accessibilityLabel={t("historyList.loadingHistory")}>
+          <TacticalSkeletonList variant="history" count={4} />
         </View>
       </>
     );
@@ -2706,5 +3644,360 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "800",
     color: T.voltInk,
+  },
+
+  // Compact History Row
+  compactCard: {
+    backgroundColor: T.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: T.border,
+    padding: 14,
+    gap: 10,
+    shadowColor: "#0F172A",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 6,
+    elevation: 1,
+  },
+  compactTopRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  compactTitleCol: {
+    flex: 1,
+    gap: 2,
+  },
+  compactTitle: {
+    fontSize: 16,
+    fontWeight: "800",
+    color: T.ink,
+    flexShrink: 1,
+  },
+  compactDate: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: T.inkSecondary,
+  },
+  compactScoreBadge: {
+    minWidth: 50,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: T.electricBlueBorder,
+    backgroundColor: T.electricBlueBg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  compactScoreEyebrow: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: T.electricBlue,
+    letterSpacing: 0.4,
+  },
+  compactScoreValue: {
+    fontSize: 18,
+    fontWeight: "900",
+    color: T.ink,
+    lineHeight: 21,
+  },
+  compactPillRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  compactConfirmedChip: {
+    backgroundColor: T.volt,
+    borderColor: T.voltBorder,
+  },
+  compactConfirmedChipText: {
+    color: T.voltInk,
+  },
+  statusChipNeutral: {
+    backgroundColor: T.surfaceMuted,
+    borderColor: T.borderStrong,
+  },
+  statusChipNeutralText: {
+    color: T.inkSecondary,
+  },
+  compactLead: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: T.inkSecondary,
+  },
+  compactFooter: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+  },
+  compactConfirmBtn: {
+    minHeight: 44,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: T.voltBorder,
+    backgroundColor: T.volt,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  compactConfirmBtnText: {
+    fontSize: 13,
+    fontWeight: "900",
+    color: T.voltInk,
+  },
+  compactDetailBtn: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: T.borderStrong,
+    backgroundColor: T.surfaceMuted,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  compactDetailBtnText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: T.ink,
+  },
+
+  // Dedicated Session Detail
+  detailWrap: {
+    gap: 12,
+  },
+  detailHeroCard: {
+    backgroundColor: T.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: T.border,
+    padding: 16,
+    gap: 12,
+  },
+  detailHeroTop: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  detailHeroBadges: {
+    flex: 1,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  detailHeadlineScoreBox: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: 2,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 12,
+    backgroundColor: T.surfaceInverse,
+  },
+  detailHeadlineScoreValue: {
+    fontSize: 28,
+    fontWeight: "900",
+    color: T.volt,
+    lineHeight: 32,
+  },
+  detailHeadlineScoreUnit: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: T.inkInverse,
+  },
+  detailSubScoreList: {
+    gap: 6,
+  },
+  detailSubScoreRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  detailSubScoreLabel: {
+    width: 82,
+    fontSize: 12,
+    fontWeight: "700",
+    color: T.inkSecondary,
+  },
+  detailSubScoreTrack: {
+    flex: 1,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: T.surfaceContainer,
+    overflow: "hidden",
+  },
+  detailSubScoreFill: {
+    height: "100%",
+    borderRadius: 4,
+    backgroundColor: T.electricBlue,
+  },
+  detailSubScoreVal: {
+    width: 28,
+    textAlign: "right",
+    fontSize: 12,
+    fontWeight: "800",
+    color: T.ink,
+  },
+  detailLeadCoaching: {
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: "600",
+    color: T.ink,
+  },
+  detailActionGroup: {
+    gap: 8,
+  },
+  detailTabBar: {
+    flexDirection: "row",
+    backgroundColor: T.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: T.border,
+    padding: 4,
+    gap: 4,
+  },
+  detailTabItem: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 9,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+  },
+  detailTabItemActive: {
+    backgroundColor: T.surfaceInverse,
+  },
+  detailTabText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: T.inkSecondary,
+    flexShrink: 1,
+  },
+  detailTabTextActive: {
+    color: T.volt,
+  },
+  detailTabBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 999,
+  },
+  detailTabBadgeWarn: {
+    backgroundColor: T.statusWarningBg,
+  },
+  detailTabBadgeDone: {
+    backgroundColor: T.volt,
+  },
+  detailTabBadgeText: {
+    fontSize: 10,
+    fontWeight: "800",
+  },
+  detailTabBadgeWarnText: {
+    color: T.statusWarning,
+  },
+  detailTabBadgeDoneText: {
+    color: T.voltInk,
+  },
+  detailTabPane: {
+    gap: 10,
+  },
+  detailSectionCard: {
+    backgroundColor: T.surface,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: T.border,
+    padding: 14,
+    gap: 10,
+  },
+  detailSectionTitle: {
+    fontSize: 15,
+    fontWeight: "800",
+    color: T.ink,
+  },
+  detailInlineBtn: {
+    minHeight: 44,
+    justifyContent: "center",
+    alignSelf: "flex-start",
+  },
+  detailInlineBtnText: {
+    color: T.electricBlue,
+    fontWeight: "700",
+    fontSize: 13,
+  },
+  detailOriginalText: {
+    color: T.inkSecondary,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  detailExpandBtn: {
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: T.electricBlueBorder,
+    backgroundColor: T.electricBlueBg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  detailExpandBtnText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: T.electricBlue,
+  },
+  detailSecondaryBtn: {
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: T.borderStrong,
+    backgroundColor: T.surface,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 14,
+  },
+  detailSecondaryBtnText: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: T.ink,
+  },
+  detailMetaCard: {
+    backgroundColor: T.surfaceMuted,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: T.border,
+    padding: 14,
+    gap: 8,
+  },
+  detailMetaLabel: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: T.inkSecondary,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  detailMetaValue: {
+    fontSize: 12,
+    color: T.inkSecondary,
+  },
+  detailArchiveBtn: {
+    marginTop: 4,
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: T.statusExhaustedBorder,
+    backgroundColor: T.statusExhaustedBg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  detailArchiveBtnText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: T.statusExhausted,
   },
 });

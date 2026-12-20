@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   NativeScrollEvent,
   NativeSyntheticEvent,
@@ -11,7 +11,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
-import { useLocalSearchParams } from "expo-router";
+import { router, useLocalSearchParams } from "expo-router";
 
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
@@ -40,6 +40,21 @@ export default function HistoryScreen() {
 
   const scrollViewRef = useRef<ScrollView>(null);
   const currentOffsetRef = useRef<number>(0);
+  const lastRedirectedFocusRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!focusSessionId) {
+      lastRedirectedFocusRef.current = undefined;
+      return;
+    }
+    if (lastRedirectedFocusRef.current === focusSessionId) return;
+    lastRedirectedFocusRef.current = focusSessionId;
+    router.setParams?.({ focusSessionId: undefined });
+    router.push({
+      pathname: "/history/[sessionId]" as any,
+      params: { sessionId: focusSessionId },
+    });
+  }, [focusSessionId]);
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     currentOffsetRef.current = event.nativeEvent.contentOffset.y;
@@ -110,6 +125,7 @@ export default function HistoryScreen() {
           currentOffsetRef={currentOffsetRef}
           missingFilter={missingFilter}
           onClearMissingFilter={() => setMissingFilter(undefined)}
+          variant="compact"
         />
       </ScrollView>
     </SafeAreaView>

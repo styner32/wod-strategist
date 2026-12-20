@@ -1,8 +1,10 @@
-import { fireEvent, render } from "@testing-library/react-native";
+import { fireEvent, render, waitFor } from "@testing-library/react-native";
 import React from "react";
 import TrainScreen from "../train";
 
 const mockRouterPush = jest.fn();
+const mockFetchAnalysisHistory = jest.fn();
+let mockProfileId: number | undefined = undefined;
 
 jest.mock("expo-router", () => ({
   router: { push: (...args: unknown[]) => mockRouterPush(...args) },
@@ -28,6 +30,18 @@ jest.mock("@/features/i18n", () => ({
   useLocale: () => "ko",
 }));
 
+jest.mock("@/store/useProfileStore", () => ({
+  useProfileId: () => mockProfileId,
+}));
+
+jest.mock("@/features/wod/history", () => ({
+  fetchAnalysisHistory: (...args: unknown[]) => mockFetchAnalysisHistory(...args),
+}));
+
+jest.mock("@/features/wod/archiveStates", () => ({
+  subscribeHistoryChanges: () => () => {},
+}));
+
 jest.mock("@/store/useVideoQueue", () => ({
   useVideoQueue: (selector: (s: any) => any) =>
     selector({ items: [{ id: "q1" }, { id: "q2" }] }),
@@ -35,6 +49,7 @@ jest.mock("@/store/useVideoQueue", () => ({
 
 describe("TrainScreen (Phase 2 Light Bento)", () => {
   beforeEach(() => {
+    mockProfileId = undefined;
     jest.clearAllMocks();
   });
 
@@ -53,5 +68,41 @@ describe("TrainScreen (Phase 2 Light Bento)", () => {
 
     fireEvent.press(getByTestId("train-queue-card"));
     expect(mockRouterPush).toHaveBeenCalledWith("/queue");
+    expect(mockFetchAnalysisHistory).not.toHaveBeenCalled();
+  });
+
+  it("renders recent sessions when profile is active and deep-links to confirm tab", async () => {
+    mockProfileId = 7;
+    mockFetchAnalysisHistory.mockResolvedValueOnce([
+      {
+        id: 10,
+        session_id: "WOD-20261220-RECENT1",
+        status: "COMPLETED",
+        wod_description: "Fran",
+        created_at: "2026-12-20T09:00:00Z",
+        input_status: {
+          effort_eligible: true,
+          effort: null,
+          effort_missing: true,
+          exercise_interval_count: 3,
+          confirmed_interval_count: 0,
+          needs_confirmation_count: 0,
+          performance_missing: true,
+        },
+      },
+    ]);
+
+    const { getByTestId, getByText } = render(<TrainScreen />);
+
+    await waitFor(() =>
+      expect(getByTestId("train-recent-session-WOD-20261220-RECENT1")).toBeTruthy(),
+    );
+    expect(getByText("train.recentSessions")).toBeTruthy();
+
+    fireEvent.press(getByTestId("train-recent-session-WOD-20261220-RECENT1"));
+    expect(mockRouterPush).toHaveBeenCalledWith({
+      pathname: "/history/[sessionId]",
+      params: { sessionId: "WOD-20261220-RECENT1", tab: "confirm" },
+    });
   });
 });

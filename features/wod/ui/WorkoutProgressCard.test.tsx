@@ -311,3 +311,64 @@ it("shows progress header, hides rest rows, advances with saveAndNext, auto-open
   expect(onConfirmed).toHaveBeenCalledTimes(2);
   alertSpy.mockRestore();
 });
+
+it("supports standalone defaultExpanded mode, status legend, rep stepper, and use AI count shortcut", async () => {
+  const standaloneResponse: WorkoutProgressResponse = {
+    progress: {
+      version: 1,
+      clock: "media",
+      source_version: "source-step",
+      intervals: [
+        {
+          id: "ex-step",
+          start_secs: 5,
+          end_secs: 20,
+          activity: "exercise",
+          movement: "Wallball Shot",
+          load: null,
+          observation_refs: [],
+          rep_events: [
+            { movement: "Wallball Shot", unit: "reps", start_secs: 6, end_secs: 8, complete: true, evidence: "r1" },
+            { movement: "Wallball Shot", unit: "reps", start_secs: 9, end_secs: 11, complete: true, evidence: "r2" },
+            { movement: "Wallball Shot", unit: "reps", start_secs: 12, end_secs: 14, complete: true, evidence: "r3" },
+          ],
+        },
+      ],
+      unassessed: [],
+    },
+    records: [],
+  };
+  (getWorkoutProgress as jest.Mock).mockResolvedValueOnce(standaloneResponse);
+
+  const view = render(
+    <WorkoutProgressCard
+      sessionId="step"
+      profileId={1}
+      defaultExpanded
+      standalone
+    />,
+  );
+
+  await waitFor(() => expect(view.getByTestId("confirmation-status-legend")).toBeTruthy());
+  expect(view.queryByText(/workoutProgress.title/)).toBeNull();
+
+  await act(async () => {
+    fireEvent.press(view.getByText("workoutProgress.edit"));
+  });
+  const repsInput = view.getByLabelText("workoutProgress.reps");
+  expect(repsInput.props.value).toBe("3");
+
+  fireEvent.press(view.getByTestId("reps-stepper-plus"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("4");
+  expect(view.getByTestId("use-ai-reps-btn")).toBeTruthy();
+
+  fireEvent.press(view.getByTestId("reps-stepper-minus"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("3");
+
+  fireEvent.press(view.getByTestId("reps-stepper-plus"));
+  fireEvent.press(view.getByTestId("reps-stepper-plus"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("5");
+
+  fireEvent.press(view.getByTestId("use-ai-reps-btn"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("3");
+});

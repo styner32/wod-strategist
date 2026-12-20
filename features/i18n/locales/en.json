@@ -142,7 +142,11 @@
     "analyseFormDesc": "Upload footage for AI biomechanical breakdown",
     "processing": "Processing",
     "videoQueue": "Video Queue",
-    "videoQueueDesc": "Encoding & upload status"
+    "videoQueueDesc": "Encoding & upload status",
+    "recentSessions": "Recent Sessions",
+    "viewAllHistory": "View all history →",
+    "continueConfirm": "Confirm intervals",
+    "reviewSession": "Review summary"
   },
   "workoutType": {
     "label": "Workout Type",
@@ -168,7 +172,15 @@
     "sectionSummaryMain": "%{count} WOD",
     "sectionSummaryWarmup": "%{count} warm-up",
     "sectionSummaryAccessory": "%{count} accessory",
-    "sectionSummaryCooldown": "%{count} cooldown"
+    "sectionSummaryCooldown": "%{count} cooldown",
+    "detailTitle": "Session Detail",
+    "detailTabSummary": "Summary",
+    "detailTabConfirm": "Confirm",
+    "detailTabMetrics": "Metrics",
+    "sessionNotFound": "Session not found",
+    "sessionNotFoundDesc": "This workout may have been archived or belongs to another profile.",
+    "coachNotesTitle": "Coach Notes",
+    "sessionMetaLabel": "Session ID"
   },
   "profileTab": {
     "eyebrow": "ATHLETE DOSSIER",
@@ -472,6 +484,10 @@
     "archiveInProgress": "Cannot archive while analysis is in progress. Please try again after it finishes.",
     "mergePreparing": "Preparing merge... Your session will appear shortly.",
     "generatedInKorean": "Original: KO",
+    "confirmIntervalsCta": "Confirm intervals →",
+    "viewDetailsCta": "View details",
+    "openFullReport": "Read full report",
+    "collapseFullReport": "Collapse report",
     "fatigueBadge": "⚡ Fatigue %{score}%",
     "fatigueSummary": "Fatigue %{score}% (%{state})",
     "fatigueCardTitle": "Muscle Fatigue & Strain",
@@ -1142,7 +1158,13 @@
     "autoReviewVideoOn": "Auto-open video on next: ON",
     "autoReviewVideoOff": "Auto-open video on next: OFF",
     "collapsedUnconfirmed": "Unconfirmed %{confirmed}/%{total}",
-    "collapsedConfirmed": "✓ %{confirmed}/%{total} confirmed"
+    "collapsedConfirmed": "✓ %{confirmed}/%{total} confirmed",
+    "legendAi": "AI observed",
+    "legendNeedsCheck": "Needs check",
+    "legendConfirmed": "Confirmed",
+    "useAiCount": "Use AI count (%{count})",
+    "decreaseReps": "Decrease reps",
+    "increaseReps": "Increase reps"
   },
   "workoutShare": {
     "askAI": "Ask AI",

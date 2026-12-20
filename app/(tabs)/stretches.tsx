@@ -1,6 +1,5 @@
 import React, { useCallback, useState } from "react";
 import {
-  ActivityIndicator,
   FlatList,
   RefreshControl,
   StyleSheet,
@@ -13,6 +12,7 @@ import { Image } from "expo-image";
 import { router, useFocusEffect } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 
+import { TacticalSkeletonList } from "@/components/ui/TacticalSkeleton";
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
 import { useProfileId } from "@/store/useProfileStore";
@@ -156,9 +156,7 @@ export default function StretchesScreen() {
       {loading && !refreshing ? (
         <View style={styles.listContent}>
           {renderHeader()}
-          <View style={styles.centerContainer}>
-            <ActivityIndicator size="large" color={T.electricBlue} />
-          </View>
+          <TacticalSkeletonList variant="stretch" count={4} />
         </View>
       ) : error ? (
         <View style={styles.listContent}>
@@ -223,9 +221,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.electricBlue,
   },
   eyebrowText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 1.0,
     color: T.electricBlue,
     textTransform: "uppercase",
     flexShrink: 1,

@@ -81,9 +81,63 @@ function RecordEditor({ interval, progress, record, initialDraft, movementDefaul
       return next;
     });
   const outcome = normalizePerformanceOutcome(draft.outcome);
+  const aiReps = observedReps(interval);
+  const stepReps = (delta: number) => {
+    const parsed = parseInt(draft.reps, 10);
+    const base = Number.isFinite(parsed) ? parsed : aiReps ?? 0;
+    update("reps", String(Math.max(0, base + delta)));
+  };
   const field = (key: "start" | "end" | "reps" | "weight", title: string) => <View style={styles.field}>
     <Text style={styles.text}>{label(title)}</Text>
     <TextInput accessibilityLabel={label(title)} keyboardType="decimal-pad" placeholder={key === "reps" ? label("repsOptionalPlaceholder") : undefined} placeholderTextColor={T.inkMuted} value={draft[key]} editable={!saving} onChangeText={v => update(key, v)} style={styles.input} />
+  </View>;
+  const repsField = () => <View style={styles.repsFieldWrap}>
+    <Text style={styles.text}>{label("reps")}</Text>
+    <View style={styles.repsStepperRow}>
+      <Pressable
+        testID="reps-stepper-minus"
+        accessibilityRole="button"
+        accessibilityLabel={label("decreaseReps")}
+        disabled={saving}
+        onPress={() => stepReps(-1)}
+        style={[styles.stepperBtn, saving && styles.disabled]}
+      >
+        <Text style={styles.stepperBtnText}>−</Text>
+      </Pressable>
+      <TextInput
+        accessibilityLabel={label("reps")}
+        keyboardType="decimal-pad"
+        placeholder={label("repsOptionalPlaceholder")}
+        placeholderTextColor={T.inkMuted}
+        value={draft.reps}
+        editable={!saving}
+        onChangeText={v => update("reps", v)}
+        style={[styles.input, styles.repsInput]}
+      />
+      <Pressable
+        testID="reps-stepper-plus"
+        accessibilityRole="button"
+        accessibilityLabel={label("increaseReps")}
+        disabled={saving}
+        onPress={() => stepReps(1)}
+        style={[styles.stepperBtn, saving && styles.disabled]}
+      >
+        <Text style={styles.stepperBtnText}>+</Text>
+      </Pressable>
+    </View>
+    {aiReps != null && draft.reps !== String(aiReps) && (
+      <Pressable
+        testID="use-ai-reps-btn"
+        accessibilityRole="button"
+        disabled={saving}
+        onPress={() => update("reps", String(aiReps))}
+        style={[styles.aiCountShortcut, saving && styles.disabled]}
+      >
+        <Text style={styles.aiCountShortcutText}>
+          {label("useAiCount", { count: aiReps })}
+        </Text>
+      </Pressable>
+    )}
   </View>;
   function choices<K extends keyof PerformanceDraft>(key: K, values: PerformanceDraft[K][], title: string) {
     return <View style={styles.gap}><Text style={styles.text}>{label(title)}</Text><View style={styles.row}>{values.map(v => <Pressable accessibilityRole="button" accessibilityState={{ selected: draft[key] === v }} disabled={saving} key={String(v)} onPress={() => update(key, v)} style={[styles.button, draft[key] === v && styles.selected]}><Text style={styles.text}>{key === "unit" ? String(v) : label(String(v))}</Text></Pressable>)}</View></View>;
@@ -135,7 +189,7 @@ function RecordEditor({ interval, progress, record, initialDraft, movementDefaul
         ))}
       </View>
     </View>
-    <View style={styles.row}>{field("start", "start")}{field("end", "end")}{outcome === "completed" && field("reps", "reps")}</View>
+    <View style={styles.row}>{field("start", "start")}{field("end", "end")}{outcome === "completed" && repsField()}</View>
     {outcome !== "rest" && <>
       {choices("loadMode", ["unresolved", "none", "weighted"], "loadMode")}
       {draft.loadMode === "weighted" && <>{field("weight", "weight")}{choices("unit", ["lb", "kg"], "unit")}{choices("basis", ["total", "per_implement"], "basis")}</>}
@@ -195,6 +249,8 @@ export function WorkoutProgressCard({
   wodDescription,
   inputStatus,
   onConfirmed,
+  defaultExpanded = false,
+  standalone = false,
 }: {
   sessionId: string;
   profileId?: number;
@@ -202,13 +258,16 @@ export function WorkoutProgressCard({
   wodDescription?: string;
   inputStatus?: HistoryInputStatus;
   onConfirmed?: () => void;
+  defaultExpanded?: boolean;
+  standalone?: boolean;
 }) {
   useLocale();
   const scope = `${profileId}:${sessionId}`;
   const activeScope = useRef(scope);
   activeScope.current = scope;
   const request = useRef(0);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(Boolean(defaultExpanded));
+  const showContent = standalone || expanded;
   const [data, setData] = useState<WorkoutProgressResponse>();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -238,7 +297,7 @@ export function WorkoutProgressCard({
     setError("");
     setSaving(false);
     setBenchmarkError(false);
-    if (!expanded || !profileId) return;
+    if (!showContent || !profileId) return;
     const controller = new AbortController();
     setLoading(true);
     getWorkoutProgress(sessionId, controller.signal)
@@ -246,19 +305,19 @@ export function WorkoutProgressCard({
       .catch(() => { if (request.current === number) setError(label("failed")); })
       .finally(() => { if (request.current === number) setLoading(false); });
     return () => { ++request.current; controller.abort(); };
-  }, [scope, sessionId, profileId, expanded, revision]);
+  }, [scope, sessionId, profileId, showContent, revision]);
 
   useEffect(() => {
     setBenchmarks(undefined);
     setBenchmarkError(false);
-    if (!expanded || !profileId || !movement) return;
+    if (!showContent || !profileId || !movement) return;
     const controller = new AbortController();
     let active = true;
     getPerformanceBenchmarks(profileId, movement, controller.signal)
       .then(r => { if (active) setBenchmarks(r); })
       .catch(() => { if (active) setBenchmarkError(true); });
     return () => { active = false; controller.abort(); };
-  }, [scope, profileId, movement, expanded, data]);
+  }, [scope, profileId, movement, showContent, data]);
 
   const progressIntervals = useMemo(
     () => (data?.progress ? timelineProgressIntervals(data.progress, data.records) : []),
@@ -453,45 +512,47 @@ export function WorkoutProgressCard({
       ? Math.round((confirmedExerciseCount / exerciseIntervals.length) * 100)
       : 0;
 
-  return <View style={styles.card}>
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ expanded }}
-      onPress={() => setExpanded(v => !v)}
-      style={styles.accordionHeader}
-    >
-      <Text style={styles.title}>{label("title")} · {expanded ? "−" : "+"}</Text>
-      {inputStatus && inputStatus.exercise_interval_count > 0 && (
-        <View
-          style={[
-            styles.headerStatusChip,
-            inputStatus.performance_missing
-              ? styles.headerStatusChipWarning
-              : styles.headerStatusChipConfirmed,
-          ]}
-        >
-          <Text
+  return <View style={standalone ? styles.standaloneCard : styles.card}>
+    {!standalone && (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded(v => !v)}
+        style={styles.accordionHeader}
+      >
+        <Text style={styles.title}>{label("title")} · {expanded ? "−" : "+"}</Text>
+        {inputStatus && inputStatus.exercise_interval_count > 0 && (
+          <View
             style={[
-              styles.headerStatusChipText,
+              styles.headerStatusChip,
               inputStatus.performance_missing
-                ? styles.headerStatusChipWarningText
-                : styles.headerStatusChipConfirmedText,
+                ? styles.headerStatusChipWarning
+                : styles.headerStatusChipConfirmed,
             ]}
           >
-            {inputStatus.performance_missing
-              ? label("collapsedUnconfirmed", {
-                  confirmed: inputStatus.confirmed_interval_count,
-                  total: inputStatus.exercise_interval_count,
-                })
-              : label("collapsedConfirmed", {
-                  confirmed: inputStatus.confirmed_interval_count,
-                  total: inputStatus.exercise_interval_count,
-                })}
-          </Text>
-        </View>
-      )}
-    </Pressable>
-    {expanded && <>
+            <Text
+              style={[
+                styles.headerStatusChipText,
+                inputStatus.performance_missing
+                  ? styles.headerStatusChipWarningText
+                  : styles.headerStatusChipConfirmedText,
+              ]}
+            >
+              {inputStatus.performance_missing
+                ? label("collapsedUnconfirmed", {
+                    confirmed: inputStatus.confirmed_interval_count,
+                    total: inputStatus.exercise_interval_count,
+                  })
+                : label("collapsedConfirmed", {
+                    confirmed: inputStatus.confirmed_interval_count,
+                    total: inputStatus.exercise_interval_count,
+                  })}
+            </Text>
+          </View>
+        )}
+      </Pressable>
+    )}
+    {showContent && <>
       <Text style={styles.text}>{label("boundary")}</Text>
       {loading && <ActivityIndicator accessibilityLabel={label("loading")} color={T.electricBlue} />}
       {!!error && <><Text accessibilityRole="alert" style={styles.error}>{error}</Text><Pressable accessibilityRole="button" onPress={() => setRevision(v => v + 1)} style={styles.button}><Text style={styles.text}>{label("refresh")}</Text></Pressable></>}
@@ -516,6 +577,29 @@ export function WorkoutProgressCard({
           <View style={styles.progressTrack}>
             <View style={[styles.progressFill, { width: `${progressPct}%` }]} />
           </View>
+          <View style={styles.legendRow} testID="confirmation-status-legend">
+            <View style={styles.aiObservedBadge}>
+              <Text style={styles.aiObservedText}>{label("legendAi")}</Text>
+            </View>
+            <View style={styles.needsConfirmBadge}>
+              <Text style={styles.needsConfirmText}>{label("legendNeedsCheck")}</Text>
+            </View>
+            <View style={styles.confirmedPill}>
+              <Text style={styles.confirmedPillText}>✓ {label("legendConfirmed")}</Text>
+            </View>
+          </View>
+          {batchConfirmCandidates.length > 0 && (
+            <Pressable
+              accessibilityRole="button"
+              disabled={saving}
+              onPress={requestBatchConfirm}
+              style={[styles.batchButton, saving && styles.disabled]}
+            >
+              <Text style={styles.batchButtonText}>
+                {label("batchConfirm", { count: batchConfirmCandidates.length })}
+              </Text>
+            </Pressable>
+          )}
           <View style={styles.row}>
             <Pressable
               accessibilityRole="button"
@@ -539,18 +623,6 @@ export function WorkoutProgressCard({
                   {hideRest
                     ? label("showRest", { count: restIntervalCount })
                     : label("hideRest", { count: restIntervalCount })}
-                </Text>
-              </Pressable>
-            )}
-            {batchConfirmCandidates.length > 0 && (
-              <Pressable
-                accessibilityRole="button"
-                disabled={saving}
-                onPress={requestBatchConfirm}
-                style={[styles.batchButton, saving && styles.disabled]}
-              >
-                <Text style={styles.saveNextText}>
-                  {label("batchConfirm", { count: batchConfirmCandidates.length })}
                 </Text>
               </Pressable>
             )}
@@ -586,7 +658,9 @@ export function WorkoutProgressCard({
           <View style={styles.headerRow}>
             <Text style={styles.title}>{progressTime(interval.start_secs)}–{progressTime(interval.end_secs)} · {interval.movement || label("unknown")}</Text>
             {isConfirmed ? (
-              <Text style={styles.confirmedBadge}>✓ {label("confirmed")}</Text>
+              <View style={styles.confirmedPill}>
+                <Text style={styles.confirmedPillText}>✓ {label("confirmed")}</Text>
+              </View>
             ) : isNeedsConfirmation ? (
               <View style={styles.needsConfirmBadge}>
                 <Text style={styles.needsConfirmText}>{label("needsConfirmation")}</Text>
@@ -620,6 +694,9 @@ export function WorkoutProgressCard({
 }
 
 const styles = StyleSheet.create({
+  standaloneCard: {
+    gap: 10,
+  },
   card: {
     backgroundColor: T.surfaceMuted,
     borderRadius: 12,
@@ -648,8 +725,8 @@ const styles = StyleSheet.create({
     borderColor: T.statusWarningBorder,
   },
   headerStatusChipConfirmed: {
-    backgroundColor: T.statusFreshBg,
-    borderColor: T.statusFreshBorder,
+    backgroundColor: T.volt,
+    borderColor: T.voltBorder,
   },
   headerStatusChipText: {
     fontSize: 12,
@@ -660,19 +737,19 @@ const styles = StyleSheet.create({
     color: T.statusWarning,
   },
   headerStatusChipConfirmedText: {
-    color: T.statusFresh,
+    color: T.voltInk,
   },
   progressBox: {
     backgroundColor: T.surface,
-    borderRadius: 10,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: T.border,
-    padding: 10,
-    gap: 8,
+    padding: 12,
+    gap: 10,
   },
   progressTitle: {
     color: T.ink,
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: "800",
     flexShrink: 1,
   },
@@ -683,16 +760,22 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   progressTrack: {
-    height: 8,
+    height: 10,
     width: "100%",
-    borderRadius: 4,
-    backgroundColor: T.surfaceContainer,
+    borderRadius: 5,
+    backgroundColor: T.surfaceInverse,
     overflow: "hidden",
   },
   progressFill: {
     height: "100%",
-    borderRadius: 4,
-    backgroundColor: T.statusFresh,
+    borderRadius: 5,
+    backgroundColor: T.volt,
+  },
+  legendRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
   },
   progressActionButton: {
     minHeight: 44,
@@ -705,14 +788,21 @@ const styles = StyleSheet.create({
     backgroundColor: T.surface,
   },
   batchButton: {
+    width: "100%",
     minHeight: 44,
+    alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 9,
-    paddingHorizontal: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
     borderWidth: 1,
-    borderColor: T.statusFreshBorder,
-    borderRadius: 8,
-    backgroundColor: T.statusFreshBg,
+    borderColor: T.voltBorder,
+    borderRadius: 10,
+    backgroundColor: T.volt,
+  },
+  batchButtonText: {
+    color: T.voltInk,
+    fontSize: 13,
+    fontWeight: "900",
   },
   editor: {
     padding: 10,
@@ -761,6 +851,20 @@ const styles = StyleSheet.create({
   },
   headerRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 },
   confirmedBadge: { color: T.statusFresh, fontSize: 12, fontWeight: "700" },
+  confirmedPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: T.voltBorder,
+    backgroundColor: T.volt,
+  },
+  confirmedPillText: {
+    color: T.voltInk,
+    fontSize: 12,
+    fontWeight: "800",
+    flexShrink: 1,
+  },
   needsConfirmBadge: {
     paddingHorizontal: 8,
     paddingVertical: 3,
@@ -786,6 +890,50 @@ const styles = StyleSheet.create({
   selectedText: { color: T.electricBlue, fontWeight: "700" },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   field: { gap: 4, minWidth: 95 },
+  repsFieldWrap: { gap: 6, minWidth: 170 },
+  repsStepperRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  stepperBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: T.borderStrong,
+    backgroundColor: T.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepperBtnText: {
+    fontSize: 20,
+    fontWeight: "800",
+    color: T.ink,
+    lineHeight: 22,
+  },
+  repsInput: {
+    minWidth: 64,
+    textAlign: "center",
+    fontWeight: "800",
+  },
+  aiCountShortcut: {
+    minHeight: 44,
+    justifyContent: "center",
+    alignSelf: "flex-start",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: T.electricBlueBorder,
+    backgroundColor: T.electricBlueBg,
+  },
+  aiCountShortcutText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: T.electricBlue,
+  },
   input: {
     padding: 10,
     borderWidth: 1,

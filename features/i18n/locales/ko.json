@@ -142,7 +142,11 @@
     "analyseFormDesc": "AI 생체역학 분석을 위한 영상 업로드",
     "processing": "처리 중",
     "videoQueue": "영상 대기열",
-    "videoQueueDesc": "인코딩 및 업로드 상태"
+    "videoQueueDesc": "인코딩 및 업로드 상태",
+    "recentSessions": "최근 세션",
+    "viewAllHistory": "전체 기록 보기 →",
+    "continueConfirm": "구간 확정하기",
+    "reviewSession": "요약 보기"
   },
   "workoutType": {
     "label": "운동 유형",
@@ -168,7 +172,15 @@
     "sectionSummaryMain": "본운동 %{count}건",
     "sectionSummaryWarmup": "준비운동 %{count}건",
     "sectionSummaryAccessory": "보조운동 %{count}건",
-    "sectionSummaryCooldown": "마무리 %{count}건"
+    "sectionSummaryCooldown": "마무리 %{count}건",
+    "detailTitle": "세션 상세",
+    "detailTabSummary": "요약",
+    "detailTabConfirm": "수행 확정",
+    "detailTabMetrics": "심박·미디어",
+    "sessionNotFound": "세션을 찾을 수 없습니다",
+    "sessionNotFoundDesc": "보관되었거나 다른 프로필의 운동 기록일 수 있습니다.",
+    "coachNotesTitle": "코치 노트",
+    "sessionMetaLabel": "세션 ID"
   },
   "profileTab": {
     "eyebrow": "애슬리트 프로필",
@@ -472,6 +484,10 @@
     "archiveInProgress": "진행 중인 분석이 완료된 후 보관할 수 있습니다.",
     "mergePreparing": "병합 준비 중... 곧 세션이 표시됩니다.",
     "generatedInKorean": "원문: 한국어",
+    "confirmIntervalsCta": "수행구간 확정하기 →",
+    "viewDetailsCta": "상세 보기",
+    "openFullReport": "전체 리포트 펼치기",
+    "collapseFullReport": "리포트 접기",
     "fatigueBadge": "⚡ 피로도 %{score}%",
     "fatigueSummary": "피로도 %{score}% (%{state})",
     "fatigueCardTitle": "신체 부위별 피로도 / 부하",
@@ -1142,7 +1158,13 @@
     "autoReviewVideoOn": "이동 시 영상 자동 확인: 켜짐",
     "autoReviewVideoOff": "이동 시 영상 자동 확인: 꺼짐",
     "collapsedUnconfirmed": "미확정 %{confirmed}/%{total}",
-    "collapsedConfirmed": "✓ %{confirmed}/%{total} 확정"
+    "collapsedConfirmed": "✓ %{confirmed}/%{total} 확정",
+    "legendAi": "AI 관찰",
+    "legendNeedsCheck": "검토 필요",
+    "legendConfirmed": "확정됨",
+    "useAiCount": "AI 관찰값 적용 (%{count}회)",
+    "decreaseReps": "횟수 감소",
+    "increaseReps": "횟수 증가"
   },
   "workoutShare": {
     "askAI": "AI에 물어보기",

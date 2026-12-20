@@ -113,6 +113,22 @@ export interface AnalysisResult {
 }
 
 const inFlightHistoryRequests = new Map<string, Promise<AnalysisResult[]>>();
+const sessionCache = new Map<string, AnalysisResult>();
+
+export function cacheHistorySessions(profileId: number, items: AnalysisResult[]): void {
+  for (const item of items) {
+    if (item?.session_id) {
+      sessionCache.set(`${profileId}:${item.session_id}`, item);
+    }
+  }
+}
+
+export function getCachedHistorySession(
+  profileId: number,
+  sessionId: string,
+): AnalysisResult | undefined {
+  return sessionCache.get(`${profileId}:${sessionId}`);
+}
 
 export async function fetchAnalysisHistory(
   profileId: number,
@@ -133,11 +149,16 @@ export async function fetchAnalysisHistory(
   }
   const request = apiClient<AnalysisResult[]>(`/history?${key}`, {
     headers: { "X-Workout-Load-Schema": "1" },
-  }).finally(() => {
-    if (inFlightHistoryRequests.get(key) === request) {
-      inFlightHistoryRequests.delete(key);
-    }
-  });
+  })
+    .then((items) => {
+      cacheHistorySessions(profileId, items);
+      return items;
+    })
+    .finally(() => {
+      if (inFlightHistoryRequests.get(key) === request) {
+        inFlightHistoryRequests.delete(key);
+      }
+    });
   inFlightHistoryRequests.set(key, request);
   return request;
 }

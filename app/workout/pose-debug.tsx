@@ -28,14 +28,14 @@ import { EnergyMonitor } from '../../features/ai-coach/ui/EnergyMonitor';
 import { t, useLocale } from '../../features/i18n';
 
 /**
- * Pose Detection Test Page
+ * Pose Detection Debug Page
  *
  * A lightweight camera view that runs MoveNet pose detection continuously
  * (no recording, no uploads) to visualize all 17 body keypoints with labels.
  * Uses the heavy float16 v4 model (12MB) at 15fps for maximum accuracy.
  * This is for experimentation — battery efficiency is not a concern here.
  */
-export default function PoseTestPage() {
+export default function PoseDebugPage() {
   useLocale();
   const isFocused = useIsFocused();
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState);

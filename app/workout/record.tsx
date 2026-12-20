@@ -227,7 +227,7 @@ const FALLBACK_SAFE_AREA_METRICS = {
   insets: ZERO_SAFE_AREA_INSETS,
 };
 
-export default function VisionTestPage() {
+export default function WorkoutRecordPage() {
   const parentInsets = useContext(SafeAreaInsetsContext);
   return (
     <SafeAreaProvider
@@ -237,12 +237,12 @@ export default function VisionTestPage() {
           : (initialWindowMetrics ?? FALLBACK_SAFE_AREA_METRICS)
       }
     >
-      <VisionTestPageContent />
+      <WorkoutRecordContent />
     </SafeAreaProvider>
   );
 }
 
-function VisionTestPageContent() {
+function WorkoutRecordContent() {
   const locale = useLocale();
   const navigation =
     typeof ExpoRouter.useNavigation === "function"

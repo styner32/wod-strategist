@@ -6,8 +6,8 @@ web shows the raw record. **No timeline/graph merge, no backend parsing yet.**
 
 ## Scope rules
 - Toggle `VideoPreferences.h10MemoryRecording` (setup.tsx, default `false`, **iOS-only** row). Route
-  param `h10MemoryRecording="true"` only from `navigateToVisionTest` (never preview).
-- `visionTestPage.tsx`: `h10MemoryEnabled = iOS && param && !previewOnly`. The live pipeline
+  param `h10MemoryRecording="true"` only from `navigateToRecord` (never preview).
+- `record.tsx`: `h10MemoryEnabled = iOS && param && !previewOnly`. The live pipeline
   (`useBleHeartRate` → `PolarSensorRecorder` NDJSON, PMD ACC, sensor upload, parser, timeline) is
   unchanged; the only addition to `PolarSensorRecorder` is the read-only `getDevice()` getter.
 - Everything is fire-and-forget: `H10MemoryRecorderInstance.begin()` after `PolarSensorRecorder.start`,

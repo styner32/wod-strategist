@@ -1,6 +1,6 @@
 import React from "react";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react-native";
-import VisionTestPage from "../visionTestPage";
+import WorkoutRecordPage from "../record";
 import { AppState, StyleSheet } from "react-native";
 import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { OrientationLock } from "expo-screen-orientation";
@@ -239,7 +239,7 @@ function summary(movements: ActivitySummary["movements"], available = true): Act
   };
 }
 
-describe("VisionTestPage Feedback Overlay UI", () => {
+describe("WorkoutRecordPage Feedback Overlay UI", () => {
   beforeEach(() => {
     mockStartCamera.mockClear();
     mockCameraMount.mockClear();
@@ -269,7 +269,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   afterEach(() => jest.restoreAllMocks());
 
   it("keeps telemetry hidden by default and expands upon user toggle", async () => {
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
 
     // Stop button is always present
@@ -319,7 +319,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   it("shows three recent capture ranges, keeps older rows still, and returns to the latest feedback", async () => {
     const items = [7, 6, 5, 4, 3].map(id => feedback(id));
     mockLiveFeedback = { feedbackItems: items, captureAdvice: "발끝까지 보이게 해주세요." };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
 
@@ -333,7 +333,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     expect(view.getByText("cue 3")).toBeTruthy();
 
     mockLiveFeedback = { feedbackItems: [feedback(8), feedback(7, "updated"), ...items.slice(1)] };
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     expect(view.queryByText(/발끝까지/)).toBeNull();
     expect(view.queryByText("cue 8")).toBeNull();
     expect(view.getByText("cue 7")).toBeTruthy();
@@ -348,13 +348,13 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   });
 
   it("keeps the feedback card closed as results arrive, including while telemetry is hidden", async () => {
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
     fireEvent.press(view.getByLabelText("overlay.feedback.collapse"));
     fireEvent.press(view.getByLabelText("overlay.recording.collapseTelemetry"));
     mockLiveFeedback = { feedbackItems: [feedback(2), feedback(1)] };
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
     expect(view.queryByText("overlay.feedback.title")).toBeNull();
     expect(view.queryByText("cue 1")).toBeNull();
@@ -369,7 +369,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
       sessionId: "first",
       feedbackItems: Array.from({ length: 15 }, (_, index) => feedback(15 - index)),
     };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
     expect(view.getByText("overlay.feedback.total:15")).toBeTruthy();
@@ -381,7 +381,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     expect(view.getByText("overlay.feedback.showLatest")).toBeTruthy();
 
     mockLiveFeedback = { sessionId: "second", feedbackItems: [] };
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     expect(view.getByText("overlay.feedback.empty")).toBeTruthy();
     expect(view.queryByText(/cue \d+/)).toBeNull();
     expect(view.queryByText("overlay.feedback.showLatest")).toBeNull();
@@ -389,7 +389,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   });
 
   it("renders slim status bar, controls without lap/flag icon, and handles flip camera", async () => {
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
 
     // Slim status bar elements: REC and Polar H10 battery
@@ -416,7 +416,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     "shows no observations instead of substituting planned movements (%#)", async (value) => {
       mockRouteParams = { movements: "Back Squat, Front Squat" };
       mockLiveFeedback = { feedbackItems: [], summary: value };
-      const view = render(<VisionTestPage />);
+      const view = render(<WorkoutRecordPage />);
       await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
       fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
       expect(view.getByText("activity.noEvidence")).toBeTruthy();
@@ -429,7 +429,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
 
   it("does not invent default squats when no movements were configured", async () => {
     mockLiveFeedback = { feedbackItems: [] };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
     expect(view.getByText("activity.noEvidence")).toBeTruthy();
@@ -443,7 +443,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
       { movement: "Squat", unit: "reps", count: 7, seconds: 0 },
       { movement: "Plank", unit: "seconds", count: 0, seconds: 30.25 },
     ]) };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
     const squat = within(view.getByTestId("observed-movement-Squat-reps"));
@@ -462,7 +462,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockPoseStatus = "loaded";
     mockHasInference = true;
     mockMonitorData = { confidence: 0.8, motion: 0.025, isWorkingOut: moving };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(view.getByText("poseDebug.title")).toBeTruthy();
     expect(view.getByText("poseDebug.status.loaded")).toBeTruthy();
     expect(view.getByText("overlay.recording.detectionConfidence:80")).toBeTruthy();
@@ -474,7 +474,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
 
   it("shows model loading without fabricated pose measurements", async () => {
     mockRouteParams = { previewOnly: "true", autoRecord: "false" };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(view.getByText("poseDebug.status.loading")).toBeTruthy();
     expect(view.getByText("poseDebug.noInference")).toBeTruthy();
     expect(view.queryByText(/overlay.recording.detectionConfidence|overlay.recording.motionMagnitude/)).toBeNull();
@@ -488,7 +488,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockRouteParams = { previewOnly: "true", autoRecord: "false" };
     mockPoseStatus = status;
     mockPoseError = error;
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(view.getByText(`poseDebug.status.${expected}`)).toBeTruthy();
     expect(view.getByText("poseDebug.noInference")).toBeTruthy();
     expect(view.queryByText(/overlay.recording.detectionConfidence|overlay.recording.motionMagnitude/)).toBeNull();
@@ -499,7 +499,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockRouteParams = { previewOnly: "true", autoRecord: "false" };
     mockPoseStatus = "loaded";
     mockHasInference = true;
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(view.getByText("poseDebug.status.loaded")).toBeTruthy();
     expect(view.getByText("overlay.recording.detectionConfidence:0")).toBeTruthy();
     expect(view.getByText("overlay.recording.motionMagnitude:0.000")).toBeTruthy();
@@ -509,7 +509,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
 
   it.each(["true", "false"])("keeps MoveNet disabled on the recording route (autoRecord=%s)", async (autoRecord) => {
     mockRouteParams = { autoRecord, showSkeleton: "true" };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText(autoRecord === "true" ? "overlay.recording.stop" : "Start Recording")).toBeTruthy());
     expect(mockPoseEnabled.mock.calls.length).toBeGreaterThan(0);
     expect(mockPoseEnabled.mock.calls.every(([enabled]) => enabled === false)).toBe(true);
@@ -525,7 +525,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockMicPermission = false;
     mockPoseStatus = "loaded";
     mockHasInference = true;
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(true);
     expect(view.getByTestId("recording-camera").props.audio).toBe(false);
     expect(view.getByTestId("recording-camera").props.frameProcessor).toBe(mockFrameProcessor);
@@ -552,7 +552,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockRouteParams = { previewOnly: "true", autoRecord: "true" };
     mockCameraPermission = missing !== "permission";
     mockCameraAvailable = missing !== "device";
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(view.getByText(`overlay.recording.${missing === "permission" ? "cameraPermissionRequired" : "noCamera"}`)).toBeTruthy();
     expect(view.queryByTestId("recording-camera")).toBeNull();
     expect(mockPoseEnabled.mock.calls.every(([enabled]) => enabled === false)).toBe(true);
@@ -566,7 +566,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   it.each([true, false])("stops preview inference before leaving (navigation history=%s)", (canGoBack) => {
     mockRouteParams = { previewOnly: "true", autoRecord: "false" };
     mockCanGoBack = canGoBack;
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(true);
     fireEvent.press(view.getByLabelText("common.back"));
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(false);
@@ -580,7 +580,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   it("dispatches screen-scoped navigation.goBack() in preview mode when stack history exists", () => {
     mockRouteParams = { previewOnly: "true", autoRecord: "false" };
     mockNavCanGoBack = true;
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(true);
 
     fireEvent.press(view.getByTestId("vision-back-button"));
@@ -599,7 +599,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockNavCanGoBack = true;
     const view = render(
       <SafeAreaInsetsContext.Provider value={{ top: 59, bottom: 34, left: 0, right: 0 }}>
-        <VisionTestPage />
+        <WorkoutRecordPage />
       </SafeAreaInsetsContext.Provider>,
     );
 
@@ -619,13 +619,13 @@ describe("VisionTestPage Feedback Overlay UI", () => {
       onAppStateChange = listener;
       return { remove: jest.fn() };
     });
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(true);
     mockFocused = false;
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(false);
     mockFocused = true;
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(true);
     act(() => onAppStateChange?.("inactive"));
     expect(mockPoseEnabled).toHaveBeenLastCalledWith(false);
@@ -644,7 +644,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     const rn = require("react-native");
     jest.spyOn(rn, "useWindowDimensions").mockReturnValue({ width, height, scale: 3, fontScale: 1 });
     mockRouteParams = { aspectRatio };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     const availableWidth = width - 64; // Remaining area after safe insets/margins.
     const layout = (spaceHeight: number) => {
@@ -679,7 +679,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     { params: { previewOnly: "true", autoRecord: "false" }, expected: OrientationLock.DEFAULT },
   ])("applies recording orientation on focus and restores portrait on exit (%#)", async ({ params, expected }) => {
     mockRouteParams = params as Record<string, string>;
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockOrientationLock).toHaveBeenCalledWith(expected));
     view.unmount();
     expect(mockOrientationLock).toHaveBeenLastCalledWith(OrientationLock.PORTRAIT_UP);
@@ -689,7 +689,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     const error = new Error("Orientation unavailable");
     mockOrientationLock.mockRejectedValueOnce(error);
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(warn).toHaveBeenCalledWith("Recording screen orientation failed", error));
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     view.unmount();
@@ -700,7 +700,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     const rn = require("react-native");
     const dimensions = jest.spyOn(rn, "useWindowDimensions");
     dimensions.mockReturnValue({ width: 390, height: 844, scale: 3, fontScale: 1 });
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     const checkRatio = (width: number, height: number, ratio: number) => {
       fireEvent(view.getByTestId("recording-viewfinder-space"), "layout", {
@@ -713,10 +713,10 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     };
     checkRatio(358, 560, 9 / 16);
     dimensions.mockReturnValue({ width: 844, height: 390, scale: 3, fontScale: 1 });
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     checkRatio(590, 307, 16 / 9);
     dimensions.mockReturnValue({ width: 390, height: 844, scale: 3, fontScale: 1 });
-    view.rerender(<VisionTestPage />);
+    view.rerender(<WorkoutRecordPage />);
     checkRatio(358, 560, 9 / 16);
     expect(mockStartCamera).toHaveBeenCalledTimes(1);
     expect(mockOrientationLock).toHaveBeenCalledTimes(1);
@@ -730,7 +730,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     const rn = require("react-native");
     jest.spyOn(rn, "useWindowDimensions").mockReturnValue({ width: 844, height: 390, scale: 3, fontScale: 1 });
     mockRouteParams = { autoRecord };
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     const control = autoRecord === "true" ? "overlay.recording.stop" : "Start Recording";
     await waitFor(() => expect(view.getByLabelText(control)).toBeTruthy());
     expect(StyleSheet.flatten(view.getByTestId("recording-chrome").props.style).flexDirection).toBe("row");
