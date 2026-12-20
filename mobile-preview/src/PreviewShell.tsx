@@ -85,9 +85,9 @@ export function PreviewShell({ profileName, children }: PreviewShellProps) {
               onClick={dismissPreviewToast}
               style={{
                 position: "absolute",
-                left: 16,
-                right: 16,
-                bottom: 84,
+                left: 14,
+                right: 14,
+                top: 12,
                 padding: "10px 14px",
                 borderRadius: 12,
                 background: "rgba(15, 23, 42, 0.94)",

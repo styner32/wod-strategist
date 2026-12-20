@@ -24,17 +24,22 @@ Protected read-only web preview of the React Native mobile UI (`app/(tabs)/*`, `
 
 ## One-Time Secret Setup
 
-Run from `infra/worker/` (values are stored encrypted in Cloudflare, never committed to git):
+Install Worker tooling and authenticate with Cloudflare `cf` CLI (secrets are stored encrypted in Cloudflare, never committed to git):
 
 ```bash
+npm --prefix infra/worker install
 cd infra/worker
-npx wrangler secret put PREVIEW_AUTH_USER
-npx wrangler secret put PREVIEW_AUTH_PASS
-npx wrangler secret put PREVIEW_COOKIE_SECRET   # e.g. openssl rand -hex 32
-npx wrangler secret put PREVIEW_PROFILE_ID      # numeric profile_id for sunjin2
-npx wrangler secret put PREVIEW_API_USER        # FormBuddy login username owning sunjin2
-npx wrangler secret put PREVIEW_API_PASS        # FormBuddy login password owning sunjin2
+./node_modules/.bin/cf auth login
+
+./node_modules/.bin/cf workers secrets update PREVIEW_AUTH_USER --worker formbuddy-api-proxy --type secret_text
+./node_modules/.bin/cf workers secrets update PREVIEW_AUTH_PASS --worker formbuddy-api-proxy --type secret_text
+./node_modules/.bin/cf workers secrets update PREVIEW_COOKIE_SECRET --worker formbuddy-api-proxy --type secret_text   # e.g. openssl rand -hex 32
+./node_modules/.bin/cf workers secrets update PREVIEW_PROFILE_ID --worker formbuddy-api-proxy --type secret_text      # numeric profile_id for sunjin2
+./node_modules/.bin/cf workers secrets update PREVIEW_API_USER --worker formbuddy-api-proxy --type secret_text        # FormBuddy login username owning sunjin2
+./node_modules/.bin/cf workers secrets update PREVIEW_API_PASS --worker formbuddy-api-proxy --type secret_text        # FormBuddy login password owning sunjin2
 ```
+
+> You can also bulk-upload secrets during deploy with `./node_modules/.bin/cf deploy --secrets-file <PATH>` (JSON or `.env` format). **Never commit `.dev.vars` or `.secrets.json`.** Existing remote secrets are preserved across `cf deploy` runs when `--secrets-file` is omitted.
 
 To look up `sunjin2`'s numeric `profile_id`, call `GET https://formbuddy.fit/api/v1/profiles` while logged in (or inspect the profile ID in the web app).
 
@@ -42,6 +47,12 @@ To look up `sunjin2`'s numeric `profile_id`, call `GET https://formbuddy.fit/api
 
 ```bash
 ./scripts/deploy-mobile-preview.sh
+```
+
+To verify the Worker bundle and config locally without uploading:
+
+```bash
+cd infra/worker && ./node_modules/.bin/cf deploy --dry-run
 ```
 
 `scripts/deploy-web.sh` excludes `^mobile-preview/` during `gsutil rsync -d` so normal web SPA deploys never wipe preview assets.

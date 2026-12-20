@@ -133,6 +133,7 @@ describe("mobile-preview Worker", () => {
     const html = await res.text();
     assert.match(html, /action="\/mobile-preview\/__auth"/);
     assert.match(html, /name="password"/);
+    assert.doesNotMatch(html, /CLI clients/);
   });
 
   it("returns 401 WITH WWW-Authenticate for API, non-HTML, and ?auth=basic requests", async () => {

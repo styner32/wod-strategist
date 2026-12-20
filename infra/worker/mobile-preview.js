@@ -205,7 +205,6 @@ function renderLoginHtml({ next = "/mobile-preview/", error = "" } = {}) {
       <input id="password" name="password" type="password" autocomplete="current-password" required />
       <button type="submit">Enter Preview</button>
     </form>
-    <div class="hint">CLI clients may also send an Authorization: Basic header.</div>
   </main>
 </body>
 </html>`;

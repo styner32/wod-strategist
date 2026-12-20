@@ -24,14 +24,24 @@ gsutil -m setmeta -h "Cache-Control:private, no-store" \
 
 echo "==> Deploying Cloudflare Worker (API proxy + mobile-preview gate)..."
 cd "$WORKER_DIR"
-npx wrangler deploy
+if [ -x "./node_modules/.bin/cf" ]; then
+  ./node_modules/.bin/cf deploy
+elif command -v cf >/dev/null 2>&1; then
+  cf deploy
+else
+  echo "Error: Cloudflare cf CLI not found. Run 'npm --prefix infra/worker install' or 'npm install -g cf'." >&2
+  exit 1
+fi
 
 echo ""
 echo "Done! Preview URL: https://formbuddy.fit/mobile-preview/"
-echo "Ensure these one-time Wrangler secrets are set in infra/worker:"
-echo "  PREVIEW_AUTH_USER      (preview gate username)"
-echo "  PREVIEW_AUTH_PASS      (preview gate password)"
-echo "  PREVIEW_COOKIE_SECRET  (random 32+ byte hex secret)"
-echo "  PREVIEW_PROFILE_ID     (numeric profile_id for sunjin2)"
-echo "  PREVIEW_API_USER       (FormBuddy username owning sunjin2)"
-echo "  PREVIEW_API_PASS       (FormBuddy password owning sunjin2)"
+echo "Ensure these one-time Cloudflare secrets are set for formbuddy-api-proxy:"
+echo "  cf workers secrets update <KEY> --worker formbuddy-api-proxy --type secret_text"
+echo "  (or bulk upload via: cf deploy --secrets-file <PATH>)"
+echo "  Keys:"
+echo "    PREVIEW_AUTH_USER      (preview gate username)"
+echo "    PREVIEW_AUTH_PASS      (preview gate password)"
+echo "    PREVIEW_COOKIE_SECRET  (random 32+ byte hex secret)"
+echo "    PREVIEW_PROFILE_ID     (numeric profile_id for sunjin2)"
+echo "    PREVIEW_API_USER       (FormBuddy username owning sunjin2)"
+echo "    PREVIEW_API_PASS       (FormBuddy password owning sunjin2)"

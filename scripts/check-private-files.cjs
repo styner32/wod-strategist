@@ -39,6 +39,8 @@ const privatePaths = [
   // Existing local secret files must also stay out when added with git add -f.
   /(^|\/)\.env(?:\.[^/]*)?\.local$/i,
   /(^|\/)\.env(?:\.docker)?$/i,
+  /(^|\/)\.dev\.vars(?:\.[^/]*)?$/i,
+  /(^|\/)\.secrets\.json$/i,
   /(^|\/)gcp-key\.json$/i,
 ];
 
