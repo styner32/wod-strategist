@@ -96,16 +96,17 @@ export function TrackingBoxOverlay({
         className="pointer-events-none absolute z-10 border-2 border-emerald-400 shadow-[0_0_0_1px_rgba(0,0,0,0.6)]"
         style={{ display: "none" }}
       >
-        <span className="absolute -top-5 left-0 rounded-sm bg-emerald-400 px-1 text-[10px] font-bold text-black">TARGET</span>
+        <span className="absolute -top-5 left-0 rounded-sm bg-emerald-400 px-1 text-xs font-bold text-black">TARGET</span>
       </div>
       <div
         data-tracking-overlay="true"
+        data-tracking-overlay-controls="true"
         className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-1.5"
       >
         {status.notice && (
           <span
             data-testid="tracking-box-notice"
-            className="pointer-events-none truncate rounded-md border border-white/15 bg-black/75 px-2 py-1 text-[11px] text-white/85"
+            className="pointer-events-none truncate rounded-md border border-white/15 bg-black/75 px-2 py-1 text-xs text-white/85"
           >
             {status.notice}
           </span>
@@ -124,7 +125,7 @@ export function TrackingBoxOverlay({
             setEnabled(next);
             writeTrackingOverlayPreference(next);
           }}
-          className={`shrink-0 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+          className={`shrink-0 rounded-md border px-2 py-1 text-xs font-medium transition-colors disabled:opacity-40 ${
             enabled && status.available
               ? "border-emerald-400/80 bg-emerald-950/80 text-emerald-200 hover:bg-emerald-900/85"
               : enabled

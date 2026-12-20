@@ -222,6 +222,7 @@ func CreateAnalysisResult(dbConn *gorm.DB, resultAttr *db.AnalysisResult) db.Ana
 	result.AnalysisSummary = resultAttr.AnalysisSummary
 	result.WorkoutProgress = resultAttr.WorkoutProgress
 	result.AgenticHighlightAnalysis = resultAttr.AgenticHighlightAnalysis
+	result.HardSubProcessing = resultAttr.HardSubProcessing
 	if len(resultAttr.AvailableVideos) > 0 {
 		result.AvailableVideos = resultAttr.AvailableVideos
 	} else {

@@ -190,6 +190,24 @@ describe("sensorTelemetryUpload", () => {
       expect(JSON.parse(mockFiles.get(QUEUE_PATH)!)).toEqual([]);
     });
 
+    it.each([503, 422])("stops automatic completion retries after a stored processing failure (%i)", async (status) => {
+      mockFiles.set(QUEUE_PATH, JSON.stringify([pendingEntry({ stage: "COMPLETE_PENDING" })]));
+      mockCompleteSensorUpload.mockRejectedValueOnce({
+        status,
+        body: JSON.stringify({ state: "FAILED", retryable: false, error_code: "SENSOR_ENQUEUE_FAILED" }),
+      });
+      await flushSensorUploads();
+      expect(await loadQueue()).toMatchObject([{ stage: "NEEDS_ATTENTION", lastError: "SENSOR_ENQUEUE_FAILED" }]);
+      expect(mockFiles.has(FILE_PATH)).toBe(true);
+    });
+
+    it("backs off when the completion endpoint cannot confirm dispatch status", async () => {
+      mockFiles.set(QUEUE_PATH, JSON.stringify([pendingEntry({ stage: "COMPLETE_PENDING" })]));
+      mockCompleteSensorUpload.mockRejectedValueOnce({ status: 503, body: "Service unavailable" });
+      await flushSensorUploads();
+      expect(await loadQueue()).toMatchObject([{ stage: "COMPLETE_PENDING", nextRetryAt: expect.any(Number) }]);
+    });
+
     it("enqueues upload entry with UUID, PREPARE_PENDING stage, and sha256", async () => {
       await enqueueSensorUpload("session-enqueue", 15, FILE_PATH);
 

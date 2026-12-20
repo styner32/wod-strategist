@@ -15,10 +15,12 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/wodeval"
 	"github.com/wod-strategist/api/internal/workoutprogress"
@@ -271,13 +273,14 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	defaultClientModel := w.GeminiClient.Model()
 
 	type sessionDebugSegmentOutcome struct {
-		valid    bool
-		reused   bool
-		cacheKey string
-		model    string
-		analysis string
-		usage    *gemini.TokenUsage
-		err      error
+		valid         bool
+		reused        bool
+		cacheKey      string
+		model         string
+		analysis      string
+		usage         *gemini.TokenUsage
+		fallbackUsage *gemini.TokenUsage
+		err           error
 	}
 	minClipStart := 0.0
 	if wodStart.Status == "confirmed" && wodStart.Seconds != nil {
@@ -317,11 +320,18 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		if strings.TrimSpace(run.Model) == "" && isUnknownSegment(segment) {
 			selectedModel = gemini.ModelHydrogen4
 		}
-		cacheKey := sessionDebugSegmentCacheKey(selectedModel, plannedMode, segment.Start, segment.End, prompt)
+		useOpenAI := plannedMode == debugAnalysisModeFrameGrid &&
+			strings.TrimSpace(run.Model) == "" &&
+			w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskReanalysis)
+		cacheModel := selectedModel
+		if useOpenAI {
+			cacheModel = w.openAIFrameGridModel()
+		}
+		cacheKey := sessionDebugSegmentCacheKey(cacheModel, plannedMode, segment.Start, segment.End, prompt)
 		if cached, ok := reusableSegments[cacheKey]; ok && strings.TrimSpace(cached.Analysis) != "" {
 			cachedModel := cached.Model
 			if cachedModel == "" {
-				cachedModel = selectedModel
+				cachedModel = cacheModel
 			}
 			segOutcomes[i] = sessionDebugSegmentOutcome{
 				valid:    true,
@@ -334,20 +344,36 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		}
 
 		wg.Add(1)
-		go func(idx int, seg Segment, segStart, segEnd time.Duration, segPrompt, segModel, mode string, images [][]byte) {
+		go func(idx int, seg Segment, segStart, segEnd time.Duration, segPrompt, segModel, segCacheModel string, segUseOpenAI bool, mode string, images [][]byte) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
 			var (
-				analysis string
-				sheets   []FrameGridSheet
-				usage    *gemini.TokenUsage
-				callErr  error
+				analysis      string
+				sheets        []FrameGridSheet
+				usage         *gemini.TokenUsage
+				fallbackUsage *gemini.TokenUsage
+				callErr       error
 			)
 			if mode == debugAnalysisModeFrameGrid {
+				preferOA := segUseOpenAI
 				analysis, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
-					ctx, file.LocalPath, segStart, segEnd, segPrompt, segModel, FrameGridOptions{ReferenceImages: images},
+					ctx,
+					file.LocalPath,
+					segStart,
+					segEnd,
+					segPrompt,
+					segModel,
+					FrameGridOptions{
+						ReferenceImages: images,
+						Task:            config.OpenAIFrameGridTaskReanalysis,
+						PromptCacheKey:  openai.BuildPromptCacheKey("reanalysis", run.SessionID),
+						PreferOpenAI:    &preferOA,
+						OnFallbackUsage: func(u *gemini.TokenUsage) {
+							fallbackUsage = u
+						},
+					},
 				)
 			}
 			if mode == debugAnalysisModeVideo || (callErr != nil && len(sheets) == 0) {
@@ -370,19 +396,25 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 				}
 			}
 			resolvedModel := segModel
+			effectiveCacheModel := segModel
+			if segUseOpenAI && mode == debugAnalysisModeFrameGrid && fallbackUsage == nil {
+				resolvedModel = segCacheModel
+				effectiveCacheModel = segCacheModel
+			}
 			if usage != nil && usage.Model != "" {
 				resolvedModel = usage.Model
 			}
 			segOutcomes[idx] = sessionDebugSegmentOutcome{
-				valid:    true,
-				reused:   false,
-				cacheKey: sessionDebugSegmentCacheKey(segModel, mode, seg.Start, seg.End, segPrompt),
-				model:    resolvedModel,
-				analysis: analysis,
-				usage:    usage,
-				err:      callErr,
+				valid:         true,
+				reused:        false,
+				cacheKey:      sessionDebugSegmentCacheKey(effectiveCacheModel, mode, seg.Start, seg.End, segPrompt),
+				model:         resolvedModel,
+				analysis:      analysis,
+				usage:         usage,
+				fallbackUsage: fallbackUsage,
+				err:           callErr,
 			}
-		}(i, segment, start, end, prompt, selectedModel, plannedMode, trackingImages)
+		}(i, segment, start, end, prompt, selectedModel, cacheModel, useOpenAI, plannedMode, trackingImages)
 	}
 	wg.Wait()
 
@@ -398,6 +430,11 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 			continue
 		}
 		if !res.reused {
+			if res.fallbackUsage != nil {
+				apiCalls++
+				w.saveTokenUsage(run.SessionID, run.ProfileID, "session:reanalysis", res.fallbackUsage)
+				addSessionDebugUsage(&aggregate, res.fallbackUsage)
+			}
 			apiCalls++
 			w.saveTokenUsage(run.SessionID, run.ProfileID, "session:reanalysis", res.usage)
 			addSessionDebugUsage(&aggregate, res.usage)

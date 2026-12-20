@@ -48,7 +48,7 @@ var _ = Describe("getDetailFromProfile", func() {
 			WeightKg:     &weightKg,
 			FitnessLevel: "advanced",
 		})
-		Expect(detail).To(Equal("생년월일: 1995년 3월 15일, 성별: 여, 키: 168cm, 몸무게: 58.5kg, 피트니스 레벨: 고급"))
+		Expect(detail).To(Equal("DOB: 1995-03-15, Gender: female, Height: 168cm, Weight: 58.5kg, Fitness Level: advanced"))
 	})
 
 	It("falls back to gender and fitness level when body metrics are missing", func() {
@@ -58,6 +58,6 @@ var _ = Describe("getDetailFromProfile", func() {
 			Gender:       &gender,
 			FitnessLevel: "beginner",
 		})
-		Expect(detail).To(Equal("성별: 남, 피트니스 레벨: 초급"))
+		Expect(detail).To(Equal("Gender: male, Fitness Level: beginner"))
 	})
 })

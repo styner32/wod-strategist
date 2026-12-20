@@ -69,6 +69,59 @@ func loadCompletedPriorChunks(ctx context.Context, dbConn *gorm.DB, profileID ui
 	return rows
 }
 
+// PreparedChunkInputs holds the GCS-downloaded chunk prompt, tracking
+// reference images, and background motion-probe waiter shared across Gemini
+// and OpenAI Frame-Grid chunk inference.
+type PreparedChunkInputs struct {
+	Prompt          string
+	StaticPrompt    string
+	TrackingImages  [][]byte
+	WaitMotionScore func() *float64
+}
+
+// PrepareChunkInputs downloads the chunk from GCS, starts motion probing in the
+// background, and builds the tracking-aware chunk prompt and reference images.
+func PrepareChunkInputs(
+	ctx context.Context,
+	dbConn *gorm.DB,
+	mediaRunner *media.Runner,
+	storageClient *storage.Client,
+	profile *db.Profile,
+	session *db.Session,
+	localFilePath string,
+	filePath string,
+	sourceGeneration int64,
+	startSecs float64,
+	heartRateBPM int,
+) (*PreparedChunkInputs, error) {
+	if err := storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath); err != nil {
+		return nil, fmt.Errorf("failed to download chunk file from GCS: %w", err)
+	}
+
+	waitMotionScore := startMotionProbe(ctx, mediaRunner, localFilePath)
+
+	var priorChunks []db.ChunkAnalysisResult
+	if startSecs > 0 {
+		priorChunks = loadCompletedPriorChunks(ctx, dbConn, profile.ID, session.SessionID, filePath)
+	}
+
+	trackingPrompt, trackingImages := BuildTrackingInputs(ctx, storageClient, priorChunks, TrackingInputParams{
+		WorkoutType:  session.WorkoutType,
+		CaptureStart: startSecs,
+	})
+
+	staticPrompt, dynamicPrompt := prompt.BuildChunkAnalysisSplit(
+		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, trackingPrompt),
+	)
+
+	return &PreparedChunkInputs{
+		Prompt:          staticPrompt + dynamicPrompt,
+		StaticPrompt:    staticPrompt,
+		TrackingImages:  trackingImages,
+		WaitMotionScore: waitMotionScore,
+	}, nil
+}
+
 func AnalyzeChunkVideo(
 	ctx context.Context,
 	dbConn *gorm.DB,
@@ -83,27 +136,23 @@ func AnalyzeChunkVideo(
 	startSecs float64,
 	heartRateBPM int,
 ) (string, *float64, *gemini.TokenUsage, error) {
-	err := storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("failed to download chunk file from GCS: %w", err)
-	}
-
-	waitMotionScore := startMotionProbe(ctx, mediaRunner, localFilePath)
-	defer waitMotionScore()
-
-	var priorChunks []db.ChunkAnalysisResult
-	if startSecs > 0 {
-		priorChunks = loadCompletedPriorChunks(ctx, dbConn, profile.ID, session.SessionID, filePath)
-	}
-
-	trackingPrompt, trackingImages := BuildTrackingInputs(ctx, storageClient, priorChunks, TrackingInputParams{
-		WorkoutType:  session.WorkoutType,
-		CaptureStart: startSecs,
-	})
-
-	chunkPrompt := prompt.BuildChunkAnalysis(
-		buildChunkPromptInput(ctx, dbConn, profile, session, priorChunks, heartRateBPM, trackingPrompt),
+	prepared, err := PrepareChunkInputs(
+		ctx,
+		dbConn,
+		mediaRunner,
+		storageClient,
+		profile,
+		session,
+		localFilePath,
+		filePath,
+		sourceGeneration,
+		startSecs,
+		heartRateBPM,
 	)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer prepared.WaitMotionScore()
 
 	callCtx := gemini.WithMaxOutputTokens(
 		gemini.WithResponseSchema(ctx, BuildChunkResponseSchema()),
@@ -113,9 +162,9 @@ func AnalyzeChunkVideo(
 	analysis, geminiFile, usage, err := geminiClient.AnalyzeChunkVideo(
 		callCtx,
 		localFilePath,
-		chunkPrompt,
+		prepared.Prompt,
 		gemini.ModelHydrogen4,
-		trackingImages,
+		prepared.TrackingImages,
 	)
 
 	if geminiFile != "" {
@@ -129,7 +178,7 @@ func AnalyzeChunkVideo(
 		return "", nil, usage, err
 	}
 
-	motionScore := waitMotionScore()
+	motionScore := prepared.WaitMotionScore()
 
 	if strings.TrimSpace(analysis) == "" {
 		logger.Log.Warn("Chunk analysis returned empty output", zap.String("session_id", session.SessionID), zap.String("file_path", filePath))

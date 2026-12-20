@@ -64,6 +64,10 @@ var ModelPricing = map[string]ModelRate{
 		PromptPerMillion:    8.00,
 		CandidatePerMillion: 40.00,
 	},
+	openai.ModelGPT63Astra: {
+		PromptPerMillion:    8.00,
+		CandidatePerMillion: 40.00,
+	},
 }
 
 var DefaultRate = ModelRate{
@@ -93,7 +97,7 @@ func GetModelRate(model string) ModelRate {
 	case strings.Contains(normalized, "pro"):
 		return ModelPricing["gemini-3.1-pro-preview"]
 	case strings.Contains(normalized, "astra"):
-		return ModelPricing[openai.ModelGPT62Astra]
+		return ModelPricing[openai.ModelGPT63Astra]
 	case strings.Contains(normalized, "luna"):
 		return ModelPricing[openai.ModelGPT6Luna]
 	case strings.Contains(normalized, "sol"):

@@ -27,3 +27,26 @@ resource "google_service_account_iam_member" "run_sa_self_act_as" {
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${google_service_account.run_sa.email}"
 }
+
+# API and both workers share run_sa. Reconciliation only needs to know if a specific task exists.
+resource "google_project_iam_custom_role" "task_lookup" {
+  project     = var.project_id
+  role_id     = "${replace(var.app_name, "-", "_")}_${replace(var.environment, "-", "_")}_task_get"
+  title       = "Look up a named Cloud Task"
+  permissions = ["cloudtasks.tasks.get"]
+}
+
+resource "google_cloud_tasks_queue_iam_member" "run_sa_task_lookup" {
+  for_each = {
+    activity_review     = google_cloud_tasks_queue.activity_review.name
+    sensor_telemetry    = google_cloud_tasks_queue.sensor_telemetry.name
+    analysis_summary    = google_cloud_tasks_queue.analysis_summary.name
+    analysis_enrichment = google_cloud_tasks_queue.analysis_enrichment.name
+    hardsub_generate    = google_cloud_tasks_queue.hardsub_generate.name
+  }
+  project  = var.project_id
+  location = var.region
+  name     = each.value
+  role     = google_project_iam_custom_role.task_lookup.name
+  member   = "serviceAccount:${google_service_account.run_sa.email}"
+}

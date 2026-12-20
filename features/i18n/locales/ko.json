@@ -507,6 +507,12 @@
     "uploaded": "%{count}개 업로드 완료",
     "feedback": {
       "title": "실시간 피드백",
+      "total": "%{count}건",
+      "captureTime": "녹화 시작 기준 · 일시정지 시간 포함",
+      "empty": "아직 도착한 피드백이 없어요.",
+      "showOlder": "이전 피드백 %{count}건 더 보기",
+      "showLatest": "최신 피드백 보기",
+      "showNew": "최신 보기 · 새 피드백 %{count}건",
       "collapse": "접기",
       "expand": "펼치기",
       "collapsedLabel": "실시간 피드백"
@@ -740,6 +746,8 @@
     "failed": "센서 시계열 처리에 실패했습니다.",
     "reprocess": "센서 데이터 재처리",
     "reprocessing": "재처리 요청 중...",
+    "reprocessFailed": "센서 재처리 요청에 실패했습니다.",
+    "refreshStatus": "센서 처리 상태 다시 확인",
     "unavailable": "센서 시계열을 확인할 수 없습니다.",
     "videoSyncNotice": "영상 싱크는 원본(Merged) 영상에서만 동작합니다.",
     "referenceOnlyNotice": "움직임 변화량은 참고 데이터이며 운동 강도나 피로도를 판정하지 않습니다.",

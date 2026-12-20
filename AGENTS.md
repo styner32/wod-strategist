@@ -9,9 +9,15 @@
 - Do not rename unrelated symbols or reformat unrelated files.
 - Reuse existing helpers, clients, and package boundaries.
 
+## Live verification & deployment
+- Backend and worker changes that need live verification target the deployed dev Cloud Run environment via `make test-live`. Deploy affected dev targets first (`worker` + `worker_http` for worker/pipeline changes, `api` for server changes, `terraform -chdir=infra apply` for env/config changes), then hand off the `make test-live` command to the user to run manually. Only local-only CLI edits under `api/cmd/live-replay/` skip Cloud Run redeployment.
+- **User-executed live replay:** `make test-live` / `make live-test` / `go run ./cmd/live-replay run` incurs real paid AI API costs. Do **NOT** execute it autonomously; wait for the user to run it and share the `session_id` (or explicitly instruct you to run it in the current request) before auditing `token_usages` and Cloud Logging.
+- When changing media merge/trim rules in `api/internal/worker/merge_chunks.go`, update `api/cmd/live-replay/validate.go` in the same change so `make test-live` stays in sync.
+
 ## Commit protection
 - Run `make install-hooks` once per clone to enable `.githooks/pre-commit` (requires Node.js). The Git config is shared with linked worktrees; each checkout needs these hook files.
 - The hook blocks known private agent settings, MCP configs, credentials, and history paths in the commit index. The path list is in `scripts/check-private-files.cjs`; shared rules and templates remain allowed.
+- GUI Git clients (Cursor commit UI) often omit interactive-shell PATH. `.githooks/pre-commit` loads `NVM_DIR` / `~/.nvm/nvm.sh` (then common Homebrew node paths) before failing closed.
 - This is a local path check, not secret-content scanning; hooks can be bypassed. Installation refuses to hide existing hooks.
 
 ## Output requirements
@@ -45,6 +51,7 @@ Never do these unless explicitly requested:
 - **NEVER** embed the `profile_id` directly inside the Session ID string — use it only as a GCS path prefix.
 - **NEVER** place new session file types in a separate top-level prefix — always under `videos/{pid}/{sid}/`.
 - **NEVER** write Go tests in `api/` as `func TestXxx(t *testing.T)`. Use Ginkgo/Gomega specs; only the `RunSpecs` runner in `*_suite_test.go` is allowed. See [api/AGENTS.md](api/AGENTS.md#testing-philosophy).
+- **NEVER** run `make test-live`, `make live-test`, or `go run ./cmd/live-replay run` autonomously (it incurs real paid AI API costs). Always let the user execute live replay manually unless explicitly instructed to run it in the current request.
 
 ## Scoped rules
 - [api/AGENTS.md](api/AGENTS.md) — Backend Go rules (testing, migrations, error handling, video analysis)
@@ -69,3 +76,4 @@ Consult these when working on the relevant domain:
 - [docs/agent-memory/go-conventions.md](docs/agent-memory/go-conventions.md) — Interface rules, testing philosophy, function signatures
 - [docs/agent-memory/web-media-playback.md](docs/agent-memory/web-media-playback.md) — `<video>` seek-loop gotcha, convergence rules for media event handlers
 - [docs/agent-memory/movement-catalog.md](docs/agent-memory/movement-catalog.md) — Static movement catalog touchpoints and dynamic Web catalog TODO
+- [docs/agent-memory/live-replay.md](docs/agent-memory/live-replay.md) — Live dev replay (`make test-live`) workflow, fixture preparation, validation contracts

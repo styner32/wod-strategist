@@ -54,6 +54,8 @@
   body {
     @apply bg-bg-primary text-text-primary font-sans antialiased;
     min-height: 100vh;
+    word-break: keep-all;
+    overflow-wrap: break-word;
   }
 
   * {

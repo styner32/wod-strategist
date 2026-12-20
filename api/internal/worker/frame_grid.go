@@ -17,7 +17,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/openai"
+	"go.uber.org/zap"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/inconsolata"
 	"golang.org/x/image/math/fixed"
@@ -38,6 +41,9 @@ const (
 	minReanalysisFrameGridFPS = 2.0
 	// Pure frame extraction timeout (excludes CPU slot wait time).
 	frameGridExtractTimeout = 60 * time.Second
+	// Cap a primary OpenAI Frame-Grid attempt so slow/hanging responses leave
+	// budget for Gemini fallback within caller deadlines (e.g. 180s activity:review).
+	defaultOpenAIFrameGridPrimaryTimeout = 90 * time.Second
 )
 
 var (
@@ -67,6 +73,20 @@ type FrameGridOptions struct {
 	// ReferenceImages are tracking reference frames (target marked) appended
 	// after the contact sheets. They identify the person, not their movement.
 	ReferenceImages [][]byte
+	// Task identifies the Frame-Grid workload for OpenAI routing
+	// (e.g. "activity:review", "reanalysis").
+	Task string
+	// SchemaName overrides the OpenAI strict JSON Schema name when ResponseSchema is attached.
+	SchemaName string
+	// PromptCacheKey overrides the OpenAI prompt_cache_key routing hint when non-empty.
+	PromptCacheKey string
+	// DeveloperPrompt separates a stable session prefix into OpenAI's role:"developer"
+	// block with an explicit cache breakpoint; Gemini fallback receives the combined prompt.
+	DeveloperPrompt string
+	// PreferOpenAI overrides task-based OpenAI routing when non-nil.
+	PreferOpenAI *bool
+	// OnFallbackUsage records primary-provider usage when falling back after an error.
+	OnFallbackUsage func(*gemini.TokenUsage)
 }
 
 // FrameGridSheet holds one generated contact-sheet image and its covered media interval.
@@ -406,20 +426,24 @@ func buildFrameGridPromptContext(sheets []FrameGridSheet, opts FrameGridOptions)
 	if opts.FormatSecondsBadge {
 		startLabel := formatFrameSecondsTimestamp(sheets[0].Start)
 		endLabel := formatFrameSecondsTimestamp(sheets[len(sheets)-1].End)
+		timeBasis := "absolute media seconds (e.g., 124.25s)"
+		if opts.TimestampOffset != nil && *opts.TimestampOffset == 0 {
+			timeBasis = "chunk-relative seconds (e.g., 0.00s, 4.50s)"
+		}
 		return fmt.Sprintf(
-			"\n\n[프레임 그리드(Contact Sheet) 입력 안내]\n"+
-				"- 제공된 %d장의 이미지는 영상 구간(%s ~ %s)을 %.2g FPS(%.0fms 간격)로 추출한 총 %d개 프레임의 연속 타일(가로 %d열 × 세로 최대 %d행, 좌→우 후 상→하 순서)입니다.\n"+
-				"- 각 타일 좌측 상단에 각인된 절대 media 초(예: 124.25s)를 직접 읽어 동작 시작·종료 시각(start_secs, end_secs)과 반복(Rep) 횟수를 정확히 기록하세요.",
-			len(sheets), startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, totalFrames, opts.Cols, opts.Rows,
+			"\n\n[Frame Grid (Contact Sheet) Input]\n"+
+				"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%.0fms step), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
+				"- Read the top-left %s stamp on each tile directly for start_secs, end_secs, and rep counts.",
+			len(sheets), totalFrames, startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, opts.Cols, opts.Rows, timeBasis,
 		)
 	}
 	startLabel := formatFrameTimestamp(sheets[0].Start)
 	endLabel := formatFrameTimestamp(sheets[len(sheets)-1].End)
 	return fmt.Sprintf(
-		"\n\n[프레임 그리드(Contact Sheet) 입력 안내]\n"+
-			"- 제공된 %d장의 이미지는 영상 구간(%s ~ %s)을 %.2g FPS(%.0fms 간격)로 추출한 총 %d개 프레임의 연속 타일(가로 %d열 × 세로 최대 %d행, 좌→우 후 상→하 순서)입니다.\n"+
-			"- 각 타일 좌측 상단에 각인된 타임스탬프(HH:MM:SS.mmm)를 직접 읽어 동작 시작·종료 시각과 반복(Rep) 횟수를 정확히 기록하세요.",
-		len(sheets), startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, totalFrames, opts.Cols, opts.Rows,
+		"\n\n[Frame Grid (Contact Sheet) Input]\n"+
+			"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%.0fms step), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
+			"- Read the top-left HH:MM:SS.mmm timestamp stamp on each tile directly for event timestamps and rep counts.",
+		len(sheets), totalFrames, startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, opts.Cols, opts.Rows,
 	)
 }
 
@@ -461,13 +485,93 @@ func buildPreparedFrameGridPayload(sheets []FrameGridSheet, prompt string, opts 
 	fullPrompt := prompt + buildFrameGridPromptContext(sheets, opts)
 	if len(opts.ReferenceImages) > 0 {
 		images = append(images, opts.ReferenceImages...)
-		fullPrompt += fmt.Sprintf("\n- 이어지는 마지막 %d장은 프레임 그리드가 아니라 대상 인물 추적 기준 이미지입니다(초록 박스, TARGET 표시).", len(opts.ReferenceImages))
+		fullPrompt += fmt.Sprintf("\n- Last %d attached image(s) are target-tracking reference frames (green box, TARGET label), not contact sheets.", len(opts.ReferenceImages))
 	}
 	return images, fullPrompt
 }
 
-// AnalyzePreparedFrameGrids runs Gemini inference on pre-extracted contact sheets
-// and optional tracking reference images without touching FFmpeg or disk.
+func isOpenAIModelName(model string) bool {
+	norm := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(norm, "gpt-") ||
+		strings.Contains(norm, "luna") ||
+		strings.Contains(norm, "sol") ||
+		strings.Contains(norm, "astra")
+}
+
+func (w *Worker) effectiveOpenAIFrameGridPrimaryTimeout() time.Duration {
+	if w != nil && w.openAIFrameGridPrimaryTimeout > 0 {
+		return w.openAIFrameGridPrimaryTimeout
+	}
+	return defaultOpenAIFrameGridPrimaryTimeout
+}
+
+// openAIPrimaryCallContext bounds an OpenAI primary Frame-Grid call when a Gemini
+// fallback client is available so a slow or hanging OpenAI request leaves time
+// for fallback within the caller's deadline.
+func openAIPrimaryCallContext(ctx context.Context, hasFallback bool, maxPrimary time.Duration) (context.Context, context.CancelFunc) {
+	if !hasFallback || maxPrimary <= 0 {
+		return ctx, func() {}
+	}
+	timeout := maxPrimary
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ctx, func() {}
+		}
+		if half := remaining / 2; half < timeout {
+			timeout = half
+		}
+	}
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func openAIFallbackUsageFields(usage *gemini.TokenUsage) []zap.Field {
+	if usage == nil {
+		return nil
+	}
+	fields := []zap.Field{
+		zap.Int32("prompt_tokens", usage.PromptTokens),
+		zap.Int32("candidate_tokens", usage.CandidateTokens),
+		zap.Int32("total_tokens", usage.TotalTokens),
+	}
+	if usage.Details != nil && usage.Details.Thinking != nil {
+		fields = append(fields, zap.Int64("thinking_tokens", *usage.Details.Thinking))
+	}
+	return fields
+}
+
+func splitPreparedFrameGridPrompts(
+	sheets []FrameGridSheet,
+	prompt string,
+	opts FrameGridOptions,
+) (images [][]byte, devPrompt, userPrompt, fullPrompt string) {
+	devPrompt = strings.TrimSpace(opts.DeveloperPrompt)
+	if devPrompt == "" {
+		images, fullPrompt = buildPreparedFrameGridPayload(sheets, prompt, opts)
+		return images, "", fullPrompt, fullPrompt
+	}
+	if strings.HasPrefix(prompt, opts.DeveloperPrompt) {
+		dyn := strings.TrimPrefix(prompt, opts.DeveloperPrompt)
+		images, rawUser := buildPreparedFrameGridPayload(sheets, dyn, opts)
+		userPrompt = strings.TrimLeft(rawUser, "\n")
+		fullPrompt = opts.DeveloperPrompt + rawUser
+		return images, devPrompt, userPrompt, fullPrompt
+	}
+	images, rawUser := buildPreparedFrameGridPayload(sheets, prompt, opts)
+	userPrompt = strings.TrimLeft(rawUser, "\n")
+	if userPrompt != "" {
+		fullPrompt = devPrompt + "\n\n" + userPrompt
+	} else {
+		fullPrompt = devPrompt
+	}
+	return images, devPrompt, userPrompt, fullPrompt
+}
+
+// AnalyzePreparedFrameGrids runs OpenAI or Gemini inference on pre-extracted contact
+// sheets and optional tracking reference images without touching FFmpeg or disk.
 func (w *Worker) AnalyzePreparedFrameGrids(
 	ctx context.Context,
 	sheets []FrameGridSheet,
@@ -478,12 +582,69 @@ func (w *Worker) AnalyzePreparedFrameGrids(
 		return "", nil, errors.New("worker is nil")
 	}
 	opts = normalizeFrameGridOptions(opts)
-	images, fullPrompt := buildPreparedFrameGridPayload(sheets, prompt, opts)
+	images, devPrompt, userPrompt, fullPrompt := splitPreparedFrameGridPrompts(sheets, prompt, opts)
+
+	useOpenAI := opts.Task != "" && w.useOpenAIFrameGridForTask(opts.Task)
+	if opts.PreferOpenAI != nil {
+		useOpenAI = *opts.PreferOpenAI && w.OpenAIClient != nil
+	}
+
+	if useOpenAI {
+		oaModel := w.openAIFrameGridModel()
+		if isOpenAIModelName(model) {
+			oaModel = strings.TrimSpace(model)
+		}
+		maxOut := gemini.MaxOutputTokensFromContext(ctx)
+		effort := w.openAIFrameGridReasoningEffort()
+		oaStart := time.Now()
+		oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, w.effectiveOpenAIFrameGridPrimaryTimeout())
+		text, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", userPrompt, openai.FrameGridOptions{
+			Model:           oaModel,
+			ReasoningEffort: effort,
+			ImageDetail:     "high",
+			ResponseSchema:  gemini.ResponseSchemaFromContext(ctx),
+			SchemaName:      opts.SchemaName,
+			MaxOutputTokens: maxOut,
+			PromptCacheKey:  opts.PromptCacheKey,
+			DeveloperPrompt: devPrompt,
+		})
+		oaCancel()
+		if err == nil {
+			return text, usage, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, db.ErrSessionWorkCancelled) || w.GeminiClient == nil {
+			return text, usage, err
+		}
+		if opts.OnFallbackUsage != nil && usage != nil {
+			opts.OnFallbackUsage(usage)
+		}
+		if w.logger != nil {
+			fields := []zap.Field{
+				zap.String("task", opts.Task),
+				zap.String("openai_model", oaModel),
+				zap.String("schema_name", opts.SchemaName),
+				zap.String("reasoning_effort", effort),
+				zap.Int32("max_output_tokens", maxOut),
+				zap.Int64("elapsed_ms", time.Since(oaStart).Milliseconds()),
+			}
+			fields = append(fields, openAIFallbackUsageFields(usage)...)
+			fields = append(fields, zap.Error(err))
+			w.logger.Warn("OpenAI frame grid analysis failed, falling back to Gemini", fields...)
+		}
+	}
+
+	if w.GeminiClient == nil {
+		return "", nil, errors.New("gemini client is nil")
+	}
+	geminiModel := strings.TrimSpace(model)
+	if isOpenAIModelName(geminiModel) {
+		geminiModel = w.GeminiClient.Model()
+	}
 	callCtx := ctx
 	if strings.TrimSpace(opts.ThinkingLevel) != "" {
 		callCtx = gemini.WithThinkingLevel(ctx, opts.ThinkingLevel)
 	}
-	return w.GeminiClient.AnalyzeFrameGridsWithModel(callCtx, images, "image/jpeg", fullPrompt, model)
+	return w.GeminiClient.AnalyzeFrameGridsWithModel(callCtx, images, "image/jpeg", fullPrompt, geminiModel)
 }
 
 // AnalyzeVideoIntervalWithFrameGrids extracts contact-sheet frame grids from a

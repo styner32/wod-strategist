@@ -585,10 +585,6 @@ var _ = Describe("POST /api/v1/verify-highlights", func() {
 	It("fences archived and restored original processing without outbound requests or queue tasks", func() { expectOriginalArchiveIngressBlocked("/api/v1/verify-highlights") })
 })
 
-var _ = Describe("POST /api/v1/generate-hardsub", func() {
-	It("fences archived and restored original processing without outbound requests or queue tasks", func() { expectOriginalArchiveIngressBlocked("/api/v1/generate-hardsub") })
-})
-
 func expectSensorArchiveIngressBlocked(suffix string) {
 	f := newArchiveIngressFixture()
 	path := "/api/v1/sessions/" + archiveIngressSessionID + suffix

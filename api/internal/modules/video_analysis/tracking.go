@@ -48,18 +48,17 @@ const (
 // TrackingOutputPrompt asks the chunk observer to report who and where the target is in the target_person field.
 const TrackingOutputPrompt = `
 
-## 대상 인물 식별 및 위치 기록 (Target Person / 추적 연속성)
-운동 여부(has_exercise)와 관계없이 영상에 대상 인물이 보이면 응답 JSON의 target_person 필드를 아래 형식으로 반드시 채우세요.
-target_person JSON 형식 예시: {"matched_cues":[],"ambiguous":false,"confidence":0.9,"boxes":[{"t":0.5,"box_2d":[120,400,980,620]},{"t":5.0,"box_2d":[120,410,980,630]},{"t":9.0,"box_2d":[130,415,980,635]}],"frame_region":"center","station":"rower"}
-- matched_cues: 제공된 외형 특징 중 이 영상에서 실제로 눈으로 확인한 것만 나열하세요(별도 외형 특징이 없거나 확인된 항목이 없으면 []).
-- ambiguous: 대상 인물로 볼 수 있는 후보가 여러 명이거나 대상을 확신할 수 없으면 true.
-- confidence: 대상 인물이 한 명으로 명확히 특정되는 확신도(0.0~1.0). 별도 외형 특징이 없더라도 첨부된 TARGET 기준 프레임의 인물과 일치하거나 화면 전면/중앙에서 주요 활동을 하는 대상 인물이 1명으로 명확하면 0.85~0.95로 기록하세요. 대상을 특정할 수 없을 때만 0.5 이하로 두세요.
-- boxes: 클립 처음·가운데·끝 근처에서 대상 인물이 보이는 시점마다 최대 3개(최소 1개 이상). t는 이 클립 시작 기준 초(예: 0.5, 5.0, 9.0), box_2d는 대상 인물 전신을 감싸는 [ymin, xmin, ymax, xmax] 0~1000 정규화 좌표입니다.
-- frame_region: 대상 인물의 화면 위치 left, center, right 중 하나. 화면에서 대상 인물이 보이지 않거나 위치를 특정할 수 없으면 null.
-- station: 대상 인물이 사용 중인 기구나 위치(예: rower, barbell, dumbbell, box, pull-up bar, floor). 모르면 빈 문자열.
-- 대상 인물이 벽에서 물구나무(Handstand Push-up 등)로 뒤집혀 있거나 바닥에 엎드린 동작(Burpee, Push-up 등) 중이어도 동일 대상 인물에 박스를 유지하고, 화면 가장자리에 앉거나 서서 쉬는 주변인에게 박스를 옮기지 마세요.
-- 대상 인물이 화면에 없거나 확신할 수 없으면 ambiguous를 true, confidence를 0.5 이하, boxes를 [], frame_region을 null, station을 ""로 두세요. 다른 사람에게 박스를 그리지 마세요.
-`
+## Target Person Identification & Tracking (target_person)
+- Populate target_person whenever target appears in video (regardless of has_exercise).
+- Example JSON: {"matched_cues":[],"ambiguous":false,"confidence":0.9,"boxes":[{"t":0.5,"box_2d":[120,400,980,620]},{"t":5.0,"box_2d":[120,410,980,630]},{"t":9.0,"box_2d":[130,415,980,635]}],"frame_region":"center","station":"rower"}
+- matched_cues: list ONLY appearance cues directly visible in this clip ([] if none provided or none confirmed).
+- ambiguous: true if multiple candidates match or identity is uncertain; otherwise false.
+- confidence: 0.0-1.0 certainty of a single target; use 0.85-0.95 when 1 clear person matches attached TARGET frame or leads main foreground/center workout even without cues; use <= 0.5 only when target cannot be identified.
+- boxes: 1-3 bounding boxes near clip start, mid, end when target is visible; t = clip-relative seconds (e.g., 0.5, 5.0, 9.0), box_2d = full-body [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates.
+- frame_region: "left", "center", or "right" (null if target is absent or unlocatable).
+- station: equipment or area in use (e.g., rower, barbell, dumbbell, box, pull-up bar, floor; "" if unknown).
+- Keep boxes on the same target even when inverted (Handstand Push-up) or prone on floor (Burpee, Push-up); NEVER move boxes to resting bystanders near edges.
+- If target is absent or uncertain -> ambiguous: true, confidence: <= 0.5, boxes: [], frame_region: null, station: ""; never box another person.`
 
 // TrackingBox is the target's box at chunk-local second T, in Gemini's
 // normalized [ymin, xmin, ymax, xmax] 0..1000 format (resolution independent).
@@ -389,26 +388,26 @@ func buildTrackingInputPrompt(h TrackingHandoff, hasPrevious, hasAnchor bool) st
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n## 대상 인물 추적 정보 (추적용 참고, 확정 아님)\n")
+	b.WriteString("\n\n## Target Person Tracking Context (Reference Only, Not Proof)\n")
 	index := 1
 	if hasPrevious {
-		fmt.Fprintf(&b, "- 영상 뒤에 첨부된 첨부 이미지 %d: 직전 구간에서 대상 인물에 초록 박스와 TARGET 라벨을 표시한 정지 프레임입니다.\n", index)
+		fmt.Fprintf(&b, "- Reference image %d: previous-chunk still frame with target marked by a green box and TARGET label.\n", index)
 		index++
 	}
 	if hasAnchor {
-		fmt.Fprintf(&b, "- 영상 뒤에 첨부된 첨부 이미지 %d: 이 세션에서 처음 대상 인물을 확인한 기준 정지 프레임입니다(같은 표시).\n", index)
+		fmt.Fprintf(&b, "- Reference image %d: session-anchor still frame with target marked by a green box and TARGET label.\n", index)
 	}
 	if !h.empty() {
 		raw, _ := json.Marshal(h)
-		fmt.Fprintf(&b, "- 직전 구간 추적 요약: %s\n", raw)
+		fmt.Fprintf(&b, "- Previous chunk tracking summary: %s\n", raw)
 	}
-	b.WriteString("- 이 정보와 첨부 정지 이미지는 오직 '누가 대상 인물인지' 식별하는 용도로만 쓰세요. 정지 이미지 속 바벨 위치나 서 있는/숙인 자세를 현재 구간의 휴식 근거로 절대 사용하지 마세요.\n")
-	b.WriteString("- 현재 구간의 운동·휴식 판정과 반복 관찰은 반드시 먼저 제공된 현재 동영상 프레임들의 시간에 따른 움직임으로만 결정하세요. 현재 영상과 모순되면 현재 영상을 따르세요.\n")
+	b.WriteString("- Use this context and still reference images strictly to identify WHO the target person is; never use still pose or bar position as rest evidence.\n")
+	b.WriteString("- Decide current exercise/rest and rep counts solely from motion across the current clip frames; if reference conflicts with current video, follow current video.\n")
 	if h.Station == "moving" || movement.IsTraveling(h.MovementHint) {
-		b.WriteString("- 직전 구간은 고정 스테이션이 아닌 이동형 동작이므로 대상 인물이 레인을 따라 좌우 횡단·방향 전환하거나 화면 밖 이탈 후 재진입할 수 있습니다. 전경의 다른 운동자·보행자와 동선이 겹쳐 가려질 때 이전 위치나 근처 기구(박스·바벨 등) 옆에 서 있는 다른 인물로 대상을 절대 전환하지 말고, 핵심 외형 단서가 가려지면 ambiguous: true 또는 not_visible로 남기세요.\n")
+		b.WriteString("- Prior segment involved a traveling movement (not a fixed station): target may move across frame, turn around, or exit/re-enter. If occluded by foreground athletes/walkers, NEVER switch target to bystanders standing near prior position or nearby gear; mark ambiguous: true or not_visible if key cues are occluded.\n")
 	}
-	b.WriteString("- 표시된 사람이 현재 영상에 보이지 않으면 다른 사람으로 바꾸지 말고 대상이 보이지 않는다고 기록하세요.\n")
-	b.WriteString("- 자세·가동범위·템포 평가는 현재 영상에서 보이는 것만 기록하고, 직전 운동이나 누적 수행을 원인이나 변명으로 쓰지 마세요.\n")
+	b.WriteString("- If the marked target does not appear in the current clip, report not_visible rather than substituting someone else.\n")
+	b.WriteString("- Record form, ROM, and tempo strictly from current video; never use prior segments or cumulative work as a cause or excuse.\n")
 	return b.String()
 }
 

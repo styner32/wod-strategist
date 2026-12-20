@@ -38,6 +38,8 @@ Android performance protections must be controlled by user-configurable flags, n
 
 ## UI polling lifecycle
 
+- During recording, `useLiveWorkoutFeedback` polls the full `GET /chunk-analysis/:session_id` result every 3 seconds, including when telemetry is collapsed. Keep one completed, nonempty cue per chunk ID. Sort by capture end descending and update contextual coaching in place. Camera advice still uses the latest capture and expires after 30 seconds.
+- `LiveFeedbackList` labels `start_secs`–`end_secs` as elapsed time from capture start, including pauses. Never seek merged video with these offsets. Show the latest 3 cues, then reveal up to 10 older cues per tap. Keep the visible history stable while reading and discard it when the session, profile or locale changes.
 - `useHighlightResults` owns History's initial highlight read, generation request and result polling. Run only while the screen is focused and `AppState === "active"`; abort requests and clear timers on blur, inactivity, identity change or unmount. Ignore late responses even if a transport ignores abort.
 - The highlight deadline is five minutes from the user's generation request, including a slow POST. It is independent of query success and aborts a hung request as well as repeated failures. Schedule the next query five seconds after the previous one settles, without overlap.
 - Retain that absolute deadline while the screen is hidden. Returning within it resumes result checks without resubmitting the generation POST; returning after it expires ends the wait. HTTP cancellation does not cancel a server job that was already enqueued.
@@ -92,6 +94,7 @@ The scan filter matches devices by name or HR service UUID (`180D`) and explicit
 ## iOS sensor upload startup safety
 - A reinstall can change the absolute `file:///var/mobile/Containers/Data/Application/{UUID}/Documents/` prefix while retaining the files. `loadQueue()` rebases saved `Documents/sensor/*.ndjson` paths against the current `documentDirectory`, including backup recovery, without changing request IDs or upload stages.
 - Check `getInfoAsync(filePath)` before `PREPARE_PENDING` / `PUT_PENDING`. Missing files or directories become `NEEDS_ATTENTION`; retain the queue entry. `COMPLETE_PENDING` must still reconcile with the server even if the local file is absent.
+- A `sensor-complete` response with HTTP 503 or 422, `state=FAILED` and `retryable=false` moves the entry to `NEEDS_ATTENTION`. The web app can reprocess the uploaded generation. Transient 503 responses without that confirmation keep the mobile backoff.
 - Sensor PUTs use legacy `uploadAsync`, whose iOS implementation checks file existence before constructing a background upload. `createUploadTask().uploadAsync()` uses `uploadTaskStartAsync`, which lacks that guard in the installed Expo SDK and can raise an uncaught `NSInvalidArgumentException` for a stale path. JavaScript `.catch()` cannot catch that native exception.
 
 ## Chunk upload retry policy

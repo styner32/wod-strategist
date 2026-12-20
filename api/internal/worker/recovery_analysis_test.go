@@ -76,7 +76,7 @@ var _ = Describe("Recovery Workout Analysis & Stretch Recommendations", func() {
 				ProfileID:   profileID,
 			}, Segment{Start: "0:00", End: "0:30", Type: "Pigeon Pose"}, "")
 
-			Expect(warmupPrompt).To(ContainSubstring("Warmup & Cooldown Coaching Policy"))
+			Expect(warmupPrompt).To(ContainSubstring("Warmup & Cooldown Policy"))
 			Expect(warmupPrompt).To(ContainSubstring("독립 구간 관찰"))
 			Expect(warmupPrompt).NotTo(ContainSubstring("```score"))
 			Expect(warmupPrompt).NotTo(ContainSubstring("overall: form×0.5 + intensity×0.3"))

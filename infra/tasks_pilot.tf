@@ -1,4 +1,4 @@
-# Cloud Tasks queue and scale-to-zero Cloud Run HTTP worker pilot (activity:review)
+# Cloud Tasks queues and shared scale-to-zero Cloud Run HTTP worker
 
 resource "google_cloud_tasks_queue" "activity_review" {
   name     = "${var.app_name}-activity-review-${var.environment}"
@@ -21,15 +21,80 @@ resource "google_cloud_tasks_queue" "activity_review" {
   ]
 }
 
+resource "google_cloud_tasks_queue" "sensor_telemetry" {
+  name     = "${var.app_name}-sensor-telemetry-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts = 1
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "analysis_summary" {
+  name     = "${var.app_name}-analysis-summary-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts = 1
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "analysis_enrichment" {
+  name     = "${var.app_name}-analysis-enrichment-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts = 1
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "hardsub_generate" {
+  name     = "${var.app_name}-hardsub-generate-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts = 1
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_cloud_run_v2_service" "worker_http" {
   name     = "${var.app_name}-worker-http-${var.environment}"
   location = var.region
   ingress  = "INGRESS_TRAFFIC_ALL"
 
   template {
+    # All queues share two HTTP slots and a two-connection DB pool.
     service_account                  = google_service_account.run_sa.email
     timeout                          = "1800s"
-    max_instance_request_concurrency = 1
+    max_instance_request_concurrency = 2
 
     scaling {
       min_instance_count = 0
@@ -91,6 +156,22 @@ resource "google_cloud_run_v2_service" "worker_http" {
         value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
       }
       env {
+        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
+        value = google_cloud_tasks_queue.sensor_telemetry.id
+      }
+      env {
+        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_summary.id
+      }
+      env {
+        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_enrichment.id
+      }
+      env {
+        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
+        value = google_cloud_tasks_queue.hardsub_generate.id
+      }
+      env {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
         value = google_service_account.run_sa.email
       }
@@ -121,6 +202,18 @@ resource "google_cloud_run_v2_service" "worker_http" {
       env {
         name  = "PREFERRED_CLIENT"
         value = local.preferred_client
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_TASKS"
+        value = var.openai_frame_grid_tasks
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_MODEL"
+        value = var.openai_frame_grid_model
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_REASONING_EFFORT"
+        value = var.openai_frame_grid_reasoning_effort
       }
       env {
         name  = "GCS_BUCKET_NAME"
@@ -177,7 +270,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
     google_project_service.apis,
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
-    google_cloud_tasks_queue.activity_review,
+    google_cloud_tasks_queue_iam_member.run_sa_task_lookup,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

@@ -757,4 +757,54 @@ var _ = Describe("Observation-Based Session Muscle Loads", func() {
 			Expect(ok).To(BeFalse())
 		})
 	})
+
+	Context("High-volume jump-rope and Kettlebell scaling regression", func() {
+		It("prevents Double-under + Double KB WODs from pegging non-primary muscles and scales confirmed 20kg per_implement loads above 1.0x", func() {
+			prog, raw := buildProgressJSON(
+				makeRepInterval("du-1", "Double-under", 0, 750, 0.55, nil),
+				makeRepInterval("kbs-1", "Double Kettlebell Hang Power Snatch", 420, 25, 2.5, nil),
+				makeRepInterval("kbc-1", "Double Kettlebell Hang Power Clean", 490, 25, 2.5, nil),
+				makeRepInterval("kbf-1", "Kettlebell Front Rack Squat", 560, 25, 2.2, nil),
+			)
+
+			unweighted, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw,
+			})
+			Expect(ok).To(BeTrue())
+
+			weighted, ok := fatigue.ComputeSessionMuscleLoadsFromInput(fatigue.SessionLoadInput{
+				WorkoutProgressJSON: raw,
+				ConfirmedRecords: []db.PerformanceRecord{
+					confirmLoadRecord(prog, workoutprogress.Confirmation{
+						IntervalID: "du-1", Start: 0, End: 412.5, Reps: workoutprogress.IntPtr(750),
+					}),
+					confirmLoadRecord(prog, workoutprogress.Confirmation{
+						IntervalID: "kbs-1", Start: 420, End: 482.5, Reps: workoutprogress.IntPtr(25),
+						Load: &workoutprogress.Load{Value: 20, Unit: "kg", Basis: "per_implement"},
+					}),
+					confirmLoadRecord(prog, workoutprogress.Confirmation{
+						IntervalID: "kbc-1", Start: 490, End: 552.5, Reps: workoutprogress.IntPtr(25),
+						Load: &workoutprogress.Load{Value: 20, Unit: "kg", Basis: "per_implement"},
+					}),
+					confirmLoadRecord(prog, workoutprogress.Confirmation{
+						IntervalID: "kbf-1", Start: 560, End: 615.0, Reps: workoutprogress.IntPtr(25),
+						Load: &workoutprogress.Load{Value: 20, Unit: "kg", Basis: "per_implement"},
+					}),
+				},
+			})
+			Expect(ok).To(BeTrue())
+			Expect(weighted.CalculationVersion).To(Equal(3))
+
+			// Primary groups (CardioMetabolic & QuadsSquat) should exceed secondary upper-body/posterior groups.
+			Expect(weighted.Loads[fatigue.GroupCardioMetabolic]).To(BeNumerically(">", weighted.Loads[fatigue.GroupShouldersPush]))
+			Expect(weighted.Loads[fatigue.GroupQuadsSquat]).To(BeNumerically(">", weighted.Loads[fatigue.GroupShouldersPush]))
+			Expect(weighted.Loads[fatigue.GroupShouldersPush]).To(BeNumerically("<", 75.0))
+			Expect(weighted.Loads[fatigue.GroupUpperPullGrip]).To(BeNumerically("<", 75.0))
+			Expect(weighted.Loads[fatigue.GroupPosteriorChain]).To(BeNumerically("<", 75.0))
+
+			// Confirmed 20kg per_implement (vs RefKg 15kg) must increase raw KB strain over 1.0x unweighted baseline.
+			Expect(weighted.RawLoads[fatigue.GroupPosteriorChain]).To(BeNumerically(">", unweighted.RawLoads[fatigue.GroupPosteriorChain]))
+			Expect(weighted.RawLoads[fatigue.GroupQuadsSquat]).To(BeNumerically(">", unweighted.RawLoads[fatigue.GroupQuadsSquat]))
+		})
+	})
 })

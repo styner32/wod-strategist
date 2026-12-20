@@ -4,6 +4,11 @@ db_password          = "secure-db-password"
 gemini_api_key       = "your-gemini-api-key"
 openai_api_key       = "" # Optional. Leave empty for Gemini only.
 preferred_client     = "openai"
+# Frame-Grid OpenAI routing switch (default "none" keeps 100% Gemini behavior).
+# Allowed tasks: activity:review, reanalysis, chunk:analysis:warmup, chunk:analysis, or none
+openai_frame_grid_tasks            = "none"
+openai_frame_grid_model            = "gpt-6.2-sol"
+openai_frame_grid_reasoning_effort = "low"
 environment          = "dev"
 jwt_secret           = "your-jwt-secret"
 cloudflare_api_token = "your-cloudflare-api-token"
@@ -30,6 +35,6 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# To run the Cloud Tasks HTTP worker pilot, set this to "activity:review".
-# Failed Cloud Tasks reviews can be resumed from the session detail page.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate" for all five.
+# Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 cloud_tasks_enabled_types = ""

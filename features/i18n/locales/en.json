@@ -507,6 +507,12 @@
     "uploaded": "%{count} uploaded",
     "feedback": {
       "title": "Live Feedback",
+      "total": "%{count} total",
+      "captureTime": "Time from recording start, including pauses",
+      "empty": "No feedback yet.",
+      "showOlder": "Show %{count} more",
+      "showLatest": "Show latest feedback",
+      "showNew": "Show latest · %{count} new",
       "collapse": "Collapse",
       "expand": "Expand",
       "collapsedLabel": "Live Feedback"
@@ -740,6 +746,8 @@
     "failed": "Failed to process sensor timeline.",
     "reprocess": "Retry Sensor Processing",
     "reprocessing": "Requesting retry...",
+    "reprocessFailed": "The sensor retry request failed.",
+    "refreshStatus": "Check sensor processing status",
     "unavailable": "Sensor timeline unavailable.",
     "videoSyncNotice": "Video sync is only available for the original (merged) video.",
     "referenceOnlyNotice": "Movement variance is reference data only and does not determine intensity or fatigue.",

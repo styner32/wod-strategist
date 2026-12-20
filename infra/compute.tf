@@ -168,6 +168,22 @@ resource "google_cloud_run_v2_service" "api" {
         value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
       }
       env {
+        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
+        value = google_cloud_tasks_queue.sensor_telemetry.id
+      }
+      env {
+        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_summary.id
+      }
+      env {
+        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_enrichment.id
+      }
+      env {
+        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
+        value = google_cloud_tasks_queue.hardsub_generate.id
+      }
+      env {
         name  = "CLOUD_TASKS_TARGET_URL"
         value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
       }
@@ -260,6 +276,18 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = local.preferred_client
       }
       env {
+        name  = "OPENAI_FRAME_GRID_TASKS"
+        value = var.openai_frame_grid_tasks
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_MODEL"
+        value = var.openai_frame_grid_model
+      }
+      env {
+        name  = "OPENAI_FRAME_GRID_REASONING_EFFORT"
+        value = var.openai_frame_grid_reasoning_effort
+      }
+      env {
         name  = "GCS_BUCKET_NAME"
         value = google_storage_bucket.uploads.name
       }
@@ -314,6 +342,22 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "CLOUD_TASKS_QUEUE_PATH"
         value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
+      }
+      env {
+        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
+        value = google_cloud_tasks_queue.sensor_telemetry.id
+      }
+      env {
+        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_summary.id
+      }
+      env {
+        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.analysis_enrichment.id
+      }
+      env {
+        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
+        value = google_cloud_tasks_queue.hardsub_generate.id
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"

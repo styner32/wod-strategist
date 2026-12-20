@@ -166,11 +166,11 @@ var _ = Describe("chunk debug re-analysis helpers", func() {
 				ProfileInjuries: &injuries,
 			})
 
-			Expect(prompt).To(ContainSubstring("불완전하고 비배타적인 참고 정보"))
+			Expect(prompt).To(ContainSubstring("WOD description is incomplete and non-exclusive context"))
 			Expect(prompt).To(ContainSubstring("Pull-up, Custom Carry"))
-			Expect(prompt).To(ContainSubstring("심박수만으로 피로를 판정"))
-			Expect(prompt).To(ContainSubstring("주변 기구나 배경 인물은 종목 근거가 아닙니다"))
-			Expect(prompt).To(ContainSubstring("target_person 필드는 이 디버그 재분석에서 사용하지 않으므로 null"))
+			Expect(prompt).To(ContainSubstring("never use HR to infer fatigue"))
+			Expect(prompt).To(ContainSubstring("bystanders and nearby gear are not evidence"))
+			Expect(prompt).To(ContainSubstring("Set target_person to null in debug reanalysis responses"))
 			Expect(prompt).NotTo(ContainSubstring("기존 분석 결과:"))
 			Expect(prompt).NotTo(ContainSubstring("개인 종목 혼동 참고"))
 		})

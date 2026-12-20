@@ -271,6 +271,10 @@ var _ = Describe("InitServer", func() {
 		It("defaults Cloud Tasks routing to disabled and parses valid settings", func() {
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -290,6 +294,129 @@ var _ = Describe("InitServer", func() {
 			Expect(cfgCustom.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfgCustom.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
 		})
+
+		It("enables only sensor telemetry when its dedicated queue is configured", func() {
+			const sensorQueue = "projects/p/locations/l/queues/sensor"
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "sensor:telemetry")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", sensorQueue)
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskSensorTelemetry}))
+			Expect(cfg.CloudTasksSensorQueuePath).To(Equal(sensorQueue))
+		})
+
+		It("enables only hard-sub generation with its dedicated queue", func() {
+			const path = "projects/p/locations/l/queues/hardsub"
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "hardsub:generate")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", " "+path+" ")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskGenerateHardSub}))
+			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal(path))
+		})
+
+		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/p/locations/l/queues/hardsub")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+			setEnv(missing, "")
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring(missing)))
+		},
+			Entry("activity queue", "CLOUD_TASKS_QUEUE_PATH"),
+			Entry("summary queue", "CLOUD_TASKS_SUMMARY_QUEUE_PATH"),
+			Entry("enrichment queue", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"),
+			Entry("hard-sub queue", "CLOUD_TASKS_HARDSUB_QUEUE_PATH"),
+			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
+		)
+
+		DescribeTable("requires a separate valid sensor queue when enabled", func(sensorQueue string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "sensor:telemetry")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", sensorQueue)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_SENSOR_QUEUE_PATH")))
+		},
+			Entry("missing", ""),
+			Entry("malformed", "bad"),
+			Entry("same as activity review", "projects/p/locations/l/queues/review"),
+		)
+
+		DescribeTable("validates the summary queue even when draining outstanding requests", func(path string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", path)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_SUMMARY_QUEUE_PATH")))
+		},
+			Entry("malformed", "projects/p/queues/q"),
+			Entry("same as activity review", "projects/p/locations/l/queues/review"),
+			Entry("same as sensor telemetry", "projects/p/locations/l/queues/sensor"),
+		)
+
+		It("accepts an independent enrichment queue while summaries stay on Redis", func() {
+			const path = "projects/p/locations/l/queues/enrichment"
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "analysis:enrichment")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", path)
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskAnalysisEnrichment}))
+			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal(path))
+		})
+
+		It("requires OIDC to drain previously reserved summaries with only the summary queue configured", func() {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_SERVICE_ACCOUNT")))
+		})
+
+		DescribeTable("requires valid dispatch settings to drain enrichment runs after rollback", func(name, value string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+			setEnv(name, value)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring(name)))
+		},
+			Entry("malformed queue", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "bad"),
+			Entry("same queue as summary", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/summary"),
+			Entry("missing OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT", ""),
+			Entry("missing target URL", "CLOUD_TASKS_TARGET_URL", ""),
+		)
+
+		DescribeTable("validates the hard-sub queue even after rollback", func(path string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", path)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_HARDSUB_QUEUE_PATH")))
+		},
+			Entry("malformed", "projects/p/queues/q"),
+			Entry("same as enrichment", "projects/p/locations/l/queues/enrichment"),
+		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "video:segment")
@@ -614,7 +741,7 @@ var _ = Describe("InitWorker", func() {
 			cfg, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.OpenAIDefaultModel).To(Equal("gpt-6-luna"))
-			Expect(cfg.OpenAIReasoningModel).To(Equal("gpt-6.2-astra"))
+			Expect(cfg.OpenAIReasoningModel).To(Equal("gpt-6.3-astra"))
 			Expect(cfg.OpenAIReasoningEffort).To(Equal("medium"))
 			Expect(cfg.PreferredClient).To(Equal("gemini"))
 
@@ -626,6 +753,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgCustom.OpenAIAPIKey).To(Equal("sk-override"))
 			Expect(cfgCustom.OpenAIDefaultModel).To(Equal("gpt-6.2-sol"))
+			Expect(cfgCustom.OpenAIReasoningModel).To(Equal("gpt-6.2-astra"))
 			Expect(cfgCustom.OpenAIReasoningEffort).To(Equal("high"))
 			Expect(cfgCustom.PreferredClient).To(Equal("openai"))
 
@@ -650,6 +778,54 @@ var _ = Describe("InitWorker", func() {
 			_, err = config.InitWorker()
 			Expect(err).To(MatchError(ContainSubstring("OPENAI_REASONING_EFFORT")))
 		})
+
+		It("defaults OPENAI_FRAME_GRID_TASKS to disabled, model to gpt-6.2-sol, and effort to low while honoring overrides", func() {
+			setEnv("OPENAI_FRAME_GRID_TASKS", "")
+			setEnv("OPENAI_FRAME_GRID_MODEL", "")
+			setEnv("OPENAI_FRAME_GRID_REASONING_EFFORT", "")
+
+			cfgDefault, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgDefault.OpenAIFrameGridTasks).To(BeEmpty())
+			Expect(cfgDefault.OpenAIFrameGridModel).To(Equal("gpt-6.2-sol"))
+			Expect(cfgDefault.OpenAIFrameGridReasoningEffort).To(Equal("low"))
+
+			setEnv("OPENAI_FRAME_GRID_TASKS", " ACTIVITY:REVIEW , reanalysis , chunk:analysis:warmup , activity:review ")
+			setEnv("OPENAI_FRAME_GRID_MODEL", " gpt-6-luna ")
+			setEnv("OPENAI_FRAME_GRID_REASONING_EFFORT", " MEDIUM ")
+			cfgCustom, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgCustom.OpenAIFrameGridTasks).To(Equal([]string{
+				config.OpenAIFrameGridTaskActivityReview,
+				config.OpenAIFrameGridTaskReanalysis,
+				config.OpenAIFrameGridTaskChunkAnalysisWarmup,
+			}))
+			Expect(cfgCustom.OpenAIFrameGridModel).To(Equal("gpt-6-luna"))
+			Expect(cfgCustom.OpenAIFrameGridReasoningEffort).To(Equal("medium"))
+
+			setEnv("OPENAI_FRAME_GRID_TASKS", "chunk:analysis")
+			cfgFullChunk, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgFullChunk.OpenAIFrameGridTasks).To(Equal([]string{config.OpenAIFrameGridTaskChunkAnalysis}))
+
+			setEnv("OPENAI_FRAME_GRID_TASKS", "none")
+			cfgNone, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgNone.OpenAIFrameGridTasks).To(BeEmpty())
+		})
+
+		DescribeTable("rejects invalid OpenAI Frame-Grid config at startup",
+			func(envName, value, substr string) {
+				setEnv(envName, value)
+				_, err := config.InitWorker()
+				Expect(err).To(MatchError(ContainSubstring(substr)))
+			},
+			Entry("unsupported task", "OPENAI_FRAME_GRID_TASKS", "video:segment", "OPENAI_FRAME_GRID_TASKS"),
+			Entry("none combined with task", "OPENAI_FRAME_GRID_TASKS", "none,reanalysis", "OPENAI_FRAME_GRID_TASKS"),
+			Entry("empty comma list", "OPENAI_FRAME_GRID_TASKS", ",", "OPENAI_FRAME_GRID_TASKS"),
+			Entry("effort none", "OPENAI_FRAME_GRID_REASONING_EFFORT", "none", "OPENAI_FRAME_GRID_REASONING_EFFORT"),
+			Entry("effort invalid", "OPENAI_FRAME_GRID_REASONING_EFFORT", "ultra", "OPENAI_FRAME_GRID_REASONING_EFFORT"),
+		)
 	})
 
 	Context("WorkerMode and CloudTasks", func() {
@@ -658,6 +834,10 @@ var _ = Describe("InitWorker", func() {
 			setEnv("PORT", "")
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -667,14 +847,32 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.Port).To(Equal("8080"))
 			Expect(cfg.CloudTasksEnabledTypes).To(BeEmpty())
 			Expect(cfg.CloudTasksQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksSummaryQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksEnrichmentQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksHardSubQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
+		})
+
+		It("allows the HTTP worker to derive its target URL on dispatch", func() {
+			setEnv("WORKER_MODE", "http")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,analysis:enrichment")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+			setEnv("CLOUD_TASKS_TARGET_URL", "")
+			_, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review ")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE ")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/hardsub")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -683,7 +881,15 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeHTTP))
 			Expect(cfg.Port).To(Equal("9090"))
-			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskActivityReview}))
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{
+				config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry,
+				config.CloudTasksTaskAnalysisSummary, config.CloudTasksTaskAnalysisEnrichment,
+				config.CloudTasksTaskGenerateHardSub,
+			}))
+			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
+			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
+			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/enrichment"))
+			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/hardsub"))
 			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -692,6 +898,9 @@ var _ = Describe("InitWorker", func() {
 			cfgNone, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgNone.CloudTasksEnabledTypes).To(BeEmpty())
+			Expect(cfgNone.CloudTasksSummaryQueuePath).To(Equal(cfg.CloudTasksSummaryQueuePath))
+			Expect(cfgNone.CloudTasksEnrichmentQueuePath).To(Equal(cfg.CloudTasksEnrichmentQueuePath))
+			Expect(cfgNone.CloudTasksHardSubQueuePath).To(Equal(cfg.CloudTasksHardSubQueuePath))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",

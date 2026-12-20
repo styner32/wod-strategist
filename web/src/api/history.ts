@@ -137,6 +137,7 @@ export interface HistoryInputStatus {
 
 export interface AnalysisResult {
   analysis_type?: string;
+  available_videos?: string[];
   analysis_summary?: import("./enrichment").AnalysisSummary;
   heart_rate?: HeartRateSummary;
   input_status?: HistoryInputStatus;
@@ -433,6 +434,15 @@ export interface VideoDownloadResponse {
 
 export type VideoKind = "merged" | "hardsubbed" | "encoded";
 
+export interface HardsubStatus {
+  status: "none" | "pending" | "running" | "failed" | "completed" | "skipped";
+  run_id: string;
+  execution_backend?: "" | "cloud_tasks" | "redis";
+  available: boolean;
+  enable_tts: boolean;
+  error?: string;
+}
+
 export const historyApi = {
   getWorkoutShareContext: (sessionId: string, profileId: number, timezone: string, signal?: AbortSignal) =>
     api.get<WorkoutShareContext>(`/sessions/${encodeURIComponent(sessionId)}/share-context?${new URLSearchParams({ profile_id: String(profileId), timezone })}`, { signal }),
@@ -600,6 +610,17 @@ export const historyApi = {
   ) =>
     api.get<VideoDownloadResponse>(
       `/video-download/${sessionId}?profile_id=${profileId}&kind=${kind}`,
+    ),
+
+  getHardsubStatus: (sessionId: string, profileId: number) =>
+    api.get<HardsubStatus>(
+      `/sessions/${encodeURIComponent(sessionId)}/hardsub-status?profile_id=${profileId}`,
+    ),
+
+  generateHardsub: (sessionId: string, profileId: number, enableTts: boolean) =>
+    api.post<{ task_id: string; session_id: string; message: string }>(
+      "/generate-hardsub",
+      { session_id: sessionId, profile_id: profileId, enable_tts: enableTts },
     ),
 
   getRelatedWods: (sessionId: string, profileId: number) =>

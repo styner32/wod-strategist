@@ -41,7 +41,8 @@ func (ctl *Controller) GetAgenticHighlights(c *gin.Context) {
 	state.FileName = ""
 	state.MIMEType = ""
 	state.OwnedUpload = false
-	state.CleanupPending = false
+	state.CloudDispatch = nil
+	state.CleanupStartedAt = nil
 	state.CleanupAttempts = 0
 	c.JSON(http.StatusOK, gin.H{"enabled": ctl.enableAgenticHighlights, "analysis": state, "summary": a.AnalysisSummary})
 }

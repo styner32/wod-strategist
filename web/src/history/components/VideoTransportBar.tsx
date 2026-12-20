@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChunkAnalysisResult } from "../../api/history";
 import type { HighlightSegment } from "../highlights";
 
@@ -74,6 +74,9 @@ export interface VideoTransportBarProps {
   chunks?: ChunkAnalysisResult[];
   highlights?: HighlightSegment[];
   compact?: boolean;
+  docked?: "expanded" | "minimized";
+  optionsSlot?: ReactNode;
+  optionsSummary?: string;
   onSeek: (seconds: number) => void;
   onTogglePlay: () => void;
   onRateChange: (rate: number) => void;
@@ -88,6 +91,9 @@ export const VideoTransportBar = memo(function VideoTransportBar({
   chunks = [],
   highlights = [],
   compact = false,
+  docked,
+  optionsSlot,
+  optionsSummary,
   onSeek,
   onTogglePlay,
   onRateChange,
@@ -95,6 +101,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
 
   const effectiveDuration = useMemo(() => {
     if (duration != null && Number.isFinite(duration) && duration > 0) {
@@ -198,15 +205,25 @@ export const VideoTransportBar = memo(function VideoTransportBar({
       ? Math.max(0, Math.min(100, (currentTime / effectiveDuration) * 100))
       : 0;
 
-  const stepOffsets = compact ? [-5, -1, 1, 5] : [-10, -5, -1, 1, 5, 10];
+  const isDocked = docked != null;
+  const isMinimized = docked === "minimized";
+  const stepOffsets = isDocked
+    ? [-5, 5]
+    : compact
+      ? [-5, -1, 1, 5]
+      : [-10, -5, -1, 1, 5, 10];
 
   return (
     <div
       data-testid="video-transport-bar"
-      className="rounded-xl border border-border bg-bg-secondary/90 p-2.5 space-y-2"
+      className={
+        isDocked
+          ? "space-y-1.5"
+          : "rounded-xl border border-border bg-bg-secondary/90 p-2.5 space-y-2"
+      }
     >
       {/* Mini timeline scrubber */}
-      {effectiveDuration > 0 && (
+      {effectiveDuration > 0 && !isMinimized && (
         <div className="space-y-1">
           <div
             ref={trackRef}
@@ -250,7 +267,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
             onPointerLeave={() => {
               if (!isDragging) setHoverTime(null);
             }}
-            className={`relative h-4 w-full rounded-md bg-bg-tertiary overflow-hidden select-none ${
+            className={`relative ${isDocked ? "h-2" : "h-3 sm:h-4"} w-full rounded-md bg-bg-tertiary overflow-hidden select-none touch-none ${
               canControl ? "cursor-pointer" : "opacity-50 cursor-not-allowed"
             }`}
           >
@@ -299,8 +316,14 @@ export const VideoTransportBar = memo(function VideoTransportBar({
             />
           </div>
 
-          {!compact && (
-            <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
+          {!compact && !isDocked && (
+            <div
+              className={
+                optionsOpen
+                  ? "flex flex-wrap items-center justify-between gap-2 text-xs text-text-muted"
+                  : "hidden md:flex items-center justify-between gap-2 text-xs text-text-muted"
+              }
+            >
               <span>
                 {hoverContext
                   ? `탐색 위치 ${hoverContext.timeLabel}${hoverContext.movement ? ` · ${hoverContext.movement}` : ""}`
@@ -314,7 +337,7 @@ export const VideoTransportBar = memo(function VideoTransportBar({
                       type="button"
                       disabled={!canControl}
                       onClick={() => onSeek(clampSeekTime(hl.startSeconds, effectiveDuration))}
-                      className="rounded border border-border bg-bg-tertiary/70 px-1.5 py-0.5 font-mono text-[10px] text-text-secondary hover:border-accent/40 hover:text-accent disabled:opacity-40"
+                      className="min-h-8 md:min-h-6 rounded border border-border bg-bg-tertiary/70 px-2 py-0.5 font-mono text-xs text-text-secondary hover:border-accent/40 hover:text-accent disabled:opacity-40"
                     >
                       {hl.startLabel}
                     </button>
@@ -334,53 +357,111 @@ export const VideoTransportBar = memo(function VideoTransportBar({
             disabled={!canControl}
             onClick={onTogglePlay}
             aria-label={isPaused ? "영상 재생" : "영상 일시정지"}
-            className="rounded-md bg-accent/15 border border-accent/40 px-2.5 py-1 text-xs font-semibold text-accent hover:bg-accent/25 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+            className={
+              isDocked
+                ? "min-h-8 min-w-8 rounded-md bg-accent/15 border border-accent/40 px-2 py-0.5 text-xs font-semibold text-accent hover:bg-accent/25 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+                : "min-h-10 md:min-h-8 inline-flex items-center rounded-md bg-accent/15 border border-accent/40 px-3 md:px-2.5 py-1 text-xs font-semibold text-accent hover:bg-accent/25 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+            }
           >
-            {isPaused ? "▶ 재생" : "⏸ 일시정지"}
+            {isDocked ? (isPaused ? "▶" : "⏸") : isPaused ? "▶ 재생" : "⏸ 일시정지"}
           </button>
 
-          {stepOffsets.map((offset) => (
-            <button
-              key={offset}
-              type="button"
-              disabled={!canControl}
-              onClick={() => stepBy(offset)}
-              aria-label={`${offset > 0 ? `+${offset}` : offset}초 이동`}
-              className="rounded-md border border-border bg-bg-tertiary/60 px-2 py-1 font-mono text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
-            >
-              {offset > 0 ? `+${offset}s` : `${offset}s`}
-            </button>
-          ))}
+          {stepOffsets.map((offset) => {
+            const primaryOnMobile = offset === -5 || offset === 5;
+            return (
+              <button
+                key={offset}
+                type="button"
+                disabled={!canControl}
+                onClick={() => stepBy(offset)}
+                aria-label={`${offset > 0 ? `+${offset}` : offset}초 이동`}
+                className={
+                  isDocked
+                    ? "min-h-8 min-w-8 rounded-md border border-border bg-bg-tertiary/60 px-1.5 py-0.5 font-mono text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40"
+                    : `${primaryOnMobile || optionsOpen ? "inline-flex" : "hidden md:inline-flex"} items-center justify-center min-h-10 md:min-h-8 rounded-md border border-border bg-bg-tertiary/60 px-2.5 md:px-2 py-1 font-mono text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-40`
+                }
+              >
+                {offset > 0 ? `+${offset}s` : `${offset}s`}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
-            className="font-mono text-xs text-text-secondary"
+            className={
+              isDocked
+                ? "font-mono text-xs tabular-nums text-text-secondary"
+                : "font-mono text-xs tabular-nums text-text-secondary"
+            }
             aria-label="현재 영상 위치"
           >
             {formatPreciseTime(currentTime)}
-            {effectiveDuration > 0 && !compact ? ` / ${formatPreciseTime(effectiveDuration)}` : ""}
-            <span className="ml-1 text-text-muted">({currentTime.toFixed(1)}s)</span>
+            {!isDocked && (
+              <span className={optionsOpen ? "inline" : "hidden sm:inline"}>
+                {effectiveDuration > 0 && !compact ? ` / ${formatPreciseTime(effectiveDuration)}` : ""}
+                <span className="ml-1 text-text-muted">({currentTime.toFixed(1)}s)</span>
+              </span>
+            )}
           </span>
 
-          <label className="inline-flex items-center gap-1 text-xs text-text-muted">
-            <span className="sr-only">재생 배속</span>
-            <select
-              aria-label="재생 배속"
-              disabled={!canControl}
-              value={playbackRate}
-              onChange={(event) => onRateChange(Number(event.target.value))}
-              className="rounded-md border border-border bg-bg-tertiary px-1.5 py-1 font-mono text-xs text-text-primary focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-40"
+          {!isDocked && (
+            <label
+              className={
+                optionsOpen
+                  ? "inline-flex items-center gap-1 text-xs text-text-muted"
+                  : "hidden md:inline-flex items-center gap-1 text-xs text-text-muted"
+              }
             >
-              {PLAYBACK_RATES.map((rate) => (
-                <option key={rate} value={rate}>
-                  {rate}x
-                </option>
-              ))}
-            </select>
-          </label>
+              <span className="sr-only">재생 배속</span>
+              <select
+                aria-label="재생 배속"
+                disabled={!canControl}
+                value={playbackRate}
+                onChange={(event) => onRateChange(Number(event.target.value))}
+                className="min-h-10 md:min-h-8 rounded-md border border-border bg-bg-tertiary px-2 md:px-1.5 py-1 font-mono text-base md:text-xs text-text-primary focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-40"
+              >
+                {PLAYBACK_RATES.map((rate) => (
+                  <option key={rate} value={rate}>
+                    {rate}x
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {!isDocked && (
+            <button
+              type="button"
+              aria-expanded={optionsOpen}
+              aria-label="영상 재생 옵션"
+              onClick={() => setOptionsOpen((prev) => !prev)}
+              className={`md:hidden min-h-10 inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                optionsOpen
+                  ? "border-accent/50 bg-accent/15 text-accent"
+                  : "border-border bg-bg-tertiary/60 text-text-secondary hover:text-text-primary"
+              }`}
+            >
+              <span>옵션</span>
+              {optionsSummary && (
+                <span className="font-mono text-text-muted">· {optionsSummary}</span>
+              )}
+            </button>
+          )}
         </div>
       </div>
+
+      {!isDocked && optionsSlot && (
+        <div
+          className={
+            optionsOpen
+              ? "pt-2 border-t border-border/60"
+              : "hidden md:block pt-2 border-t border-border/60"
+          }
+        >
+          {optionsSlot}
+        </div>
+      )}
     </div>
   );
 });

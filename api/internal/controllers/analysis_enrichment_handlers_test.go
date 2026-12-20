@@ -35,6 +35,29 @@ func enrichmentRouteSpecs(method, suffix string) {
 		router = newTestRouterWithAuthService(controllers.Config{QueueClient: testhelpers.NewQueueClient(), StorageClient: storage, EnableAgenticHighlights: true})
 	})
 	path := func() string { return fmt.Sprintf("/api/v1/sessions/%s/%s", session.SessionID, suffix) }
+	if method == http.MethodGet {
+		It("reports the execution backend and cleanup progress without exposing dispatch reservations", func() {
+			state := db.JSONDocument(`{
+				"execution_backend":"cloud_tasks","cleanup_pending":true,
+				"cleanup_started_at":"2026-12-18T01:02:03Z","cleanup_attempts":1,
+				"file_name":"files/owned","cloud_dispatch":{"task_id":"internal"}
+			}`)
+			Expect(dbConn.Model(&db.AnalysisResult{}).Where("session_id = ?", session.SessionID).
+				UpdateColumn("agentic_highlight_analysis", state).Error).To(Succeed())
+			r := httptest.NewRecorder()
+			router.ServeHTTP(r, newAuthorizedJSONRequest(method, path(), "{}", &owner))
+			Expect(r.Code).To(Equal(http.StatusOK))
+			var response struct {
+				Analysis map[string]any `json:"analysis"`
+			}
+			Expect(json.Unmarshal(r.Body.Bytes(), &response)).To(Succeed())
+			Expect(response.Analysis).To(HaveKeyWithValue("execution_backend", "cloud_tasks"))
+			Expect(response.Analysis).To(HaveKeyWithValue("cleanup_pending", true))
+			for _, key := range []string{"cloud_dispatch", "cleanup_started_at", "cleanup_attempts", "file_name"} {
+				Expect(response.Analysis).NotTo(HaveKey(key))
+			}
+		})
+	}
 	It("requires authentication and ownership", func() {
 		r := httptest.NewRecorder()
 		router.ServeHTTP(r, httptest.NewRequest(method, path(), nil))

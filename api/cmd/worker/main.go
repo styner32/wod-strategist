@@ -75,26 +75,37 @@ func main() {
 		logger.Log.Fatal("Failed to create gemini client", zap.Error(err))
 	}
 
-	// Create Asynq client for Redis queueing and Cloud Tasks fallback.
+	// Create the Asynq client for Redis-owned work.
 	redisQueueClient := asynq.NewClient(redisOpt)
 	defer redisQueueClient.Close()
 
 	var queueClient worker.QueueClient = redisQueueClient
-	if len(cfg.CloudTasksEnabledTypes) > 0 {
+	// Recovery and in-flight enrichment runs outlive their producer flags.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" ||
+		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
+		cfg.CloudTasksHardSubQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
-			EnabledTypes:   cfg.CloudTasksEnabledTypes,
-			QueuePath:      cfg.CloudTasksQueuePath,
-			TargetURL:      cfg.CloudTasksTargetURL,
-			ServiceAccount: cfg.CloudTasksServiceAccount,
-			Logger:         logger.Log,
+			EnabledTypes:        cfg.CloudTasksEnabledTypes,
+			QueuePath:           cfg.CloudTasksQueuePath,
+			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
+			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
+			TargetURL:           cfg.CloudTasksTargetURL,
+			ServiceAccount:      cfg.CloudTasksServiceAccount,
+			Logger:              logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
+			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
+			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
+			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -140,6 +151,7 @@ func main() {
 	defer w.QueueInspector.Close()
 	w.MediaRunner = media.NewRunner(true, logger.Log)
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
+	w.ChunkFPS = cfg.GeminiChunkFPS
 	w.WarmupPass2FPS = cfg.GeminiWarmupPass2FPS
 	w.ActivityReviewThinkingLevel = cfg.GeminiThinkingActivityReview
 	w.GeminiBatchEnabled = cfg.GeminiBatchEnabled
@@ -148,6 +160,12 @@ func main() {
 		w.GeminiBatchEnabledTasks[task] = true
 	}
 	w.GeminiBatchTimeout = cfg.GeminiBatchTimeout
+	w.OpenAIFrameGridTasks = make(map[string]bool, len(cfg.OpenAIFrameGridTasks))
+	for _, task := range cfg.OpenAIFrameGridTasks {
+		w.OpenAIFrameGridTasks[task] = true
+	}
+	w.OpenAIFrameGridModel = cfg.OpenAIFrameGridModel
+	w.OpenAIFrameGridReasoningEffort = cfg.OpenAIFrameGridReasoningEffort
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -165,7 +183,7 @@ func main() {
 func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           w.NewHTTPTaskHandler(cfg.CloudTasksEnabledTypes),
+		Handler:           w.NewHTTPTaskHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      35 * time.Minute,
@@ -177,6 +195,9 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
 		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
 		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
+		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
+		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
+		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
 	)
 
 	go func() {
@@ -248,6 +269,7 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 	recoveryMgr := worker.NewSensorRecoveryManager(w.DB, queueClient, logger.Log)
 	go recoveryMgr.Start(recoveryCtx, 10*time.Second)
 	go w.RunEnrichmentRecovery(recoveryCtx)
+	go w.RunHardSubRecovery(recoveryCtx)
 	go w.RunRecordingMediaRecovery(recoveryCtx)
 
 	logger.Log.Info("Starting worker server",
@@ -258,6 +280,9 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
 		zap.Strings("gemini_batch_enabled_tasks", cfg.GeminiBatchEnabledTasks),
 		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
+		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
+		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
+		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
 	)
 
 	go func() {

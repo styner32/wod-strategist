@@ -252,7 +252,7 @@ export function SessionReanalysisPanel({
                   </option>
                 ))}
               </select>
-              <span className="text-[11px] text-text-muted">
+              <span className="text-xs text-text-muted">
                 {SESSION_REANALYSIS_MODEL_OPTIONS.find((option) => option.value === selectedModel)?.description}
               </span>
             </label>
@@ -263,7 +263,7 @@ export function SessionReanalysisPanel({
                     운동 시작 타임스탬프 (Start timestamp, 선택)
                   </label>
                   {currentWodStart?.seconds != null && (
-                    <span className="text-[11px] text-text-muted">
+                    <span className="text-xs text-text-muted">
                       현재 시작 시점: {wodSeconds(currentWodStart.seconds)} ({currentWodStart.source === 'manual' ? '직접 지정' : '자동 추정'})
                     </span>
                   )}
@@ -310,17 +310,17 @@ export function SessionReanalysisPanel({
                   </button>
                 </div>
                 {parsedStartSecs != null && (
-                  <span className="text-[11px] text-accent">
+                  <span className="text-xs text-accent">
                     지정된 시작 시점: {wodSeconds(parsedStartSecs)} ({parsedStartSecs}초 지점부터 본 운동으로 분석)
                   </span>
                 )}
                 {resetStartToAuto && trimmedStartInput === '' && (
-                  <span className="text-[11px] text-accent">
+                  <span className="text-xs text-accent">
                     재분석 시 수동 시작 시점을 해제하고 영상에서 운동 시작 시점을 다시 자동 추정합니다.
                   </span>
                 )}
                 {hasInvalidStartInput && (
-                  <span role="alert" className="text-[11px] text-error">
+                  <span role="alert" className="text-xs text-error">
                     올바른 타임스탬프 형식(예: 02:15, 1:02:15 또는 135)을 입력해 주세요.
                   </span>
                 )}
@@ -413,7 +413,7 @@ export function SessionReanalysisPanel({
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-text-primary">Re-analysis candidate</h3>
               {selectedRun ? (
-                <span className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${statusClasses(selectedRun.status)}`}>
+                <span className={`rounded border px-1.5 py-0.5 text-xs font-medium ${statusClasses(selectedRun.status)}`}>
                   {historyStatusLabel(selectedRun.status).replaceAll('_', ' ')}
                 </span>
               ) : (
@@ -447,7 +447,7 @@ export function SessionReanalysisPanel({
 
           {selectedRun?.status === 'COMPLETED' && (
             <div className="mt-4 flex items-center justify-between border-t border-border pt-3">
-              <span className="text-[11px] text-text-muted">
+              <span className="text-xs text-text-muted">
                 후보 결과를 메인 세션 분석 결과로 교체합니다.
               </span>
               <button

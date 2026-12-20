@@ -44,7 +44,7 @@ var _ = Describe("SensorTelemetry", func() {
 		w = worker.NewWorker(dbConn, storageClient, "test-bucket", nil, nil, zap.NewNop())
 	})
 
-	It("processes valid sensor telemetry, computes HR bonus, and transitions state to COMPLETED", func() {
+	DescribeTable("processes valid sensor telemetry, computes HR bonus, and transitions state to COMPLETED", func(cloudTaskID string) {
 		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
 		reqUUID := "c0000000-0000-0000-0000-000000000001"
 
@@ -80,6 +80,15 @@ var _ = Describe("SensorTelemetry", func() {
 				"has_hr_zones":        true,
 			},
 		}
+		if cloudTaskID != "" {
+			procData["cloud_task_id"] = cloudTaskID
+			procData["base_version"] = "0"
+			procData["requested_at"] = "2026-01-01T00:00:00Z"
+			procData["expected_size_bytes"] = procData["size_bytes"]
+			procData["expected_sha256"] = procData["sha256"]
+			delete(procData, "size_bytes")
+			delete(procData, "sha256")
+		}
 		procJSON, _ := json.Marshal(procData)
 
 		now := time.Now().UTC()
@@ -93,7 +102,13 @@ var _ = Describe("SensorTelemetry", func() {
 			SensorNextAttemptAt: &now,
 		})
 
-		task, err := worker.NewSensorTelemetryTask(analysis.ID, profile.ID, reqUUID, 1)
+		task, err := (worker.SensorTelemetryPayload{
+			AnalysisResultID: analysis.ID,
+			ProfileID:        profile.ID,
+			RequestID:        reqUUID,
+			Version:          1,
+			CloudTaskID:      cloudTaskID,
+		}).Task()
 		Expect(err).NotTo(HaveOccurred())
 
 		err = w.HandleSensorTelemetryTask(context.Background(), task)
@@ -105,6 +120,16 @@ var _ = Describe("SensorTelemetry", func() {
 		Expect(dbConn.First(&updated, analysis.ID).Error).NotTo(HaveOccurred())
 		Expect(updated.SensorState).To(Equal(db.SensorStateCompleted))
 		Expect(updated.SensorNextAttemptAt).To(BeNil())
+		if cloudTaskID != "" {
+			var stored map[string]any
+			Expect(json.Unmarshal(updated.SensorProcessing, &stored)).To(Succeed())
+			for _, key := range []string{"base_version", "requested_at", "expected_sha256", "cloud_task_id"} {
+				Expect(stored).To(HaveKeyWithValue(key, procData[key]))
+			}
+			Expect(stored["expected_size_bytes"]).To(BeNumerically("==", len(ndjsonContent)))
+			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+			Expect(storageTransport.Requests()).To(HaveLen(1))
+		}
 
 		// Verify summary contains HR bonus
 		var summary map[string]any
@@ -112,7 +137,70 @@ var _ = Describe("SensorTelemetry", func() {
 		Expect(summary["version"]).To(BeNumerically("==", 1))
 		Expect(summary["request_id"]).To(Equal(reqUUID))
 		Expect(summary["hr_bonus"]).To(BeNumerically(">", 0))
-	})
+	}, Entry("legacy Redis dispatch", ""), Entry("named Cloud Tasks dispatch and duplicate", "dispatch-2"))
+
+	DescribeTable("fences sensor deliveries from earlier dispatches", func(savedID, deliveredID, state string) {
+		past := time.Now().Add(-time.Minute)
+		const requestID = "c0000000-0000-0000-0000-000000000009"
+		processing := map[string]any{"request_id": requestID, "cloud_task_id": savedID, "attempts": 1}
+		data, err := json.Marshal(processing)
+		Expect(err).NotTo(HaveOccurred())
+		row := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+			ProfileID: profile.ID, SensorVersion: 1, SensorState: state,
+			SensorProcessing: db.JSONDocument(data), SensorNextAttemptAt: &past,
+		})
+		task, err := (worker.SensorTelemetryPayload{
+			AnalysisResultID: row.ID, ProfileID: profile.ID, RequestID: requestID, Version: 1, CloudTaskID: deliveredID,
+		}).Task()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+		var after db.AnalysisResult
+		Expect(dbConn.First(&after, row.ID).Error).To(Succeed())
+		Expect(after.SensorState).To(Equal(state))
+		Expect(string(after.SensorProcessing)).To(MatchJSON(data))
+		Expect(storageTransport.Requests()).To(BeEmpty())
+	},
+		Entry("Redis delivery after manual Cloud Tasks dispatch", "new", "", db.SensorStatePending),
+		Entry("old Cloud Tasks delivery after manual reprocess", "new", "old", db.SensorStatePending),
+		Entry("old Cloud Tasks delivery after rollback to Redis", "", "old", db.SensorStatePending),
+		Entry("duplicate Cloud Tasks delivery after lease expiry", "same", "same", db.SensorStateRunning),
+	)
+
+	DescribeTable("records transient storage failures according to the admitted sensor dispatch", func(cloudID, expectedState string) {
+		const requestID = "c0000000-0000-0000-0000-000000000010"
+		data, err := json.Marshal(map[string]any{
+			"request_id": requestID, "cloud_task_id": cloudID, "target_generation": "100", "object_name": "sensor.ndjson",
+			"base_version": "0", "expected_sha256": "digest",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		row := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+			ProfileID: profile.ID, SensorVersion: 1, SensorState: db.SensorStatePending, SensorProcessing: db.JSONDocument(data),
+		})
+		task, err := (worker.SensorTelemetryPayload{
+			AnalysisResultID: row.ID, ProfileID: profile.ID, RequestID: requestID, Version: 1, CloudTaskID: cloudID,
+		}).Task()
+		Expect(err).NotTo(HaveOccurred())
+		storageTransport.New(testhelpers.GCSBaseURL).Get("/test-bucket/sensor.ndjson?generation=100").Reply(http.StatusForbidden)
+		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		var after db.AnalysisResult
+		Expect(dbConn.First(&after, row.ID).Error).To(Succeed())
+		Expect(after.SensorState).To(Equal(expectedState))
+		var proc map[string]any
+		Expect(json.Unmarshal(after.SensorProcessing, &proc)).To(Succeed())
+		Expect(proc).To(HaveKeyWithValue("expected_sha256", "digest"))
+		Expect(proc).To(HaveKeyWithValue("last_error_code", "STORAGE_READ_ERROR"))
+		Expect(proc["lease_token"]).To(BeNil())
+		if cloudID != "" {
+			Expect(after.SensorNextAttemptAt).To(BeNil())
+			Expect(proc["retry_not_before"]).To(BeNil())
+		} else {
+			Expect(after.SensorNextAttemptAt).NotTo(BeNil())
+		}
+	},
+		Entry("Cloud Tasks waits for manual recovery", "dispatch-2", db.SensorStateFailed),
+		Entry("legacy Redis recovery keeps its backoff", "", db.SensorStatePending),
+	)
 
 	It("rejects stale worker updates if lease expired and another worker superseded", func() {
 		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"

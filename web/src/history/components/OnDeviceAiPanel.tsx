@@ -177,7 +177,7 @@ function Journal({
     {files.length > 0 && <div className="grid gap-4 xl:grid-cols-[240px_minmax(0,1fr)]">
       <nav aria-label="온디바이스 AI 기록 선택" className="max-h-96 space-y-2 overflow-auto xl:max-h-[640px]">
         {files.map((name, i) => name.endsWith('.ndjson') ? <a className="block rounded-lg border border-border p-3 text-sm text-accent" key={name} target="_blank" rel="noreferrer" href={`/api/v1${onDeviceAssetPath(sessionId, profileId, name)}`}>{fileLabel(name)} · 원본 열기</a> :
-          <button key={name} aria-pressed={current === name} className={`block w-full rounded-lg border p-3 text-left text-sm ${current === name ? 'border-accent bg-bg-tertiary text-accent' : 'border-border text-text-secondary'}`} onClick={() => setSelected(name)}><span>{fileLabel(name)} · {i + 1}</span><span className="mt-1 block break-all text-[10px] text-text-muted">{name}</span></button>)}
+          <button key={name} aria-pressed={current === name} className={`block w-full rounded-lg border p-3 text-left text-sm ${current === name ? 'border-accent bg-bg-tertiary text-accent' : 'border-border text-text-secondary'}`} onClick={() => setSelected(name)}><span>{fileLabel(name)} · {i + 1}</span><span className="mt-1 block break-all text-xs text-text-muted">{name}</span></button>)}
         {query.hasNextPage && <button className={buttonClass} disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>기록 더 보기</button>}
       </nav>
       {current && <RecordDetail key={current} sessionId={sessionId} profileId={profileId} filename={current} onSeekMedia={onSeekMedia} captureSegments={captureSegments} />}

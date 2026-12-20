@@ -219,12 +219,12 @@ var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func
 						CaptureEnd:   &captureEnd,
 						RepEvents: []activity.Observation{
 							{
-								Movement:  "Power Clean",
-								Unit:      "reps",
-								Start:     130,
-								End:       132,
-								Complete:  true,
-								Evidence:  "complete catch and return",
+								Movement: "Power Clean",
+								Unit:     "reps",
+								Start:    130,
+								End:      132,
+								Complete: true,
+								Evidence: "complete catch and return",
 							},
 						},
 						FormObservations: []workoutprogress.Observation{

@@ -23,6 +23,9 @@ import (
 
 type RunOptions struct {
 	APIBase, Token, Username, Password, WebURL   string
+	ExpectedSummaryBackend                       string
+	ExpectedEnrichmentBackend                    string
+	ExpectedHardSubBackend                       string
 	FixtureDir, OutputDir                        string
 	PollInterval, SensorTimeout, AnalysisTimeout time.Duration
 	// Concrete clock functions keep scheduling specs fast without changing run speed.
@@ -56,31 +59,55 @@ type SensorUploadIdentity struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
+// Limit the replay report to routing and completion evidence from the public endpoint.
+type EnrichmentProgress struct {
+	Status           string `json:"status"`
+	RunID            string `json:"run_id"`
+	ExecutionBackend string `json:"execution_backend"`
+	CleanupPending   bool   `json:"cleanup_pending"`
+	CleanupFailed    bool   `json:"cleanup_failed"`
+	Items            []struct {
+		Status string `json:"status"`
+	} `json:"items"`
+}
+
+// Exclude free-form worker errors, which can contain signed media URLs.
+type HardSubProgress struct {
+	Status           string `json:"status"`
+	RunID            string `json:"run_id"`
+	ExecutionBackend string `json:"execution_backend"`
+	Available        bool   `json:"available"`
+	EnableTTS        bool   `json:"enable_tts"`
+}
+
 type RunReport struct {
-	Version            int                         `json:"version"`
-	Status             string                      `json:"status"`
-	Error              string                      `json:"error,omitempty"`
-	SessionID          string                      `json:"session_id"`
-	ProfileID          uint                        `json:"profile_id"`
-	APIBase            string                      `json:"api_base"`
-	APICommit          string                      `json:"api_commit"`
-	SessionURL         string                      `json:"session_url"`
-	StartedAt          time.Time                   `json:"started_at"`
-	EndedAt            time.Time                   `json:"ended_at"`
-	FixtureSHA256      string                      `json:"fixture_sha256"`
-	Fixture            FixtureManifest             `json:"fixture"`
-	Stages             []StageResult               `json:"stages"`
-	Chunks             []ChunkProgress             `json:"chunks"`
-	ProfileBefore      json.RawMessage             `json:"profile_before,omitempty"`
-	ProfileAfter       json.RawMessage             `json:"profile_after,omitempty"`
-	SensorUpload       SensorUploadIdentity        `json:"sensor_upload"`
-	SensorSummary      *sensor.SensorSummaryResult `json:"sensor_summary,omitempty"`
-	SensorTimeline     *sensor.SensorTimelineData  `json:"sensor_timeline,omitempty"`
-	Activity           *activity.Summary           `json:"activity,omitempty"`
-	Analysis           *db.AnalysisResult          `json:"analysis,omitempty"`
-	ChunkResults       []db.ChunkAnalysisResult    `json:"chunk_results,omitempty"`
-	MergedDurationSecs float64                     `json:"merged_duration_secs,omitempty"`
-	QualityReview      string                      `json:"quality_review"`
+	Version             int                         `json:"version"`
+	Status              string                      `json:"status"`
+	Error               string                      `json:"error,omitempty"`
+	SessionID           string                      `json:"session_id"`
+	ProfileID           uint                        `json:"profile_id"`
+	APIBase             string                      `json:"api_base"`
+	APICommit           string                      `json:"api_commit"`
+	SessionURL          string                      `json:"session_url"`
+	StartedAt           time.Time                   `json:"started_at"`
+	EndedAt             time.Time                   `json:"ended_at"`
+	FixtureSHA256       string                      `json:"fixture_sha256"`
+	Fixture             FixtureManifest             `json:"fixture"`
+	Stages              []StageResult               `json:"stages"`
+	Chunks              []ChunkProgress             `json:"chunks"`
+	ProfileBefore       json.RawMessage             `json:"profile_before,omitempty"`
+	ProfileAfter        json.RawMessage             `json:"profile_after,omitempty"`
+	SensorUpload        SensorUploadIdentity        `json:"sensor_upload"`
+	SensorSummary       *sensor.SensorSummaryResult `json:"sensor_summary,omitempty"`
+	SensorTimeline      *sensor.SensorTimelineData  `json:"sensor_timeline,omitempty"`
+	Activity            *activity.Summary           `json:"activity,omitempty"`
+	Analysis            *db.AnalysisResult          `json:"analysis,omitempty"`
+	Enrichment          *EnrichmentProgress         `json:"enrichment,omitempty"`
+	HardSub             *HardSubProgress            `json:"hardsub,omitempty"`
+	ChunkResults        []db.ChunkAnalysisResult    `json:"chunk_results,omitempty"`
+	MergedDurationSecs  float64                     `json:"merged_duration_secs,omitempty"`
+	HardSubDurationSecs float64                     `json:"hardsub_duration_secs,omitempty"`
+	QualityReview       string                      `json:"quality_review"`
 }
 
 type timelineResponse struct {
@@ -129,6 +156,15 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if opts.PollInterval <= 0 || opts.SensorTimeout <= 0 || opts.AnalysisTimeout <= 0 {
 		return fmt.Errorf("poll and processing timeouts must be positive")
+	}
+	if opts.ExpectedSummaryBackend != "" && opts.ExpectedSummaryBackend != "cloud_tasks" && opts.ExpectedSummaryBackend != "redis" {
+		return fmt.Errorf("LIVE_TEST_SUMMARY_BACKEND must be cloud_tasks or redis when set")
+	}
+	if want := opts.ExpectedEnrichmentBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_ENRICHMENT_BACKEND must be cloud_tasks or redis when set")
+	}
+	if want := opts.ExpectedHardSubBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_HARDSUB_BACKEND must be cloud_tasks or redis when set")
 	}
 	api, err := newReplayClient(opts.APIBase, opts.Token, client)
 	if err != nil {
@@ -282,11 +318,27 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}); err != nil {
 		return err
 	}
+	analysisDeadline := opts.Now().Add(opts.AnalysisTimeout)
 	if err = r.stage("analysis", func() error { return r.waitAnalysis(ctx, raw) }); err != nil {
 		return err
 	}
-	if err = r.stage("merged_video", func() error { return r.checkMergedVideo(ctx) }); err != nil {
+	if err = r.stage("analysis_summary", func() error {
+		return r.waitAnalysisSummary(ctx, analysisDeadline.Sub(opts.Now()))
+	}); err != nil {
 		return err
+	}
+	if err = r.stage("merged_video", func() error { return r.checkVideo(ctx, "merged") }); err != nil {
+		return err
+	}
+	if opts.ExpectedHardSubBackend != "" {
+		if err = r.stage("hardsub", func() error {
+			return r.waitHardSub(ctx, analysisDeadline.Sub(opts.Now()))
+		}); err != nil {
+			return err
+		}
+		if err = r.stage("hardsub_video", func() error { return r.checkVideo(ctx, "hardsubbed") }); err != nil {
+			return err
+		}
 	}
 	if err = r.stage("profile_after", func() error { return api.json(ctx, http.MethodGet, "/profiles/10", nil, &report.ProfileAfter) }); err != nil {
 		return err
@@ -587,6 +639,108 @@ func (r *replayRun) waitAnalysis(ctx context.Context, raw []byte) error {
 	})
 }
 
+func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Duration) error {
+	if remaining <= 0 {
+		return fmt.Errorf("analysis deadline expired before summary verification")
+	}
+	path := "/sessions/" + r.report.SessionID + "/agentic-highlights?profile_id=10"
+	return r.poll(ctx, remaining, "analysis summary", func(ctx context.Context) (bool, error) {
+		var response struct {
+			Enabled  bool               `json:"enabled"`
+			Analysis EnrichmentProgress `json:"analysis"`
+			Summary  db.JSONDocument    `json:"summary"`
+		}
+		if err := r.client.json(ctx, http.MethodGet, path, nil, &response); err != nil {
+			return false, err
+		}
+		// The original /analysis snapshot can still contain the running base summary.
+		r.report.Analysis.AnalysisSummary = response.Summary
+		if r.opts.ExpectedEnrichmentBackend != "" {
+			r.report.Enrichment = &response.Analysis
+		}
+		var summary struct {
+			Status           string `json:"status"`
+			RunID            string `json:"run_id"`
+			Stage            string `json:"stage"`
+			AgenticRunID     string `json:"agentic_run_id"`
+			ExecutionBackend string `json:"execution_backend"`
+			Result           struct {
+				Overview string `json:"overview"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(response.Summary, &summary); err != nil {
+			return false, fmt.Errorf("decode analysis summary: %w", err)
+		}
+		ready, err := validateEnrichmentProgress(response.Enabled, response.Analysis, summary.AgenticRunID, r.opts.ExpectedEnrichmentBackend)
+		if err != nil {
+			return false, err
+		}
+		switch summary.Status {
+		case "", "pending", "running", "stale":
+			return false, nil
+		case "completed":
+		default:
+			return false, fmt.Errorf("analysis summary %s: %s", summary.RunID, summary.Status)
+		}
+		if strings.TrimSpace(summary.RunID) == "" || strings.TrimSpace(summary.Result.Overview) == "" {
+			return false, fmt.Errorf("completed analysis summary requires run_id and result.overview")
+		}
+		if want := r.opts.ExpectedSummaryBackend; want != "" && summary.ExecutionBackend != want {
+			return false, fmt.Errorf("analysis summary %s used backend %q, expected %q", summary.RunID, summary.ExecutionBackend, want)
+		}
+		if !ready {
+			return false, nil
+		}
+		if r.opts.ExpectedEnrichmentBackend != "" {
+			if summary.Stage != "agentic" {
+				return false, fmt.Errorf("analysis summary %s did not include agentic observations", summary.RunID)
+			}
+			fmt.Fprintf(r.out, "[enrichment] run_id=%s highlights=%d execution_backend=%q\n",
+				response.Analysis.RunID, len(response.Analysis.Items), response.Analysis.ExecutionBackend)
+		}
+		fmt.Fprintf(r.out, "[analysis_summary] status=%s run_id=%s stage=%s execution_backend=%q\n",
+			summary.Status, summary.RunID, summary.Stage, summary.ExecutionBackend)
+		return true, nil
+	})
+}
+
+func (r *replayRun) waitHardSub(ctx context.Context, remaining time.Duration) error {
+	if remaining <= 0 {
+		return fmt.Errorf("analysis deadline expired before hardsub verification")
+	}
+	path := "/sessions/" + r.report.SessionID + "/hardsub-status?profile_id=10"
+	return r.poll(ctx, remaining, "hardsub", func(ctx context.Context) (bool, error) {
+		var progress HardSubProgress
+		if err := r.client.json(ctx, http.MethodGet, path, nil, &progress); err != nil {
+			return false, err
+		}
+		if previous := r.report.HardSub; previous != nil && previous.RunID != "" && progress.RunID != previous.RunID {
+			return false, fmt.Errorf("hardsub run_id changed during verification")
+		}
+		r.report.HardSub = &progress
+		switch progress.Status {
+		case "none", "pending", "running":
+			return false, nil
+		case "completed":
+		case "failed", "skipped":
+			return false, fmt.Errorf("hardsub %s: %s", progress.RunID, progress.Status)
+		default:
+			return false, fmt.Errorf("unknown hardsub status")
+		}
+		if strings.TrimSpace(progress.RunID) == "" || !progress.Available {
+			return false, fmt.Errorf("completed hardsub requires run_id and available video")
+		}
+		if want := r.opts.ExpectedHardSubBackend; progress.ExecutionBackend != want {
+			return false, fmt.Errorf("hardsub %s used backend %q, expected %q", progress.RunID, progress.ExecutionBackend, want)
+		}
+		if progress.EnableTTS {
+			return false, fmt.Errorf("hardsub unexpectedly enabled TTS")
+		}
+		fmt.Fprintf(r.out, "[hardsub] run_id=%s execution_backend=%q\n", progress.RunID, progress.ExecutionBackend)
+		return true, nil
+	})
+}
+
 func (r *replayRun) poll(ctx context.Context, timeout time.Duration, description string, check func(context.Context) (bool, error)) error {
 	stageCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -628,52 +782,58 @@ func (r *replayRun) poll(ctx context.Context, timeout time.Duration, description
 	}
 }
 
-func (r *replayRun) checkMergedVideo(ctx context.Context) error {
+func (r *replayRun) checkVideo(ctx context.Context, kind string) error {
 	var download struct {
 		URL       string `json:"download_url"`
 		SessionID string `json:"session_id"`
 		Kind      string `json:"kind"`
 	}
-	if err := r.client.json(ctx, http.MethodGet, "/video-download/"+r.report.SessionID+"?profile_id=10&kind=merged", nil, &download); err != nil {
+	path := "/video-download/" + r.report.SessionID + "?profile_id=10&kind=" + kind
+	if err := r.client.json(ctx, http.MethodGet, path, nil, &download); err != nil {
 		return err
 	}
-	if download.SessionID != r.report.SessionID || download.Kind != "merged" {
-		return fmt.Errorf("merged video identity mismatch")
+	if download.SessionID != r.report.SessionID || download.Kind != kind {
+		return fmt.Errorf("%s video identity mismatch", kind)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, download.URL, nil)
-	if err != nil {
-		return fmt.Errorf("invalid merged download URL")
+	if err != nil || req.URL.Host == "" || (req.URL.Scheme != "https" && req.URL.Scheme != "http") || req.URL.User != nil {
+		return fmt.Errorf("invalid %s download URL", kind)
 	}
 	resp, err := r.client.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("download merged video: %s", requestFailure(err))
+		return fmt.Errorf("download %s video failed", kind)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("merged download returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("%s download returned HTTP %d", kind, resp.StatusCode)
 	}
-	filename := filepath.Join(r.dir, "merged.mp4")
+	filename := filepath.Join(r.dir, kind+".mp4")
 	f, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(f, io.LimitReader(resp.Body, 1<<30))
+	const maxBytes = 1 << 30
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxBytes+1))
 	closeErr := f.Close()
 	if err = errors.Join(copyErr, closeErr); err != nil {
 		return err
+	}
+	if n > maxBytes {
+		return fmt.Errorf("%s video exceeds 1 GiB download limit", kind)
 	}
 	duration, _, err := probeVideo(ctx, filename)
 	if err != nil {
 		return err
 	}
-	r.report.MergedDurationSecs = duration
-	want := r.report.Fixture.MediaEndSecs - r.report.Fixture.MediaStartSecs
-	delta := duration - want
-	if delta < 0 {
-		delta = -delta
+	want := expectedMergedMediaDuration(r.report.Fixture, r.report.ChunkResults)
+	if kind == "hardsubbed" {
+		r.report.HardSubDurationSecs = duration
+		want = r.report.MergedDurationSecs
+	} else {
+		r.report.MergedDurationSecs = duration
 	}
-	if delta > 1/r.report.Fixture.FPS+0.001 {
-		return fmt.Errorf("merged duration %.6fs differs from fixture %.6fs", duration, want)
+	if !near(duration, want, 1/r.report.Fixture.FPS+0.001) {
+		return fmt.Errorf("%s duration %.6fs differs from verified media %.6fs", kind, duration, want)
 	}
 	return nil
 }

@@ -88,7 +88,7 @@ var _ = Describe("open-set movement prompts", func() {
 		Expect(prompt).To(ContainSubstring("중간 종목 라벨 (확정 아님)"))
 		Expect(prompt).To(ContainSubstring("현재 구간의 대상 인물 영상 근거로 다시 식별"))
 		Expect(prompt).To(ContainSubstring("라벨을 교정하거나 Unknown"))
-		Expect(prompt).To(ContainSubstring("힌트에 없는 종목이라도 시각적 근거가 충분"))
+		Expect(prompt).To(ContainSubstring("Identify visible movements even when absent from hints"))
 	})
 
 	It("keeps every segment independent of historical or cumulative assessment", func() {
@@ -97,7 +97,7 @@ var _ = Describe("open-set movement prompts", func() {
 		Expect(prompt).NotTo(ContainSubstring("모든 수신 청크 집계"))
 		Expect(prompt).NotTo(ContainSubstring("```score"))
 		Expect(prompt).To(ContainSubstring("workout_observations"))
-		Expect(prompt).To(ContainSubstring("현재 구간 척추·골반 관찰 경계"))
+		Expect(prompt).To(ContainSubstring("## Current-Segment Spinal & Pelvic Observation Boundaries"))
 	})
 })
 
@@ -842,7 +842,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					genBody = string(r.Body)
 				}
 			}
-			Expect(genBody).To(ContainSubstring("운동 후보 힌트"))
+			Expect(genBody).To(ContainSubstring("Candidate Movement Hints"))
 			Expect(genBody).To(ContainSubstring("Burpee, Pull-up"))
 
 			var result db.AnalysisResult

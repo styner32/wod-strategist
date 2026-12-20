@@ -100,7 +100,16 @@ func commandIO(args []string, in io.Reader, out io.Writer) error {
 		}
 		return prepareFixture(ctx, opts)
 	case "run":
-		opts := RunOptions{APIBase: os.Getenv("LIVE_TEST_API_URL"), Token: os.Getenv("LIVE_TEST_JWT"), Username: os.Getenv("LIVE_TEST_USERNAME"), Password: os.Getenv("LIVE_TEST_PASSWORD"), WebURL: os.Getenv("LIVE_TEST_WEB_URL")}
+		opts := RunOptions{
+			APIBase:                   os.Getenv("LIVE_TEST_API_URL"),
+			Token:                     os.Getenv("LIVE_TEST_JWT"),
+			Username:                  os.Getenv("LIVE_TEST_USERNAME"),
+			Password:                  os.Getenv("LIVE_TEST_PASSWORD"),
+			WebURL:                    os.Getenv("LIVE_TEST_WEB_URL"),
+			ExpectedSummaryBackend:    strings.TrimSpace(os.Getenv("LIVE_TEST_SUMMARY_BACKEND")),
+			ExpectedEnrichmentBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_ENRICHMENT_BACKEND")),
+			ExpectedHardSubBackend:    strings.TrimSpace(os.Getenv("LIVE_TEST_HARDSUB_BACKEND")),
+		}
 		if opts.APIBase == "" {
 			opts.APIBase = os.Getenv("EXPO_PUBLIC_API_URL")
 		}
@@ -111,7 +120,7 @@ func commandIO(args []string, in io.Reader, out io.Writer) error {
 		flags.StringVar(&opts.OutputDir, "output-dir", "tmp/live-replay/runs", "parent directory for new run reports")
 		flags.DurationVar(&opts.PollInterval, "poll-interval", 5*time.Second, "result polling interval")
 		flags.DurationVar(&opts.SensorTimeout, "sensor-timeout", 5*time.Minute, "sensor processing deadline")
-		flags.DurationVar(&opts.AnalysisTimeout, "analysis-timeout", 30*time.Minute, "deadline after merge submission")
+		flags.DurationVar(&opts.AnalysisTimeout, "analysis-timeout", 30*time.Minute, "shared deadline for analysis, summary and optional hardsub processing after merge submission")
 		if err := flags.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil

@@ -107,6 +107,24 @@ variable "preferred_client" {
   default     = "openai"
 }
 
+variable "openai_frame_grid_tasks" {
+  description = "Comma-separated list of Frame-Grid tasks routed to OpenAI (activity:review, reanalysis, chunk:analysis:warmup, chunk:analysis, or none)"
+  type        = string
+  default     = "none"
+}
+
+variable "openai_frame_grid_model" {
+  description = "OpenAI model used for Frame-Grid tasks (e.g. gpt-6.2-sol, gpt-6-luna, gpt-6.2-astra, gpt-6.3-astra)"
+  type        = string
+  default     = "gpt-6.2-sol"
+}
+
+variable "openai_frame_grid_reasoning_effort" {
+  description = "OpenAI reasoning effort for Frame-Grid tasks (low, medium, high, xhigh, max)"
+  type        = string
+  default     = "low"
+}
+
 variable "jwt_secret" {
   description = "Secret key for signing JWT tokens"
   type        = string
@@ -155,7 +173,7 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated task types routed to Cloud Tasks (set to \"activity:review\" to enable the HTTP worker pilot; empty keeps all tasks on Redis Asynq)"
+  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment and hardsub:generate routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
   type        = string
   default     = ""
 }

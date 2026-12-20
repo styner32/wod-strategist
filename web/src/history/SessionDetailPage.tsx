@@ -54,9 +54,17 @@ import { GuidanceTimeline } from "./components/GuidanceTimeline";
 import { formatDurationMs, SessionCostCard } from "./components/SessionCostCard";
 import { SessionReanalysisPanel } from "./components/SessionReanalysisPanel";
 import { VideoTransportBar } from "./components/VideoTransportBar";
+import { GuidedVideoStatus } from "./components/GuidedVideoStatus";
 import { TrackingBoxOverlay } from "./components/TrackingBoxOverlay";
 import { WorkoutFatiguePanel } from "./components/WorkoutFatiguePanel";
 import { getHighlightSeekTime, parseHighlightSegments } from "./highlights";
+import {
+  extractLeadCoaching,
+  formatSessionTitle,
+  highlightTypeLabel,
+  selectRepresentativeHighlights,
+} from "./sessionPresentation";
+import { newWODScore } from "../../../shared/wodTraining";
 import { sensorTimelinePollInterval, sensorTimelineQueryKey } from "./timelineUtils";
 import { useSignedVideoUrl } from "./useSignedVideoUrl";
 
@@ -196,6 +204,7 @@ export function SessionDetailPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const [searchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab");
+  const returnMissing = searchParams.get("missing");
   const searchProfileId = searchParams.get("profile_id")
     ? Number(searchParams.get("profile_id"))
     : undefined;
@@ -577,10 +586,13 @@ export function SessionDetailPage() {
   });
 
   const reprocessSensorMutation = useMutation({
-    mutationFn: () => historyApi.reprocessSensor(sessionId!, profileId!),
-    onSuccess: async () => {
+    mutationFn: (target: { sessionId: string; profileId: number }) =>
+      historyApi.reprocessSensor(target.sessionId, target.profileId),
+    onSettled: async (_result, _error, { sessionId, profileId }) => {
       const sessionKey = `${sessionId}:${profileId}`;
-      sensorPollingBudget.current = { sessionKey, startedAtMs: Date.now() };
+      if (sensorPollingBudget.current.sessionKey === sessionKey) {
+        sensorPollingBudget.current.startedAtMs = Date.now();
+      }
       await Promise.allSettled([
         queryClient.invalidateQueries({
           queryKey: ["sensor-timeline", sessionId, profileId],
@@ -850,7 +862,12 @@ export function SessionDetailPage() {
     fallbackTime: currentTime,
   });
 
-  const { data: sensorTimelineResponse, isLoading: sensorTimelineLoading } =
+  const {
+    data: sensorTimelineResponse,
+    isLoading: sensorTimelineLoading,
+    isError: sensorTimelineFailed,
+    refetch: refetchSensorTimeline,
+  } =
     useQuery({
       queryKey: sensorTimelineQueryKey(
         sessionId,
@@ -899,6 +916,17 @@ export function SessionDetailPage() {
       },
       retry: false,
     });
+
+  const timelineStatus = sensorTimelineResponse?.status;
+  useEffect(() => {
+    if (sessionId && ["UPLOADING", "PENDING", "RUNNING"].includes(analysis?.sensor_state ?? "") &&
+      timelineStatus && ["completed", "limited", "failed", "unavailable"].includes(timelineStatus)) {
+      void queryClient.invalidateQueries({ queryKey: ["session-analysis", sessionId] });
+    }
+  }, [sessionId, analysis?.sensor_state, timelineStatus, queryClient]);
+
+  const reprocessingThisSession = reprocessSensorMutation.variables?.sessionId === sessionId &&
+    reprocessSensorMutation.variables?.profileId === profileId;
 
   const { data: h10MemoryData } = useQuery({
     queryKey: ["h10-memory", profileId, sessionId],
@@ -985,6 +1013,9 @@ export function SessionDetailPage() {
     (time: number) => {
       const video = videoRef.current;
       if (!video) return;
+      if (Number.isFinite(time) && time >= 0) {
+        setCurrentTime(time);
+      }
       wantPlayingRef.current = true;
       if (videoNeedsReload()) {
         reloadVideo({ currentTime: time, wasPlaying: true });
@@ -1001,6 +1032,9 @@ export function SessionDetailPage() {
     (time: number) => {
       const video = videoRef.current;
       if (!video) return;
+      if (Number.isFinite(time) && time >= 0) {
+        setCurrentTime(time);
+      }
       if (videoNeedsReload()) {
         reloadVideo({ currentTime: time, wasPlaying: !video.paused });
         return;
@@ -1055,19 +1089,74 @@ export function SessionDetailPage() {
 
   if (analysisLoading) {
     return (
-      <div className="flex items-center justify-center py-20">
-        <div className="w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin" />
+      <div className="max-w-7xl mx-auto space-y-6">
+        <div className="flex items-center gap-3">
+          <Link
+            to={historyLocation(
+              searchProfileId,
+              searchParams.get("archived") === "true",
+              returnMissing,
+            )}
+            aria-label="운동 기록으로 돌아가기"
+            className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-secondary transition-colors"
+          >
+            <svg
+              className="w-5 h-5"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M15.75 19.5 8.25 12l7.5-7.5"
+              />
+            </svg>
+          </Link>
+          <div className="h-6 w-48 rounded bg-bg-tertiary animate-pulse" />
+        </div>
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <div className="lg:col-span-5 space-y-3 animate-pulse">
+            <div className="aspect-video w-full rounded-xl bg-bg-elevated border border-border" />
+            <div className="h-14 w-full rounded-xl bg-bg-elevated border border-border" />
+          </div>
+          <div className="lg:col-span-7 space-y-3 animate-pulse">
+            <div className="h-12 w-full rounded-t-xl bg-bg-elevated border border-border" />
+            <div className="h-64 w-full rounded-b-xl bg-bg-elevated border border-border" />
+          </div>
+        </div>
       </div>
     );
   }
 
+  const sessionHeading = formatSessionTitle({
+    sessionId,
+    workoutType: analysis?.workout_type,
+    wodDescription,
+    movementHints: sessionAnalysis?.movement_hints,
+    dateStr: analysis?.workout_at || analysis?.created_at,
+  });
+  const isCompleted = analysis?.status?.toUpperCase() === "COMPLETED";
+  const wodScore = isCompleted ? newWODScore(analysis?.session_score) : undefined;
+  const leadCoaching = extractLeadCoaching(analysis);
+  const representativeHighlights = isCompleted
+    ? selectRepresentativeHighlights(highlights, 2)
+    : [];
+  const hasVideo = !!videoUrl?.download_url;
+  const isOriginalVideo = effectiveVideoKind === "merged";
+
   return (
     <div className="max-w-7xl mx-auto">
-      <div className="flex items-center gap-3 mb-6">
+      <div className="flex items-center gap-2 sm:gap-3 mb-6">
         <Link
-          to={historyLocation(searchProfileId ?? analysis?.profile_id, searchParams.get("archived") === "true")}
+          to={historyLocation(
+            searchProfileId ?? analysis?.profile_id,
+            searchParams.get("archived") === "true",
+            returnMissing,
+          )}
           aria-label="운동 기록으로 돌아가기"
-          className="text-text-muted hover:text-text-primary transition-colors"
+          className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg text-text-muted hover:text-text-primary hover:bg-bg-secondary transition-colors shrink-0"
         >
           <svg
             className="w-5 h-5"
@@ -1083,8 +1172,15 @@ export function SessionDetailPage() {
             />
           </svg>
         </Link>
-        <h1 className="text-xl font-bold text-text-primary">Session Detail</h1>
-        {analysis && <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-lg sm:text-xl font-bold text-text-primary truncate">
+            {sessionHeading.title}
+          </h1>
+          {sessionHeading.subtitle && (
+            <p className="text-xs text-text-muted">{sessionHeading.subtitle}</p>
+          )}
+        </div>
+        {analysis && <div className="ml-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
           {!isArchived && analysis.status === "COMPLETED" && (analysis.analysis_type ?? "wod") === "wod" && sessionId && profileId && <WorkoutShareDialog sessionId={sessionId} profileId={profileId} />}
           <HistoryArchiveAction result={analysis} />
         </div>}
@@ -1097,8 +1193,11 @@ export function SessionDetailPage() {
         key={sessionId}
         activePanelId={activePanelId}
         onSelectPanel={setActivePanelId}
-        player={<>
-          <div className="bg-bg-elevated border border-border rounded-xl overflow-hidden">
+        player={({ isDocked, isMinimized }) => <>
+          <div
+            data-player-video-card="true"
+            className="bg-bg-elevated border border-border rounded-xl overflow-hidden"
+          >
             {videoUrl?.download_url ? (
               <>
                 <div className="relative">
@@ -1107,8 +1206,10 @@ export function SessionDetailPage() {
                     src={videoUrl.download_url}
                     controls
                     muted
+                    playsInline
                     preload="metadata"
                     onLoadedMetadata={handleLoadedMetadata}
+                    onSeeking={handleTimeUpdate}
                     onTimeUpdate={handleTimeUpdate}
                     onSeeked={handleTimeUpdate}
                     onPlay={handleVideoPlay}
@@ -1175,6 +1276,10 @@ export function SessionDetailPage() {
                 </div>
               </div>
             )}
+            {isCompleted && analysis && (analysis.analysis_type ?? "wod") === "wod" &&
+              analysis.session_id === sessionId && analysis.profile_id === profileId && (
+                <GuidedVideoStatus key={`${sessionId}:${profileId}`} analysis={analysis} />
+              )}
           </div>
 
           <VideoTransportBar
@@ -1185,43 +1290,209 @@ export function SessionDetailPage() {
             canControl={!!videoUrl?.download_url}
             chunks={timelineOrderedChunks}
             highlights={highlights}
+            docked={isDocked ? (isMinimized ? "minimized" : "expanded") : undefined}
+            optionsSummary={`${playbackRate}x · ${VIDEO_KIND_LABELS[effectiveVideoKind].label}`}
+            optionsSlot={
+              !!sessionId && !!profileId ? (
+                <div className="flex flex-wrap gap-2">
+                  {VIDEO_KINDS.map((kind) => {
+                    const cfg = VIDEO_KIND_LABELS[kind];
+                    const isSelected = kind === effectiveVideoKind;
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setSelectedKind(kind)}
+                        aria-pressed={isSelected}
+                        className={`min-h-10 md:min-h-8 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all duration-200 border ${
+                          isSelected
+                            ? "bg-accent/15 border-accent/40 text-accent"
+                            : "bg-bg-elevated border-border/60 text-text-secondary hover:text-text-primary hover:bg-bg-tertiary"
+                        }`}
+                        title={cfg.desc}
+                      >
+                        <span>{cfg.icon}</span>
+                        {cfg.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : undefined
+            }
             onSeek={handleTimelineSeek}
             onTogglePlay={handleTogglePlay}
             onRateChange={handleRateChange}
           />
-
-          {/* Video kind selector */}
-          {!!sessionId && !!profileId && (
-            <div className="flex flex-wrap gap-2">
-              {VIDEO_KINDS.map((kind) => {
-                const cfg = VIDEO_KIND_LABELS[kind];
-                const isSelected = kind === effectiveVideoKind;
-                return (
-                  <button
-                    key={kind}
-                    onClick={() => setSelectedKind(kind)}
-                    aria-pressed={isSelected}
-                    className={`
-                      flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium
-                      transition-all duration-200 border
-                      ${
-                        isSelected
-                          ? "bg-accent/15 border-accent/40 text-accent"
-                          : "bg-bg-secondary border-transparent text-text-secondary hover:text-text-primary hover:bg-bg-tertiary"
-                      }
-                    `}
-                    title={cfg.desc}
-                  >
-                    <span>{cfg.icon}</span>
-                    {cfg.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </>}
         panels={isArchived && analysis ? [{ id: "archived", label: "보관 기록", content: <ArchivedSessionContent analysis={analysis} chunks={chunks} seek={handleAnalysisSeek} seekHighlight={handleHighlightSeek} canSeek={!!videoUrl?.download_url} /> }] : [
-          { id: "summary", label: "영상 요약", content: <>
+          { id: "summary", label: "요약", group: "primary", content: <>
+          {isCompleted && analysis && (
+            <section
+              data-testid="session-result-hero"
+              aria-label="세션 핵심 결과"
+              className="rounded-xl border border-border bg-bg-elevated p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-text-primary">
+                  세션 핵심 결과
+                </h2>
+                <span className="rounded-md border border-dashed border-accent/50 bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
+                  AI 평가
+                </span>
+              </div>
+
+              {wodScore && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      ["종합", wodScore.overall],
+                      ["자세", wodScore.form],
+                      ["강도", wodScore.intensity],
+                      ["일관성", wodScore.consistency],
+                    ] as const
+                  ).map(([label, score]) => {
+                    const validScore =
+                      score != null && Number.isFinite(score)
+                        ? Math.max(0, Math.min(100, Math.round(score)))
+                        : null;
+                    return (
+                      <div
+                        key={label}
+                        className="rounded-lg border border-border bg-bg-secondary/70 p-2.5 space-y-1.5"
+                      >
+                        <div className="flex items-baseline justify-between gap-1">
+                          <span className="text-xs text-text-secondary">
+                            {label}
+                          </span>
+                          <span className="font-mono text-base font-bold text-text-primary">
+                            {validScore != null ? validScore : "—"}
+                            {validScore != null && (
+                              <span className="text-xs font-normal text-text-muted">
+                                /100
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-bg-tertiary overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-accent transition-all"
+                            style={{ width: `${validScore ?? 0}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {analysis.input_status &&
+                  analysis.input_status.exercise_interval_count > 0 &&
+                  (!analysis.input_status.performance_missing ? (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-success/40 bg-success/15 px-2.5 py-1 text-xs font-semibold text-success">
+                      ✓ 공식 확정 ({analysis.input_status.confirmed_interval_count}/
+                      {analysis.input_status.exercise_interval_count})
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setActivePanelId("performance")}
+                      className="min-h-9 inline-flex items-center gap-1 rounded-md border border-warning/40 bg-warning/15 px-2.5 py-1 text-xs font-semibold text-warning hover:bg-warning/25"
+                    >
+                      수행 미확정 ({analysis.input_status.confirmed_interval_count}/
+                      {analysis.input_status.exercise_interval_count}) · 확정하기 →
+                    </button>
+                  ))}
+
+                {analysis.session_fatigue &&
+                  analysis.session_fatigue.status !== "insufficient_evidence" &&
+                  analysis.session_fatigue.overall_score != null && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-dashed border-amber-400/50 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-300">
+                      AI 관찰 · ⚡{" "}
+                      {analysis.session_fatigue.state_ko ||
+                        analysis.session_fatigue.state}{" "}
+                      {analysis.session_fatigue.overall_score}
+                      {analysis.session_fatigue.status === "available"
+                        ? "/100"
+                        : "%"}
+                    </span>
+                  )}
+
+                {analysis.input_status?.effort_eligible &&
+                  (analysis.input_status.effort != null ? (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-success/40 bg-success/15 px-2.5 py-1 text-xs font-semibold text-success">
+                      ✓ Effort {analysis.input_status.effort}/10
+                    </span>
+                  ) : analysis.input_status.effort_missing ? (
+                    <button
+                      type="button"
+                      onClick={() => setActivePanelId("details")}
+                      className="min-h-9 inline-flex items-center gap-1 rounded-md border border-warning/40 bg-warning/15 px-2.5 py-1 text-xs font-semibold text-warning hover:bg-warning/25"
+                    >
+                      Effort 미입력 · 입력하기 →
+                    </button>
+                  ) : null)}
+              </div>
+
+              {leadCoaching && (
+                <div className="rounded-lg border border-border/70 bg-bg-secondary/60 p-3 space-y-1">
+                  <span className="inline-block text-xs font-semibold text-accent">
+                    AI 요약
+                  </span>
+                  <p className="text-sm leading-relaxed text-text-primary">
+                    {leadCoaching}
+                  </p>
+                </div>
+              )}
+
+              {representativeHighlights.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-text-secondary">
+                    대표 장면 바로 보기
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {representativeHighlights.map((hl, index) => (
+                      <button
+                        key={`hero-hl-${index}-${hl.startSeconds}`}
+                        type="button"
+                        disabled={!hasVideo || !isOriginalVideo}
+                        onClick={() =>
+                          handleHighlightSeek(hl.startSeconds, hl.version)
+                        }
+                        className="min-h-11 inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-3 py-2 text-xs font-medium text-accent hover:bg-accent/20 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                      >
+                        <span aria-hidden="true">▶</span>
+                        <span className="font-mono">{hl.startLabel}</span>
+                        <span>· {hl.movement || "장면 보기"}</span>
+                        <span className="text-text-secondary">
+                          ({highlightTypeLabel(hl.type)})
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  {!hasVideo ? (
+                    <p className="text-xs text-text-muted">
+                      영상을 불러올 수 없어 구간 이동이 비활성화되었습니다.
+                    </p>
+                  ) : !isOriginalVideo ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-warning">
+                      <span>
+                        원본(Original) 영상에서 정확한 구간으로 이동할 수 있습니다.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedKind("merged")}
+                        className="min-h-8 rounded border border-warning/40 bg-warning/15 px-2.5 py-1 font-medium text-warning hover:bg-warning/25"
+                      >
+                        원본 영상으로 전환
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* WOD Description summary card */}
           <div
             data-testid="session-summary-wod-description"
@@ -1328,7 +1599,9 @@ export function SessionDetailPage() {
                 analysis={analysis}
                 seek={handleAnalysisSeek}
                 seekHighlight={handleHighlightSeek}
-                canSeek={!!videoUrl?.download_url}
+                canSeek={hasVideo}
+                isOriginal={isOriginalVideo}
+                onSwitchToOriginal={() => setSelectedKind("merged")}
               />
             ) : analysis?.status?.toLowerCase() === "processing" ||
               analysis?.status?.toLowerCase() === "pending" ? (
@@ -1358,11 +1631,149 @@ export function SessionDetailPage() {
               <p className="text-text-muted text-sm">No analysis data.</p>
             )}
           </div>
+
+          {stretchRecommendations.length > 0 && (
+            <details className="rounded-xl border border-border bg-bg-elevated p-4">
+              <summary className="min-h-10 flex cursor-pointer items-center justify-between gap-2 text-base font-semibold text-text-primary">
+                <span className="flex items-center gap-2">
+                  <span>🧘</span>
+                  <span>맞춤 스트레칭 추천 ({stretchRecommendations.length})</span>
+                </span>
+                <Link
+                  to="/stretches"
+                  onClick={(event) => event.stopPropagation()}
+                  className="text-xs text-accent hover:text-accent-hover font-semibold transition-colors flex items-center gap-1"
+                >
+                  <span>전체 보기</span>
+                  <span>→</span>
+                </Link>
+              </summary>
+              <div className="mt-3 space-y-3">
+                {stretchRecommendations.map((rec, idx) => {
+                  const resolved = stretchLookup.get(
+                    normalizeStretchKey(rec.stretch),
+                  );
+                  return (
+                    <div
+                      key={`${rec.stretch}-${idx}`}
+                      className="rounded-xl border border-border bg-bg-secondary p-3.5 transition-colors hover:border-accent/40"
+                    >
+                      {resolved &&
+                      (resolved.image_url || resolved.video_url) ? (
+                        <div className="mb-3 grid gap-2">
+                          {resolved.image_url && (
+                            <div className="overflow-hidden rounded-lg border border-border bg-black max-h-40 flex items-center justify-center">
+                              <img
+                                src={resolved.image_url}
+                                alt={rec.stretch}
+                                className="w-full h-40 object-cover rounded-lg"
+                              />
+                            </div>
+                          )}
+                          {resolved.video_url && (
+                            <div className="overflow-hidden rounded-lg border border-border bg-black max-h-40 flex items-center justify-center">
+                              <video
+                                src={resolved.video_url}
+                                controls
+                                muted
+                                playsInline
+                                preload="metadata"
+                                className="w-full h-40 object-contain rounded-lg"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                      <div className="flex items-center justify-between mb-1.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-text-primary text-sm">
+                            {rec.stretch}
+                          </span>
+                          <span className="rounded-md bg-accent/10 text-accent border border-accent/20 px-2 py-0.5 text-xs font-semibold">
+                            {rec.target_area}
+                          </span>
+                        </div>
+                        {rec.provisional && (
+                          <span className="rounded bg-amber-500/20 text-amber-400 px-2 py-0.5 text-xs font-semibold">
+                            임시 추천
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-text-secondary leading-relaxed">
+                        {rec.reason}
+                      </p>
+                      {resolved?.description &&
+                        resolved.description !== rec.reason && (
+                          <p className="text-xs text-text-muted mt-1.5 leading-relaxed border-t border-border-subtle pt-1.5">
+                            {resolved.description}
+                          </p>
+                        )}
+                      {(rec.duration_hint || resolved?.duration_hint) && (
+                        <p className="text-xs text-text-muted mt-2 flex items-center gap-1 font-medium">
+                          <span>⏱️</span>{" "}
+                          {rec.duration_hint || resolved?.duration_hint}
+                        </p>
+                      )}
+                      {(rec.caution || resolved?.caution) && (
+                        <div className="text-xs text-amber-400 mt-2 p-2 rounded bg-amber-500/10 border border-amber-500/20 flex items-start gap-1.5">
+                          <span className="shrink-0">⚠️</span>
+                          <span>{rec.caution || resolved?.caution}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          )}
+
+          {relatedWodsData?.related && relatedWodsData.related.length > 0 && (
+            <details className="rounded-xl border border-border bg-bg-elevated p-4">
+              <summary className="min-h-10 flex cursor-pointer items-center justify-between gap-2 text-base font-semibold text-text-primary">
+                <span>관련 과거 WOD ({relatedWodsData.related.length})</span>
+              </summary>
+              <div className="mt-3 space-y-2">
+                {relatedWodsData.related.map((item) => (
+                  <Link
+                    key={item.session_id}
+                    to={`/sessions/${item.session_id}?profile_id=${profileId}`}
+                    className="block rounded-lg border border-border bg-bg-secondary p-3 transition-colors hover:border-accent/40 hover:bg-bg-tertiary"
+                  >
+                    <div className="flex items-center justify-between text-xs text-text-muted mb-1">
+                      <span>
+                        {new Date(item.created_at).toLocaleDateString()}
+                      </span>
+                      <span className="font-semibold text-accent">
+                        {item.movement.movement}
+                        {item.movement.weight_raw
+                          ? ` · ${item.movement.weight_raw}`
+                          : ""}
+                      </span>
+                    </div>
+                    {item.wod_description && (
+                      <p className="text-xs text-text-secondary line-clamp-2 leading-relaxed">
+                        {item.wod_description}
+                      </p>
+                    )}
+                  </Link>
+                ))}
+              </div>
+            </details>
+          )}
           </> },
-          { id: "performance", label: "수행 이력·벤치마크", content: <>
+          {
+            id: "performance",
+            label: "수행 확정",
+            group: "primary",
+            badge:
+              analysis?.input_status?.performance_missing &&
+              analysis.input_status.exercise_interval_count > 0
+                ? `${analysis.input_status.confirmed_interval_count}/${analysis.input_status.exercise_interval_count}`
+                : undefined,
+            content: <>
           {analysis?.status === "COMPLETED" && profileId && sessionId && <WorkoutProgressPanel key={`progress:${profileId}:${sessionId}`} sessionId={sessionId} profileId={profileId} sourceUpdatedAt={analysis.updated_at} wodDescription={wodDescription} isOriginal={effectiveVideoKind === "merged"} currentTime={currentTime} duration={duration} seek={handleAnalysisSeek} />}
           </> },
-          { id: "timeline", label: "시계열", content: <>
+          { id: "timeline", label: "시계열", group: "primary", content: <>
           {analysis && (
             <SensorTimelinePanel
               key={`${sessionId}:${profileId}:${effectiveVideoKind}`}
@@ -1372,11 +1783,16 @@ export function SessionDetailPage() {
               onSeekMedia={handleTimelineSeek}
               isMergedVideo={effectiveVideoKind === "merged"}
               onReprocess={
-                sessionId && profileId
-                  ? () => reprocessSensorMutation.mutate()
+                sessionId && profileId && !isArchived && !analysis.automatic_processing_cancelled_at
+                  ? () => reprocessSensorMutation.mutate({ sessionId, profileId })
                   : undefined
               }
-              isReprocessing={reprocessSensorMutation.isPending}
+              isReprocessing={reprocessingThisSession && reprocessSensorMutation.isPending}
+              reprocessError={reprocessingThisSession ? reprocessSensorMutation.error?.message : undefined}
+              onRefreshStatus={sensorTimelineFailed || sensorTimelineResponse?.status === "pending" ? () => {
+                sensorPollingBudget.current.startedAtMs = Date.now();
+                void refetchSensorTimeline();
+              } : undefined}
               sessionId={sessionId}
               profileId={profileId}
               h10MemoryData={h10MemoryData}
@@ -1396,6 +1812,7 @@ export function SessionDetailPage() {
           <ChunkMetricsChart
             chunks={chunks}
             currentTime={currentTime}
+            isOriginal={isOriginalVideo}
             onSeek={handleSeek}
           />
         </div>
@@ -1403,7 +1820,12 @@ export function SessionDetailPage() {
       {sessionId && profileId && <H10MemoryPanel key={`h10:${profileId}:${sessionId}`} sessionId={sessionId} profileId={profileId} />}
 
           </> },
-          { id: "guidance", label: "구간 피드백", content: <>
+          {
+            id: "guidance",
+            label: "구간 피드백",
+            group: "tools",
+            badge: chunks.length > 0 ? String(chunks.length) : undefined,
+            content: <>
             <GuidanceTimeline
               chunks={chunks}
               currentTime={currentTime}
@@ -1417,6 +1839,8 @@ export function SessionDetailPage() {
               reanalysisSelectionLimitReached={
                 selectedReanalysisChunkIds.size >= BULK_REANALYSIS_LIMIT
               }
+              isOriginal={isOriginalVideo}
+              canSeek={hasVideo}
               onSeek={handleSeek}
               onInspect={showInspector}
               onCorrect={openCorrection}
@@ -1424,28 +1848,22 @@ export function SessionDetailPage() {
               onToggleReanalysisSelection={toggleReanalysisSelection}
             />
 
-            <section
-              className="rounded-xl border border-border bg-bg-elevated p-4"
-              aria-labelledby="bulk-reanalysis-heading"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h2
-                    id="bulk-reanalysis-heading"
-                    className="text-sm font-semibold text-text-primary"
-                  >
-                    Bulk re-analysis
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-text-muted">
-                    Select up to {BULK_REANALYSIS_LIMIT} chunks below. Each
-                    selected chunk uses one AI call; the server&apos;s rolling
-                    quota and active-run checks still apply.
-                  </p>
-                </div>
-                <span className="shrink-0 rounded-md bg-bg-tertiary px-2 py-1 text-xs font-medium text-text-secondary">
-                  {selectedChunksForReanalysis.length}/{BULK_REANALYSIS_LIMIT}
+            <details className="rounded-xl border border-border bg-bg-elevated p-4">
+              <summary className="min-h-10 flex cursor-pointer items-center justify-between gap-3">
+                <span
+                  id="bulk-reanalysis-heading"
+                  className="text-sm font-semibold text-text-primary"
+                >
+                  일괄 재분석 도구 ({selectedChunksForReanalysis.length}/{BULK_REANALYSIS_LIMIT})
                 </span>
-              </div>
+                <span className="shrink-0 rounded-md bg-bg-tertiary px-2 py-1 text-xs font-medium text-text-secondary">
+                  정밀 검토
+                </span>
+              </summary>
+
+              <p className="mt-2 text-xs leading-relaxed text-text-muted">
+                아래 목록에서 최대 {BULK_REANALYSIS_LIMIT}개 구간을 선택해 일괄 재분석을 요청할 수 있습니다.
+              </p>
 
               <div className="mt-3 flex flex-wrap gap-2">
                 <button
@@ -1456,11 +1874,11 @@ export function SessionDetailPage() {
                     bulkReanalysisMutation.isPending ||
                     reanalysisMutation.isPending
                   }
-                  className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
+                  className="min-h-9 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {chunks.length > BULK_REANALYSIS_LIMIT
-                    ? `Select first ${BULK_REANALYSIS_LIMIT}`
-                    : "Select all"}
+                    ? `상위 ${BULK_REANALYSIS_LIMIT}개 선택`
+                    : "전체 선택"}
                 </button>
                 <button
                   type="button"
@@ -1469,9 +1887,9 @@ export function SessionDetailPage() {
                     selectedChunksForReanalysis.length === 0 ||
                     bulkReanalysisMutation.isPending
                   }
-                  className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
+                  className="min-h-9 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-tertiary hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  Clear
+                  선택 해제
                 </button>
                 <button
                   type="button"
@@ -1481,19 +1899,18 @@ export function SessionDetailPage() {
                     bulkReanalysisMutation.isPending ||
                     reanalysisMutation.isPending
                   }
-                  className="rounded-md border border-accent/40 px-2.5 py-1.5 text-xs font-semibold text-accent hover:bg-accent/10 focus:outline-none focus:ring-2 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
+                  className="min-h-9 rounded-md border border-accent/40 px-2.5 py-1.5 text-xs font-semibold text-accent hover:bg-accent/10 focus:outline-none focus:ring-2 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {bulkReanalysisMutation.isPending
-                    ? "Queueing…"
-                    : `Re-analyze selected (${selectedChunksForReanalysis.length})`}
+                    ? "요청 중…"
+                    : `선택 구간 재분석 (${selectedChunksForReanalysis.length})`}
                 </button>
               </div>
 
               <div className="mt-3 text-xs" role="status" aria-live="polite">
                 {bulkReanalysisMutation.isPending && (
                   <p className="text-warning">
-                    Queueing {selectedChunksForReanalysis.length} selected
-                    chunks one at a time…
+                    선택한 {selectedChunksForReanalysis.length}개 구간 재분석을 순차 요청하고 있습니다…
                   </p>
                 )}
                 {!bulkReanalysisMutation.isPending && bulkReanalysisResult && (
@@ -1504,11 +1921,11 @@ export function SessionDetailPage() {
                         : "text-success"
                     }
                   >
-                    Queued {bulkReanalysisResult.queuedRuns.length} of{" "}
-                    {bulkReanalysisResult.requestedChunkIds.length} chunks.
+                    {bulkReanalysisResult.requestedChunkIds.length}개 중{" "}
+                    {bulkReanalysisResult.queuedRuns.length}개 구간을 대기열에 등록했습니다.
                     {bulkReanalysisResult.failures.length > 0
-                      ? " Chunks that failed remain selected for review or retry."
-                      : ` ${terminalBulkRunCount} of ${bulkReanalysisResult.queuedRuns.length} attempts finished.`}
+                      ? " 실패한 구간은 재시도할 수 있도록 선택이 유지됩니다."
+                      : ` (${terminalBulkRunCount}/${bulkReanalysisResult.queuedRuns.length}건 완료)`}
                   </p>
                 )}
               </div>
@@ -1517,7 +1934,7 @@ export function SessionDetailPage() {
                 bulkReanalysisResult.failures.length > 0 && (
                   <details className="mt-2 rounded-md border border-warning/20 bg-warning/5 px-2.5 py-2 text-xs text-warning">
                     <summary className="cursor-pointer font-medium">
-                      {bulkReanalysisResult.failures.length} not queued
+                      {bulkReanalysisResult.failures.length}건 등록 실패
                     </summary>
                     <ul className="mt-2 space-y-1 pl-4">
                       {bulkReanalysisResult.failures.map((failure) => (
@@ -1528,7 +1945,7 @@ export function SessionDetailPage() {
                     </ul>
                   </details>
                 )}
-            </section>
+            </details>
 
             {chunkPollingStopped && <p role="status" className="text-sm text-warning">
               Automatic status updates are paused. The analysis continues on the server.{" "}
@@ -1569,137 +1986,8 @@ export function SessionDetailPage() {
                 />
               </div>
             )}
-
-            {stretchRecommendations.length > 0 && (
-              <section className="rounded-xl border border-border bg-bg-elevated p-4">
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <span>🧘</span>
-                    <h2 className="text-lg font-semibold text-text-primary">
-                      Stretch Recommendations
-                    </h2>
-                  </div>
-                  <Link
-                    to="/stretches"
-                    className="text-xs text-accent hover:text-accent-hover font-semibold transition-colors flex items-center gap-1"
-                  >
-                    <span>View All</span>
-                    <span>→</span>
-                  </Link>
-                </div>
-                <div className="space-y-3">
-                  {stretchRecommendations.map((rec, idx) => {
-                    const resolved = stretchLookup.get(
-                      normalizeStretchKey(rec.stretch),
-                    );
-                    return (
-                      <div
-                        key={`${rec.stretch}-${idx}`}
-                        className="rounded-xl border border-border bg-bg-secondary p-3.5 transition-colors hover:border-accent/40"
-                      >
-                        {resolved &&
-                        (resolved.image_url || resolved.video_url) ? (
-                          <div className="mb-3 grid gap-2">
-                            {resolved.image_url && (
-                              <div className="overflow-hidden rounded-lg border border-border bg-black max-h-40 flex items-center justify-center">
-                                <img
-                                  src={resolved.image_url}
-                                  alt={rec.stretch}
-                                  className="w-full h-40 object-cover rounded-lg"
-                                />
-                              </div>
-                            )}
-                            {resolved.video_url && (
-                              <div className="overflow-hidden rounded-lg border border-border bg-black max-h-40 flex items-center justify-center">
-                                <video
-                                  src={resolved.video_url}
-                                  controls
-                                  muted
-                                  preload="metadata"
-                                  className="w-full h-40 object-contain rounded-lg"
-                                />
-                              </div>
-                            )}
-                          </div>
-                        ) : null}
-                        <div className="flex items-center justify-between mb-1.5">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-text-primary text-sm">
-                              {rec.stretch}
-                            </span>
-                            <span className="rounded-md bg-accent/10 text-accent border border-accent/20 px-2 py-0.5 text-[10px] font-semibold">
-                              {rec.target_area}
-                            </span>
-                          </div>
-                          {rec.provisional && (
-                            <span className="rounded bg-amber-500/20 text-amber-400 px-2 py-0.5 text-[10px] font-semibold">
-                              Provisional
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-text-secondary leading-relaxed">
-                          {rec.reason}
-                        </p>
-                        {resolved?.description &&
-                          resolved.description !== rec.reason && (
-                            <p className="text-[11px] text-text-muted mt-1.5 leading-relaxed border-t border-border-subtle pt-1.5">
-                              {resolved.description}
-                            </p>
-                          )}
-                        {(rec.duration_hint || resolved?.duration_hint) && (
-                          <p className="text-[11px] text-text-muted mt-2 flex items-center gap-1 font-medium">
-                            <span>⏱️</span>{" "}
-                            {rec.duration_hint || resolved?.duration_hint}
-                          </p>
-                        )}
-                        {(rec.caution || resolved?.caution) && (
-                          <div className="text-[11px] text-amber-400 mt-2 p-2 rounded bg-amber-500/10 border border-amber-500/20 flex items-start gap-1.5">
-                            <span className="shrink-0">⚠️</span>
-                            <span>{rec.caution || resolved?.caution}</span>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-
-            {relatedWodsData?.related && relatedWodsData.related.length > 0 && (
-              <section className="rounded-xl border border-border bg-bg-elevated p-4">
-                <h2 className="text-lg font-semibold text-text-primary mb-3">
-                  Related Past WODs
-                </h2>
-                <div className="space-y-2">
-                  {relatedWodsData.related.map((item) => (
-                    <Link
-                      key={item.session_id}
-                      to={`/sessions/${item.session_id}?profile_id=${profileId}`}
-                      className="block rounded-lg border border-border bg-bg-secondary p-3 transition-colors hover:border-accent/40 hover:bg-bg-tertiary"
-                    >
-                      <div className="flex items-center justify-between text-xs text-text-muted mb-1">
-                        <span>
-                          {new Date(item.created_at).toLocaleDateString()}
-                        </span>
-                        <span className="font-semibold text-accent">
-                          {item.movement.movement}
-                          {item.movement.weight_raw
-                            ? ` · ${item.movement.weight_raw}`
-                            : ""}
-                        </span>
-                      </div>
-                      {item.wod_description && (
-                        <p className="text-xs text-text-secondary line-clamp-2 leading-relaxed">
-                          {item.wod_description}
-                        </p>
-                      )}
-                    </Link>
-                  ))}
-                </div>
-              </section>
-            )}
           </> },
-          { id: "details", label: "세션 정보·재분석", content: <>
+          { id: "details", label: "세션 정보·재분석", group: "tools", content: <>
           {analysis && profileId && sessionId && <WODTrainingPanel key={`${profileId}:${sessionId}`} sessionId={sessionId} profileId={profileId} scoreJSON={analysis.session_score} heartRate={analysis.heart_rate} currentTime={currentTime} isOriginal={effectiveVideoKind === "merged"} seek={handleTimelineSeek} />}
           {/* Session metadata */}
           {analysis && (
@@ -1850,7 +2138,7 @@ export function SessionDetailPage() {
           />
 
           </> },
-          { id: "device", label: "온디바이스 AI", content: <>
+          { id: "device", label: "온디바이스 AI", group: "tools", content: <>
             {sessionId && profileId && (
               <OnDeviceAiPanel
                 key={`${profileId}:${sessionId}`}

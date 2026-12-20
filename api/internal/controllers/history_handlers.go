@@ -375,6 +375,10 @@ func (ctl *Controller) setHistoryArchived(c *gin.Context, archive bool) {
 			}
 			updates["analysis_summary"] = interruptArchiveEnrichment(row.AnalysisSummary)
 			updates["agentic_highlight_analysis"] = interruptArchiveEnrichment(row.AgenticHighlightAnalysis)
+			updates["hardsub_processing"] = gorm.Expr(`
+				CASE WHEN hardsub_processing->>'status' IN ('pending', 'running')
+				     THEN (hardsub_processing - 'next_check_at') || '{"status":"failed","safe_error":"SESSION_ARCHIVED"}'::jsonb
+				     ELSE hardsub_processing END`)
 			if err := tx.Model(&db.AnalysisResult{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 				return err
 			}

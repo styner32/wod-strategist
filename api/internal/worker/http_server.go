@@ -20,28 +20,18 @@ const (
 )
 
 // NewHTTPTaskHandler returns an HTTP handler for WORKER_MODE=http (Cloud Run Service).
-// It serves GET /health and POST /tasks for envelope types in allowedTypes (defaulting to
-// activity:review when allowedTypes is empty). Errors return HTTP 500 without Redis fallback
-// so Cloud Tasks delivery and DB manual-resume state remain authoritative.
-func (w *Worker) NewHTTPTaskHandler(allowedTypes []string) http.Handler {
-	return w.newHTTPTaskHandler(allowedTypes, nil)
+// Keep handlers available so queued tasks can finish during a producer rollback.
+func (w *Worker) NewHTTPTaskHandler() http.Handler {
+	return w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
+		TypeActivityReview:     w.HandleActivityReviewTask,
+		TypeSensorTelemetry:    w.HandleSensorTelemetryTask,
+		TypeAnalysisSummary:    w.HandleAnalysisEnrichmentTask,
+		TypeAnalysisEnrichment: w.handleCloudEnrichmentTask,
+		TypeGenerateHardSub:    w.handleCloudHardSubTask,
+	})
 }
 
-func (w *Worker) newHTTPTaskHandler(
-	allowedTypes []string,
-	handlers map[string]func(context.Context, *asynq.Task) error,
-) http.Handler {
-	allowed := make(map[string]bool)
-	for _, t := range allowedTypes {
-		normalized := strings.ToLower(strings.TrimSpace(t))
-		if normalized != "" && normalized != "none" {
-			allowed[normalized] = true
-		}
-	}
-	if len(allowed) == 0 {
-		allowed[TypeActivityReview] = true
-	}
-
+func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *asynq.Task) error) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -70,33 +60,20 @@ func (w *Worker) newHTTPTaskHandler(
 		}
 
 		taskType := strings.ToLower(strings.TrimSpace(env.Type))
-		if taskType == "" || !allowed[taskType] {
+		taskHandler := handlers[taskType]
+		if taskHandler == nil {
 			http.Error(rw, "task type not allowed", http.StatusBadRequest)
 			return
 		}
-
-		var taskHandler func(context.Context, *asynq.Task) error
-		if fn := handlers[taskType]; fn != nil {
-			taskHandler = fn
-		} else if taskType == TypeActivityReview {
-			if w == nil {
-				http.Error(rw, "worker not initialized", http.StatusInternalServerError)
-				return
-			}
-			taskHandler = w.HandleActivityReviewTask
-		} else {
-			http.Error(rw, "unsupported task type", http.StatusBadRequest)
+		if w == nil {
+			http.Error(rw, "worker not initialized", http.StatusInternalServerError)
 			return
 		}
 
 		// Populate TargetURL lazily when running in WORKER_MODE=http without
 		// CLOUD_TASKS_TARGET_URL so poll/continuation tasks stay on Cloud Tasks.
-		if w != nil {
-			if rq, ok := w.QueueClient.(*RoutingQueueClient); ok {
-				if derived := deriveTasksTargetURL(r); derived != "" {
-					rq.SetTargetURLIfEmpty(derived)
-				}
-			}
+		if rq, ok := w.QueueClient.(*RoutingQueueClient); ok {
+			rq.SetTargetURLIfEmpty(deriveTasksTargetURL(r))
 		}
 
 		retryCount := parseCloudTasksRetryCount(r.Header.Get(cloudTasksRetryHeader))
@@ -116,24 +93,31 @@ func (w *Worker) newHTTPTaskHandler(
 		defer cancel()
 
 		task := asynq.NewTask(taskType, env.Payload)
-		runErr := taskHandler(taskCtx, task)
-		if runErr == nil {
-			writeJSONResponse(rw, http.StatusOK, map[string]string{"status": "ok"})
-			return
+		started := time.Now()
+		err = taskHandler(taskCtx, task)
+		status, outcome := http.StatusOK, "ok"
+		if errors.Is(err, asynq.SkipRetry) {
+			outcome = "skipped"
+		} else if err != nil {
+			status, outcome = http.StatusInternalServerError, "failed"
 		}
-		if errors.Is(runErr, asynq.SkipRetry) {
-			writeJSONResponse(rw, http.StatusOK, map[string]string{"status": "skipped"})
-			return
-		}
-
-		if w != nil && w.logger != nil {
-			w.logger.Error("HTTP worker task failed",
+		if w.logger != nil {
+			fields := []zap.Field{
 				zap.String("task_type", taskType),
+				zap.String("queue", r.Header.Get("X-CloudTasks-QueueName")),
+				zap.String("task_id", r.Header.Get("X-CloudTasks-TaskName")),
+				zap.String("status", outcome),
+				zap.Int("http_status", status),
+				zap.Duration("duration", time.Since(started)),
 				zap.Int("retry_count", retryCount),
-				zap.Int("max_retry", maxRetry),
-				zap.Error(runErr))
+			}
+			if status == http.StatusInternalServerError {
+				w.logger.Error("Cloud Tasks dispatch completed", fields...)
+			} else {
+				w.logger.Info("Cloud Tasks dispatch completed", fields...)
+			}
 		}
-		http.Error(rw, runErr.Error(), http.StatusInternalServerError)
+		writeJSONResponse(rw, status, map[string]string{"status": outcome})
 	})
 
 	return mux

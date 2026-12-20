@@ -106,6 +106,15 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"db overhead walking lunge":   {ShouldersPush: 0.8, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.9, CardioMetabolic: 0.8},
 	"kb swing":                    {ShouldersPush: 0.3, UpperPullGrip: 0.6, PosteriorChain: 0.9, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.7},
 	"kettlebell swing":            {ShouldersPush: 0.3, UpperPullGrip: 0.6, PosteriorChain: 0.9, QuadsSquat: 0.3, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"kb snatch":                   {ShouldersPush: 0.6, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"kettlebell snatch":           {ShouldersPush: 0.6, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.4, CoreMidline: 0.6, CardioMetabolic: 0.7},
+	"kb clean":                    {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.5, CoreMidline: 0.5, CardioMetabolic: 0.6},
+	"kettlebell clean":            {ShouldersPush: 0.3, UpperPullGrip: 0.5, PosteriorChain: 0.8, QuadsSquat: 0.5, CoreMidline: 0.5, CardioMetabolic: 0.6},
+	"kb front rack squat":         {ShouldersPush: 0.3, UpperPullGrip: 0.3, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.5},
+	"kettlebell front rack squat": {ShouldersPush: 0.3, UpperPullGrip: 0.3, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.5},
+	"kb front squat":              {ShouldersPush: 0.3, UpperPullGrip: 0.3, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.5},
+	"kettlebell front squat":      {ShouldersPush: 0.3, UpperPullGrip: 0.3, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.5},
+	"goblet squat":                {ShouldersPush: 0.2, UpperPullGrip: 0.4, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.7, CardioMetabolic: 0.5},
 	"kb lunge":                    {ShouldersPush: 0.1, UpperPullGrip: 0.6, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.6, CardioMetabolic: 0.6},
 	"goblet lunge":                {ShouldersPush: 0.2, UpperPullGrip: 0.5, PosteriorChain: 0.5, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.6},
 	"kb front rack lunge":         {ShouldersPush: 0.3, UpperPullGrip: 0.4, PosteriorChain: 0.6, QuadsSquat: 0.9, CoreMidline: 0.8, CardioMetabolic: 0.6},
@@ -172,11 +181,11 @@ var movementLoadCatalog = map[string]MovementMuscleWeights{
 	"bike erg":     {ShouldersPush: 0.1, UpperPullGrip: 0.1, PosteriorChain: 0.4, QuadsSquat: 0.9, CoreMidline: 0.4, CardioMetabolic: 0.9},
 	"skierg":       {ShouldersPush: 0.6, UpperPullGrip: 0.8, PosteriorChain: 0.5, QuadsSquat: 0.3, CoreMidline: 0.8, CardioMetabolic: 0.9},
 	"run":          {ShouldersPush: 0.0, UpperPullGrip: 0.0, PosteriorChain: 0.5, QuadsSquat: 0.7, CoreMidline: 0.4, CardioMetabolic: 0.9},
-	"double under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
-	"double-under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
-	"single under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
-	"single-under": {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
-	"crossover":    {ShouldersPush: 0.4, UpperPullGrip: 0.4, PosteriorChain: 0.4, QuadsSquat: 0.6, CoreMidline: 0.4, CardioMetabolic: 0.8},
+	"double under": {ShouldersPush: 0.2, UpperPullGrip: 0.25, PosteriorChain: 0.15, QuadsSquat: 0.5, CoreMidline: 0.25, CardioMetabolic: 0.8},
+	"double-under": {ShouldersPush: 0.2, UpperPullGrip: 0.25, PosteriorChain: 0.15, QuadsSquat: 0.5, CoreMidline: 0.25, CardioMetabolic: 0.8},
+	"single under": {ShouldersPush: 0.15, UpperPullGrip: 0.2, PosteriorChain: 0.15, QuadsSquat: 0.45, CoreMidline: 0.2, CardioMetabolic: 0.7},
+	"single-under": {ShouldersPush: 0.15, UpperPullGrip: 0.2, PosteriorChain: 0.15, QuadsSquat: 0.45, CoreMidline: 0.2, CardioMetabolic: 0.7},
+	"crossover":    {ShouldersPush: 0.25, UpperPullGrip: 0.3, PosteriorChain: 0.15, QuadsSquat: 0.5, CoreMidline: 0.25, CardioMetabolic: 0.8},
 }
 
 var sortedCatalogKeys []string
@@ -301,7 +310,7 @@ func IsNonLoadMovement(norm string) bool {
 		"arm circle", "arm circles", "leg swing", "leg swings", "neck roll", "quadruped hold":
 		return true
 	}
-	for _, sub := range []string{"stretch", "mobility", "yoga", "foam roll", "runner's lunge", "runners lunge", "스트레칭", "모빌리티", "요가", "풀기"} {
+	for _, sub := range []string{"stretch", "mobility", "mobilization", "yoga", "foam roll", "runner's lunge", "runners lunge", "스트레칭", "모빌리티", "요가", "풀기"} {
 		if strings.Contains(s, sub) {
 			return true
 		}

@@ -32,11 +32,79 @@ export async function refreshArchiveQueries(client: QueryClient, result: Analysi
   await Promise.all(archiveQueryPrefixes.map(key => client.invalidateQueries({ queryKey: [key] })));
 }
 
-export function historyLocation(profileId?: number | null, archived = false) {
+const RETURNABLE_MISSING_FILTERS = new Set(["any", "effort", "performance"]);
+
+export function historyLocation(
+  profileId?: number | null,
+  archived = false,
+  missing?: string | null,
+) {
   const params = new URLSearchParams();
   if (profileId) params.set("profile_id", String(profileId));
-  if (archived) params.set("archived", "true");
+  if (archived) {
+    params.set("archived", "true");
+  } else if (missing && RETURNABLE_MISSING_FILTERS.has(missing)) {
+    params.set("missing", missing);
+  }
   return `/${params.size ? `?${params}` : ""}`;
+}
+
+export function historyScrollKey(
+  profileId?: number | null,
+  archived = false,
+  missing?: string | null,
+): string {
+  return `wod.historyScroll:${profileId ?? "none"}:${archived ? "archived" : "active"}:${missing || "all"}`;
+}
+
+function getSessionStorage(): Storage | null {
+  try {
+    if (
+      typeof window !== "undefined" &&
+      "sessionStorage" in window &&
+      window.sessionStorage
+    ) {
+      return window.sessionStorage;
+    }
+    if (typeof sessionStorage !== "undefined") {
+      return sessionStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function saveHistoryScrollPosition(key: string): void {
+  const storage = getSessionStorage();
+  if (!storage || typeof window === "undefined") return;
+  const scrollY =
+    typeof window.scrollY === "number" && Number.isFinite(window.scrollY)
+      ? window.scrollY
+      : 0;
+  try {
+    if (scrollY > 0) {
+      storage.setItem(key, String(Math.round(scrollY)));
+    } else {
+      storage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
+
+export function consumeHistoryScrollPosition(key: string): number | null {
+  const storage = getSessionStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    storage.removeItem(key);
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 export const historyStatusLabel = (status: string) => status.toUpperCase() === "CANCELLED" ? "중단됨" : status;

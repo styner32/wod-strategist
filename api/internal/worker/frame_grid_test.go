@@ -3,17 +3,22 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 )
@@ -294,8 +299,970 @@ var _ = Describe("frame_grid", func() {
 
 			reqBody := string(transport.Requests()[0].Body)
 			Expect(reqBody).To(ContainSubstring("2.00s ~ 10.00s"))
-			Expect(reqBody).To(ContainSubstring("절대 media 초"))
+			Expect(reqBody).To(ContainSubstring("absolute media seconds"))
 			Expect(reqBody).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
+		})
+	})
+
+	Describe("OpenAIFrameGrid routing", func() {
+		const (
+			oaBase  = "https://openai.example.test/v1"
+			gemBase = "https://gemini.example.test"
+			gemKey  = "gem-test-key"
+		)
+
+		DescribeTable("useOpenAIFrameGridForChunk matches workout type against OpenAIFrameGridTasks",
+			func(tasks map[string]bool, withClient bool, workoutType string, want bool) {
+				var oaClient *openai.Client
+				if withClient {
+					var err error
+					oaClient, err = openai.NewClient(zap.NewNop(), openai.Options{APIKey: "sk-test"})
+					Expect(err).NotTo(HaveOccurred())
+				}
+				w := &Worker{
+					OpenAIClient:         oaClient,
+					OpenAIFrameGridTasks: tasks,
+				}
+				Expect(w.useOpenAIFrameGridForChunk(workoutType)).To(Equal(want))
+			},
+			Entry("disabled when tasks empty", nil, true, WorkoutTypeWarmup, false),
+			Entry("disabled when OpenAIClient nil", map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true}, false, WorkoutTypeWarmup, false),
+			Entry("warmup enabled under chunk:analysis:warmup", map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true}, true, WorkoutTypeWarmup, true),
+			Entry("wod disabled under chunk:analysis:warmup", map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true}, true, WorkoutTypeWOD, false),
+			Entry("accessory disabled under chunk:analysis:warmup", map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true}, true, WorkoutTypeAccessory, false),
+			Entry("wod enabled under chunk:analysis", map[string]bool{config.OpenAIFrameGridTaskChunkAnalysis: true}, true, WorkoutTypeWOD, true),
+			Entry("warmup enabled under chunk:analysis", map[string]bool{config.OpenAIFrameGridTaskChunkAnalysis: true}, true, WorkoutTypeWarmup, true),
+		)
+
+		It("routes AnalyzePreparedFrameGrids to OpenAI with high detail and strict json_schema when task is enabled", func() {
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`,
+					"usage": map[string]any{
+						"input_tokens":  1200,
+						"output_tokens": 45,
+						"total_tokens":  1245,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:     gemKey,
+				BaseURL:    gemBase,
+				Model:      gemini.ModelHydrogen4,
+				HTTPClient: &http.Client{Transport: gemTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:                   gemClient,
+				OpenAIClient:                   oaClient,
+				OpenAIFrameGridTasks:           map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				OpenAIFrameGridModel:           openai.ModelGPT62Sol,
+				OpenAIFrameGridReasoningEffort: "low",
+				logger:                         zap.NewNop(),
+			}
+
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+			ctx := gemini.WithMaxOutputTokens(
+				gemini.WithResponseSchema(context.Background(), video_analysis.BuildMovementObservationsSchema(600)),
+				video_analysis.ActivityReviewMaxOutputTokens,
+			)
+			out, usage, err := w.AnalyzePreparedFrameGrids(ctx, sheets, "review", gemini.ModelHydrogen4, FrameGridOptions{
+				Task:               config.OpenAIFrameGridTaskActivityReview,
+				SchemaName:         "activity_review_observations",
+				FormatSecondsBadge: true,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring(`"target_state":"identified"`))
+			Expect(usage.Model).To(Equal(openai.ModelGPT62Sol))
+			Expect(oaTransport.Verify()).To(Succeed())
+			Expect(gemTransport.Requests()).To(BeEmpty())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["model"]).To(Equal(openai.ModelGPT62Sol))
+			Expect(sent["max_output_tokens"]).To(Equal(float64(video_analysis.ActivityReviewMaxOutputTokens)))
+			content := sent["input"].([]any)[0].(map[string]any)["content"].([]any)
+			Expect(content).To(HaveLen(2))
+			Expect(content[0].(map[string]any)["type"]).To(Equal("input_text"))
+			Expect(content[1].(map[string]any)["detail"]).To(Equal("high"))
+			fmtCfg := sent["text"].(map[string]any)["format"].(map[string]any)
+			Expect(fmtCfg["type"]).To(Equal("json_schema"))
+			Expect(fmtCfg["name"]).To(Equal("activity_review_observations"))
+			Expect(fmtCfg["strict"]).To(BeTrue())
+		})
+
+		It("falls back from OpenAI to Gemini on upstream failure and reports primary usage", func() {
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":              openai.ModelGPT62Sol,
+					"status":             "incomplete",
+					"incomplete_details": map[string]any{"reason": "max_output_tokens"},
+					"output_text":        "{",
+					"usage": map[string]any{
+						"input_tokens":  900,
+						"output_tokens": 512,
+						"total_tokens":  1412,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemTransport.New(gemBase).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{
+								{"text": `{"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`},
+							},
+						},
+					}},
+					"usageMetadata": map[string]any{
+						"promptTokenCount":     1100,
+						"candidatesTokenCount": 40,
+						"totalTokenCount":      1140,
+					},
+				})
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:     gemKey,
+				BaseURL:    gemBase,
+				Model:      gemini.ModelCarbon4,
+				HTTPClient: &http.Client{Transport: gemTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:         gemClient,
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				logger:               zap.NewNop(),
+			}
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+
+			var fallbackUsages []*gemini.TokenUsage
+			out, usage, err := w.AnalyzePreparedFrameGrids(context.Background(), sheets, "review", gemini.ModelHydrogen4, FrameGridOptions{
+				Task: config.OpenAIFrameGridTaskActivityReview,
+				OnFallbackUsage: func(u *gemini.TokenUsage) {
+					fallbackUsages = append(fallbackUsages, u)
+				},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring(`"target_state":"identified"`))
+			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(fallbackUsages).To(HaveLen(1))
+			Expect(fallbackUsages[0].Model).To(Equal(openai.ModelGPT62Sol))
+			Expect(fallbackUsages[0].TotalTokens).To(Equal(int32(1412)))
+			Expect(oaTransport.Verify()).To(Succeed())
+			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("does not fall back to Gemini when context is cancelled", func() {
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{APIKey: "sk-test", BaseURL: oaBase})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:     gemKey,
+				BaseURL:    gemBase,
+				HTTPClient: &http.Client{Transport: gemTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:         gemClient,
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				logger:               zap.NewNop(),
+			}
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        5 * time.Second,
+				FrameCount: 10,
+				Cols:       5,
+				Rows:       4,
+			}}
+
+			cancelledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, _, err = w.AnalyzePreparedFrameGrids(cancelledCtx, sheets, "review", gemini.ModelHydrogen4, FrameGridOptions{
+				Task: config.OpenAIFrameGridTaskActivityReview,
+			})
+			Expect(err).To(MatchError(ContainSubstring("context canceled")))
+			Expect(gemTransport.Requests()).To(BeEmpty())
+		})
+
+		It("caps primary OpenAI timeout below parent deadline and falls back to Gemini cleanly", func() {
+			oaCalls := 0
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:  "sk-test",
+				BaseURL: oaBase,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					oaCalls++
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemTransport.New(gemBase).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{
+								{"text": `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`},
+							},
+						},
+					}},
+					"usageMetadata": map[string]any{
+						"promptTokenCount":     800,
+						"candidatesTokenCount": 30,
+						"totalTokenCount":      830,
+					},
+				})
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:     gemKey,
+				BaseURL:    gemBase,
+				HTTPClient: &http.Client{Transport: gemTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:                  gemClient,
+				OpenAIClient:                  oaClient,
+				OpenAIFrameGridTasks:          map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				openAIFrameGridPrimaryTimeout: 40 * time.Millisecond,
+				logger:                        zap.NewNop(),
+			}
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        5 * time.Second,
+				FrameCount: 10,
+				Cols:       5,
+				Rows:       4,
+			}}
+
+			parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			start := time.Now()
+			out, usage, err := w.AnalyzePreparedFrameGrids(parentCtx, sheets, "review", gemini.ModelHydrogen4, FrameGridOptions{
+				Task: config.OpenAIFrameGridTaskActivityReview,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
+			Expect(oaCalls).To(Equal(1))
+			Expect(out).To(ContainSubstring(`"activity_state":"rest"`))
+			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("bounds openAIPrimaryCallContext to half of remaining deadline when smaller than cap", func() {
+			parentCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+
+			oaCtx, oaCancel := openAIPrimaryCallContext(parentCtx, true, 90*time.Second)
+			defer oaCancel()
+			oaDeadline, ok := oaCtx.Deadline()
+			Expect(ok).To(BeTrue())
+			parentDeadline, _ := parentCtx.Deadline()
+			Expect(oaDeadline).To(BeTemporally("<", parentDeadline))
+
+			noFallbackCtx, noFallbackCancel := openAIPrimaryCallContext(parentCtx, false, 40*time.Millisecond)
+			defer noFallbackCancel()
+			nfDeadline, _ := noFallbackCtx.Deadline()
+			Expect(nfDeadline).To(Equal(parentDeadline))
+		})
+	})
+
+	Describe("buildFrameGridPromptContext and buildChunkFrameGridPayload", func() {
+		It("distinguishes chunk-local 0.00s badges from absolute media seconds", func() {
+			sheet := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+			zero := time.Duration(0)
+			chunkText := buildFrameGridPromptContext(sheet, FrameGridOptions{
+				FPS:                2.0,
+				Cols:               5,
+				Rows:               4,
+				FormatSecondsBadge: true,
+				TimestampOffset:    &zero,
+			})
+			Expect(chunkText).To(ContainSubstring("chunk-relative seconds (e.g., 0.00s, 4.50s)"))
+			Expect(chunkText).NotTo(ContainSubstring("absolute media seconds"))
+
+			reviewText := buildFrameGridPromptContext(sheet, FrameGridOptions{
+				FPS:                2.0,
+				Cols:               5,
+				Rows:               4,
+				FormatSecondsBadge: true,
+			})
+			Expect(reviewText).To(ContainSubstring("absolute media seconds (e.g., 124.25s)"))
+
+			images, emptyKeyframePrompt := buildChunkFrameGridPayload(sheet, FrameGridOptions{
+				FPS:                2.0,
+				Cols:               5,
+				Rows:               4,
+				FormatSecondsBadge: true,
+				TimestampOffset:    &zero,
+			}, "Analyze.", nil, 5*time.Second, nil)
+			Expect(images).To(HaveLen(1))
+			Expect(emptyKeyframePrompt).To(ContainSubstring("set target_person.boxes to []"))
+			Expect(emptyKeyframePrompt).NotTo(ContainSubstring("standalone raw frame at t="))
+		})
+	})
+
+	DescribeTable("shouldFallbackOpenAIActivityReviewParse switches retry to Gemini once",
+		func(stage string, attempt int, usedOpenAI, hasGemini, alreadyForced bool, wantSwitch bool, wantDelay time.Duration) {
+			gotSwitch, gotDelay := shouldFallbackOpenAIActivityReviewParse(stage, attempt, usedOpenAI, hasGemini, alreadyForced, nil, activityReviewRetryDelay(context.Background(), stage, attempt, context.DeadlineExceeded))
+			Expect(gotSwitch).To(Equal(wantSwitch))
+			Expect(gotDelay).To(Equal(wantDelay))
+		},
+		Entry("attempt 1 OpenAI parse error switches to Gemini", "parse", 1, true, true, false, true, activityReviewParseRetryDelay),
+		Entry("attempt 2 OpenAI parse error after prior AI retry still grants 1 Gemini attempt", "parse", 2, true, true, false, true, activityReviewParseRetryDelay),
+		Entry("attempt 2 Gemini parse error stops retrying", "parse", 2, false, true, true, false, time.Duration(0)),
+		Entry("attempt 3 OpenAI parse error respects max window attempts", "parse", 3, true, true, false, false, time.Duration(0)),
+		Entry("ai_call stage does not mark parse fallback", "ai_call", 1, true, true, false, false, 5*time.Second),
+		Entry("no Gemini client cannot fallback", "parse", 1, true, false, false, false, activityReviewParseRetryDelay),
+	)
+
+	DescribeTable("reanalysisModelMatches matches snapshot model IDs safely",
+		func(stored, requested string, want bool) {
+			Expect(reanalysisModelMatches(stored, requested)).To(Equal(want))
+		},
+		Entry("exact match", "gpt-6.2-sol", "gpt-6.2-sol", true),
+		Entry("dated OpenAI snapshot matches base model", "gpt-6.2-sol-2026-10-01", "gpt-6.2-sol", true),
+		Entry("dated Gemini snapshot matches base model", "gemini-4-hydrogen-001", "gemini-4-hydrogen", true),
+		Entry("distinct OpenAI variant rejected", "gpt-6-luna", "gpt-6", false),
+		Entry("distinct Gemini lite variant rejected", "gemini-3.5-flash-lite", "gemini-3.5-flash", false),
+		Entry("empty stored model allowed", "", "gpt-6.2-sol", true),
+		Entry("different model family rejected", "gemini-4-carbon", "gpt-6.2-sol", false),
+	)
+
+	Describe("analyzeChunkWithFrameGridOrGemini", func() {
+		const (
+			oaBase  = "https://openai.example.test/v1"
+			gemBase = "https://gemini.example.test"
+			gemKey  = "gem-test-key"
+		)
+
+		makeChunkVideo := func() string {
+			tmpDir := GinkgoT().TempDir()
+			videoPath := filepath.Join(tmpDir, "chunk.mp4")
+			cmd := exec.Command(
+				"ffmpeg", "-v", "error",
+				"-f", "lavfi", "-i", "testsrc2=size=320x200:rate=20",
+				"-t", "10.0",
+				"-c:v", "libx264", "-pix_fmt", "yuv420p",
+				"-y", videoPath,
+			)
+			output, err := cmd.CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), "ffmpeg chunk creation failed: %s", string(output))
+			return videoPath
+		}
+
+		validChunkJSON := `{
+			"has_exercise": true,
+			"exercise_type": "Shoulder Pass-through",
+			"coaching_feedback": "어깨가 들리지 않도록 견갑을 안정적으로 유지하세요.",
+			"observed_signals": {
+				"movement": "Shoulder Pass-through",
+				"activity_state": "exercise",
+				"set_duration_s": 8.0,
+				"rep_count": 4,
+				"avg_cadence_s": 2.0,
+				"exertion_estimate": "low",
+				"form_issues_seen": [],
+				"fatigue_visually_established": false,
+				"fatigue_evidence_types": [],
+				"fatigue_evidence": []
+			},
+			"target_person": {
+				"matched_cues": [],
+				"ambiguous": false,
+				"confidence": 0.92,
+				"boxes": [{"t": 5.0, "box_2d": [100, 300, 900, 700]}],
+				"frame_region": "center",
+				"station": "floor"
+			},
+			"capture_assessment": {
+				"state": "good",
+				"issue": null,
+				"evidence": "전신이 중앙에 선명하게 보임",
+				"advice": {"ko": "", "en": ""}
+			},
+			"movement_observations": {
+				"target_state": "identified",
+				"activity_state": "exercise",
+				"events": [{
+					"movement": "Shoulder Pass-through",
+					"unit": "reps",
+					"start_secs": 1.0,
+					"end_secs": 3.0,
+					"complete": true,
+					"evidence": "1.00s~3.00s 1회 완료"
+				}],
+				"unassessed": []
+			}
+		}`
+
+		registerGeminiChunkMocks := func(gemTransport *testhelpers.MockTransport, responseJSON string) {
+			gemTransport.New(gemBase).
+				Post("/upload/v1beta/files").
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Url", gemBase+"/upload-session").
+				JSON(map[string]any{})
+			gemTransport.New(gemBase).
+				Post("/upload-session").
+				Reply(http.StatusOK).
+				Header("X-Goog-Upload-Status", "final").
+				JSON(map[string]any{
+					"file": map[string]any{
+						"name":     "files/mock-chunk",
+						"uri":      gemBase + "/files/mock-chunk",
+						"mimeType": "video/mp4",
+					},
+				})
+			gemTransport.New(gemBase).
+				Get("/v1beta/files/mock-chunk").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"name":  "files/mock-chunk",
+					"state": "ACTIVE",
+				})
+			gemTransport.New(gemBase).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []map[string]any{{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": responseJSON}},
+						},
+					}},
+					"usageMetadata": map[string]any{
+						"promptTokenCount":     2200,
+						"candidatesTokenCount": 140,
+						"totalTokenCount":      2340,
+					},
+				})
+			gemTransport.New(gemBase).
+				Delete("/v1beta/files/mock-chunk").
+				Reply(http.StatusOK).
+				JSON(map[string]any{})
+		}
+
+		It("routes warmup chunk to OpenAI with contact sheet + mid-chunk keyframe and passes ParseChunkResponseStrict", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for analyzeChunkWithFrameGridOrGemini test")
+			}
+
+			videoPath := makeChunkVideo()
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": validChunkJSON,
+					"usage": map[string]any{
+						"input_tokens":  1900,
+						"output_tokens": 160,
+						"total_tokens":  2060,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:       gemKey,
+				BaseURL:      gemBase,
+				HTTPClient:   &http.Client{Transport: gemTransport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:                   gemClient,
+				OpenAIClient:                   oaClient,
+				ChunkFPS:                       2.0,
+				OpenAIFrameGridTasks:           map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				OpenAIFrameGridModel:           openai.ModelGPT62Sol,
+				OpenAIFrameGridReasoningEffort: "low",
+				logger:                         zap.NewNop(),
+			}
+
+			var probedDuration float64
+			analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
+				context.Background(),
+				"WARMUP-20261216-01M9TESTCHUNK00000000000",
+				1,
+				WorkoutTypeWarmup,
+				videoPath,
+				"Analyze warmup chunk.",
+				nil,
+				&probedDuration,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(probedDuration).To(BeNumerically("~", 10.0, 0.25))
+			Expect(usage.Model).To(Equal(openai.ModelGPT62Sol))
+			Expect(oaTransport.Verify()).To(Succeed())
+			Expect(gemTransport.Requests()).To(BeEmpty())
+
+			parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{
+				DurationSecs: 10.0,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(parsed.ExerciseType).To(Equal("Shoulder Pass-through"))
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["max_output_tokens"]).To(Equal(float64(video_analysis.ChunkMaxOutputTokens)))
+			content := sent["input"].([]any)[0].(map[string]any)["content"].([]any)
+			// 1 prompt text + 1 contact sheet (20 frames at 2 FPS on 5x4 grid) + 1 mid-chunk keyframe.
+			Expect(content).To(HaveLen(3))
+			Expect(content[0].(map[string]any)["type"]).To(Equal("input_text"))
+			Expect(content[1].(map[string]any)["detail"]).To(Equal("high"))
+			Expect(content[2].(map[string]any)["detail"]).To(Equal("high"))
+			promptText := content[0].(map[string]any)["text"].(string)
+			Expect(promptText).To(ContainSubstring("standalone raw frame"))
+			Expect(promptText).To(ContainSubstring("box_2d"))
+		})
+
+		It("keeps WOD chunk on Gemini when only chunk:analysis:warmup is enabled", func() {
+			tmpDir := GinkgoT().TempDir()
+			videoPath := filepath.Join(tmpDir, "wod_chunk.mp4")
+			Expect(os.WriteFile(videoPath, []byte("mock-mp4"), 0o644)).To(Succeed())
+
+			oaTransport := testhelpers.NewMockTransport()
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			registerGeminiChunkMocks(gemTransport, validChunkJSON)
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:       gemKey,
+				BaseURL:      gemBase,
+				HTTPClient:   &http.Client{Transport: gemTransport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:         gemClient,
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				logger:               zap.NewNop(),
+			}
+
+			analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
+				context.Background(),
+				"WOD-20261216-01M9TESTCHUNK00000000000000",
+				1,
+				WorkoutTypeWOD,
+				videoPath,
+				"Analyze wod chunk.",
+				nil,
+				nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
+			Expect(oaTransport.Requests()).To(BeEmpty())
+			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("falls back to Gemini AnalyzeChunkVideo when OpenAI warmup chunk call fails", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for warmup chunk fallback test")
+			}
+
+			videoPath := makeChunkVideo()
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusInternalServerError).
+				JSON(map[string]any{
+					"error": map[string]any{"message": "openai temporary failure"},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			registerGeminiChunkMocks(gemTransport, validChunkJSON)
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:       gemKey,
+				BaseURL:      gemBase,
+				HTTPClient:   &http.Client{Transport: gemTransport},
+				PollInterval: time.Millisecond,
+				Sleep:        func(time.Duration) {},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:         gemClient,
+				OpenAIClient:         oaClient,
+				ChunkFPS:             2.0,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				logger:               zap.NewNop(),
+			}
+
+			analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
+				context.Background(),
+				"WARMUP-20261216-01M9TESTFALLBACK00000000",
+				1,
+				WorkoutTypeWarmup,
+				videoPath,
+				"Analyze warmup chunk.",
+				nil,
+				nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
+			Expect(oaTransport.Verify()).To(Succeed())
+			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("attaches session-scoped prompt_cache_key on OpenAI chunk frame-grid requests", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for analyzeChunkWithFrameGridOrGemini test")
+			}
+
+			videoPath := makeChunkVideo()
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": validChunkJSON,
+					"usage": map[string]any{
+						"input_tokens":  1900,
+						"output_tokens": 160,
+						"total_tokens":  2060,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				OpenAIClient:         oaClient,
+				ChunkFPS:             2.0,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			sessionID := "WARMUP-20261217-01MA1CACHETEST000000000"
+			_, _, err = w.analyzeChunkWithFrameGridOrGemini(
+				context.Background(),
+				sessionID,
+				1,
+				WorkoutTypeWarmup,
+				videoPath,
+				"Analyze warmup chunk.",
+				nil,
+				nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(oaTransport.Verify()).To(Succeed())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_key"]).To(Equal("chunk:" + sessionID))
+		})
+
+		It("forwards PromptCacheKey on AnalyzePreparedFrameGrids requests", func() {
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`,
+					"usage": map[string]any{
+						"input_tokens":  1200,
+						"output_tokens": 45,
+						"total_tokens":  1245,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+			_, _, err = w.AnalyzePreparedFrameGrids(context.Background(), sheets, "review", gemini.ModelHydrogen4, FrameGridOptions{
+				Task:           config.OpenAIFrameGridTaskActivityReview,
+				SchemaName:     "activity_review_observations",
+				PromptCacheKey: "review:WOD-20261217-TESTKEY",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(oaTransport.Verify()).To(Succeed())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_key"]).To(Equal("review:WOD-20261217-TESTKEY"))
+		})
+
+		It("splits DeveloperPrompt into explicit developer cache block for OpenAI and preserves full prompt on Gemini fallback", func() {
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": `{"target_state":"identified","activity_state":"exercise","events":[],"unassessed":[]}`,
+					"usage": map[string]any{
+						"input_tokens":  2000,
+						"output_tokens": 45,
+						"total_tokens":  2045,
+						"input_tokens_details": map[string]any{
+							"cached_tokens":      1200,
+							"cache_write_tokens": 1300,
+						},
+					},
+				})
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusInternalServerError).
+				JSON(map[string]any{"error": map[string]any{"message": "upstream failure"}})
+
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			gemTransport := testhelpers.NewMockTransport()
+			gemTransport.New(gemBase).
+				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"candidates": []any{map[string]any{
+						"content": map[string]any{"parts": []any{map[string]string{"text": `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`}}},
+					}},
+					"usageMetadata": map[string]any{"promptTokenCount": 500, "candidatesTokenCount": 20, "totalTokenCount": 520},
+				})
+			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+				APIKey:     gemKey,
+				BaseURL:    gemBase,
+				HTTPClient: &http.Client{Transport: gemTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				GeminiClient:         gemClient,
+				OpenAIClient:         oaClient,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskActivityReview: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			sheets := []FrameGridSheet{{
+				ImageBytes: []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01},
+				MIMEType:   "image/jpeg",
+				Start:      0,
+				End:        10 * time.Second,
+				FrameCount: 20,
+				Cols:       5,
+				Rows:       4,
+			}}
+			staticPrefix := "## Static Activity Rules"
+			dynamicWindow := "\n\n## Review Window\n0-10s"
+
+			_, usage, err := w.AnalyzePreparedFrameGrids(context.Background(), sheets, staticPrefix+dynamicWindow, gemini.ModelHydrogen4, FrameGridOptions{
+				Task:            config.OpenAIFrameGridTaskActivityReview,
+				SchemaName:      "activity_review_observations",
+				PromptCacheKey:  "review:WOD-SPLIT",
+				DeveloperPrompt: staticPrefix,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*usage.Details.Cached).To(Equal(int64(1200)))
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_options"]).To(Equal(map[string]any{"mode": "explicit"}))
+			inputArr := sent["input"].([]any)
+			Expect(inputArr).To(HaveLen(2))
+			devMsg := inputArr[0].(map[string]any)
+			Expect(devMsg["role"]).To(Equal("developer"))
+			Expect(devMsg["content"].([]any)[0].(map[string]any)["text"]).To(Equal(staticPrefix))
+			Expect(devMsg["content"].([]any)[0].(map[string]any)["prompt_cache_breakpoint"]).To(Equal(map[string]any{"mode": "explicit"}))
+			userMsg := inputArr[1].(map[string]any)
+			Expect(userMsg["role"]).To(Equal("user"))
+			userText := userMsg["content"].([]any)[0].(map[string]any)["text"].(string)
+			Expect(userText).To(ContainSubstring("## Review Window"))
+			Expect(userText).NotTo(ContainSubstring("## Static Activity Rules"))
+
+			// Second request fails OpenAI and must forward full combined prompt to Gemini fallback.
+			_, gemUsage, err := w.AnalyzePreparedFrameGrids(context.Background(), sheets, staticPrefix+dynamicWindow, gemini.ModelHydrogen4, FrameGridOptions{
+				Task:            config.OpenAIFrameGridTaskActivityReview,
+				DeveloperPrompt: staticPrefix,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gemUsage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(gemTransport.Requests()).To(HaveLen(1))
+			gemBody := string(gemTransport.Requests()[0].Body)
+			Expect(gemBody).To(ContainSubstring("## Static Activity Rules"))
+			Expect(gemBody).To(ContainSubstring("## Review Window"))
+			Expect(oaTransport.Verify()).To(Succeed())
+			Expect(gemTransport.Verify()).To(Succeed())
+		})
+
+		It("splits static and dynamic chunk prompts in analyzeChunkWithFrameGridOrGeminiSplit", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for analyzeChunkWithFrameGridOrGemini test")
+			}
+
+			videoPath := makeChunkVideo()
+			oaTransport := testhelpers.NewMockTransport()
+			oaTransport.New(oaBase).
+				Post("/v1/responses").
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"model":       openai.ModelGPT62Sol,
+					"status":      "completed",
+					"output_text": validChunkJSON,
+					"usage": map[string]any{
+						"input_tokens":  3900,
+						"output_tokens": 160,
+						"total_tokens":  4060,
+					},
+				})
+			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+				APIKey:     "sk-test",
+				BaseURL:    oaBase,
+				HTTPClient: &http.Client{Transport: oaTransport},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			w := &Worker{
+				OpenAIClient:         oaClient,
+				ChunkFPS:             2.0,
+				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+				OpenAIFrameGridModel: openai.ModelGPT62Sol,
+				logger:               zap.NewNop(),
+			}
+
+			staticPrefix := "## Static Chunk Session Instructions"
+			dynamicSuffix := "\n\n## Chunk Heart Rate Reference\n- Received HR: 155 bpm"
+			sessionID := "WARMUP-20261218-01MA3SPLITCACHE0000000"
+			_, _, err = w.analyzeChunkWithFrameGridOrGeminiSplit(
+				context.Background(),
+				sessionID,
+				1,
+				WorkoutTypeWarmup,
+				videoPath,
+				staticPrefix,
+				staticPrefix+dynamicSuffix,
+				nil,
+				nil,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(oaTransport.Verify()).To(Succeed())
+
+			var sent map[string]any
+			Expect(json.Unmarshal(oaTransport.Requests()[0].Body, &sent)).To(Succeed())
+			Expect(sent["prompt_cache_key"]).To(Equal("chunk:" + sessionID))
+			Expect(sent["prompt_cache_options"]).To(Equal(map[string]any{"mode": "explicit"}))
+			inputArr := sent["input"].([]any)
+			Expect(inputArr).To(HaveLen(2))
+			Expect(inputArr[0].(map[string]any)["role"]).To(Equal("developer"))
+			Expect(inputArr[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]).To(Equal(staticPrefix))
+			userText := inputArr[1].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+			Expect(userText).To(ContainSubstring("Received HR: 155 bpm"))
+			Expect(userText).NotTo(ContainSubstring("## Static Chunk Session Instructions"))
 		})
 	})
 })

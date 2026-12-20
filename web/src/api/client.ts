@@ -26,9 +26,20 @@ async function request<T>(
   });
 
   if (res.status === 401) {
-    // Redirect to login on unauthorized
-    window.location.href = '/login';
-    throw new ApiError('Unauthorized', 401);
+    const isLoginRequest = path === '/auth/web/login';
+    const isOnLoginPage =
+      typeof window !== 'undefined' && window.location?.pathname === '/login';
+    if (!isLoginRequest && !isOnLoginPage && typeof window !== 'undefined') {
+      window.location.href = '/login';
+      throw new ApiError('Unauthorized', 401);
+    }
+    const body = await res.json().catch(() => ({
+      error: '아이디 또는 비밀번호가 올바르지 않습니다.',
+    }));
+    throw new ApiError(
+      body.error || '아이디 또는 비밀번호가 올바르지 않습니다.',
+      401,
+    );
   }
 
   if (!res.ok) {

@@ -24,6 +24,7 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/openai"
 	"go.uber.org/zap"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
@@ -234,6 +235,9 @@ func activityReviewRetryDelay(ctx context.Context, stage string, attempt int, er
 	if ctx.Err() != nil || attempt >= activityReviewMaxWindowAttempts {
 		return 0
 	}
+	// If an OpenAI response is syntactically valid against strict JSON Schema
+	// yet fails semantic validation (e.g. out-of-window timestamps or overlapping events),
+	// allow one retry on Gemini rather than repeating the same OpenAI parse failure.
 	if stage == "parse" {
 		if attempt >= activityReviewMaxParseAttempts {
 			return 0
@@ -250,6 +254,41 @@ func activityReviewRetryDelay(ctx context.Context, stage string, attempt int, er
 		return 5 * time.Second
 	}
 	return 15 * time.Second
+}
+
+func shouldFallbackOpenAIActivityReviewParse(
+	stage string,
+	attemptNum int,
+	usedOpenAI, hasGemini, alreadyForced bool,
+	ctxErr error,
+	currentDelay time.Duration,
+) (bool, time.Duration) {
+	if stage != "parse" || !usedOpenAI || !hasGemini || alreadyForced {
+		return false, currentDelay
+	}
+	if ctxErr != nil || attemptNum >= activityReviewMaxWindowAttempts {
+		return false, currentDelay
+	}
+	if currentDelay <= 0 {
+		return true, activityReviewParseRetryDelay
+	}
+	return true, currentDelay
+}
+
+func (w *Worker) activityReviewAttemptUsedOpenAI(sheets []FrameGridSheet, opts FrameGridOptions, usage *gemini.TokenUsage, fellBackFromOpenAI, forceGeminiFallback bool) bool {
+	if len(sheets) == 0 || forceGeminiFallback {
+		return false
+	}
+	if usage != nil && strings.TrimSpace(usage.Model) != "" {
+		return isOpenAIModelName(usage.Model)
+	}
+	if fellBackFromOpenAI {
+		return false
+	}
+	if opts.PreferOpenAI != nil {
+		return *opts.PreferOpenAI && w.OpenAIClient != nil
+	}
+	return opts.Task != "" && w.useOpenAIFrameGridForTask(opts.Task)
 }
 
 func activityReviewResponseSchema() *genai.Schema {
@@ -1096,11 +1135,14 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 		if wi.inBounds {
 			trackingPrompt, images := w.cachedPass2TrackingInputs(ctx, trackingRefs, trackingCache, slot.WinStart, slot.WinEnd)
-			wi.prompt = buildActivityReviewWindowPrompt(session, rows, slot, target, trackingPrompt)
+			staticPrefix, dynamicSuffix := buildActivityReviewWindowPromptSplit(session, rows, slot, target, trackingPrompt)
+			wi.prompt = staticPrefix + dynamicSuffix
 			wi.start = time.Duration(slot.WinStart * float64(time.Second))
 			wi.end = time.Duration(slot.WinEnd * float64(time.Second))
 			wi.gridOpts = resolveFrameGridOptionsForDuration(wi.end-wi.start, w.activityReviewFrameGridOptions())
 			wi.gridOpts.ReferenceImages = images
+			wi.gridOpts.PromptCacheKey = openai.BuildPromptCacheKey("review", p.SessionID)
+			wi.gridOpts.DeveloperPrompt = staticPrefix
 			wi.gridEligible = localProbed && frameGridEligible(wi.end-wi.start, wi.gridOpts)
 		}
 		if slot.SyncOnly {
@@ -1335,22 +1377,45 @@ func partitionActivityReviewBatchItems(n int, sizeFn func(int) int, maxRawBytes,
 	return groups
 }
 
+func isActivityReviewMovementHint(canonical string) bool {
+	if strings.HasSuffix(canonical, "Clean & Jerk") {
+		return true
+	}
+	switch canonical {
+	case "Double-under", "Single-under":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildActivityReviewWindowPrompt(session db.Session, rows []db.ChunkAnalysisResult, slot activityReviewWindowSlot, target, trackingPrompt string) string {
+	staticPrefix, dynamicSuffix := buildActivityReviewWindowPromptSplit(session, rows, slot, target, trackingPrompt)
+	return staticPrefix + dynamicSuffix
+}
+
+func buildActivityReviewWindowPromptSplit(session db.Session, rows []db.ChunkAnalysisResult, slot activityReviewWindowSlot, target, trackingPrompt string) (staticPrefix, dynamicSuffix string) {
 	batchPolicy := ""
 	if hasActivityBatchTravelingPolicyContext(session, rows, slot.Indices) {
 		batchPolicy = promptpkg.TravelingMovementPolicyPrompt
 	}
 	var hints []string
 	for _, raw := range movementHintsFromDocument(session.MovementHints) {
-		if name := activity.CanonicalMovement(raw); strings.HasSuffix(name, "Clean & Jerk") {
+		if name := activity.CanonicalMovement(raw); isActivityReviewMovementHint(name) {
 			hints = appendUniqueFold(hints, name)
 		}
 	}
 	batchPolicy += promptpkg.BuildMovementHintsContext(hints)
-	return promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt + fmt.Sprintf(
-		"\n검토 영상의 절대 media 초를 사용하세요. 문맥 구간 %.6f~%.6f초. 현재 집계 소유 구간은 (%.6f, %.6f]초입니다. 문맥에서 사이클 시작과 끝을 확인하고 기록하되, 이전 합계나 목표 횟수로 추측하지 마세요. 구간 중 일부에서만 대상이나 동작이 확인되고 다른 하위 구간만 가림·이탈·판독불가인 경우, 확인된 구간이 있으면 target_state는 identified로 유지하고 판독불가 하위 구간만 unassessed 배열에 기록하세요. 전체 구간 내내 대상을 식별할 수 없을 때만 unknown입니다.",
+	staticPrefix = promptpkg.MovementObservationPrompt + batchPolicy + target + trackingPrompt
+	dynamicSuffix = fmt.Sprintf(
+		"\n\n## Review Window\n"+
+			"- Use absolute media seconds for all timestamps.\n"+
+			"- Context window: %.6f-%.6fs; primary ownership window: (%.6f, %.6f]s.\n"+
+			"- Confirm cycle start and completion directly in context; never infer counts from prior totals or WOD targets.\n"+
+			"- If target or exercise is confirmed in part of the window while a sub-interval is occluded/off-frame/unreadable, keep target_state: \"identified\" and record only the unreadable sub-interval in unassessed; output \"unknown\" only if target is unidentifiable across the entire window.",
 		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
 	)
+	return staticPrefix, dynamicSuffix
 }
 
 func parseAndOwnActivityReviewWindow(raw string, slot activityReviewWindowSlot, rows []db.ChunkAnalysisResult) ([]activity.ReviewedChunk, error) {
@@ -1418,6 +1483,7 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 
 	// After the first attempt, reuse either the extracted sheets or the video fallback.
 	prepared := len(wi.sheets) > 0
+	forceGeminiFallback := false
 	for {
 		if err := checkSessionWork(ctx); err != nil {
 			return err
@@ -1466,16 +1532,27 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 
 		// Start the 180s AI call deadline strictly AFTER semaphore wait, frame extraction,
 		// and short-TX attempt reservation complete.
+		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, slot.Key, attemptNum)
 		aiStart := time.Now()
 		callCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
 		structuredCtx := withActivityReviewStructuredOutput(callCtx)
 		var (
-			raw        string
-			usage      *gemini.TokenUsage
-			attemptErr error
+			raw                string
+			usage              *gemini.TokenUsage
+			attemptErr         error
+			fellBackFromOpenAI bool
 		)
 		if len(wi.sheets) > 0 {
-			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, wi.gridOpts)
+			callOpts := wi.gridOpts
+			if forceGeminiFallback {
+				preferOA := false
+				callOpts.PreferOpenAI = &preferOA
+			}
+			callOpts.OnFallbackUsage = func(u *gemini.TokenUsage) {
+				fellBackFromOpenAI = true
+				w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey+":fallback-primary", u)
+			}
+			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, callOpts)
 		} else if up, upErr := ensureUploaded(callCtx); upErr != nil {
 			attemptErr = upErr
 		} else {
@@ -1488,7 +1565,6 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 		aiMs := time.Since(aiStart).Milliseconds()
 		<-sem
 
-		reqKey := fmt.Sprintf("activity_review:%d:%s:attempt:%d", p.ProfileID, slot.Key, attemptNum)
 		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey, usage)
 
 		stage := "ai_call"
@@ -1525,6 +1601,15 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 			return err
 		}
 		delay := activityReviewRetryDelay(ctx, stage, attemptNum, attemptErr)
+		usedOpenAI := w.activityReviewAttemptUsedOpenAI(wi.sheets, wi.gridOpts, usage, fellBackFromOpenAI, forceGeminiFallback)
+		var switchToGemini bool
+		switchToGemini, delay = shouldFallbackOpenAIActivityReviewParse(
+			stage, attemptNum, usedOpenAI, w.GeminiClient != nil, forceGeminiFallback, ctx.Err(), delay,
+		)
+		if switchToGemini {
+			forceGeminiFallback = true
+			fields = append(fields, zap.Bool("fallback_to_gemini_next", true))
+		}
 		fields = append(fields,
 			zap.String("stage", stage),
 			zap.Int("max_attempts", activityReviewMaxWindowAttempts),

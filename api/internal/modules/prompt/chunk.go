@@ -8,11 +8,27 @@ import (
 	"github.com/wod-strategist/api/internal/movement"
 )
 
+// Supported output languages for user-facing prompt prose.
+const (
+	OutputLanguageKo = "ko"
+	OutputLanguageEn = "en"
+)
+
+// NormalizeOutputLanguage returns OutputLanguageEn for English tags and defaults to OutputLanguageKo.
+func NormalizeOutputLanguage(lang string) string {
+	normalized := strings.ToLower(strings.TrimSpace(lang))
+	if normalized == OutputLanguageEn || strings.HasPrefix(normalized, "en-") {
+		return OutputLanguageEn
+	}
+	return OutputLanguageKo
+}
+
 // ChunkAnalysisInput holds pre-fetched domain data required
 // to assemble a chunk analysis prompt without performing database queries.
 type ChunkAnalysisInput struct {
 	WorkoutType               string
 	FitnessLevel              string
+	OutputLanguage            string
 	WODDescription            string
 	MovementHints             []string
 	Injuries                  []string
@@ -67,34 +83,54 @@ func LevelPolicy(level string) string {
 	}
 }
 
-// FormatProfileSummary formats athlete attributes into the Korean prompt section.
+// ChunkOutputLanguageContract separates machine/canonical fields, concise English
+// observation evidence, and user-facing prose strictly governed by OutputLanguage.
+func ChunkOutputLanguageContract(lang string) string {
+	var b strings.Builder
+	b.WriteString(`
+
+## Output Language Contract
+- Canonical/machine fields (exercise_type, movement, target_state, activity_state, unit, reason, issue, frame_region, station): ALWAYS use Standard English / enum values.
+- Observation evidence (movement_observations.events[].evidence): ALWAYS write concise English phrases (4-8 words max; e.g., "lifts bar floor to overhead lockout", "single jump rope hop"); never write full sentences, Korean prose, or repetitive filler.
+- capture_assessment.advice: when needs_adjustment, ALWAYS provide both "ko" (natural Korean) and "en" (natural English); otherwise "".`)
+	if NormalizeOutputLanguage(lang) == OutputLanguageEn {
+		b.WriteString(`
+- User-facing fields (coaching_feedback, observed_signals.form_issues_seen, capture_assessment.evidence): write strictly in natural, concise English matching the level tone; NEVER output Korean characters (only capture_assessment.advice.ko uses Korean when needs_adjustment).`)
+	} else {
+		b.WriteString(`
+- User-facing fields (coaching_feedback, observed_signals.form_issues_seen, capture_assessment.evidence): write strictly in natural polite Korean (존댓말 ~요, ~세요, ~습니다; never 반말); NEVER write English prose in these fields (canonical English movement names allowed only when needed).`)
+	}
+	return b.String()
+}
+
+// FormatProfileSummary formats athlete attributes into a concise English prompt summary.
 func FormatProfileSummary(p ProfileSummary) string {
-	genderKo := "기타"
+	genderEn := "other"
 	if p.Gender != nil {
-		switch *p.Gender {
+		switch strings.ToLower(strings.TrimSpace(*p.Gender)) {
 		case "male":
-			genderKo = "남"
+			genderEn = "male"
 		case "female":
-			genderKo = "여"
+			genderEn = "female"
 		}
 	}
 
-	levelKo := "중급"
+	levelEn := "intermediate"
 	switch strings.ToLower(strings.TrimSpace(p.FitnessLevel)) {
 	case "beginner":
-		levelKo = "초급"
+		levelEn = "beginner"
 	case "advanced":
-		levelKo = "고급"
+		levelEn = "advanced"
 	}
 
 	if p.BirthYear != nil && p.BirthMonth != nil && p.BirthDay != nil &&
 		p.HeightCm != nil && p.WeightKg != nil {
-		return fmt.Sprintf("생년월일: %d년 %d월 %d일, 성별: %s, 키: %dcm, 몸무게: %.1fkg, 피트니스 레벨: %s",
+		return fmt.Sprintf("DOB: %04d-%02d-%02d, Gender: %s, Height: %dcm, Weight: %.1fkg, Fitness Level: %s",
 			*p.BirthYear, *p.BirthMonth, *p.BirthDay,
-			genderKo, *p.HeightCm, *p.WeightKg, levelKo)
+			genderEn, *p.HeightCm, *p.WeightKg, levelEn)
 	}
 
-	return fmt.Sprintf("성별: %s, 피트니스 레벨: %s", genderKo, levelKo)
+	return fmt.Sprintf("Gender: %s, Fitness Level: %s", genderEn, levelEn)
 }
 
 // ExtractAppearanceText normalizes structured or plain appearance JSON into descriptive text.
@@ -143,7 +179,7 @@ func ExtractAppearanceText(raw []byte) string {
 	return ""
 }
 
-// BuildWODContext returns a Korean prompt section describing the WOD when wodDescription is set.
+// BuildWODContext returns a concise English prompt section describing the WOD when wodDescription is set.
 func BuildWODContext(wodDescription string) string {
 	if strings.TrimSpace(wodDescription) == "" {
 		return ""
@@ -154,41 +190,42 @@ func BuildWODContext(wodDescription string) string {
 		movementText := strings.TrimSpace(wodDescription[len(individualMovementsPrefix):])
 		return fmt.Sprintf(`
 
-## 운동 후보 힌트 (사용자 입력, 비배타적)
-아래 목록은 영상에 등장한다는 보장이 없는 후보입니다. 목록과 다른 종목도 시각적 근거가 있으면 그대로 식별하고, 목록에 있어도 보이지 않으면 결과·점수·하이라이트에서 제외하세요.
+## Candidate Movement Hints (User Input, Non-Exclusive)
+- User-entered candidates only; appearance in video is not guaranteed.
+- Identify unlisted movements when visually evident, and exclude listed movements if not visible.
 %s`, movementText)
 	}
 
 	var sb strings.Builder
-	sb.WriteString("\n\n## 사용자 입력 WOD 설명 (계획 컨텍스트, 시각 증거 아님)\n")
+	sb.WriteString("\n\n## User WOD Description (Plan Context, Not Visual Proof)\n")
 	sb.WriteString(wodDescription)
 	sb.WriteString(`
-→ 이 설명에는 계획된 종목, 보조 운동 또는 실제 영상에 보이지 않는 항목이 포함될 수 있습니다.
-→ 종목 식별은 대상 인물의 영상 근거를 우선하고, 설명과 관찰 결과를 서로 분리하세요.`)
+- May include planned or accessory movements not visible in this clip.
+- Prioritize direct visual evidence on target person and keep plan context separate from observation.`)
 
 	lowerDesc := strings.ToLower(wodDescription)
 	switch {
 	case strings.Contains(lowerDesc, "for time") && containsRoundsPattern(lowerDesc):
 		rounds := extractRoundsHint(wodDescription)
 		sb.WriteString(fmt.Sprintf(`
-→ For Time 구성 (다중 라운드) — 강도와 라운드별 자세 일관성을 추적하세요.
-→ %s라운드 위치만으로 피로를 가정하지 말고 영상에서 직접 확인되는 변화만 비교하세요.`, rounds))
+- For Time (multi-round) — track intensity and form consistency across rounds.
+- %sNever assume fatigue from round number alone; compare only directly visible changes.`, rounds))
 	case strings.Contains(lowerDesc, "for time"):
 		sb.WriteString(`
-→ For Time 구성 — 강도와 페이스를 중점 평가하세요.`)
+- For Time — focus on execution intensity and pacing.`)
 	case strings.Contains(lowerDesc, "amrap"):
 		sb.WriteString(`
-→ AMRAP 구성 — 완료 라운드/반복 수와 페이스 유지를 평가하세요.`)
+- AMRAP — focus on completed rounds/reps and pace sustainability.`)
 	case strings.Contains(lowerDesc, "emom"):
 		sb.WriteString(`
-→ EMOM 구성 — 매 인터벌 내 자세 완성도와 미션 완료 여부를 평가하세요.
-→ 자세(form)를 가장 높게 가중하세요.`)
+- EMOM — focus on movement quality per interval and interval completion.
+- Weight form highest.`)
 	case strings.Contains(lowerDesc, "1rm") || strings.Contains(lowerDesc, "max") || strings.Contains(lowerDesc, "skill"):
 		sb.WriteString(`
-→ 스킬/강도(Strength/Skill) WOD — 자세(form)를 최우선으로 평가하세요. 페이스는 부차적입니다.`)
+- Strength/Skill WOD — prioritize form over pace.`)
 	default:
 		sb.WriteString(`
-→ WOD 구성을 참고하여 적절한 평가 기준을 적용하세요.`)
+- Apply evaluation criteria suited to the WOD format.`)
 	}
 	sb.WriteString("\n")
 	return sb.String()
@@ -201,10 +238,14 @@ func containsRoundsPattern(s string) bool {
 func extractRoundsHint(description string) string {
 	lowerDesc := strings.ToLower(description)
 	for _, suffix := range []string{" rounds", " rds", " rnds", " 라운드"} {
+		trimmedSuffix := strings.TrimSpace(suffix)
 		for _, n := range []string{"3", "4", "5", "6", "7", "8", "9", "10"} {
 			if strings.Contains(lowerDesc, n+suffix) ||
-				strings.Contains(lowerDesc, n+" "+strings.TrimSpace(suffix)) {
-				return n + suffix + " 구성 — "
+				strings.Contains(lowerDesc, n+" "+trimmedSuffix) {
+				if trimmedSuffix == "라운드" {
+					return n + " rounds — "
+				}
+				return n + suffix + " — "
 			}
 		}
 	}
@@ -241,9 +282,9 @@ func BuildMovementHintsContext(movements []string) string {
 
 	return fmt.Sprintf(`
 
-## 운동 후보 힌트 (사용자 입력, 비배타적)
-아래 목록은 사용자가 입력한 후보이며 영상에 등장한다는 보장이 없습니다.
-목록과 다른 종목도 시각적 근거가 있으면 그대로 식별하고, 목록에 있어도 보이지 않으면 결과·점수·하이라이트에서 제외하세요.
+## Candidate Movement Hints (User Input, Non-Exclusive)
+- User-entered candidates only; appearance in video is not guaranteed.
+- Identify unlisted movements when clearly visible; omit listed movements if unseen in video.
 %s`, strings.Join(movements, ", "))
 }
 
@@ -252,20 +293,20 @@ func FormatTargetPersonContext(merged string) string {
 	merged = strings.TrimSpace(merged)
 
 	var sb strings.Builder
-	sb.WriteString("\n\n## 대상 인물 확정\n")
+	sb.WriteString("\n\n## Target Person Confirmation\n")
 	if merged != "" {
-		sb.WriteString("[시각 특징] — 대상 확정의 근거로 사용하세요.\n")
+		sb.WriteString("[Visual Cues] — Use to confirm the target person.\n")
 		sb.WriteString(fmt.Sprintf("- %s\n\n", merged))
 
-		sb.WriteString(`식별 규칙:
-- 상의·하의·신발·체형 등 지속적 외형 특징을 최우선 기준으로 판단하세요. 가방, 수건, 겉옷 등 탈착 가능 장비는 벗거나 위치가 바뀌었을 수 있습니다.
-- 지속적 외형 특징이 일치하는 인물이 정확히 1명이면 그 사람만 분석하세요.
-- 지속적 외형 특징이 일치하는 인물이 화면에 한 명도 보이지 않으면(프레임 이탈·사각지대·가림), 화면 중앙이나 전면에 잡히는 다른 인물로 절대 대체하지 마세요. 반복 탐색을 멈추고 즉시 대상 부재(not_visible / has_exercise: false / unassessed)로 종료하세요.
-- 외형 특징이 유사한 후보가 2명 이상 동시에 보일 때만 화면 중앙에 가장 크게, 지속적으로 잡히는 인물을 보조 기준으로 삼고 불확실성을 기록하세요.`)
+		sb.WriteString(`Identification rules:
+- Prioritize persistent cues (top, bottom, shoes, build); removable gear (bag, towel, outer layer) may be removed or moved.
+- If exactly one person matches persistent cues, analyze only that person.
+- If zero people match persistent cues (off-frame, blind spot, occluded), NEVER substitute a bystander in frame center or foreground; stop searching and return not_visible / has_exercise: false / unassessed.
+- Only when 2+ similar candidates appear simultaneously, use the largest sustained central figure as a tie-breaker and record ambiguity.`)
 	} else {
-		sb.WriteString(`[시각 특징] — 별도로 지정된 외형 특징이 없습니다.
-- 카메라 전면 또는 화면 중앙에서 주요 운동을 수행하는 인물을 대상 인물로 식별하세요.
-- 주변 보조자나 배경에서 지나가는 인물의 동작은 분석 대상에 포함하지 마세요.`)
+		sb.WriteString(`[Visual Cues] None provided.
+- Identify the primary exerciser positioned in foreground or frame center as target.
+- Ignore bystanders, spotters, or people walking through background.`)
 	}
 
 	return sb.String()
@@ -279,10 +320,9 @@ func BuildHeartRateContext(heartRateBPM int) string {
 
 	return fmt.Sprintf(`
 
-## 청크 심박수 참고값
-이 청크와 함께 수신된 심박수는 %d bpm입니다. 정확한 측정 시점은 알 수 없습니다.
-이 값은 측정 사실의 참고값이며, 관찰 단계에서 피로·힘·운동 강도 또는 자세 변화의 원인을 판정하는 근거로 사용하지 마세요.
-심박수만으로 피로를 판정하거나 피로 구간을 선택하지 말고, 심박수 수치를 코칭 문장에 포함하지 마세요.`, heartRateBPM)
+## Chunk Heart Rate Reference
+- Received HR: %d bpm (exact sample timing unknown).
+- Reference fact only: never use HR to infer fatigue, strength, intensity, or form-change cause, and never mention HR numbers in coaching_feedback.`, heartRateBPM)
 }
 
 func nonEmptyTrimmed(values []string) []string {
@@ -295,8 +335,18 @@ func nonEmptyTrimmed(values []string) []string {
 	return out
 }
 
-// BuildChunkAnalysis assembles the complete prompt for a single chunk analysis request.
+// BuildChunkAnalysis assembles the complete prompt for a single chunk analysis request,
+// ordering static rules first, then session context, then per-chunk dynamic inputs for prefix caching.
 func BuildChunkAnalysis(in ChunkAnalysisInput) string {
+	staticPrefix, dynamicSuffix := BuildChunkAnalysisSplit(in)
+	return staticPrefix + dynamicSuffix
+}
+
+// BuildChunkAnalysisSplit returns the session-stable static prefix and per-chunk dynamic
+// suffix separately so multimodal callers (e.g. OpenAI explicit prompt caching) can cache
+// staticPrefix across all chunks of a session while keeping staticPrefix + dynamicSuffix
+// byte-for-byte identical to BuildChunkAnalysis.
+func BuildChunkAnalysisSplit(in ChunkAnalysisInput) (staticPrefix, dynamicSuffix string) {
 	var sb strings.Builder
 	sb.WriteString(BaseChunkAnalysis())
 
@@ -305,6 +355,13 @@ func BuildChunkAnalysis(in ChunkAnalysisInput) string {
 	} else {
 		sb.WriteString(LevelPolicy(in.FitnessLevel))
 	}
+
+	sb.WriteString(ObservedSignalsPrompt)
+	sb.WriteString(IndependentSegmentPolicyPrompt)
+	sb.WriteString(ObservationOnlyOutputCheckPrompt)
+	sb.WriteString(CaptureAssessmentPrompt)
+	sb.WriteString(MovementObservationPrompt)
+	sb.WriteString(ChunkOutputLanguageContract(in.OutputLanguage))
 
 	if wod := BuildWODContext(in.WODDescription); wod != "" {
 		sb.WriteString(wod)
@@ -317,23 +374,19 @@ func BuildChunkAnalysis(in ChunkAnalysisInput) string {
 	}
 
 	if injuries := nonEmptyTrimmed(in.Injuries); len(injuries) > 0 {
-		sb.WriteString(fmt.Sprintf("\n\n## 알려진 부상 사항\n%s\n(이 부위에 위험한 자세가 보이면 반드시 경고하세요)", strings.Join(injuries, ", ")))
+		sb.WriteString(fmt.Sprintf("\n\n## Known Injuries\n%s\n(Warn immediately if visible posture places this area at risk.)", strings.Join(injuries, ", ")))
 	}
 
 	if profile := strings.TrimSpace(in.PersonalProfile); profile != "" {
-		sb.WriteString(fmt.Sprintf("\n\n## 개인 프로필\n%s", profile))
+		sb.WriteString(fmt.Sprintf("\n\n## Athlete Profile\n%s", profile))
 	}
 
 	cues := nonEmptyTrimmed(in.AppearanceCues)
 	sb.WriteString(FormatTargetPersonContext(strings.Join(cues, ", ")))
-	sb.WriteString(BuildHeartRateContext(in.HeartRateBPM))
 
-	sb.WriteString(ObservedSignalsPrompt)
-	sb.WriteString(IndependentSegmentPolicyPrompt)
-	sb.WriteString(ObservationOnlyOutputCheckPrompt)
-	sb.WriteString(CaptureAssessmentPrompt)
-	sb.WriteString(MovementObservationPrompt)
-	sb.WriteString(in.TrackingPrompt)
+	var dyn strings.Builder
+	dyn.WriteString(BuildHeartRateContext(in.HeartRateBPM))
+	dyn.WriteString(in.TrackingPrompt)
 
-	return sb.String()
+	return sb.String(), dyn.String()
 }

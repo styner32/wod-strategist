@@ -244,17 +244,7 @@ func (w *Worker) HandleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 }
 
 func (w *Worker) HandleGenerateHardSubTask(ctx context.Context, t *asynq.Task) error {
-	var p HardSubPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleGenerateHardSubTask(workCtx, t))
+	return w.executeHardSub(ctx, t, "redis")
 }
 
 func (w *Worker) HandleSensorTelemetryTask(ctx context.Context, t *asynq.Task) error {
@@ -412,15 +402,37 @@ func (w *Worker) withSessionPublication(ctx context.Context, profileID uint, ses
 }
 
 func (w *Worker) HandleAnalysisEnrichmentTask(ctx context.Context, t *asynq.Task) error {
+	return w.handleEnrichmentDelivery(ctx, t, t != nil && t.Type() == TypeAnalysisSummary)
+}
+
+// Both transports use analysis:enrichment. Derive the delivery backend from
+// the registered handler, never from a producer flag or the JSON payload.
+func (w *Worker) handleCloudEnrichmentTask(ctx context.Context, t *asynq.Task) error {
+	return w.handleEnrichmentDelivery(ctx, t, true)
+}
+
+func (w *Worker) handleEnrichmentDelivery(ctx context.Context, t *asynq.Task, cloud bool) error {
 	var p enrichmentTask
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
+	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.RunID == "" || p.SessionID == "" {
 		return asynq.SkipRetry
 	}
-	if p.Phase == "cleanup" {
-		return w.handleAnalysisEnrichmentTask(ctx, t)
+	if cloud && (t.Type() == TypeAnalysisSummary) != (p.Phase == "summary") {
+		return asynq.SkipRetry
 	}
-	if w.DB == nil {
-		return w.handleAnalysisEnrichmentTask(ctx, t)
+	switch p.Phase {
+	case "prepare", "summary":
+		if p.Index != 0 {
+			return asynq.SkipRetry
+		}
+	case "highlight", "cleanup":
+		if p.Index < 0 {
+			return asynq.SkipRetry
+		}
+	default:
+		return asynq.SkipRetry
+	}
+	if p.Phase == "cleanup" || w.DB == nil {
+		return w.handleAnalysisEnrichmentTask(ctx, p, cloud)
 	}
 	var a db.AnalysisResult
 	if err := w.DB.WithContext(ctx).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
@@ -448,5 +460,5 @@ func (w *Worker) HandleAnalysisEnrichmentTask(ctx context.Context, t *asynq.Task
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleAnalysisEnrichmentTask(workCtx, t))
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleAnalysisEnrichmentTask(workCtx, p, cloud))
 }

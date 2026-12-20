@@ -98,6 +98,7 @@ func SetupRouter(appEnv string, allowedOrigins []string,
 	protected.GET("/video-download/:session_id", ctl.GetVideoDownloadURL)
 	protected.POST("/retry-analysis", ctl.RetryAnalysis)
 	protected.POST("/generate-hardsub", ctl.GenerateHardSub)
+	protected.GET("/sessions/:session_id/hardsub-status", ctl.GetHardSubStatus)
 	protected.POST("/debug/telemetry", ctl.UploadDebugTelemetry)
 	protected.POST("/parse-workout-image", ctl.ParseWorkoutImage)
 	protected.GET("/related-wods", ctl.GetRelatedWODs)

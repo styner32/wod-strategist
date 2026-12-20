@@ -5,12 +5,12 @@
 - Total application connection budget stays capped at **`18`** (`DefaultMaxOpenConns = 18` in `api/internal/db/db.go`):
   - Cloud Run API (`google_cloud_run_v2_service.api`): `scaling.max_instance_count = 2` (`--max-instances=2` in `api/Makefile`) × `DB_MAX_OPEN_CONNS = "5"` = `10` max open connections (reduced from `DefaultServerMaxOpenConns = 6` for the Cloud Tasks pilot; verify `wait_count_delta` / `wait_duration_delta_ms` in pool stats before turning on routing).
   - Cloud Run Worker Pool (`google_cloud_run_v2_worker_pool.worker`): `scaling.manual_instance_count = 1` × `DefaultWorkerMaxOpenConns = 6` (`DB_MAX_OPEN_CONNS`) = `6` max open connections.
-  - Cloud Run HTTP Worker Pilot (`google_cloud_run_v2_service.worker_http`): `scaling.min_instance_count = 0`, `scaling.max_instance_count = 1`, `max_concurrent_dispatches = 1` × `DB_MAX_OPEN_CONNS = "2"` = `2` max open connections.
+  - Activity review, sensor telemetry and analysis summaries share `google_cloud_run_v2_service.worker_http` with `scaling.min_instance_count = 0`, `scaling.max_instance_count = 1`, `max_instance_request_concurrency = 2` and `DB_MAX_OPEN_CONNS = "2"`. Each Cloud Tasks queue has its own `max_concurrent_dispatches = 1`. When all three queues are active, check request latency and pool wait metrics for contention.
   - Idle pool sizing: `DefaultMaxIdleConns = 2` (`DB_MAX_IDLE_CONNS`, `worker_http` uses `"1"`), `DefaultConnMaxIdleTime = 30s`, `DefaultConnMaxLifetime = 30m`.
 - Never increase `DefaultServerMaxOpenConns`, `DefaultWorkerMaxOpenConns`, or Cloud Run `max_instance_count` unless the Cloud SQL tier (`max_connections`) is upgraded first and `max_instances × DB_MAX_OPEN_CONNS + worker_instances × DB_MAX_OPEN_CONNS + worker_http_max_instances × worker_http_db_conns <= usable_slots - 4`.
 
 ## Lock & external I/O rules
-- Never perform GCS RPCs (`ListObjects`, `ObjectAttrs`, `GenerateSignedURL`), Gemini API calls, Cloud Tasks `CreateTask` RPCs, or FFmpeg work inside `db.WithSessionAutomaticWork` or any transaction holding `SELECT id FROM profiles WHERE id = ? FOR UPDATE`.
+- Keep GCS RPCs, Gemini API calls, Cloud Tasks `CreateTask` and `GetTask` RPCs, and FFmpeg work outside `db.WithSessionAutomaticWork` and transactions holding `SELECT id FROM profiles WHERE id = ? FOR UPDATE`.
 - `profiles FOR UPDATE` serializes per-profile mutations across `/chunk-complete`, `/merge-chunks`, `/activity-review/resume`, archive/unarchive, and worker `DispatchRecordingMedia`. Keep those transactions to pure SQL reads/writes (`< 20ms`).
 - Initial `enqueueActivityReview`, delayed batch polls (`enqueueActivityReviewBatchPoll`), and `ResumeActivityReview` reserve `run_seq` / `queued_at` / `batch_poll_seq` in a short TX, commit, call `Enqueue` (`CreateTask`) outside any DB TX (bypassing `sessionWorkQueue` via `recordingBaseQueue`), and record the outcome in a second short TX guarded by `RunSeq` / `BatchPollSeq`.
 

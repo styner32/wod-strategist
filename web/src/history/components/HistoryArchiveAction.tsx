@@ -32,7 +32,7 @@ export function HistoryArchiveAction({ result }: { result: AnalysisResult }) {
     <button type="button" onClick={submit} disabled={mutation.isPending || processing}
       title={processing ? "분석이 완료된 후 보관할 수 있습니다." : undefined}
       aria-label={`${result.session_id} ${archived ? "복원" : "보관"}`}
-      className="rounded-lg border border-border bg-bg-secondary px-3 py-2 text-sm font-medium text-text-secondary hover:bg-bg-tertiary disabled:opacity-50">
+      className="min-h-11 sm:min-h-9 rounded-lg border border-border bg-bg-secondary px-3 py-2 text-sm font-medium text-text-secondary hover:bg-bg-tertiary disabled:opacity-50">
       {mutation.isPending ? "처리 중…" : archived ? "복원" : processing ? "분석 중" : "보관"}
     </button>
     {mutation.isError && <p role="alert" className="mt-2 max-w-sm text-xs text-error">

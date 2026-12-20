@@ -33,6 +33,18 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 			thrusterW := fatigue.GetMovementWeights("Thruster")
 			Expect(thrusterW.ShouldersPush).To(BeNumerically(">=", 0.8))
 			Expect(thrusterW.QuadsSquat).To(BeNumerically(">=", 0.8))
+
+			duW := fatigue.GetMovementWeights("Double-under")
+			Expect(duW.CardioMetabolic).To(BeNumerically(">=", 0.8))
+			Expect(duW.QuadsSquat).To(BeNumerically(">=", 0.5))
+			Expect(duW.ShouldersPush).To(BeNumerically("<=", 0.2))
+			Expect(duW.PosteriorChain).To(BeNumerically("<=", 0.2))
+
+			for _, mov := range []string{"Kettlebell Front Rack Squat", "Double Kettlebell Front Rack Squat", "Goblet Squat"} {
+				w := fatigue.GetMovementWeights(mov)
+				Expect(w.QuadsSquat).To(BeNumerically(">=", 0.9), mov)
+				Expect(w.CoreMidline).To(BeNumerically(">=", 0.7), mov)
+			}
 		})
 
 		It("returns sensible defaults for unknown movements", func() {
@@ -114,7 +126,8 @@ var _ = Describe("Fatigue Calculation & Readiness", func() {
 		It("excludes stretching and mobility movements from muscle loads while preserving real lunges", func() {
 			for _, name := range []string{
 				"runner's lunge", "Runner’s Lunge", "World's Greatest Stretch", "Hamstring Stretch",
-				"Hip Mobility", "Yoga", "Pigeon Pose", "Child's Pose", "Downward Dog", "Cat-Cow",
+				"Hip Mobility", "Banded Hip Mobilization", "Banded Ankle Mobilization",
+				"Yoga", "Pigeon Pose", "Child's Pose", "Downward Dog", "Cat-Cow",
 				"햄스트링 스트레칭",
 			} {
 				Expect(fatigue.IsNonLoadMovement(name)).To(BeTrue(), name)

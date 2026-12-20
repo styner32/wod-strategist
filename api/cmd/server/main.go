@@ -74,21 +74,32 @@ func main() {
 	defer client.Close()
 
 	var queueClient controllers.QueueClient = client
-	if len(cfg.CloudTasksEnabledTypes) > 0 {
+	// Outstanding Cloud Tasks can still need reconciliation after rollback.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" ||
+		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
+		cfg.CloudTasksHardSubQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
-			EnabledTypes:   cfg.CloudTasksEnabledTypes,
-			QueuePath:      cfg.CloudTasksQueuePath,
-			TargetURL:      cfg.CloudTasksTargetURL,
-			ServiceAccount: cfg.CloudTasksServiceAccount,
-			Logger:         logger.Log,
+			EnabledTypes:        cfg.CloudTasksEnabledTypes,
+			QueuePath:           cfg.CloudTasksQueuePath,
+			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
+			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
+			TargetURL:           cfg.CloudTasksTargetURL,
+			ServiceAccount:      cfg.CloudTasksServiceAccount,
+			Logger:              logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured for API",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
 			zap.String("queue_path", cfg.CloudTasksQueuePath),
+			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
+			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
+			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
+			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -150,20 +161,20 @@ func main() {
 	}
 
 	handlers, err := controllers.New(controllers.Config{
-		DB:                         dbConn,
-		QueueClient:                queueClient,
-		AnalysisResults:            controllers.NewGormAnalysisResultRepository(dbConn),
-		Profiles:                   controllers.NewGormProfileRepository(dbConn),
-		HighlightResults:           controllers.NewGormHighlightResultRepository(dbConn),
-		StorageClient:              storageClient,
-		ImageParser:                imageParser,
-		TextParser:                 textParser,
-		BucketName:                 cfg.GCSBucketName,
-		GitCommit:                  GitCommit,
-		EnableChunkReanalysis:      cfg.ChunkReanalysisEnabled,
-		EnableSessionReanalysis:    cfg.SessionReanalysisEnabled,
-		RecognitionReviewModel:     cfg.GeminiModel,
-		EnableAgenticHighlights:    cfg.AgenticHighlightsEnabled,
+		DB:                      dbConn,
+		QueueClient:             queueClient,
+		AnalysisResults:         controllers.NewGormAnalysisResultRepository(dbConn),
+		Profiles:                controllers.NewGormProfileRepository(dbConn),
+		HighlightResults:        controllers.NewGormHighlightResultRepository(dbConn),
+		StorageClient:           storageClient,
+		ImageParser:             imageParser,
+		TextParser:              textParser,
+		BucketName:              cfg.GCSBucketName,
+		GitCommit:               GitCommit,
+		EnableChunkReanalysis:   cfg.ChunkReanalysisEnabled,
+		EnableSessionReanalysis: cfg.SessionReanalysisEnabled,
+		RecognitionReviewModel:  cfg.GeminiModel,
+		EnableAgenticHighlights: cfg.AgenticHighlightsEnabled,
 
 		SessionReanalysisDailyQuota: cfg.SessionReanalysisDailyQuota,
 	})

@@ -86,16 +86,37 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		os.Remove(localFilePath)
 	}()
 
-	analysis, motionScore, usage, err := video_analysis.AnalyzeChunkVideo(
+	prepared, err := video_analysis.PrepareChunkInputs(
 		ctx,
 		w.DB,
 		w.MediaRunner,
 		w.StorageClient,
-		w.GeminiClient,
 		profile, sess,
 		localFilePath, p.FilePath,
 		p.SourceGeneration, p.StartSecs,
 		p.HeartRateBPM,
+	)
+	if err != nil {
+		w.logger.Error("Chunk analysis preparation failed",
+			zap.Error(err),
+			zap.String("session_id", p.SessionID),
+			zap.String("file_path", p.FilePath),
+			zap.Int("retry_count", int(retryCount)))
+		return fmt.Errorf("failed to analyze chunk video: %w", err)
+	}
+	defer prepared.WaitMotionScore()
+
+	var probedDuration float64
+	analysis, usage, err := w.analyzeChunkWithFrameGridOrGeminiSplit(
+		ctx,
+		p.SessionID,
+		p.ProfileID,
+		sess.WorkoutType,
+		localFilePath,
+		prepared.StaticPrompt,
+		prepared.Prompt,
+		prepared.TrackingImages,
+		&probedDuration,
 	)
 
 	// Save token usage regardless of analysis outcome.
@@ -119,7 +140,12 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		return fmt.Errorf("failed to analyze chunk video: %w", err)
 	}
 
-	duration := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
+	motionScore := prepared.WaitMotionScore()
+
+	duration := probedDuration
+	if duration <= 0 {
+		duration = w.effectiveMediaRunner().ProbeVideoDuration(ctx, localFilePath)
+	}
 
 	parsed, err := video_analysis.ParseChunkResponseStrict(analysis, video_analysis.ParseChunkOptions{
 		DurationSecs: duration,

@@ -5,6 +5,7 @@ import { AppState, StyleSheet } from "react-native";
 import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { OrientationLock } from "expo-screen-orientation";
 import type { ActivitySummary } from "../../../shared/activity";
+import type { LiveFeedbackItem } from "../../../features/wod/liveFeedback";
 
 jest.mock("@/features/wod/recentWorkoutSetup", () => ({ saveRecordingSetup: jest.fn(async () => {}), validateRecordingSetup: jest.fn(async () => {}) }));
 const mockStartCamera = jest.fn();
@@ -25,12 +26,15 @@ const mockNative = {
   takeSnapshot: jest.fn(),
 };
 
+function feedback(id: number, text = `cue ${id}`): LiveFeedbackItem {
+  return { id, startSecs: (id - 1) * 10, endSecs: id * 10, text, exerciseType: "Power Clean" };
+}
+
 let mockLiveFeedback: {
-  coaching?: string;
+  sessionId?: string;
+  feedbackItems: LiveFeedbackItem[];
   captureAdvice?: string;
   summary?: ActivitySummary;
-} = {
-  coaching: "팔꿈치를 높게 유지하세요.",
 };
 
 let mockRouteParams: Record<string, string> = {};
@@ -98,7 +102,10 @@ jest.mock("@/components/ui/icon-symbol", () => {
 });
 
 jest.mock("@/features/i18n", () => ({
-  t: (key: string, options?: { value?: string }) => options?.value === undefined ? key : `${key}:${options.value}`,
+  t: (key: string, options?: { value?: string; count?: number }) => {
+    const value = options?.value ?? options?.count;
+    return value === undefined ? key : `${key}:${value}`;
+  },
   useLocale: () => "ko",
 }));
 
@@ -246,7 +253,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     mockRequestMicPermission.mockReset().mockResolvedValue(false);
     mockOrientationLock.mockReset().mockResolvedValue(undefined);
     mockRouteParams = {};
-    mockLiveFeedback = { coaching: "팔꿈치를 높게 유지하세요." };
+    mockLiveFeedback = { feedbackItems: [feedback(1, "팔꿈치를 높게 유지하세요.")] };
     mockMonitorData = { confidence: 0, motion: 0, isWorkingOut: false };
     mockPoseStatus = "loading";
     mockHasInference = false;
@@ -309,6 +316,78 @@ describe("VisionTestPage Feedback Overlay UI", () => {
     view.unmount();
   });
 
+  it("shows three recent capture ranges, keeps older rows still, and returns to the latest feedback", async () => {
+    const items = [7, 6, 5, 4, 3].map(id => feedback(id));
+    mockLiveFeedback = { feedbackItems: items, captureAdvice: "발끝까지 보이게 해주세요." };
+    const view = render(<VisionTestPage />);
+    await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
+    fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
+
+    expect(view.getByText("overlay.feedback.captureTime")).toBeTruthy();
+    expect(view.getByText("01:00–01:10")).toBeTruthy();
+    expect(view.getAllByText("Power Clean")).toHaveLength(3);
+    expect(view.getByText("cue 5")).toBeTruthy();
+    expect(view.queryByText("cue 4")).toBeNull();
+    expect(view.getByText(/발끝까지/)).toBeTruthy();
+    fireEvent.press(view.getByText("overlay.feedback.showOlder:2"));
+    expect(view.getByText("cue 3")).toBeTruthy();
+
+    mockLiveFeedback = { feedbackItems: [feedback(8), feedback(7, "updated"), ...items.slice(1)] };
+    view.rerender(<VisionTestPage />);
+    expect(view.queryByText(/발끝까지/)).toBeNull();
+    expect(view.queryByText("cue 8")).toBeNull();
+    expect(view.getByText("cue 7")).toBeTruthy();
+    expect(view.getByText("cue 3")).toBeTruthy();
+    fireEvent.press(view.getByText("overlay.feedback.showNew:1"));
+    expect(view.getByText("cue 8")).toBeTruthy();
+    expect(view.getByText("updated")).toBeTruthy();
+    expect(view.queryByText("cue 3")).toBeNull();
+    expect(mockCameraMount).toHaveBeenCalledTimes(1);
+    expect(mockCameraUnmount).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("keeps the feedback card closed as results arrive, including while telemetry is hidden", async () => {
+    const view = render(<VisionTestPage />);
+    await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
+    fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
+    fireEvent.press(view.getByLabelText("overlay.feedback.collapse"));
+    fireEvent.press(view.getByLabelText("overlay.recording.collapseTelemetry"));
+    mockLiveFeedback = { feedbackItems: [feedback(2), feedback(1)] };
+    view.rerender(<VisionTestPage />);
+    fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
+    expect(view.queryByText("overlay.feedback.title")).toBeNull();
+    expect(view.queryByText("cue 1")).toBeNull();
+    fireEvent.press(view.getByLabelText("overlay.feedback.expand"));
+    expect(view.getByText("cue 2")).toBeTruthy();
+    expect(view.getByText("cue 1")).toBeTruthy();
+    view.unmount();
+  });
+
+  it("reveals older cues in batches and drops the open history when the session changes", async () => {
+    mockLiveFeedback = {
+      sessionId: "first",
+      feedbackItems: Array.from({ length: 15 }, (_, index) => feedback(15 - index)),
+    };
+    const view = render(<VisionTestPage />);
+    await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
+    fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
+    expect(view.getByText("overlay.feedback.total:15")).toBeTruthy();
+    fireEvent.press(view.getByText("overlay.feedback.showOlder:10"));
+    expect(view.getAllByText("Power Clean")).toHaveLength(13);
+    expect(view.queryByText("cue 1")).toBeNull();
+    fireEvent.press(view.getByText("overlay.feedback.showOlder:2"));
+    expect(view.getByText("cue 1")).toBeTruthy();
+    expect(view.getByText("overlay.feedback.showLatest")).toBeTruthy();
+
+    mockLiveFeedback = { sessionId: "second", feedbackItems: [] };
+    view.rerender(<VisionTestPage />);
+    expect(view.getByText("overlay.feedback.empty")).toBeTruthy();
+    expect(view.queryByText(/cue \d+/)).toBeNull();
+    expect(view.queryByText("overlay.feedback.showLatest")).toBeNull();
+    view.unmount();
+  });
+
   it("renders slim status bar, controls without lap/flag icon, and handles flip camera", async () => {
     const view = render(<VisionTestPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
@@ -336,7 +415,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   it.each([undefined, summary([]), summary([{ movement: "Plank", unit: "seconds", count: 0, seconds: 30 }], false)])(
     "shows no observations instead of substituting planned movements (%#)", async (value) => {
       mockRouteParams = { movements: "Back Squat, Front Squat" };
-      mockLiveFeedback = { summary: value };
+      mockLiveFeedback = { feedbackItems: [], summary: value };
       const view = render(<VisionTestPage />);
       await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
       fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
@@ -349,7 +428,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   );
 
   it("does not invent default squats when no movements were configured", async () => {
-    mockLiveFeedback = {};
+    mockLiveFeedback = { feedbackItems: [] };
     const view = render(<VisionTestPage />);
     await waitFor(() => expect(view.getByLabelText("overlay.recording.stop")).toBeTruthy());
     fireEvent.press(view.getByLabelText("overlay.recording.expandTelemetry"));
@@ -360,7 +439,7 @@ describe("VisionTestPage Feedback Overlay UI", () => {
   });
 
   it("preserves repetitions, seconds, and provisional status in mixed observations", async () => {
-    mockLiveFeedback = { summary: summary([
+    mockLiveFeedback = { feedbackItems: [], summary: summary([
       { movement: "Squat", unit: "reps", count: 7, seconds: 0 },
       { movement: "Plank", unit: "seconds", count: 0, seconds: 30.25 },
     ]) };

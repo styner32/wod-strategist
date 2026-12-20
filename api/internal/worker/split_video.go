@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -15,7 +16,6 @@ import (
 	"sync/atomic"
 
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
@@ -273,7 +273,7 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 	if !IsRecoveryWorkoutType(p.WorkoutType) {
 		fitnessLevel = w.lookupFitnessLevel(p.ProfileID)
 	}
-	prompt := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{
+	staticPrompt, dynamicPrompt := promptpkg.BuildChunkAnalysisSplit(promptpkg.ChunkAnalysisInput{
 		WorkoutType:               p.WorkoutType,
 		FitnessLevel:              fitnessLevel,
 		WODDescription:            p.WODDescription,
@@ -286,30 +286,26 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 		TrackingPrompt:            video_analysis.TrackingOutputPrompt,
 	})
 
-	chunkCtx := gemini.WithMaxOutputTokens(
-		gemini.WithResponseSchema(ctx, video_analysis.BuildChunkResponseSchema()),
-		video_analysis.ChunkMaxOutputTokens,
+	analysis, usage, err := w.analyzeChunkWithFrameGridOrGeminiSplit(
+		ctx,
+		p.SessionID,
+		p.ProfileID,
+		p.WorkoutType,
+		localPath,
+		staticPrompt,
+		staticPrompt+dynamicPrompt,
+		nil,
+		nil,
 	)
-	analysis, geminiFile, usage, err := w.GeminiClient.AnalyzeChunkVideo(chunkCtx, localPath, prompt, gemini.ModelHydrogen4, nil)
-
-	// Clean up Gemini file if uploaded
-	if geminiFile != "" {
-		defer func() {
-			if delErr := w.GeminiClient.DeleteFile(ctx, geminiFile); delErr != nil {
-				w.logger.Warn("Failed to delete Gemini file for split chunk", zap.Error(delErr))
-			}
-		}()
-	}
 
 	// Save token usage regardless of analysis outcome
 	w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
 
 	if err != nil {
-		return fmt.Errorf("gemini analysis failed: %w", err)
-	}
-
-	if strings.TrimSpace(analysis) == "" {
-		return fmt.Errorf("gemini returned empty analysis")
+		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
+			return fmt.Errorf("chunk analysis returned empty")
+		}
+		return fmt.Errorf("chunk analysis failed: %w", err)
 	}
 
 	// Extract exercise type and clean output (same as HandleChunkAnalysisWithSessionTask)

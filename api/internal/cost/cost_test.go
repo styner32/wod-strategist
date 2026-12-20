@@ -367,7 +367,7 @@ var _ = Describe("Batch API 50% discount", func() {
 })
 
 var _ = Describe("OpenAI pricing", func() {
-	DescribeTable("returns exact rates for GPT-6 Luna, Sol, and GPT-6.2 Astra",
+	DescribeTable("returns exact rates for GPT-6 Luna, Sol, and GPT-6.2/6.3 Astra",
 		func(model string, wantInput, wantOutput float64) {
 			rate := cost.GetModelRate(model)
 			Expect(rate.PromptPerMillion).To(Equal(wantInput))
@@ -379,7 +379,9 @@ var _ = Describe("OpenAI pricing", func() {
 		Entry("gpt-6.2-luna alias", " GPT-6.2-LUNA ", 0.10, 0.50),
 		Entry("gpt-6.2-sol", "gpt-6.2-sol", 2.00, 10.00),
 		Entry("gpt-6.2-astra", "gpt-6.2-astra", 8.00, 40.00),
-		Entry("dated/variant astra fallback", "gpt-6.2-astra-2026-10-01", 8.00, 40.00),
+		Entry("gpt-6.3-astra", "gpt-6.3-astra", 8.00, 40.00),
+		Entry("dated/variant 6.2 astra fallback", "gpt-6.2-astra-2026-10-01", 8.00, 40.00),
+		Entry("dated/variant 6.3 astra fallback", "gpt-6.3-astra-2026-12-01", 8.00, 40.00),
 	)
 
 	It("prices Astra split visible and reasoning tokens once without double-counting", func() {
@@ -387,7 +389,7 @@ var _ = Describe("OpenAI pricing", func() {
 		// Luna: input=1M @ $0.10 + output=500k @ $0.50 = $0.35. Total session = $28.35.
 		rows := []db.TokenUsage{
 			{
-				Model:           "gpt-6.2-astra",
+				Model:           "gpt-6.3-astra",
 				TaskType:        "video:wod-synthesis",
 				PromptTokens:    1000000,
 				CandidateTokens: 200000,
@@ -407,7 +409,7 @@ var _ = Describe("OpenAI pricing", func() {
 		Expect(session.CostUSD).To(Equal(28.35))
 		Expect(session.ThinkingTokens).To(Equal(int64(300000)))
 		Expect(session.ByModel).To(HaveLen(2))
-		Expect(session.ByModel[0].Key).To(Equal("gpt-6.2-astra"))
+		Expect(session.ByModel[0].Key).To(Equal("gpt-6.3-astra"))
 		Expect(session.ByModel[0].CostUSD).To(Equal(28.00))
 		Expect(session.ByModel[1].Key).To(Equal("gpt-6-luna"))
 		Expect(session.ByModel[1].CostUSD).To(Equal(0.35))
@@ -417,7 +419,7 @@ var _ = Describe("OpenAI pricing", func() {
 
 		aggregate := cost.CalculateTotalCostFromAggregates([]cost.ModelTokenAggregate{
 			{
-				Model:           "gpt-6.2-astra",
+				Model:           "gpt-6.3-astra",
 				PromptTokens:    1000000,
 				CandidateTokens: 200000,
 				ThinkingTokens:  300000,
@@ -433,4 +435,3 @@ var _ = Describe("OpenAI pricing", func() {
 		Expect(aggregate).To(Equal(total))
 	})
 })
-

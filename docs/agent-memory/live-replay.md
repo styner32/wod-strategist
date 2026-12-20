@@ -61,22 +61,36 @@ make live-test WOD=diane
 make live-test FIXTURE=diane
 make live-test WOD=grace ARGS='--analysis-timeout=45m'
 
+# 요약을 처리한 워커가 Cloud Tasks HTTP 워커인지 함께 검증
+LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
+
+# Agentic 하이라이트 처리와 정리 완료, 최종 요약의 실행 경로를 함께 확인
+LIVE_TEST_ENRICHMENT_BACKEND=cloud_tasks LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
+
+# 자동 생성된 자막 영상의 실행 경로와 실제 다운로드, 길이를 함께 확인
+LIVE_TEST_HARDSUB_BACKEND=cloud_tasks make test-live WOD=grace
+
 # 전체 옵션과 기본값 확인
 make live-test-prepare ARGS='-h'
 make live-test ARGS='-h'
 ```
 
 - 입력 재생은 선택한 fixture의 capture 길이를 그대로 따른다(`grace` 약 5분, `diane` 약 7분 5초). 각 조각의 capture 종료 시각까지 기다린 뒤 영상과 quality-filtered peak BPM을 전송한다. 마지막 조각 뒤 `calculation_version:3` 센서를 업로드하고, 완료된 timeline을 확인한 다음 merge를 요청한다. 이 순서는 센서 처리가 끝나기 전에 `activity:review`가 실행되는 경합을 막는다.
-- 기본 polling 간격은 5초, 센서 완료 대기는 5분, merge 이후 분석 대기는 30분이다. `--poll-interval`, `--sensor-timeout`, `--analysis-timeout`, `--output-dir`로 조절한다.
+- 기본 polling 간격은 5초, 센서 완료 대기는 5분이다. merge 이후 본 분석과 후속 요약, 선택한 자막 생성 대기가 30분을 공유한다. `--poll-interval`, `--sensor-timeout`, `--analysis-timeout`, `--output-dir`로 조절한다.
+- `analysis_summary` 단계는 `GET /sessions/:id/agentic-highlights`에서 완료된 요약의 `run_id`와 `result.overview`를 확인한다. Agentic 추가 분석이 진행 중이면 후속 요약까지 기다리고 `report.json`의 `analysis.analysis_summary`를 최신 결과로 갱신한다. `failed`와 `interrupted`는 즉시 실패한다.
+- `LIVE_TEST_SUMMARY_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 워커가 처리 시작 시 기록한 `execution_backend`가 누락되거나 다를 때 실패한다. 생략하면 요약 결과만 필수다. 센서와 Activity Review의 큐 경로는 HTTP 워커 로그에서 별도로 확인한다.
+- `LIVE_TEST_ENRICHMENT_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 같은 제한 시간 안에 Agentic 실행의 `execution_backend`, 하이라이트 1개 이상과 전 항목 `completed`, 정리 완료(`cleanup_pending`과 `cleanup_failed` 모두 false), 해당 실행과 `agentic_run_id`가 일치하는 `stage=agentic` 요약까지 확인한다. 기능이 꺼져 있거나 유효한 하이라이트가 없으면 검증에 실패한다. 보고서의 `enrichment`에 실행 ID, 상태, 백엔드, 정리 및 항목별 상태를 기록한다. 요약 백엔드는 `LIVE_TEST_SUMMARY_BACKEND`로 독립 지정한다.
+- `LIVE_TEST_HARDSUB_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `GET /sessions/:id/hardsub-status?profile_id=10`으로 자동 생성된 자막 작업을 기다린다. 같은 `run_id`로 `completed`, 지정한 `execution_backend`, `available=true`, TTS 꺼짐을 확인한다. `failed`, `skipped`, 대기 중 실행 교체는 즉시 실패한다. 요약·하이라이트 검증 옵션과 함께 사용할 수 있다.
+- 자막 검증 시 `GET /video-download/:id?profile_id=10&kind=hardsubbed`에서 서명 URL을 발급받아 `hardsubbed.mp4`를 저장한다. `ffprobe`로 영상 스트림과 병합 영상 대비 한 프레임 이내의 길이 일치를 확인하고, 보고서에 `hardsub`과 `hardsub_duration_secs`를 기록한다. 실제 자막 내용과 표시 위치는 저장된 영상을 재생해 검토한다.
 - 결과는 `api/tmp/live-replay/runs/{새 session ID}/report.json`에 저장한다. 재식별한 `sensor.ndjson`과 확인용 `merged.mp4`도 같은 실행 폴더에 저장한다. 실패·중단 시 보고서와 이미 생성된 운영 세션을 보존한다. HTTP 요청을 자동 재전송하지 않으며, 명령을 다시 실행하면 새 세션을 만든다.
-- `passed`는 업로드·분석 완료, 입력/결과의 session·profile·센서 version·샘플/시간 정합성, activity review, 병합 영상 길이 확인을 뜻한다. **동작 분류·반복 수·코칭 내용의 정확도는 보고서와 웹 화면에서 수동 검토한다.** 계정 권한, 서버 기능 설정, 분석 실패와 timeout은 해당 단계의 실패로 기록한다.
+- `passed`는 업로드·분석 완료, 입력/결과의 session·profile·센서 version·샘플/시간 정합성, activity review, 최종 요약, 병합 영상 길이 확인을 뜻한다. **동작 분류·반복 수·코칭 내용의 정확도는 보고서와 웹 화면에서 수동 검토한다.** 계정 권한, 서버 기능 설정, 분석 실패와 timeout은 해당 단계의 실패로 기록한다.
 - 보고서의 `profile_before`, `profile_after`, 센서 `calculation_inputs`를 함께 확인한다. 보존된 테스트는 일반 profile 10 기록으로 취급된다. 유효 ACC가 120초 이상인 v3 완료 세션이 3개 이상 쌓이면 기존 worker가 개인 ENMO calibration을 자동 설정할 수 있으므로, 반복 결과가 이전과 항상 동일하다고 가정하지 않는다.
 
 ## 구현 시 지킬 계약
 
 - 영상 시간과 센서 capture 시간을 혼용하지 않는다. 실제 추출한 기본 구간(`290.0..714.7초`)은 media **424.7초**(`capture_start_ms=290345.765`, `capture_end_ms=714887.445`, 센서 footer `714890ms` 이내)에 capture 약 **424.541680초**, HR **424개**, ACC **21,750개**다. DB의 전체 정밀도를 사용한 정확한 경계는 manifest로 확인한다. capture/media 매핑과 원래 ACC `dt`·sampling rate를 보존하고, 관측되지 않은 샘플을 보간하지 않는다.
 - NDJSON의 ACC 배열은 샘플 단위로 자른다. 활성 device/stream 문맥을 0초에 복원하고 pause/gap·footer·identity·byte size/SHA256을 새 구간에 맞춘다. device nanosecond timestamp와 모르는 JSON 필드는 정확히 보존한다. 영상 조각은 오디오를 제외한다. AAC encoder padding이 worker가 사용하는 컨테이너 `format.duration`을 늘려 누적 시간 매핑을 어긋나게 하기 때문이다.
-- 영상은 `setpts=PTS-STARTPTS`로 시작 시각을 맞추고 `segment_time_delta=1/(2*FPS)`를 적용한다. 분할 지점보다 미세하게 빠른 키프레임을 놓쳐 첫 조각이 18.333초가 되던 문제를 막는다. manifest의 `chunk_seconds`(이전 자료의 기본값 10)와 각 누적 경계를 한 프레임 이내로 검증하며, 개수와 전체 길이만 맞는 자료도 불규칙한 분할이면 거부한다.
+- 영상은 `setpts=PTS-STARTPTS`로 시작 시각을 맞추고 `segment_time_delta=1/(2*FPS)`를 적용한다. 분할 지점보다 미세하게 빠른 키프레임을 놓쳐 첫 조각이 18.333초가 되던 문제를 막는다. manifest의 `chunk_seconds`(이전 자료의 기본값 10)와 각 누적 경계를 한 프레임 이내로 검증하며, 개수와 전체 길이만 맞는 자료도 불규칙한 분할이면 거부한다. 워커가 concat 정규화 시 1초 이상 조각의 선행 블랙플래시를 최대 0.22초까지 잘라낼 수 있으므로, 재생 결과의 `media_start_secs`/`media_end_secs`와 `merged.mp4` 길이 검증은 조각별 연속성과 허용된 트리밍 상한을 유지한 채 검증 완료된 `chunk_results`의 누적 media 길이를 기준으로 한 프레임 이내 일치를 확인한다.
 - 원본 세션을 재분석하거나 결과를 복제하지 않는다. `run`은 기존 사용자 인증과 공개 upload/chunk/sensor/merge API만 이용한다. profile ID를 session ID에 넣지 않으며 GCS 경로는 `videos/10/{새 session ID}/`다.
 - 일반 회귀 검사는 `cd api && go test ./cmd/live-replay -count=1`로 실행한다. Ginkgo/Gomega, 실제 센서 parser, transport로 대체한 HTTP/GCS와 로컬 영상 검사를 사용하며 운영의 유료 재생을 실행하지 않는다.
 

@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
+	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -162,6 +164,11 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	reusableHashes := []string{chunkDebugPromptHash(prompt, debugAnalysisModeFrameGrid), chunkDebugPromptHash(prompt, debugAnalysisModeVideo)}
 	defaultClientModel := w.GeminiClient.Model()
 	selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
+	openAIRequested := strings.TrimSpace(run.Model) == "" && w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskReanalysis)
+	earlyReuseModel := selectedModel
+	if openAIRequested {
+		earlyReuseModel = w.openAIFrameGridModel()
+	}
 
 	buildSnapshot := func(m chunkDebugMedia) []byte {
 		payload := map[string]any{
@@ -189,7 +196,7 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	}
 
 	if reusePrevious && media.End > media.Start {
-		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, selectedModel, reusableHashes, media); ok {
+		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, earlyReuseModel, reusableHashes, media); ok {
 			contextSnapshot := buildSnapshot(media)
 			if err := w.DB.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
 				"source_context_snapshot": string(contextSnapshot),
@@ -263,8 +270,14 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 			db.ChunkReanalysisStatusFailed, "The re-analysis state could not be saved.", err)
 	}
 
+	useOpenAI := plannedMode == debugAnalysisModeFrameGrid && openAIRequested
+	reuseModel := selectedModel
+	if useOpenAI {
+		reuseModel = w.openAIFrameGridModel()
+	}
+
 	if reusePrevious {
-		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, selectedModel, reusableHashes, media); ok {
+		if cached, ok := w.findReusableChunkDebugCandidate(ctx, &run, reuseModel, reusableHashes, media); ok {
 			w.recordStageMetrics(target.SessionID, target.ProfileID, "chunk_reanalysis", "current", 0, 1, uploadBytes, time.Since(started))
 			return w.completeChunkDebugRun(ctx, run.ID, db.ChunkReanalysisStatusCompleted, started, map[string]any{
 				"raw_output":           cached.RawOutput,
@@ -295,7 +308,15 @@ func (w *Worker) handleChunkDebugReanalysisTask(ctx context.Context, task *asynq
 	}
 
 	if plannedMode == debugAnalysisModeFrameGrid {
-		gridOpts := FrameGridOptions{}
+		gridOpts := FrameGridOptions{
+			Task:           config.OpenAIFrameGridTaskReanalysis,
+			SchemaName:     "chunk_debug_reanalysis",
+			PromptCacheKey: openai.BuildPromptCacheKey("chunk-reanalysis", target.SessionID),
+			PreferOpenAI:   &useOpenAI,
+			OnFallbackUsage: func(u *gemini.TokenUsage) {
+				w.saveTokenUsage(target.SessionID, target.ProfileID, "chunk:reanalysis", u)
+			},
+		}
 		if media.Kind == db.ChunkReanalysisSourceChunk && target.MediaStartSecs != nil && *target.MediaStartSecs >= 0 {
 			offset := secondsDuration(*target.MediaStartSecs)
 			gridOpts.TimestampOffset = &offset
@@ -642,6 +663,24 @@ func shouldReuseChunkDebugCandidate(rawSnapshot []byte) bool {
 	return json.Unmarshal(rawSnapshot, &flags) == nil && flags.ReusePrevious
 }
 
+// reanalysisModelMatches treats exact matches and dated/versioned snapshots
+// (e.g. "gpt-6.2-sol-2026-10-01" for requested "gpt-6.2-sol") as compatible
+// while rejecting distinct model variants whose suffix starts with a letter
+// (e.g. "gpt-6-luna" vs "gpt-6").
+func reanalysisModelMatches(storedModel, requestedModel string) bool {
+	stored := strings.ToLower(strings.TrimSpace(storedModel))
+	requested := strings.ToLower(strings.TrimSpace(requestedModel))
+	if stored == "" || requested == "" || stored == requested {
+		return true
+	}
+	prefix := requested + "-"
+	if !strings.HasPrefix(stored, prefix) {
+		return false
+	}
+	rest := stored[len(prefix):]
+	return len(rest) > 0 && rest[0] >= '0' && rest[0] <= '9'
+}
+
 func (w *Worker) findReusableChunkDebugCandidate(ctx context.Context, run *db.ChunkReanalysisRun, selectedModel string, promptHashes []string, media chunkDebugMedia) (db.ChunkReanalysisRun, bool) {
 	if w.DB == nil {
 		return db.ChunkReanalysisRun{}, false
@@ -660,7 +699,7 @@ func (w *Worker) findReusableChunkDebugCandidate(ctx context.Context, run *db.Ch
 	if err != nil {
 		return db.ChunkReanalysisRun{}, false
 	}
-	if prev.Model != "" && selectedModel != "" && !strings.EqualFold(prev.Model, selectedModel) {
+	if !reanalysisModelMatches(prev.Model, selectedModel) {
 		return db.ChunkReanalysisRun{}, false
 	}
 	return prev, true
@@ -669,6 +708,19 @@ func (w *Worker) findReusableChunkDebugCandidate(ctx context.Context, run *db.Ch
 func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) string {
 	prompt := promptpkg.BaseChunkAnalysis()
 	prompt += promptpkg.LevelPolicy(w.lookupFitnessLevel(target.ProfileID))
+	prompt += promptpkg.ObservedSignalsPrompt
+	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.ChunkOutputLanguageContract(promptpkg.OutputLanguageKo)
+	prompt += `
+
+## Debug Reanalysis Rules
+- Prior analysis results and user corrections are withheld; evaluate independently from current clip evidence only.
+- WOD description is incomplete and non-exclusive context; identify any other clearly visible movement directly.
+- Verify target physically contacts equipment and executes the movement pattern; bystanders and nearby gear are not evidence.
+- Walking, resting, setup, and gear prep -> has_exercise: false (never classify as fatigue/movement).
+- Clearly exercising but insufficient movement evidence -> has_exercise: true, exercise_type: "Unknown".
+- Set has_exercise: false only when target's exercise status cannot be established visually.
+- Set target_person to null in debug reanalysis responses.`
 	if wod := promptpkg.BuildWODContext(target.WODDescription); wod != "" {
 		prompt += wod
 	}
@@ -678,31 +730,11 @@ func (w *Worker) buildChunkDebugReanalysisPrompt(target *chunkDebugTarget) strin
 		prompt += promptpkg.TravelingMovementPolicyPrompt
 	}
 	if target.ProfileInjuries != nil && strings.TrimSpace(*target.ProfileInjuries) != "" {
-		prompt += fmt.Sprintf("\n\n## 알려진 부상 사항\n%s\n(영상에서 해당 부위의 위험한 자세가 직접 보일 때만 경고하세요.)", *target.ProfileInjuries)
+		prompt += fmt.Sprintf("\n\n## Known Injuries\n%s\n(Warn only when posture placing this area at risk is directly visible.)", *target.ProfileInjuries)
 	}
-	prompt += fmt.Sprintf("\n\n## 개인 프로필\n%s", w.lookupProfileString(target.ProfileID))
+	prompt += fmt.Sprintf("\n\n## Athlete Profile\n%s", w.lookupProfileString(target.ProfileID))
 	prompt += w.buildTargetPersonContext(target.ProfileID, target.SessionID)
-	if target.HeartRateBPM > 0 {
-		prompt += fmt.Sprintf(`
-
-## 청크 심박수 참고값
-이 청크에 저장된 심박수는 %d bpm입니다. 측정 시점의 정밀도는 보장되지 않습니다.
-심박수만으로 피로를 판정하거나 피로 구간을 선택하지 마세요. 관찰 단계에서는 이 참고값을
-피로·힘·강도 또는 자세 변화 원인의 근거로 사용하지 마세요.`, target.HeartRateBPM)
-	}
-	prompt += `
-
-## 디버그 재분석 판정 규칙
-- 기존 분석 결과와 사용자의 교정 내용은 제공되지 않습니다. 현재 영상 근거만 독립적으로 판정하세요.
-- 입력된 WOD 설명은 불완전하고 비배타적인 참고 정보입니다. 영상에서 명확히 보이는 다른 종목도 그대로 식별하세요.
-- 대상 인물이 기구에 직접 접촉하고 해당 동작 패턴을 수행하는지 확인하세요. 주변 기구나 배경 인물은 종목 근거가 아닙니다.
-- 걷기, 휴식, 준비, 장비 세팅은 has_exercise를 false로 판정하고 피로 동작으로 분류하지 마세요.
-- 대상 인물이 운동 중인 것은 분명하지만 종목을 뒷받침할 시각적 근거가 부족하면 has_exercise를 true, exercise_type을 "Unknown"으로 기록하세요.
-- 대상 인물이 운동 중인지조차 시각적으로 확인할 수 없는 경우에만 has_exercise를 false로 기록하세요.
-- 응답 JSON의 target_person 필드는 이 디버그 재분석에서 사용하지 않으므로 null로 두세요.
-`
-	prompt += promptpkg.ObservedSignalsPrompt
-	prompt += promptpkg.ObservationOnlyOutputCheckPrompt
+	prompt += promptpkg.BuildHeartRateContext(target.HeartRateBPM)
 	return prompt
 }
 

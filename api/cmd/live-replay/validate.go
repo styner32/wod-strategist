@@ -14,6 +14,13 @@ import (
 	"github.com/wod-strategist/api/internal/sensor"
 )
 
+const (
+	// Matches worker merge_chunks.go leading black flash trimming bounds:
+	// chunks >= 1.0s may lose up to 0.22s of leading black frames during concat preparation.
+	maxChunkLeadingTrimSecs     = 0.22
+	minChunkDurationForTrimSecs = 1.0
+)
+
 func finite(v float64) bool             { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 func near(a, b, tolerance float64) bool { return finite(a) && finite(b) && math.Abs(a-b) <= tolerance }
 
@@ -205,21 +212,47 @@ func validateChunkResults(m FixtureManifest, rows []db.ChunkAnalysisResult, sess
 	if !ready || !requireMedia {
 		return ready, nil
 	}
+	frameTol := 1/m.FPS + 1e-6
 	previous := 0.0
+	maxTotalTrim := 0.0
 	for _, chunk := range m.Chunks {
 		row := seen[filepath.Base(chunk.File)]
 		if row.MediaStartSecs == nil || row.MediaEndSecs == nil {
 			return false, nil
 		}
-		if !finite(*row.MediaEndSecs) || *row.MediaEndSecs <= *row.MediaStartSecs || !near(*row.MediaStartSecs, previous, 0.001) || !near(*row.MediaStartSecs, chunk.MediaStartSecs, 1/m.FPS+1e-6) || !near(*row.MediaEndSecs, chunk.MediaEndSecs, 1/m.FPS+1e-6) {
+		if !finite(*row.MediaStartSecs) || !finite(*row.MediaEndSecs) || *row.MediaEndSecs <= *row.MediaStartSecs || !near(*row.MediaStartSecs, previous, 0.001) {
 			return false, fmt.Errorf("merged media mapping is invalid for %s", filepath.Base(chunk.File))
 		}
+		fixtureDur := chunk.MediaEndSecs - chunk.MediaStartSecs
+		actualDur := *row.MediaEndSecs - *row.MediaStartSecs
+		allowedTrim := 0.0
+		if fixtureDur >= minChunkDurationForTrimSecs {
+			allowedTrim = maxChunkLeadingTrimSecs
+		}
+		if actualDur > fixtureDur+frameTol || actualDur < fixtureDur-allowedTrim-frameTol {
+			return false, fmt.Errorf("merged media mapping is invalid for %s", filepath.Base(chunk.File))
+		}
+		maxTotalTrim += allowedTrim
 		previous = *row.MediaEndSecs
 	}
-	if !near(previous, m.MediaEndSecs-m.MediaStartSecs, 1/m.FPS+1e-6) {
+	fixtureDuration := m.MediaEndSecs - m.MediaStartSecs
+	if previous > fixtureDuration+frameTol || previous < fixtureDuration-maxTotalTrim-frameTol {
 		return false, fmt.Errorf("merged media duration differs from fixture")
 	}
 	return true, nil
+}
+
+func expectedMergedMediaDuration(m FixtureManifest, rows []db.ChunkAnalysisResult) float64 {
+	var maxEnd float64
+	for _, row := range rows {
+		if row.MediaEndSecs != nil && finite(*row.MediaEndSecs) && *row.MediaEndSecs > maxEnd {
+			maxEnd = *row.MediaEndSecs
+		}
+	}
+	if maxEnd > 0 {
+		return maxEnd
+	}
+	return m.MediaEndSecs - m.MediaStartSecs
 }
 
 func validateSensorResult(m FixtureManifest, raw []byte, summary sensor.SensorSummaryResult, tl *sensor.SensorTimelineData, requestID, version string) error {
@@ -367,6 +400,42 @@ func sameOptionalTimelineValue(a, b *sensor.TimelineValue) bool {
 		return a == nil && b == nil
 	}
 	return sameTimelineValue(*a, *b)
+}
+
+func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAgenticRunID, want string) (bool, error) {
+	if !enabled {
+		if want != "" {
+			return false, fmt.Errorf("agentic enrichment is disabled")
+		}
+		return true, nil
+	}
+	switch batch.Status {
+	case "pending", "preparing", "running", "stale":
+		return false, nil
+	}
+	if want == "" {
+		// The base summary may still be visible while observations are incorporated.
+		needsFinalSummary := batch.Status == "completed" || batch.Status == "partial"
+		return !needsFinalSummary || linkedAgenticRunID == batch.RunID, nil
+	}
+	if batch.Status != "completed" {
+		return false, fmt.Errorf("enrichment %s: unexpected status %q", batch.RunID, batch.Status)
+	}
+	if strings.TrimSpace(batch.RunID) == "" || len(batch.Items) == 0 {
+		return false, fmt.Errorf("completed enrichment requires run_id and at least one highlight")
+	}
+	if batch.ExecutionBackend != want {
+		return false, fmt.Errorf("enrichment %s used backend %q, expected %q", batch.RunID, batch.ExecutionBackend, want)
+	}
+	if batch.CleanupFailed {
+		return false, fmt.Errorf("enrichment %s cleanup failed", batch.RunID)
+	}
+	for i, item := range batch.Items {
+		if item.Status != "completed" {
+			return false, fmt.Errorf("enrichment %s highlight %d: unexpected status %q", batch.RunID, i, item.Status)
+		}
+	}
+	return !batch.CleanupPending && linkedAgenticRunID == batch.RunID, nil
 }
 
 func validateActivityResult(rows []db.ChunkAnalysisResult, summary activity.Summary) (bool, error) {

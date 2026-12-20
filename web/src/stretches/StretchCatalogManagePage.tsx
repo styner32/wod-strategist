@@ -57,8 +57,9 @@ export function StretchCatalogManagePage() {
         </div>
 
         <button
+          type="button"
           onClick={() => navigate('/stretches/manage/new')}
-          className="px-4 py-2.5 bg-accent hover:bg-accent-hover text-white rounded-xl text-xs font-semibold shadow-md shadow-accent/20 transition-all self-start sm:self-auto flex items-center gap-1.5 cursor-pointer"
+          className="min-h-11 sm:min-h-9 px-4 py-2.5 bg-accent hover:bg-accent-hover text-white rounded-xl text-xs font-semibold shadow-md shadow-accent/20 transition-all self-start sm:self-auto flex items-center gap-1.5 cursor-pointer"
         >
           <span>＋</span>
           <span>Add Stretch</span>
@@ -76,7 +77,7 @@ export function StretchCatalogManagePage() {
           placeholder="Search stretches or aliases..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          className="min-w-[240px] bg-bg-elevated border border-border rounded-xl px-4 py-2 text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
+          className="min-w-[240px] min-h-11 sm:min-h-10 bg-bg-elevated border border-border rounded-xl px-4 py-2 text-base sm:text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/50"
         />
       </div>
 
@@ -126,6 +127,7 @@ export function StretchCatalogManagePage() {
                           src={stretch.video_url}
                           controls
                           muted
+                          playsInline
                           preload="metadata"
                           className="w-full h-40 object-contain rounded-xl"
                         />
@@ -140,7 +142,7 @@ export function StretchCatalogManagePage() {
                     {stretch.target_area || 'General'}
                   </span>
                   {stretch.duration_hint && (
-                    <span className="text-[11px] text-text-muted font-medium">
+                    <span className="text-xs text-text-muted font-medium">
                       ⏱️ {stretch.duration_hint}
                     </span>
                   )}
@@ -155,7 +157,7 @@ export function StretchCatalogManagePage() {
                 )}
 
                 {stretch.caution && (
-                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-400 text-[11px] leading-snug mb-3">
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs leading-snug mb-3">
                     ⚠️ {stretch.caution}
                   </div>
                 )}
@@ -163,13 +165,13 @@ export function StretchCatalogManagePage() {
                 {/* Aliases */}
                 {stretch.aliases && stretch.aliases.length > 0 && (
                   <div className="flex flex-wrap gap-1 mt-2">
-                    <span className="text-[10px] text-text-muted font-medium self-center mr-1">
+                    <span className="text-xs text-text-muted font-medium self-center mr-1">
                       Aliases:
                     </span>
                     {stretch.aliases.map((alias, i) => (
                       <span
                         key={i}
-                        className="text-[10px] px-2 py-0.5 rounded bg-bg-secondary border border-border text-text-secondary"
+                        className="text-xs px-2 py-0.5 rounded bg-bg-secondary border border-border text-text-secondary"
                       >
                         {alias}
                       </span>
@@ -181,14 +183,16 @@ export function StretchCatalogManagePage() {
               {/* Card Actions */}
               <div className="mt-5 pt-3 border-t border-border-subtle flex items-center justify-end gap-2">
                 <button
+                  type="button"
                   onClick={() => navigate(`/stretches/manage/${stretch.id}`)}
-                  className="px-3.5 py-1.5 rounded-lg bg-bg-secondary hover:bg-bg-tertiary border border-border text-text-primary text-xs font-medium transition-colors cursor-pointer"
+                  className="min-h-11 sm:min-h-9 px-3.5 py-1.5 rounded-lg bg-bg-secondary hover:bg-bg-tertiary border border-border text-text-primary text-xs font-medium transition-colors cursor-pointer"
                 >
                   Edit
                 </button>
                 <button
+                  type="button"
                   onClick={() => handleDelete(stretch)}
-                  className="px-3.5 py-1.5 rounded-lg bg-error/10 hover:bg-error/20 text-error text-xs font-semibold transition-colors cursor-pointer"
+                  className="min-h-11 sm:min-h-9 px-3.5 py-1.5 rounded-lg bg-error/10 hover:bg-error/20 text-error text-xs font-semibold transition-colors cursor-pointer"
                 >
                   Delete
                 </button>

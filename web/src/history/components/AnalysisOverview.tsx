@@ -106,6 +106,8 @@ export const AnalysisOverview = memo(function AnalysisOverview({
   seek,
   seekHighlight,
   canSeek,
+  isOriginal = true,
+  onSwitchToOriginal,
   readOnly = false,
 }: {
   analysis: AnalysisResult;
@@ -114,6 +116,8 @@ export const AnalysisOverview = memo(function AnalysisOverview({
   /** Seeks to a highlight start, applying the legacy pre-roll. */
   seekHighlight: (startSeconds: number, version?: number) => void;
   canSeek: boolean;
+  isOriginal?: boolean;
+  onSwitchToOriginal?: () => void;
   readOnly?: boolean;
 }) {
   const [open, setOpen] = useState<string | null>(null);
@@ -175,7 +179,8 @@ export const AnalysisOverview = memo(function AnalysisOverview({
     () => analysisSegments(analysis.output),
     [analysis.output],
   );
-  const inlineSeek = canSeek ? seek : undefined;
+  const effectiveCanSeek = canSeek && isOriginal;
+  const inlineSeek = effectiveCanSeek ? seek : undefined;
   return (
     <div className="min-w-0 space-y-6">
       <section aria-labelledby={`${id}-summary`} className="min-w-0">
@@ -192,7 +197,7 @@ export const AnalysisOverview = memo(function AnalysisOverview({
           </span>
         </div>
         {content ? (
-          <div className="space-y-5">
+          <div className="space-y-4">
             <AnalysisMarkdown text={content.overview} onSeek={inlineSeek} />
             {(
               [
@@ -203,16 +208,24 @@ export const AnalysisOverview = memo(function AnalysisOverview({
             ).map(
               ([title, values]) =>
                 values?.length > 0 && (
-                  <div key={title}>
-                    <h4 className="mb-2 font-semibold">{title}</h4>
-                    <ul className="space-y-2">
+                  <details
+                    key={title}
+                    className="rounded-lg border border-border/70 bg-bg-secondary/40 px-3 py-2"
+                  >
+                    <summary className="min-h-9 flex cursor-pointer items-center justify-between gap-2 text-sm font-semibold text-text-primary">
+                      <span>{title}</span>
+                      <span className="text-xs font-normal text-text-muted">
+                        {values.length}건
+                      </span>
+                    </summary>
+                    <ul className="mt-2.5 space-y-2">
                       {values.map((value, i) => (
                         <li key={i}>
                           <AnalysisMarkdown text={value} onSeek={inlineSeek} />
                         </li>
                       ))}
                     </ul>
-                  </div>
+                  </details>
                 ),
             )}
           </div>
@@ -268,7 +281,7 @@ export const AnalysisOverview = memo(function AnalysisOverview({
       >
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <h3 id={`${id}-highlights`} className="text-lg font-semibold">
-            Highlights{" "}
+            주요 하이라이트{" "}
             <span className="text-sm text-text-secondary">{highlights.length}</span>
           </h3>
           {query.data?.enabled && (
@@ -294,6 +307,20 @@ export const AnalysisOverview = memo(function AnalysisOverview({
           기존 관찰과 독립적인 추가 관찰을 비교합니다. 카드를 펼쳐도 영상은
           재생되지 않습니다.
         </p>
+        {canSeek && !isOriginal && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+            <span>원본(Original) 영상에서 타임스탬프 및 하이라이트 위치로 정확히 이동할 수 있습니다.</span>
+            {onSwitchToOriginal && (
+              <button
+                type="button"
+                onClick={onSwitchToOriginal}
+                className="min-h-8 rounded border border-warning/40 bg-warning/15 px-2.5 py-1 font-medium text-warning hover:bg-warning/25"
+              >
+                원본 영상으로 전환
+              </button>
+            )}
+          </div>
+        )}
         {batch?.error && (
           <p className="mb-3 text-sm text-warning">{batch.error}</p>
         )}
@@ -346,10 +373,10 @@ export const AnalysisOverview = memo(function AnalysisOverview({
                   </h4>
                   <button
                     type="button"
-                    disabled={!canSeek}
+                    disabled={!effectiveCanSeek}
                     onClick={() => seekHighlight(h.startSeconds, h.version)}
                     aria-label={`${h.startLabel} 하이라이트 재생`}
-                    className="shrink-0 rounded-md border border-accent/30 bg-accent/10 px-2.5 py-1 font-mono text-xs font-medium text-accent hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40"
+                    className="min-h-10 md:min-h-8 inline-flex items-center shrink-0 rounded-md border border-accent/30 bg-accent/10 px-3 md:px-2.5 py-1 font-mono text-xs font-medium text-accent hover:bg-accent/20 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-40"
                   >
                     ▶ {h.startLabel}
                   </button>
@@ -370,7 +397,7 @@ export const AnalysisOverview = memo(function AnalysisOverview({
                         <div key={i} className="mt-3">
                           <button
                             className={button}
-                            disabled={!canSeek}
+                            disabled={!effectiveCanSeek}
                             onClick={() => seek(o.startSeconds)}
                           >
                             {o.startLabel}–{o.endLabel} 이동
@@ -396,7 +423,7 @@ export const AnalysisOverview = memo(function AnalysisOverview({
                           <AdditionalObservation
                             observation={observation}
                             seek={seek}
-                            canSeek={canSeek}
+                            canSeek={effectiveCanSeek}
                           />
                         </>
                       ) : (
@@ -447,7 +474,7 @@ export const AnalysisOverview = memo(function AnalysisOverview({
                   )}
                   <button
                     className={`${button} mt-4`}
-                    disabled={!canSeek}
+                    disabled={!effectiveCanSeek}
                     onClick={() => seekHighlight(h.startSeconds, h.version)}
                   >
                     이 구간으로 영상 이동

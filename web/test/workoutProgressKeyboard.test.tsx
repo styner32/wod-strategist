@@ -26,7 +26,7 @@ beforeEach(() => {
   (historyApi.getPerformanceBenchmarks as jest.Mock).mockResolvedValue({ records: [], comparisons: [], best: [] });
 });
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); }); }
-async function mount(data: WorkoutProgressResponse) {
+async function mount(data: WorkoutProgressResponse, isOriginal = true) {
   (historyApi.getWorkoutProgress as jest.Mock).mockResolvedValue(data);
   let saved = [...data.records];
   (historyApi.confirmPerformanceRecords as jest.Mock).mockImplementation(async (_session, request) => {
@@ -35,12 +35,13 @@ async function mount(data: WorkoutProgressResponse) {
     saved = [...saved, { ...confirmed(interval), ...input, id: saved.length + 10 }];
     return { ...data, records: saved };
   });
+  const seek = jest.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false, gcTime: Infinity } } });
   const nodes: { focus: jest.Mock; scrollIntoView: jest.Mock }[] = [];
   let tree: any;
   await act(async () => {
     tree = create(createElement(QueryClientProvider, { client }, createElement(WorkoutProgressPanel, {
-      sessionId: "keyboard", profileId: 1, isOriginal: true, seek: jest.fn(),
+      sessionId: "keyboard", profileId: 1, isOriginal, seek,
     })), {
       createNodeMock: (element: any) => {
         if (element.props["data-testid"] !== "performance-editor") return null;
@@ -51,7 +52,7 @@ async function mount(data: WorkoutProgressResponse) {
     });
   });
   await flush();
-  return { tree, client, nodes, cleanup: async () => { await act(() => tree.unmount()); client.clear(); } };
+  return { tree, client, nodes, seek, cleanup: async () => { await act(() => tree.unmount()); client.clear(); } };
 }
 const editor = (tree: any) => tree.root.find((node: any) => node.props["data-testid"] === "performance-editor");
 const input = (tree: any, label: string) => tree.root.findAllByType("input").find((node: any) => node.props["aria-label"] === label);
@@ -74,7 +75,7 @@ async function enter(tree: any, overrides: Record<string, unknown> = {}) {
 
 it("confirms without checking the checkbox, focuses the next record, and completes with repeated Enter", async () => {
   const mounted = await mount(response([exercise("first", 0, 10), exercise("second", 20, 30, 2)]));
-  const { tree, nodes } = mounted;
+  const { tree, nodes, seek } = mounted;
   await open(tree, "first");
   expect(tree.root.findAllByType("input").find((node: any) => node.props.type === "checkbox").props.checked).toBe(false);
   expect(editor(tree).props.tabIndex).toBe(-1);
@@ -86,10 +87,13 @@ it("confirms without checking the checkbox, focuses the next record, and complet
   });
   expect(input(tree, "시작(초)").props.value).toBe("20");
   expect(input(tree, "완료 반복수").props.value).toBe("2");
+  expect(seek).toHaveBeenCalledTimes(1);
+  expect(seek).toHaveBeenCalledWith(20);
   expect(nodes[nodes.length - 1].focus).toHaveBeenCalled();
   expect(nodes[nodes.length - 1].scrollIntoView).toHaveBeenCalled();
   await enter(tree);
   expect(historyApi.confirmPerformanceRecords).toHaveBeenCalledTimes(2);
+  expect(seek).toHaveBeenCalledTimes(1);
   expect(tree.root.findAll((node: any) => node.props["data-testid"] === "performance-editor")).toHaveLength(0);
   expect(tree.root.findAllByProps({ role: "status" }).map((node: any) => node.children.join("")).join(" ")).toContain("저장");
   await mounted.cleanup();
@@ -181,8 +185,29 @@ it("preserves the existing save button behavior instead of automatically opening
   await act(async () => save.props.onClick());
   await flush();
   expect(historyApi.confirmPerformanceRecords).toHaveBeenCalledTimes(1);
+  expect(mounted.seek).not.toHaveBeenCalled();
   expect(mounted.tree.root.findAll((node: any) => node.props["data-testid"] === "performance-editor")).toHaveLength(0);
   await mounted.cleanup();
+});
+
+it("confirms and jumps video with the 저장 후 다음으로 button, and skips video seek on non-original video", async () => {
+  const mounted = await mount(response([exercise("first", 0, 10), exercise("next", 20, 30)]));
+  await open(mounted.tree, "first");
+  const saveAndNext = mounted.tree.root.findAllByType("button").find((node: any) => node.children.join("") === "저장 후 다음으로");
+  expect(saveAndNext).toBeDefined();
+  await act(async () => saveAndNext.props.onClick());
+  await flush();
+  expect(historyApi.confirmPerformanceRecords).toHaveBeenCalledTimes(1);
+  expect(input(mounted.tree, "시작(초)").props.value).toBe("20");
+  expect(mounted.seek).toHaveBeenCalledWith(20);
+  await mounted.cleanup();
+
+  const nonOriginal = await mount(response([exercise("first", 0, 10), exercise("next", 20, 30)]), false);
+  await open(nonOriginal.tree, "first");
+  await enter(nonOriginal.tree);
+  expect(input(nonOriginal.tree, "시작(초)").props.value).toBe("20");
+  expect(nonOriginal.seek).not.toHaveBeenCalled();
+  await nonOriginal.cleanup();
 });
 
 it("retains the current editor after a failed save and retries with Enter", async () => {
