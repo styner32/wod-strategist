@@ -29,6 +29,8 @@ ACC_MAX_GAP_SECS = 0.20
 ACC_NEAREST_TOL_SECS = 0.10
 ACC_BOUNDARY_TOL_SECS = 0.05
 TRAIN_WINDOW_FRAMES = 240
+DEFAULT_MIN_CLS_PROB = 0.40
+DEFAULT_MIN_SEGMENT_CONF = 0.45
 REST_CLASS = "Rest"
 LEFT_RIGHT_PAIRS = ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16))
 
@@ -616,15 +618,53 @@ def _compute_frame_class_weights(items: list[dict], num_classes: int) -> torch.T
         if np.any(valid):
             counts += np.bincount(tg["cls_target"][valid], minlength=num_classes)
     weights = np.zeros((num_classes,), dtype=np.float32)
-    pos = counts > 0
-    weights[pos] = 1.0 / np.sqrt(counts[pos])
-    if np.any(pos):
-        weights[pos] /= weights[pos].mean()
-    weights = np.clip(weights, 0.25, 4.0)
+    if num_classes > 1:
+        ex_counts = counts[1:]
+        pos_ex = ex_counts > 0
+        if np.any(pos_ex):
+            ex_w = np.zeros_like(ex_counts, dtype=np.float32)
+            ex_w[pos_ex] = 1.0 / np.sqrt(ex_counts[pos_ex])
+            ex_w[pos_ex] /= ex_w[pos_ex].mean()
+            ex_w[pos_ex] = np.clip(ex_w[pos_ex], 0.4, 3.0)
+            weights[1:] = ex_w
+    if counts[0] > 0:
+        # Keep Rest near neutral weight so long bouts do not suppress it to 0.25.
+        weights[0] = 0.85
     return torch.from_numpy(weights)
 
 
-def _sample_window(it: dict, rng: np.random.Generator) -> tuple[np.ndarray, ...]:
+def _compute_bout_sampling_counts(items: list[dict], num_classes: int) -> list[int]:
+    if not items:
+        return []
+    bout_freq = np.zeros((num_classes,), dtype=np.float64)
+    present_per_bout: list[set[int]] = []
+    for it in items:
+        tg = it["targets"]
+        valid_ex = (tg["cls_mask"] > 0.5) & (tg["cls_target"] > 0)
+        present_cls = {int(c) for c in np.unique(tg["cls_target"][valid_ex])} if np.any(valid_ex) else set()
+        present_per_bout.append(present_cls)
+        for c in present_cls:
+            if 0 < c < num_classes:
+                bout_freq[c] += 1.0
+
+    raws: list[float] = []
+    for it, present_cls in zip(items, present_per_bout):
+        T = int(it["tensors"]["x_pose"].shape[1])
+        rarity = max((1.0 / math.sqrt(bout_freq[c]) for c in present_cls if bout_freq[c] > 0.0), default=0.5)
+        len_factor = min(2.0, max(1.0, math.sqrt(T / float(TRAIN_WINDOW_FRAMES))))
+        raws.append(rarity * len_factor)
+    mean_raw = sum(raws) / float(len(raws))
+    if mean_raw <= 0.0:
+        return [1] * len(items)
+    return [max(1, min(4, int(round(1.5 * r / mean_raw)))) for r in raws]
+
+
+def _sample_window(
+    it: dict,
+    rng: np.random.Generator,
+    *,
+    active_bias: float = 0.7,
+) -> tuple[np.ndarray, ...]:
     t = it["tensors"]
     tg = it["targets"]
     xp = t["x_pose"]
@@ -633,7 +673,17 @@ def _sample_window(it: dict, rng: np.random.Generator) -> tuple[np.ndarray, ...]
     T = xp.shape[1]
 
     if T >= TRAIN_WINDOW_FRAMES:
-        start = int(rng.integers(0, T - TRAIN_WINDOW_FRAMES + 1))
+        if T == TRAIN_WINDOW_FRAMES:
+            start = 0
+        else:
+            active_idx = np.flatnonzero((tg["cls_target"] > 0) & (tg["cls_mask"] > 0.5))
+            if len(active_idx) > 0 and rng.random() < active_bias:
+                anchor = int(rng.choice(active_idx))
+                lo = max(0, anchor - TRAIN_WINDOW_FRAMES + 1)
+                hi = min(anchor, T - TRAIN_WINDOW_FRAMES)
+                start = int(rng.integers(lo, hi + 1))
+            else:
+                start = int(rng.integers(0, T - TRAIN_WINDOW_FRAMES + 1))
         sl = slice(start, start + TRAIN_WINDOW_FRAMES)
         wp = xp[:, sl]
         wa = xa[:, sl]
@@ -682,9 +732,7 @@ def _fit_counter_fold(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
 
     win_indices = []
-    for i, it in enumerate(items):
-        T = it["tensors"]["x_pose"].shape[1]
-        reps = max(1, min(4, math.ceil(T / TRAIN_WINDOW_FRAMES)))
+    for i, reps in enumerate(_compute_bout_sampling_counts(items, len(class_weights))):
         win_indices.extend([i] * reps)
     win_arr = np.asarray(win_indices, dtype=np.int64)
     bs = max(1, min(batch_size, len(win_arr)))
@@ -788,6 +836,8 @@ def decode_bout_predictions(
     *,
     peak_threshold: float = 0.35,
     peak_prominence: float = 0.15,
+    min_cls_prob: float = DEFAULT_MIN_CLS_PROB,
+    min_segment_conf: float = DEFAULT_MIN_SEGMENT_CONF,
     owner_local_start: float | None = None,
     owner_local_end: float | None = None,
     end_inclusive: bool = True,
@@ -816,6 +866,8 @@ def decode_bout_predictions(
         owned_mask = np.ones((T,), dtype=bool)
 
     labels = probs_s.argmax(axis=0).astype(np.int64)
+    best_prob = probs_s[labels, np.arange(T)]
+    labels[(labels > 0) & (best_prob < min_cls_prob)] = 0
     labels[target_present < 0.5] = 0
 
     # Run-length encode frame labels.
@@ -884,6 +936,8 @@ def decode_bout_predictions(
         end_t = float(frame_times[e_i - 1]) + dt_step
         conf_vals = probs_s[c, s_i:e_i][seg_owned] if np.any(seg_owned) else probs_s[c, s_i:e_i]
         conf = round(float(conf_vals.mean()), 4)
+        if conf < min_segment_conf:
+            continue
         rep_cnt = len(peak_idxs)
         segments.append({
             "movement": mov,
@@ -1582,6 +1636,9 @@ def train_counter(
         "lr": lr,
         "min_class_samples": min_class_samples,
         "min_coverage": min_coverage,
+        "min_cls_prob": DEFAULT_MIN_CLS_PROB,
+        "min_segment_conf": DEFAULT_MIN_SEGMENT_CONF,
+        "balanced_sampling": True,
         "seed": seed,
     }
 
@@ -1666,19 +1723,13 @@ def is_compatible_model(meta: dict) -> bool:
     )
 
 
-def predict_bout(
-    bout: dict,
-    data_dir: Path,
-    pose_file: str,
+def load_counter_runtime(
     model_dir: Path,
     *,
-    session_id: str = "",
     preview: bool = False,
     use_onnx: bool = False,
-    session_rows: list[dict] | None = None,
-    owner_span: tuple[float, float, bool] | None = None,
 ) -> dict:
-    """Run dense segmentation and rep counting on one continuous bout."""
+    """Load counter metadata and initialize Torch or ONNX runtime once for batch bout inference."""
     mode = "preview" if preview else "reviewed"
     folder = Path(model_dir)
     meta = _read_json(folder / f"counter_{mode}.json")
@@ -1690,8 +1741,45 @@ def predict_bout(
             f"train-counter{' --preview' if preview else ''}로 재학습하세요."
         )
     classes = list(meta["classes"])
+    if use_onnx:
+        import onnxruntime as ort
+
+        onnx_path = _resolve_onnx_path(folder, mode, meta)
+        if onnx_path is None:
+            raise ValueError("현재 모델 버전에 ONNX 파일이 없습니다. --no-onnx 없이 재학습하세요.")
+        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        return {"mode": mode, "meta": meta, "classes": classes, "backend": "onnx", "ort_sess": sess, "model": None}
+    pt_name = (meta.get("artifacts") or {}).get("pt") or f"counter_{mode}.pt"
+    ckpt = torch.load(folder / pt_name, map_location="cpu", weights_only=True)
+    model = BoutCounterNet(len(classes))
+    model.load_state_dict(ckpt["state_dict"])
+    model.eval()
+    return {"mode": mode, "meta": meta, "classes": classes, "backend": "torch", "ort_sess": None, "model": model}
+
+
+def predict_bout(
+    bout: dict,
+    data_dir: Path,
+    pose_file: str,
+    model_dir: Path,
+    *,
+    session_id: str = "",
+    preview: bool = False,
+    use_onnx: bool = False,
+    session_rows: list[dict] | None = None,
+    owner_span: tuple[float, float, bool] | None = None,
+    runtime: dict | None = None,
+) -> dict:
+    """Run dense segmentation and rep counting on one continuous bout."""
+    rt = runtime if runtime is not None else load_counter_runtime(model_dir, preview=preview, use_onnx=use_onnx)
+    meta = rt["meta"]
+    classes = list(rt["classes"])
+    backend = str(rt["backend"])
+    cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
     median_rep_sec = dict(meta.get("median_rep_sec") or {})
-    min_cov = float((meta.get("config") or {}).get("min_coverage", 0.2))
+    min_cov = float(cfg.get("min_coverage", 0.2))
+    min_cls_prob = float(cfg.get("min_cls_prob", DEFAULT_MIN_CLS_PROB))
+    min_segment_conf = float(cfg.get("min_segment_conf", DEFAULT_MIN_SEGMENT_CONF))
     tensors = load_bout_tensors(bout, data_dir, pose_file, min_coverage=min_cov)
     if tensors is None:
         raise ValueError("연속 구간 포즈 파일이 없거나 타겟 커버리지가 부족합니다.")
@@ -1700,26 +1788,13 @@ def predict_bout(
     xa = tensors["x_acc"][None, ...].astype(np.float32)
     xh = np.asarray([float(tensors["has_acc"])], dtype=np.float32)
 
-    if use_onnx:
-        import onnxruntime as ort
-
-        onnx_path = _resolve_onnx_path(folder, mode, meta)
-        if onnx_path is None:
-            raise ValueError("현재 모델 버전에 ONNX 파일이 없습니다. --no-onnx 없이 재학습하세요.")
-        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-        cls_out, peak_out, dens_out = sess.run(None, {"x_pose": xp, "x_acc": xa, "has_acc": xh})
+    if backend == "onnx":
+        cls_out, peak_out, dens_out = rt["ort_sess"].run(None, {"x_pose": xp, "x_acc": xa, "has_acc": xh})
         cl, pl, dn = cls_out[0], peak_out[0, 0], dens_out[0, 0]
-        backend = "onnx"
     else:
-        pt_name = (meta.get("artifacts") or {}).get("pt") or f"counter_{mode}.pt"
-        ckpt = torch.load(folder / pt_name, map_location="cpu", weights_only=True)
-        model = BoutCounterNet(len(classes))
-        model.load_state_dict(ckpt["state_dict"])
-        model.eval()
         with torch.no_grad():
-            cls_t, peak_t, dens_t = model(torch.from_numpy(xp), torch.from_numpy(xa), torch.from_numpy(xh))
+            cls_t, peak_t, dens_t = rt["model"](torch.from_numpy(xp), torch.from_numpy(xa), torch.from_numpy(xh))
         cl, pl, dn = cls_t[0].numpy(), peak_t[0, 0].numpy(), dens_t[0, 0].numpy()
-        backend = "torch"
 
     clip_start = float(bout.get("clip_start_sec", 0.0))
     if owner_span is not None:
@@ -1733,6 +1808,8 @@ def predict_bout(
 
     decoded = decode_bout_predictions(
         cl, pl, dn, tensors["frame_times"], tensors["target_present"], classes, median_rep_sec,
+        min_cls_prob=min_cls_prob,
+        min_segment_conf=min_segment_conf,
         owner_local_start=own_ls, owner_local_end=own_le, end_inclusive=end_inc,
     )
     resolved = resolve_bout_reps(bout, session_rows)

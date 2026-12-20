@@ -68,7 +68,9 @@ python3 train/run.py predict
 |---|---|
 | `sync` | 소유 프로필의 일반·보관 이력과 기존 로컬 재생본을 원본 세션 ID로 통합한다. 서버는 생성 시각 내림차순, 재생본은 원래 운동일 기준이다. v2부터 `tracking.json`, `bouts.json`, `acc/*.json`, 휴식(`Rest`) 샘플 클립, `manifest.jsonl`을 함께 만든다. |
 | `sync --no-bouts` | 연속 구간(`bouts/*.mp4`) 클립 추출을 생략한다. |
+| `sync --session SID` | 지정한 `session_id`만 우선 수집한다(여러 번 지정 가능). `recommend` 출력 명령과 함께 사용한다. |
 | `sync --upgrade-v2` | 기존 v1 `ready` 세션을 `video_sha256`과 기존 채택/제외 판정 ID가 모두 유지되는지 검증한 뒤 v2로 안전하게 재추출한다. |
+| `recommend [--limit N]` | 읽기 전용·표준 라이브러리로 미수집(`queued`) 세션을 분석해 단일일(`1일차`) 동작의 교차검증 확보와 누락 핵심 동작 보강에 유리한 세션을 우선 추천한다. |
 | `sync --retry` | 반복 시각이 없던 기록과 센서 다운로드가 실패한 기록(50Hz `acc/*.json`·`bouts/*_acc.json` 포함)을 다시 확인한다. |
 | `status [--all]` | 기록별 준비·학습 상태(`학습완료`, `미학습(재학습필요)`, `판정변경(재학습필요)`, `일부학습(대기 N)`, `검수대기(대기 N)`, `재학습필요(이력미기록)` 등)와 제외 사유를 표시하고 CSV·매니페스트·검수 화면을 갱신한다. 기본은 `ready`/`failed`/`skipped` 전체와 `queued` 상위 5건만 요약하고, `--all`로 전체 `queued` 목록을 출력한다. |
 | `train` | 채택한 구간만으로 전체 재학습하고, `reviewed.json`에 `eval_holdout_day`, `trained_sample_ids`, `trained_sessions`를 기록한다. 유효 동작이 두 종류 미만이면 기존 모델을 유지한다. |
@@ -78,6 +80,7 @@ python3 train/run.py predict
 | `predict-temporal [샘플 ID]` | 저장된 시계열 모델(`.pt` 또는 `--use-onnx`)로 한 구간의 Top-K 예측과 센서 사용 여부를 표시한다. |
 | `train-counter` | `pose --include-bouts`로 추출한 연속 구간(`poses/bouts/*.npz`) + 50Hz `bouts/*_acc.json`으로 동작/휴식 프레임 분할 및 자동 Rep 카운터(1D-TCN)를 학습·평가하고 가변 길이 ONNX(`counter_{mode}.onnx`)를 내보낸다. (`--preview`, `--epochs`, `--batch-size`, `--lr`, `--device`, `--min-class-samples`, `--min-coverage`, `--no-onnx`) |
 | `count-bout` | 저장된 연속 카운터 모델(`.pt` 또는 `--use-onnx`)로 세션(`--session`) 또는 구간(`--bout`)의 동작 구간·예측 Rep 수·밀도 합을 기준값과 비교 출력한다. (`--preview`) |
+| `shadow-eval` | API 호출·데이터 변경 없이(`--session`, `--preview`, `--use-onnx`, `--out`) 로컬 TCN·카운터를 Gemini 후보·웹 확정·검수 정답과 오프라인 비교하고 신뢰도 임계값(`0.70..0.95`) 캘리브레이션 표를 출력한다. |
 | `predict [샘플 ID]` | 저장된 검수 모델로 한 구간을 예측하고 `[이미 학습에 사용됨]` / `[미학습 샘플]` 여부를 함께 표시한다. 기본값은 대기 구간 → 미학습 구간 → 첫 구간 순이다. |
 
 `queued`는 처리 대기, `ready`는 검수 가능한 영상 준비 완료, `skipped`는 완전한 반복 구간 없음, `failed`는 조회나 변환 실패를 의미한다. 서버 조회가 실패하면 로컬 자료는 유지되고 종료 코드는 1이다. 실패한 운동은 다음 실행에서 재시도한다. 한 건씩 처리할 때에는 아직 시도하지 않은 운동을 실패한 운동보다 우선한다. `ready`인 운동은 이후 서버에서 수정되더라도 기존 영상과 판정이 유지된다.

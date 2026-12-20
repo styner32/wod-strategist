@@ -1018,6 +1018,17 @@ def repair_v2_bouts(sess_dir):
 
 
 def sync(data, catalog, args):
+    raw_targets = getattr(args, "sessions", None) or []
+    target_sids = []
+    seen_targets = set()
+    for raw_sid in raw_targets:
+        sid = str(raw_sid or "").strip()
+        if not sources.valid_id(sid, args.profile):
+            raise SourceError(f"프로필 {args.profile}에 맞지 않는 세션 ID: {sid}")
+        if sid not in seen_targets:
+            seen_targets.add(sid)
+            target_sids.append(sid)
+
     from_disk = sources.replays(args.profile)
     api, unavailable = None, False
     if not args.offline:
@@ -1035,10 +1046,16 @@ def sync(data, catalog, args):
     upgrade_v2 = getattr(args, "upgrade_v2", False)
     upgrade_failed = False
     count = 0
-    queue = ordered(catalog)
-    if args.limit and not args.retry:
-        # A single unavailable file must not block every subsequent --limit 1 run.
-        queue.sort(key=lambda item: item["status"] == "failed")
+    if target_sids:
+        missing = [sid for sid in target_sids if sid not in catalog]
+        if missing:
+            raise SourceError(f"카탈로그에서 세션을 찾을 수 없습니다: {', '.join(missing)}")
+        queue = [catalog[sid] for sid in target_sids]
+    else:
+        queue = ordered(catalog)
+        if args.limit and not args.retry:
+            # A single unavailable file must not block every subsequent --limit 1 run.
+            queue.sort(key=lambda item: item["status"] == "failed")
     for item in queue:
         sid = item["session_id"]
         if args.limit and count >= args.limit:
@@ -1072,8 +1089,12 @@ def sync(data, catalog, args):
                     repaired_bouts, added_reps = repair_v2_bouts(data / "sessions" / sid)
                     if repaired_bouts > 0:
                         print(f"[bout 보정] {item['day']} {sid} · {repaired_bouts}구간 누락 반복 {added_reps}개 복구", flush=True)
+            elif target_sids:
+                print(f"[건너뜀] {sid} 이미 ready", flush=True)
             continue
         if item["status"] == "skipped" and not args.retry:
+            if target_sids:
+                print(f"[건너뜀] {sid} 이미 skipped · --retry 로 재시도 가능", flush=True)
             continue
         folder = data / "sessions" / sid
         if folder.is_dir() and (folder / "rows.json").is_file():
@@ -1108,6 +1129,7 @@ def main():
     sync_cmd.add_argument("--retry", action="store_true", help="반복 구간이 없던 세션과 접근 실패한 센서도 재시도")
     sync_cmd.add_argument("--no-bouts", action="store_true", help="연속 구간(bout) 클립 추출 생략")
     sync_cmd.add_argument("--upgrade-v2", action="store_true", help="기존 v1 세션을 판정 ID 보존 하에 v2로 재추출")
+    sync_cmd.add_argument("--session", action="append", dest="sessions", help="특정 session_id만 지정해 수집 (여러 번 지정 가능)")
     status_cmd = cmd.add_parser("status", help="진행 상황과 검수 화면 갱신")
     status_cmd.add_argument("--all", action="store_true", help="미수집(queued) 세션 전체 표시")
     imp = cmd.add_parser("import", help="검수 결과 병합 후 자동으로 채택본 학습")
@@ -1160,6 +1182,13 @@ def main():
     cb_cmd.add_argument("--bout", help="특정 bout ID만 실행")
     cb_cmd.add_argument("--preview", action="store_true", help="예비 카운터 모델 사용")
     cb_cmd.add_argument("--use-onnx", action="store_true", help="ONNX Runtime으로 추론")
+    sh_cmd = cmd.add_parser("shadow-eval", help="로컬 모델 vs Gemini 후보·웹 확정·검수 정답 오프라인 Shadow 비교 (API 호출 없음)")
+    sh_cmd.add_argument("--session", help="특정 원본 session_id만 비교")
+    sh_cmd.add_argument("--preview", action="store_true", help="예비 모델 사용")
+    sh_cmd.add_argument("--use-onnx", action="store_true", help="ONNX Runtime으로 추론")
+    sh_cmd.add_argument("--out", type=Path, help="비교 결과를 JSON 파일로 저장할 경로")
+    rec_cmd = cmd.add_parser("recommend", help="단일일/누락 핵심 동작을 기준으로 다음 수집 세션 추천 (읽기 전용)")
+    rec_cmd.add_argument("--limit", type=int, default=10, help="추천할 최대 세션 수 (기본 10)")
     args = parser.parse_args()
     limit = getattr(args, "limit", None)
     qa_n = getattr(args, "qa_per_session", 0)
@@ -1169,6 +1198,41 @@ def main():
     if args.action == "check":
         return check(args.profile, args.limit)
     data = DATA / str(args.profile)
+    if args.action == "shadow-eval":
+        try:
+            import shadow as shadow_mod
+        except ImportError:
+            raise SourceError(
+                "Shadow 비교 패키지가 필요합니다. train/.venv/bin/python train/run.py shadow-eval 로 실행하세요."
+            ) from None
+        catalog = read(data / "catalog.json")
+        if any(sid != x["session_id"] or not sources.valid_id(sid, args.profile) for sid, x in catalog.items()):
+            raise SourceError("카탈로그 프로필 또는 세션 ID 오류")
+        rows = [r for _, batch in samples(data, catalog) for r in batch]
+        report = shadow_mod.evaluate_shadow(
+            rows, data, catalog,
+            _load_pose_index(data, catalog),
+            _load_bout_pose_index(data, catalog),
+            data / "models",
+            session_id=args.session,
+            preview=args.preview,
+            use_onnx=args.use_onnx,
+            out_path=args.out.expanduser() if args.out is not None else None,
+        )
+        print(shadow_mod.format_shadow_report(report))
+        if args.out is not None:
+            print(f"Shadow 리포트 저장 · {args.out.expanduser()}")
+        return 0
+    if args.action == "recommend":
+        import recommend as recommend_mod
+
+        catalog = read(data / "catalog.json")
+        if any(sid != x["session_id"] or not sources.valid_id(sid, args.profile) for sid, x in catalog.items()):
+            raise SourceError("카탈로그 프로필 또는 세션 ID 오류")
+        rows = [r for _, batch in samples(data, catalog) for r in batch]
+        rec_res = recommend_mod.recommend_sessions(catalog, rows, limit=args.limit)
+        print(recommend_mod.format_recommendations(rec_res, profile=args.profile))
+        return 0
     (data / "sessions").mkdir(parents=True, exist_ok=True)
     with (data / ".lock").open("a") as lock:
         try:
@@ -1360,6 +1424,9 @@ def main():
                 confirmed_by_id = {}
                 selected_spans = []
                 ran = 0
+                counter_runtime = counter_mod.load_counter_runtime(
+                    data / "models", preview=args.preview, use_onnx=args.use_onnx,
+                )
                 print(f"{target_item['day']} {sid} · {target_item['title']}")
                 for bout in bouts:
                     bid = bout.get("id", "")
@@ -1378,6 +1445,7 @@ def main():
                         bout, data, pose_file, data / "models",
                         session_id=sid, preview=args.preview, use_onnx=args.use_onnx,
                         session_rows=sess_rows, owner_span=own_tuple,
+                        runtime=counter_runtime,
                     )
                     ran += 1
                     badge = "이미 학습에 사용됨" if res["trained_state"] == "trained" else "미학습"

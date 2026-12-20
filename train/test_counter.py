@@ -619,3 +619,114 @@ class CounterModelTests(unittest.TestCase):
         self.assertTrue(np.any(straddle))
         self.assertTrue(np.all(tg["cls_target"][straddle] == 1))
         self.assertTrue(np.all(tg["count_mask"][straddle] == 0.0))
+
+    def test_m1_balanced_weights_sampling_window_bias_and_confidence_gate(self):
+        def _fake_item(T: int, ex_idx: int, ex_frames: int) -> dict:
+            cls_t = np.zeros((T,), dtype=np.int64)
+            if ex_idx > 0 and ex_frames > 0:
+                cls_t[-ex_frames:] = ex_idx
+            return {
+                "tensors": {
+                    "x_pose": np.zeros((counter.POSE_FRAME_CHANNELS, T), dtype=np.float32),
+                    "x_acc": np.zeros((counter.ACC_FRAME_CHANNELS, T), dtype=np.float32),
+                    "has_acc": 0.0,
+                },
+                "targets": {
+                    "cls_target": cls_t,
+                    "cls_mask": np.ones((T,), dtype=np.float32),
+                    "peak_target": np.zeros((T,), dtype=np.float32),
+                    "density_target": np.zeros((T,), dtype=np.float32),
+                    "count_mask": np.ones((T,), dtype=np.float32),
+                },
+            }
+
+        # 20 majority Double-under bouts (class 1) + 2 minority Front Squat bouts (class 2), Rest dominates.
+        items = [_fake_item(300, 1, 20) for _ in range(20)] + [_fake_item(300, 2, 20) for _ in range(2)]
+        weights = counter._compute_frame_class_weights(items, 3)
+        self.assertTrue(bool(torch.isfinite(weights).all()))
+        self.assertGreaterEqual(float(weights[0].item()), 0.80)
+        self.assertGreater(float(weights[2].item()), float(weights[1].item()))
+        self.assertGreaterEqual(float(weights[1].item()), 0.4)
+        self.assertLessEqual(float(weights[2].item()), 3.0)
+
+        sample_counts = counter._compute_bout_sampling_counts(items, 3)
+        self.assertEqual(len(sample_counts), len(items))
+        self.assertGreater(min(sample_counts[20:]), max(sample_counts[:20]))
+
+        # Active-rep window bias on a long bout with exercise frames only near t=350..370.
+        long_it = _fake_item(400, 2, 50)
+        long_it["targets"]["cls_target"][:] = 0
+        long_it["targets"]["cls_target"][350:370] = 2
+        rng = np.random.default_rng(7)
+        for _ in range(10):
+            _, _, _, w_cls, w_cm, _, _, _ = counter._sample_window(long_it, rng, active_bias=1.0)
+            self.assertTrue(bool(np.any((w_cls > 0) & (w_cm > 0.5))))
+
+        # Confidence gate drops uncertain ~0.30 multi-class confusion while preserving confident reps.
+        fps = counter.TARGET_FPS
+        t_grid = np.arange(0.0, 6.0, 1.0 / fps, dtype=np.float32)
+        T = len(t_grid)
+        classes = ["Rest", "Double-under", "Power Clean", "Squat"]
+        uncertain_logits = np.zeros((4, T), dtype=np.float32)
+        uncertain_logits[0, :] = 0.0
+        uncertain_logits[1, :] = 0.35   # softmax ~ 0.32 (< 0.40)
+        uncertain_logits[2, :] = 0.05
+        uncertain_logits[3, :] = -0.1
+        peak_logits = np.full((T,), -5.0, dtype=np.float32)
+        for center in (1.5, 3.0, 4.5):
+            idx = int(round(center * fps))
+            peak_logits[max(0, idx - 1):min(T, idx + 2)] = 4.0
+        density = np.zeros((T,), dtype=np.float32)
+        density[int(round(1.5 * fps))] = 1.0
+        dec_uncertain = counter.decode_bout_predictions(
+            uncertain_logits, peak_logits, density, t_grid, np.ones_like(t_grid),
+            classes, {"Double-under": 0.6, "Power Clean": 1.5, "Squat": 1.5},
+        )
+        self.assertEqual(dec_uncertain["total_reps"], 0)
+        self.assertEqual(dec_uncertain["segments"], [])
+
+        confident_logits = np.full((4, T), -4.0, dtype=np.float32)
+        confident_logits[3, :] = 4.0
+        dec_conf = counter.decode_bout_predictions(
+            confident_logits, peak_logits, density, t_grid, np.ones_like(t_grid),
+            classes, {"Double-under": 0.6, "Power Clean": 1.5, "Squat": 1.5},
+        )
+        self.assertEqual(dec_conf["totals_by_movement"], {"Squat": 3})
+
+        # Verify load_counter_runtime works identically for Torch and ONNX.
+        catalog = {}
+        all_rows = []
+        pose_bouts = {}
+        seed = 30
+        for d_idx, day in enumerate(("2026-12-10", "2026-12-11")):
+            sid = f"WOD-M1-{d_idx}"
+            catalog[sid] = {"session_id": sid, "day": day, "status": "ready", "title": f"M1-{d_idx}"}
+            bout, rows, p_meta = _write_synthetic_bout(
+                self.data, sid, "b00001",
+                [("Squat", 1.5, 3.0, "accept"), ("Squat", 3.5, 5.0, "accept")],
+                duration=8.0, media_offset=10.0, with_acc=True, seed=seed,
+            )
+            seed += 1
+            (self.data / "sessions" / sid / "bouts.json").write_text(json.dumps({"bouts": [bout]}))
+            all_rows.extend(rows)
+            pose_bouts[sid] = {"b00001": p_meta}
+        with redirect_stdout(io.StringIO()):
+            counter.train_counter(
+                all_rows, self.data, catalog, pose_bouts, self.models,
+                epochs=2, batch_size=2, device="cpu", min_class_samples=2, seed=42, export_onnx=True,
+            )
+        meta = json.loads((self.models / "counter_reviewed.json").read_text())
+        self.assertEqual(meta["config"]["min_cls_prob"], counter.DEFAULT_MIN_CLS_PROB)
+        self.assertEqual(meta["config"]["min_segment_conf"], counter.DEFAULT_MIN_SEGMENT_CONF)
+        self.assertTrue(meta["config"]["balanced_sampling"])
+
+        rt_pt = counter.load_counter_runtime(self.models, use_onnx=False)
+        rt_ox = counter.load_counter_runtime(self.models, use_onnx=True)
+        b0 = json.loads((self.data / "sessions/WOD-M1-0/bouts.json").read_text())["bouts"][0]
+        p0 = pose_bouts["WOD-M1-0"]["b00001"]["pose_file"]
+        r_pt = counter.predict_bout(b0, self.data, p0, self.models, session_id="WOD-M1-0", runtime=rt_pt)
+        r_ox = counter.predict_bout(b0, self.data, p0, self.models, session_id="WOD-M1-0", runtime=rt_ox)
+        self.assertEqual(r_pt["backend"], "torch")
+        self.assertEqual(r_ox["backend"], "onnx")
+        self.assertEqual(r_pt["total_reps"], r_ox["total_reps"])
+        self.assertAlmostEqual(r_pt["density_total_reps"], r_ox["density_total_reps"], places=3)

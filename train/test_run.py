@@ -1323,5 +1323,71 @@ console.log(JSON.stringify({ restBefore, restAfter, titleAfter, cueAfter, afterW
             zf.writestr("target_present.npy", _npy_1d(pres, "|b1", "?"))
         self.assertEqual(run._npz_core_stats(legacy_npz, {}), (30, 1.0))
 
+    def test_sync_targeted_sessions_and_validation(self):
+        s1 = "WOD-20261210-01M9HBMAM2QNBS3GXPVEM7K6DQ"
+        s2 = "WOD-20261023-01M5K6E1XJGMRYKYT3VB70TH1T"
+        s3 = "WOD-20261204-01M8ZBATTKJ75R0SGJZPJ3ZQWK"
+        cat = {
+            s1: dict(session_id=s1, day="2026-12-10", status="queued", sort=100, count=0, note="", title="Holleyman", source="history"),
+            s2: dict(session_id=s2, day="2026-10-23", status="queued", sort=90, count=0, note="", title="Annie", source="history"),
+            s3: dict(session_id=s3, day="2026-12-04", status="queued", sort=95, count=0, note="", title="Jackie", source="history"),
+        }
+        self.api.history = Mock(return_value={})
+        args = argparse.Namespace(offline=False, limit=None, retry=False, profile=1, sessions=[s2, s1, s2])
+        with patch.object(run, "process") as mock_proc:
+            self.assertFalse(run.sync(self.data, cat, args))
+        self.assertEqual([c.args[0]["session_id"] for c in mock_proc.call_args_list], [s2, s1])
+
+        # Reject foreign-profile and traversal session IDs.
+        for bad_sid in ("P2-WOD-2026-10-29-08-20", "../other"):
+            bad_args = argparse.Namespace(offline=True, limit=None, retry=False, profile=1, sessions=[bad_sid])
+            with self.assertRaises(sources.SourceError):
+                run.sync(self.data, dict(cat), bad_args)
+
+        # Reject valid-format ID not present in catalog.
+        missing_sid = "WOD-20261002-01M3X3RPDHC18PV7PDVBZD475C"
+        miss_args = argparse.Namespace(offline=True, limit=None, retry=False, profile=1, sessions=[missing_sid])
+        with self.assertRaises(sources.SourceError):
+            run.sync(self.data, dict(cat), miss_args)
+
+    def test_recommend_prioritizes_single_day_unlocks_greedily_and_handles_missing_core(self):
+        import recommend
+
+        rows = (
+            [dict(movement="Double-under", decision="accept", day="2026-12-17") for _ in range(500)]
+            + [dict(movement="Wallball Shot", decision="accept", day="2026-12-16") for _ in range(100)]
+            + [dict(movement="Handstand Push-up", decision="accept", day="2026-12-15") for _ in range(35)]
+            + [dict(movement="Power Clean", decision="accept", day="2026-12-15") for _ in range(25)]
+            + [dict(movement="Deadlift", decision="accept", day="2026-12-14") for _ in range(40)]
+            + [dict(movement="Rest", decision="accept", day="2026-12-14") for _ in range(20)]
+        )
+        cat = {
+            "WOD-HOLL": dict(session_id="WOD-HOLL", day="2026-12-11", status="queued", sort=100, title="Holleyman"),
+            "WOD-KELLY": dict(session_id="WOD-KELLY", day="2026-11-06", status="queued", sort=90, title="Kelly"),
+            "WOD-ANNIE": dict(session_id="WOD-ANNIE", day="2026-10-23", status="queued", sort=80, title="Annie"),
+            "WOD-DT": dict(session_id="WOD-DT", day="2026-10-02", status="queued", sort=70, title="DT: 5 Rounds For Time"),
+            "WOD-JACKIE": dict(session_id="WOD-JACKIE", day="2026-12-04", status="queued", sort=95, title="Jackie"),
+            "WOD-COND": dict(session_id="WOD-COND", day="2026-12-15", status="queued", sort=110, title="Conditioning"),
+        }
+        res = recommend.recommend_sessions(cat, rows, limit=6)
+        order = [r["session_id"] for r in res["recommendations"]]
+        # Holleyman unlocks 3 single-day movements at once.
+        self.assertEqual(order[0], "WOD-HOLL")
+        # After Holleyman gives Wallball Shot its 2nd day, DT and Annie rank ahead of Kelly.
+        self.assertLess(order.index("WOD-DT"), order.index("WOD-KELLY"))
+        self.assertLess(order.index("WOD-ANNIE"), order.index("WOD-KELLY"))
+        # Jackie surfaces for missing core movements, and untitled Conditioning falls last.
+        self.assertIn("WOD-JACKIE", order)
+        self.assertEqual(order[-1], "WOD-COND")
+        txt = recommend.format_recommendations(res, profile=1, cmd_count=3)
+        self.assertIn("sync --session WOD-HOLL", txt)
+        self.assertIn("pose --include-bouts --fast --qa-per-session 0", txt)
+
+        # Confirm "Jackie" does not trigger the "JACK" benchmark tag.
+        movs_j, tags_j = recommend.infer_title_movements("Jackie")
+        self.assertEqual(tags_j, ["Jackie"])
+        self.assertIn("Thruster", movs_j)
+        self.assertNotIn("KB Swing", movs_j)
+
 
 ORIGINAL_REPLAYS = sources.replays
