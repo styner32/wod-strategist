@@ -69,6 +69,24 @@ describe("fetchAnalysisHistory", () => {
     expect(capturedUrl).toContain("limit=100");
   });
 
+  it("should send missing filter param only when provided", async () => {
+    const capturedUrls: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE_URL}/history`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json(mockData);
+      })
+    );
+
+    await fetchAnalysisHistory(1, undefined, "performance");
+    await fetchAnalysisHistory(1);
+
+    expect(capturedUrls[0]).toContain("profile_id=1");
+    expect(capturedUrls[0]).toContain("missing=performance");
+    expect(capturedUrls[1]).not.toContain("missing=");
+  });
+
   it("should return the parsed JSON response body", async () => {
     server.use(
       http.get(`${API_BASE_URL}/history`, () => {

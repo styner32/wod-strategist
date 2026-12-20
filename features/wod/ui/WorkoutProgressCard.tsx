@@ -1,15 +1,41 @@
-import React, { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
+import { confirmPerformanceRecords, getPerformanceBenchmarks, getWorkoutProgress } from "../api";
+import type { HistoryInputStatus } from "../history";
+import {
+  confirmedPerformanceInput,
+  findCoveringConfirmedRecord,
+  isDisplayableProgressGap,
+  normalizePerformanceOutcome,
+  observedReps,
+  performanceDraft,
+  performanceSelectionCovered,
+  progressTime,
+  rememberedMovementDefaults,
+  restSelectionCovered,
+  timelineProgressIntervals,
+  type MovementDraftDefaults,
+  type PerformanceBenchmarksResponse,
+  type PerformanceDraft,
+  type PerformanceOutcome,
+  type PerformanceRecord,
+  type WorkoutProgress,
+  type WorkoutProgressInterval,
+  type WorkoutProgressResponse,
+} from "../../../shared/workoutProgress";
+import { buildBatchConfirmableRecords } from "../../../shared/workoutProgressBatch";
 
 const T = TacticalTheme.light;
-import { confirmPerformanceRecords, getPerformanceBenchmarks, getWorkoutProgress } from "../api";
-import {
-  confirmedPerformanceInput, findCoveringConfirmedRecord, isDisplayableProgressGap, normalizePerformanceOutcome, observedReps, performanceDraft, performanceSelectionCovered, progressTime, rememberedMovementDefaults, restSelectionCovered, timelineProgressIntervals,
-  type MovementDraftDefaults, type PerformanceBenchmarksResponse, type PerformanceDraft, type PerformanceOutcome, type PerformanceRecord,
-  type WorkoutProgress, type WorkoutProgressInterval, type WorkoutProgressResponse,
-} from "../../../shared/workoutProgress";
 
 const label = (key: string, values?: Record<string, unknown>) => t(`workoutProgress.${key}`, values);
 const loadLabel = (record: { load?: PerformanceRecord["load"] }) => record.load ? `${record.load.value} ${record.load.unit} · ${label(record.load.basis)}` : label("none");
@@ -45,7 +71,7 @@ function RecordEditor({ interval, progress, record, initialDraft, movementDefaul
   initialDraft?: PerformanceDraft; movementDefaults?: MovementDraftDefaults; onDraftChange?: (draft: PerformanceDraft) => void;
   saving: boolean;
   progress: WorkoutProgress; onReviewVideo?: (start: number, end: number) => void;
-  onSave: (draft: PerformanceDraft) => void; onClose: () => void;
+  onSave: (draft: PerformanceDraft, advance?: boolean) => void; onClose: () => void;
 }) {
   const [draft, setDraft] = useState(() => initialDraft ?? performanceDraft(interval, record, null, movementDefaults));
   const update = <K extends keyof PerformanceDraft>(key: K, value: PerformanceDraft[K]) =>
@@ -70,6 +96,15 @@ function RecordEditor({ interval, progress, record, initialDraft, movementDefaul
   const valid = confirmedPerformanceInput(interval, draft, progress) != null;
   const start = Number(draft.start), end = Number(draft.end);
   const canReview = draft.start.trim() !== "" && draft.end.trim() !== "" && (outcome === "rest" ? restSelectionCovered(interval, start, end, progress) : performanceSelectionCovered(interval, start, end, draft.measurement, progress));
+  const submitAndAdvance = () => {
+    if (saving) return;
+    const reviewedDraft = { ...draft, reviewed: true };
+    setDraft(reviewedDraft);
+    onDraftChange?.(reviewedDraft);
+    if (confirmedPerformanceInput(interval, reviewedDraft, progress) != null) {
+      onSave(reviewedDraft, true);
+    }
+  };
   return <View style={styles.editor}>
     <Text style={styles.text}>{label("reviewHelp")}</Text>
     <View accessibilityRole="radiogroup" style={styles.gap}>
@@ -110,7 +145,17 @@ function RecordEditor({ interval, progress, record, initialDraft, movementDefaul
     {onReviewVideo && <Pressable accessibilityRole="button" disabled={!canReview} onPress={() => onReviewVideo(start, end)} style={[styles.button, !canReview && styles.disabled]}><Text style={styles.text}>{label("selectedPlay")}</Text></Pressable>}
     <Pressable accessibilityRole="checkbox" accessibilityLabel={label("reviewed")} accessibilityState={{ checked: draft.reviewed }} disabled={saving} onPress={() => update("reviewed", !draft.reviewed)} style={styles.button}><Text style={styles.text}>{draft.reviewed ? "☑" : "☐"} {label("reviewed")}</Text></Pressable>
     {draft.reviewed && !valid && <Text accessibilityRole="alert" style={styles.error}>{label("invalid")}</Text>}
-    <View style={styles.row}><Pressable accessibilityRole="button" disabled={!valid || saving} onPress={() => onSave(draft)} style={[styles.button, (!valid || saving) && styles.disabled]}><Text style={styles.text}>{label(saving ? "saving" : "save")}</Text></Pressable><Pressable accessibilityRole="button" disabled={saving} onPress={onClose} style={styles.button}><Text style={styles.text}>{label("cancel")}</Text></Pressable></View>
+    <View style={styles.row}>
+      <Pressable accessibilityRole="button" disabled={!valid || saving} onPress={() => onSave(draft, false)} style={[styles.button, (!valid || saving) && styles.disabled]}>
+        <Text style={styles.text}>{label(saving ? "saving" : "save")}</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" disabled={saving} onPress={submitAndAdvance} style={[styles.saveNextButton, saving && styles.disabled]}>
+        <Text style={styles.saveNextText}>{label("saveAndNext")}</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" disabled={saving} onPress={onClose} style={styles.button}>
+        <Text style={styles.text}>{label("cancel")}</Text>
+      </Pressable>
+    </View>
   </View>;
 }
 
@@ -143,8 +188,20 @@ function BenchmarkHistory({ data, sessionId }: { data: PerformanceBenchmarksResp
   </View>;
 }
 
-export function WorkoutProgressCard({ sessionId, profileId, onReviewVideo }: {
-  sessionId: string; profileId?: number; onReviewVideo?: (start: number, end: number) => void;
+export function WorkoutProgressCard({
+  sessionId,
+  profileId,
+  onReviewVideo,
+  wodDescription,
+  inputStatus,
+  onConfirmed,
+}: {
+  sessionId: string;
+  profileId?: number;
+  onReviewVideo?: (start: number, end: number) => void;
+  wodDescription?: string;
+  inputStatus?: HistoryInputStatus;
+  onConfirmed?: () => void;
 }) {
   useLocale();
   const scope = `${profileId}:${sessionId}`;
@@ -158,36 +215,86 @@ export function WorkoutProgressCard({ sessionId, profileId, onReviewVideo }: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [selected, setSelected] = useState<string>();
+  const [hideRest, setHideRest] = useState(false);
+  const [autoReviewVideo, setAutoReviewVideo] = useState(false);
   const [benchmarks, setBenchmarks] = useState<PerformanceBenchmarksResponse>();
   const [benchmarkError, setBenchmarkError] = useState(false);
   const [movement, setMovement] = useState("");
   const [revision, setRevision] = useState(0);
   const draftsRef = useRef<Record<string, PerformanceDraft>>({});
   const movementDefaultsRef = useRef<Record<string, MovementDraftDefaults>>({});
+
   useEffect(() => {
     const number = ++request.current;
-    draftsRef.current = {}; movementDefaultsRef.current = {};
-    setData(undefined); setSelected(undefined); setBenchmarks(undefined); setMovement(""); setNotice(""); setError(""); setSaving(false); setBenchmarkError(false);
+    draftsRef.current = {};
+    movementDefaultsRef.current = {};
+    setData(undefined);
+    setSelected(undefined);
+    setHideRest(false);
+    setAutoReviewVideo(false);
+    setBenchmarks(undefined);
+    setMovement("");
+    setNotice("");
+    setError("");
+    setSaving(false);
+    setBenchmarkError(false);
     if (!expanded || !profileId) return;
     const controller = new AbortController();
     setLoading(true);
-    getWorkoutProgress(sessionId, controller.signal).then(r => { if (request.current === number) setData(r); }).catch(() => { if (request.current === number) setError(label("failed")); }).finally(() => { if (request.current === number) setLoading(false); });
+    getWorkoutProgress(sessionId, controller.signal)
+      .then(r => { if (request.current === number) setData(r); })
+      .catch(() => { if (request.current === number) setError(label("failed")); })
+      .finally(() => { if (request.current === number) setLoading(false); });
     return () => { ++request.current; controller.abort(); };
   }, [scope, sessionId, profileId, expanded, revision]);
+
   useEffect(() => {
-    setBenchmarks(undefined); setBenchmarkError(false);
+    setBenchmarks(undefined);
+    setBenchmarkError(false);
     if (!expanded || !profileId || !movement) return;
-    const controller = new AbortController(); let active = true;
-    getPerformanceBenchmarks(profileId, movement, controller.signal).then(r => { if (active) setBenchmarks(r); }).catch(() => { if (active) setBenchmarkError(true); });
+    const controller = new AbortController();
+    let active = true;
+    getPerformanceBenchmarks(profileId, movement, controller.signal)
+      .then(r => { if (active) setBenchmarks(r); })
+      .catch(() => { if (active) setBenchmarkError(true); });
     return () => { active = false; controller.abort(); };
   }, [scope, profileId, movement, expanded, data]);
-  const save = async (interval: WorkoutProgressInterval, draft: PerformanceDraft) => {
+
+  const progressIntervals = useMemo(
+    () => (data?.progress ? timelineProgressIntervals(data.progress, data.records) : []),
+    [data],
+  );
+  const exerciseIntervals = useMemo(
+    () => progressIntervals.filter(row => row.activity === "exercise").sort((a, b) => a.start_secs - b.start_secs),
+    [progressIntervals],
+  );
+  const confirmedExerciseCount = useMemo(
+    () => exerciseIntervals.filter(row => findCoveringConfirmedRecord(row, data?.records ?? []) != null).length,
+    [exerciseIntervals, data?.records],
+  );
+  const unconfirmedExerciseIntervals = useMemo(
+    () => exerciseIntervals.filter(row => findCoveringConfirmedRecord(row, data?.records ?? []) == null),
+    [exerciseIntervals, data?.records],
+  );
+  const restIntervalCount = useMemo(
+    () => progressIntervals.filter(row => row.activity === "rest").length,
+    [progressIntervals],
+  );
+  const batchConfirmCandidates = useMemo(
+    () => buildBatchConfirmableRecords(data?.progress, data?.records ?? [], wodDescription, movementDefaultsRef.current),
+    [data?.progress, data?.records, wodDescription],
+  );
+
+  const save = async (interval: WorkoutProgressInterval, draft: PerformanceDraft, advance = false) => {
     const record = confirmedPerformanceInput(interval, draft, data?.progress ?? undefined);
     if (!record || !data?.progress || saving) return;
+    const submittedSource = data.progress.source_version;
     const number = request.current;
-    setSaving(true); setError(""); setNotice("");
+    setSaving(true);
+    setError("");
+    setNotice("");
     try {
-      const result = await confirmPerformanceRecords(sessionId, { source_version: data.progress.source_version, records: [record] });
+      const result = await confirmPerformanceRecords(sessionId, { source_version: submittedSource, records: [record] });
       if (number !== request.current || activeScope.current !== scope) return;
       delete draftsRef.current[interval.id];
       const outcome = normalizePerformanceOutcome(record.outcome);
@@ -200,30 +307,272 @@ export function WorkoutProgressCard({ sessionId, profileId, onReviewVideo }: {
           technique: draft.technique,
         };
       }
-      setData(result); setSelected(undefined);
-      if (outcome !== "rest" && interval.movement?.trim()) setMovement(interval.movement);
-      setNotice(label("saved"));
+      const nextInterval = advance && result.progress?.source_version === submittedSource
+        ? timelineProgressIntervals(result.progress, result.records)
+          .filter(row =>
+            row.activity === "exercise" &&
+            row.id !== interval.id &&
+            row.id !== record.interval_id &&
+            row.start_secs >= record.end_secs - 1e-6 &&
+            !findCoveringConfirmedRecord(row, result.records),
+          )
+          .sort((a, b) => a.start_secs - b.start_secs)[0]
+        : undefined;
+      setData(result);
+      setSelected(nextInterval?.id);
+      if (nextInterval?.movement?.trim()) {
+        setMovement(nextInterval.movement.trim());
+      } else if (outcome !== "rest" && interval.movement?.trim()) {
+        setMovement(interval.movement);
+      }
+      setNotice(
+        advance && !nextInterval
+          ? label("savedNoMoreUnconfirmed")
+          : label("saved"),
+      );
+      onConfirmed?.();
+      if (
+        nextInterval &&
+        autoReviewVideo &&
+        onReviewVideo &&
+        Number.isFinite(nextInterval.start_secs)
+      ) {
+        onReviewVideo(nextInterval.start_secs, nextInterval.end_secs);
+      }
     } catch (e) {
       if (number !== request.current || activeScope.current !== scope) return;
       if ((e as { status?: number })?.status === 409) {
         draftsRef.current = {};
-        setSelected(undefined); setBenchmarks(undefined); setError(label("stale"));
-        try { const latest = await getWorkoutProgress(sessionId); if (number === request.current && activeScope.current === scope) { setData(latest); setMovement(""); } }
-        catch { /* Keep the review notice; the explicit reload remains available. */ }
-      } else setError(label("failed"));
-    } finally { if (number === request.current && activeScope.current === scope) setSaving(false); }
+        setSelected(undefined);
+        setBenchmarks(undefined);
+        setError(label("stale"));
+        try {
+          const latest = await getWorkoutProgress(sessionId);
+          if (number === request.current && activeScope.current === scope) {
+            setData(latest);
+            setMovement("");
+          }
+        } catch {
+          /* Keep the review notice; the explicit reload remains available. */
+        }
+      } else {
+        setError(label("failed"));
+      }
+    } finally {
+      if (number === request.current && activeScope.current === scope) setSaving(false);
+    }
   };
+
+  const executeBatchConfirm = async () => {
+    if (!data?.progress || batchConfirmCandidates.length === 0 || saving) return;
+    const submittedSource = data.progress.source_version;
+    const count = batchConfirmCandidates.length;
+    const number = request.current;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await confirmPerformanceRecords(sessionId, {
+        source_version: submittedSource,
+        records: batchConfirmCandidates,
+      });
+      if (number !== request.current || activeScope.current !== scope) return;
+      draftsRef.current = {};
+      setData(result);
+      setSelected(undefined);
+      setNotice(label("batchConfirmedNotice", { count }));
+      onConfirmed?.();
+    } catch (e) {
+      if (number !== request.current || activeScope.current !== scope) return;
+      if ((e as { status?: number })?.status === 409) {
+        draftsRef.current = {};
+        setSelected(undefined);
+        setBenchmarks(undefined);
+        setError(label("stale"));
+        try {
+          const latest = await getWorkoutProgress(sessionId);
+          if (number === request.current && activeScope.current === scope) {
+            setData(latest);
+            setMovement("");
+          }
+        } catch {
+          /* Keep the review notice; the explicit reload remains available. */
+        }
+      } else {
+        setError(label("failed"));
+      }
+    } finally {
+      if (number === request.current && activeScope.current === scope) setSaving(false);
+    }
+  };
+
+  const requestBatchConfirm = () => {
+    if (batchConfirmCandidates.length === 0 || saving) return;
+    Alert.alert(
+      label("batchConfirmTitle"),
+      label("batchConfirmBody", { count: batchConfirmCandidates.length }),
+      [
+        { text: t("common.cancel"), style: "cancel" },
+        {
+          text: label("batchConfirmAction"),
+          onPress: () => {
+            void executeBatchConfirm();
+          },
+        },
+      ],
+    );
+  };
+
+  const jumpToNextUnconfirmed = () => {
+    if (unconfirmedExerciseIntervals.length === 0) return;
+    const currentIndex = selected
+      ? exerciseIntervals.findIndex(row => row.id === selected)
+      : -1;
+    const nextAfterSelected =
+      currentIndex >= 0
+        ? unconfirmedExerciseIntervals.find(
+            row => row.start_secs > exerciseIntervals[currentIndex].start_secs,
+          )
+        : undefined;
+    const target = nextAfterSelected ?? unconfirmedExerciseIntervals[0];
+    setSelected(target.id);
+    if (target.movement?.trim()) setMovement(target.movement.trim());
+    setNotice("");
+    if (
+      autoReviewVideo &&
+      onReviewVideo &&
+      Number.isFinite(target.start_secs)
+    ) {
+      onReviewVideo(target.start_secs, target.end_secs);
+    }
+  };
+
   if (!profileId) return null;
+  const progressPct =
+    exerciseIntervals.length > 0
+      ? Math.round((confirmedExerciseCount / exerciseIntervals.length) * 100)
+      : 0;
+
   return <View style={styles.card}>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(v => !v)}><Text style={styles.title}>{label("title")} · {expanded ? "−" : "+"}</Text></Pressable>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+      onPress={() => setExpanded(v => !v)}
+      style={styles.accordionHeader}
+    >
+      <Text style={styles.title}>{label("title")} · {expanded ? "−" : "+"}</Text>
+      {inputStatus && inputStatus.exercise_interval_count > 0 && (
+        <View
+          style={[
+            styles.headerStatusChip,
+            inputStatus.performance_missing
+              ? styles.headerStatusChipWarning
+              : styles.headerStatusChipConfirmed,
+          ]}
+        >
+          <Text
+            style={[
+              styles.headerStatusChipText,
+              inputStatus.performance_missing
+                ? styles.headerStatusChipWarningText
+                : styles.headerStatusChipConfirmedText,
+            ]}
+          >
+            {inputStatus.performance_missing
+              ? label("collapsedUnconfirmed", {
+                  confirmed: inputStatus.confirmed_interval_count,
+                  total: inputStatus.exercise_interval_count,
+                })
+              : label("collapsedConfirmed", {
+                  confirmed: inputStatus.confirmed_interval_count,
+                  total: inputStatus.exercise_interval_count,
+                })}
+          </Text>
+        </View>
+      )}
+    </Pressable>
     {expanded && <>
       <Text style={styles.text}>{label("boundary")}</Text>
       {loading && <ActivityIndicator accessibilityLabel={label("loading")} color={T.electricBlue} />}
       {!!error && <><Text accessibilityRole="alert" style={styles.error}>{error}</Text><Pressable accessibilityRole="button" onPress={() => setRevision(v => v + 1)} style={styles.button}><Text style={styles.text}>{label("refresh")}</Text></Pressable></>}
       {!!notice && <Text style={styles.text}>{notice}</Text>}
       {data && !data.progress && <Text style={styles.text}>{label("unavailable")}</Text>}
-      {data && timelineProgressIntervals(data.progress, data.records).map(interval => {
+
+      {exerciseIntervals.length > 0 && (
+        <View testID="mobile-confirmation-progress-bar" style={styles.progressBox}>
+          <View style={styles.headerRow}>
+            <Text style={styles.progressTitle}>
+              {label("progressCount", {
+                confirmed: confirmedExerciseCount,
+                total: exerciseIntervals.length,
+              })}
+            </Text>
+            <Text style={styles.progressMeta}>
+              {unconfirmedExerciseIntervals.length === 0
+                ? label("allConfirmed")
+                : label("remainingCount", { count: unconfirmedExerciseIntervals.length })}
+            </Text>
+          </View>
+          <View style={styles.progressTrack}>
+            <View style={[styles.progressFill, { width: `${progressPct}%` }]} />
+          </View>
+          <View style={styles.row}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={unconfirmedExerciseIntervals.length === 0 || saving}
+              onPress={jumpToNextUnconfirmed}
+              style={[
+                styles.progressActionButton,
+                (unconfirmedExerciseIntervals.length === 0 || saving) && styles.disabled,
+              ]}
+            >
+              <Text style={styles.text}>{label("jumpNextUnconfirmed")}</Text>
+            </Pressable>
+            {restIntervalCount > 0 && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: hideRest }}
+                onPress={() => setHideRest(prev => !prev)}
+                style={[styles.progressActionButton, hideRest && styles.selected]}
+              >
+                <Text style={styles.text}>
+                  {hideRest
+                    ? label("showRest", { count: restIntervalCount })
+                    : label("hideRest", { count: restIntervalCount })}
+                </Text>
+              </Pressable>
+            )}
+            {batchConfirmCandidates.length > 0 && (
+              <Pressable
+                accessibilityRole="button"
+                disabled={saving}
+                onPress={requestBatchConfirm}
+                style={[styles.batchButton, saving && styles.disabled]}
+              >
+                <Text style={styles.saveNextText}>
+                  {label("batchConfirm", { count: batchConfirmCandidates.length })}
+                </Text>
+              </Pressable>
+            )}
+            {onReviewVideo && (
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityState={{ checked: autoReviewVideo }}
+                onPress={() => setAutoReviewVideo(prev => !prev)}
+                style={[styles.progressActionButton, autoReviewVideo && styles.selected]}
+              >
+                <Text style={[styles.text, autoReviewVideo && styles.selectedText]}>
+                  {label(autoReviewVideo ? "autoReviewVideoOn" : "autoReviewVideoOff")}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+      )}
+
+      {data && progressIntervals.map(interval => {
         if (interval.activity === "rest") {
+          if (hideRest) return null;
           return <View key={interval.id} testID={`rest-interval-${interval.id}`} style={styles.restRow}>
             <Text style={styles.restText}>{progressTime(interval.start_secs)}–{progressTime(interval.end_secs)} · {label("rest")}</Text>
             {onReviewVideo && <Pressable accessibilityRole="button" onPress={() => onReviewVideo(interval.start_secs, interval.end_secs)} style={styles.compactButton}><Text style={styles.restText}>{label("play")}</Text></Pressable>}
@@ -232,10 +581,21 @@ export function WorkoutProgressCard({ sessionId, profileId, onReviewVideo }: {
         const record = data.records.find(r => r.interval_id === interval.id);
         const coveringConfirmed = findCoveringConfirmedRecord(interval, data.records);
         const isConfirmed = coveringConfirmed != null;
-        return <View key={interval.id} testID={`exercise-interval-${interval.id}`} style={[styles.editor, isConfirmed && styles.confirmedEditor]}>
+        const isNeedsConfirmation = !isConfirmed && record?.status === "needs_confirmation";
+        return <View key={interval.id} testID={`exercise-interval-${interval.id}`} style={[styles.editor, isConfirmed && styles.confirmedEditor, isNeedsConfirmation && styles.needsConfirmEditor]}>
           <View style={styles.headerRow}>
             <Text style={styles.title}>{progressTime(interval.start_secs)}–{progressTime(interval.end_secs)} · {interval.movement || label("unknown")}</Text>
-            {isConfirmed && <Text style={styles.confirmedBadge}>✓ {label("confirmed")}</Text>}
+            {isConfirmed ? (
+              <Text style={styles.confirmedBadge}>✓ {label("confirmed")}</Text>
+            ) : isNeedsConfirmation ? (
+              <View style={styles.needsConfirmBadge}>
+                <Text style={styles.needsConfirmText}>{label("needsConfirmation")}</Text>
+              </View>
+            ) : (
+              <View style={styles.aiObservedBadge}>
+                <Text style={styles.aiObservedText}>{label("aiObservedUnconfirmed")}</Text>
+              </View>
+            )}
           </View>
           {interval.activity === "exercise" && <>
             <Text style={styles.text}>{label("observedReps", { count: observedReps(interval) ?? label("unknown") })}</Text>
@@ -248,7 +608,7 @@ export function WorkoutProgressCard({ sessionId, profileId, onReviewVideo }: {
             {interval.activity === "exercise" && interval.movement && <Pressable accessibilityRole="button" onPress={() => setMovement(interval.movement!)} style={styles.button}><Text style={styles.text}>{label("benchmarks")}</Text></Pressable>}
           </View>
           <ObservationEvidence interval={interval} />
-          {selected === interval.id && <RecordEditor key={`${data.progress?.source_version}:${interval.id}`} interval={interval} progress={data.progress!} record={record ?? coveringConfirmed} initialDraft={draftsRef.current[interval.id]} movementDefaults={rememberedMovementDefaults(interval.movement, data.records, movementDefaultsRef.current)} onDraftChange={nextDraft => { draftsRef.current[interval.id] = nextDraft; if (interval.movement?.trim()) { movementDefaultsRef.current[interval.movement.trim().toLowerCase()] = { loadMode: nextDraft.loadMode, weight: nextDraft.weight, unit: nextDraft.unit, basis: nextDraft.basis, technique: nextDraft.technique }; } }} saving={saving} onSave={draft => void save(interval, draft)} onClose={() => setSelected(undefined)} onReviewVideo={onReviewVideo} />}
+          {selected === interval.id && <RecordEditor key={`${data.progress?.source_version}:${interval.id}`} interval={interval} progress={data.progress!} record={record ?? coveringConfirmed} initialDraft={draftsRef.current[interval.id]} movementDefaults={rememberedMovementDefaults(interval.movement, data.records, movementDefaultsRef.current)} onDraftChange={nextDraft => { draftsRef.current[interval.id] = nextDraft; if (interval.movement?.trim()) { movementDefaultsRef.current[interval.movement.trim().toLowerCase()] = { loadMode: nextDraft.loadMode, weight: nextDraft.weight, unit: nextDraft.unit, basis: nextDraft.basis, technique: nextDraft.technique }; } }} saving={saving} onSave={(draft, advance) => void save(interval, draft, advance)} onClose={() => setSelected(undefined)} onReviewVideo={onReviewVideo} />}
         </View>;
       })}
       {data?.progress?.unassessed.filter(isDisplayableProgressGap).map((gap, i) => <Text key={i} style={styles.error}>{label("unassessed")} · {label(gap.clock === "capture" ? "captureClock" : "mediaClock")} {progressTime(gap.start_secs)}–{progressTime(gap.end_secs)} · {label("unknown")}</Text>)}
@@ -258,6 +618,7 @@ export function WorkoutProgressCard({ sessionId, profileId, onReviewVideo }: {
     </>}
   </View>;
 }
+
 const styles = StyleSheet.create({
   card: {
     backgroundColor: T.surfaceMuted,
@@ -267,6 +628,90 @@ const styles = StyleSheet.create({
     padding: 12,
     marginVertical: 8,
     gap: 10,
+  },
+  accordionHeader: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  headerStatusChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  headerStatusChipWarning: {
+    backgroundColor: T.statusWarningBg,
+    borderColor: T.statusWarningBorder,
+  },
+  headerStatusChipConfirmed: {
+    backgroundColor: T.statusFreshBg,
+    borderColor: T.statusFreshBorder,
+  },
+  headerStatusChipText: {
+    fontSize: 11,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+  headerStatusChipWarningText: {
+    color: T.statusWarning,
+  },
+  headerStatusChipConfirmedText: {
+    color: T.statusFresh,
+  },
+  progressBox: {
+    backgroundColor: T.surface,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: T.border,
+    padding: 10,
+    gap: 8,
+  },
+  progressTitle: {
+    color: T.ink,
+    fontSize: 12,
+    fontWeight: "800",
+    flexShrink: 1,
+  },
+  progressMeta: {
+    color: T.inkSecondary,
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  progressTrack: {
+    height: 8,
+    width: "100%",
+    borderRadius: 4,
+    backgroundColor: T.surfaceContainer,
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: "100%",
+    borderRadius: 4,
+    backgroundColor: T.statusFresh,
+  },
+  progressActionButton: {
+    minHeight: 40,
+    justifyContent: "center",
+    paddingVertical: 8,
+    paddingHorizontal: 11,
+    borderWidth: 1,
+    borderColor: T.borderStrong,
+    borderRadius: 8,
+    backgroundColor: T.surface,
+  },
+  batchButton: {
+    minHeight: 40,
+    justifyContent: "center",
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: T.statusFreshBorder,
+    borderRadius: 8,
+    backgroundColor: T.statusFreshBg,
   },
   editor: {
     padding: 10,
@@ -279,6 +724,10 @@ const styles = StyleSheet.create({
   confirmedEditor: {
     borderColor: T.statusFreshBorder,
     backgroundColor: T.statusFreshBg,
+  },
+  needsConfirmEditor: {
+    borderColor: T.statusWarningBorder,
+    backgroundColor: T.statusWarningBg,
   },
   restRow: {
     flexDirection: "row",
@@ -303,9 +752,29 @@ const styles = StyleSheet.create({
   },
   headerRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 },
   confirmedBadge: { color: T.statusFresh, fontSize: 12, fontWeight: "700" },
+  needsConfirmBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: T.statusWarningBorder,
+    backgroundColor: T.statusWarningBg,
+  },
+  needsConfirmText: { color: T.statusWarning, fontSize: 11, fontWeight: "700", flexShrink: 1 },
+  aiObservedBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: T.borderStrong,
+    backgroundColor: T.surfaceMuted,
+  },
+  aiObservedText: { color: T.inkSecondary, fontSize: 11, fontWeight: "600", flexShrink: 1 },
   gap: { gap: 8 },
   title: { color: T.ink, fontWeight: "800", fontSize: 14, flexShrink: 1 },
   text: { color: T.inkSecondary, fontSize: 12, flexShrink: 1 },
+  selectedText: { color: T.electricBlue, fontWeight: "700" },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   field: { gap: 4, minWidth: 95 },
   input: {
@@ -323,6 +792,22 @@ const styles = StyleSheet.create({
     borderColor: T.borderStrong,
     borderRadius: 8,
     backgroundColor: T.surface,
+  },
+  saveNextButton: {
+    minHeight: 40,
+    justifyContent: "center",
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: T.statusFreshBorder,
+    borderRadius: 8,
+    backgroundColor: T.statusFreshBg,
+  },
+  saveNextText: {
+    color: T.statusFresh,
+    fontSize: 12,
+    fontWeight: "700",
+    flexShrink: 1,
   },
   selected: {
     backgroundColor: T.electricBlueBg,

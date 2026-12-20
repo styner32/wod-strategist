@@ -66,6 +66,24 @@ export type SessionFatigue =
   | InsufficientEvidenceSessionFatigue
   | LegacySessionFatigue;
 
+export type HistoryMissingFilter = "any" | "effort" | "performance";
+
+export interface HistoryInputStatus {
+  effort_eligible: boolean;
+  effort: number | null;
+  effort_missing: boolean;
+  exercise_interval_count: number;
+  confirmed_interval_count: number;
+  needs_confirmation_count: number;
+  performance_missing: boolean;
+}
+
+export interface HistoryAnalysisSummary {
+  status?: string;
+  result?: { overview?: string };
+  last_success?: { overview?: string };
+}
+
 export interface AnalysisResult {
   heart_rate?: HeartRateSummary;
   archived_at?: string | null;
@@ -74,6 +92,11 @@ export interface AnalysisResult {
   session_id: string;
   profile_id?: number;
   analysis_type: string; // "wod" | "injury_supplement"
+  workout_type?: string;
+  wod_description?: string;
+  workout_at?: string | null;
+  input_status?: HistoryInputStatus;
+  analysis_summary?: HistoryAnalysisSummary;
   status: string;
   output: string;
   injury_output?: string;
@@ -94,10 +117,14 @@ const inFlightHistoryRequests = new Map<string, Promise<AnalysisResult[]>>();
 export async function fetchAnalysisHistory(
   profileId: number,
   limit?: number,
+  missing?: HistoryMissingFilter,
 ): Promise<AnalysisResult[]> {
   const params = new URLSearchParams({ profile_id: String(profileId) });
   if (limit) {
     params.set("limit", String(limit));
+  }
+  if (missing) {
+    params.set("missing", missing);
   }
   const key = params.toString();
   const existing = inFlightHistoryRequests.get(key);

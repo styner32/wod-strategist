@@ -1,7 +1,8 @@
-import React, { useCallback, useRef } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import {
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -14,15 +15,27 @@ import { useLocalSearchParams } from "expo-router";
 
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
+import type { HistoryMissingFilter } from "@/features/wod/history";
 import { HistoryList, useHistoryData } from "@/features/wod/ui/HistoryList";
 
 const T = TacticalTheme.light;
 
+const FILTER_OPTIONS: { value: HistoryMissingFilter | undefined; labelKey: string }[] = [
+  { value: undefined, labelKey: "history.filterAll" },
+  { value: "any", labelKey: "history.filterInputNeeded" },
+  { value: "effort", labelKey: "history.filterEffortMissing" },
+  { value: "performance", labelKey: "history.filterPerformanceMissing" },
+];
+
 export default function HistoryScreen() {
   useLocale();
   const { focusSessionId } = useLocalSearchParams<{ focusSessionId?: string }>();
+  const [missingFilter, setMissingFilter] = useState<HistoryMissingFilter | undefined>(
+    undefined,
+  );
   const { data, loading, refreshing, onRefresh, onArchive } = useHistoryData({
     limit: focusSessionId ? 100 : undefined,
+    missing: missingFilter,
   });
 
   const scrollViewRef = useRef<ScrollView>(null);
@@ -63,6 +76,35 @@ export default function HistoryScreen() {
           <Text style={styles.subtitle}>{t("history.subtitle")}</Text>
         </View>
 
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.filterRow}
+          accessibilityRole="tablist"
+        >
+          {FILTER_OPTIONS.map((option) => {
+            const active = missingFilter === option.value;
+            return (
+              <Pressable
+                key={option.labelKey}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setMissingFilter(option.value)}
+                style={[styles.filterChip, active && styles.filterChipActive]}
+              >
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    active && styles.filterChipTextActive,
+                  ]}
+                >
+                  {t(option.labelKey)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
         <HistoryList
           data={data}
           loading={loading}
@@ -71,6 +113,8 @@ export default function HistoryScreen() {
           focusSessionId={focusSessionId}
           scrollViewRef={scrollViewRef}
           currentOffsetRef={currentOffsetRef}
+          missingFilter={missingFilter}
+          onClearMissingFilter={() => setMissingFilter(undefined)}
         />
       </ScrollView>
     </SafeAreaView>
@@ -88,7 +132,7 @@ const styles = StyleSheet.create({
     paddingBottom: 112,
   },
   topBar: {
-    marginBottom: 16,
+    marginBottom: 12,
     gap: 2,
   },
   eyebrowRow: {
@@ -136,5 +180,34 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     color: T.inkMuted,
     marginTop: 2,
+  },
+  filterRow: {
+    flexDirection: "row",
+    gap: 8,
+    paddingBottom: 14,
+  },
+  filterChip: {
+    minHeight: 38,
+    justifyContent: "center",
+    paddingHorizontal: 14,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: T.border,
+    backgroundColor: T.surface,
+  },
+  filterChipActive: {
+    borderWidth: 1.5,
+    borderColor: T.ink,
+    backgroundColor: T.volt,
+  },
+  filterChipText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: T.inkSecondary,
+    flexShrink: 1,
+  },
+  filterChipTextActive: {
+    color: T.voltInk,
+    fontWeight: "800",
   },
 });

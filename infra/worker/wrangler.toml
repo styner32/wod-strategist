@@ -3,5 +3,7 @@ main = "index.js"
 compatibility_date = "2024-01-01"
 
 routes = [
-  { pattern = "formbuddy.fit/api/*", zone_name = "formbuddy.fit" }
+  { pattern = "formbuddy.fit/api/*", zone_name = "formbuddy.fit" },
+  { pattern = "formbuddy.fit/mobile-preview", zone_name = "formbuddy.fit" },
+  { pattern = "formbuddy.fit/mobile-preview/*", zone_name = "formbuddy.fit" }
 ]

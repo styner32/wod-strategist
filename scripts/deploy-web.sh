@@ -10,8 +10,8 @@ echo "==> Building web SPA..."
 cd "$WEB_DIR"
 npm run build
 
-echo "==> Syncing dist/ to $BUCKET..."
-gsutil -m rsync -d -r dist/ "$BUCKET"
+echo "==> Syncing dist/ to $BUCKET (preserving mobile-preview/)..."
+gsutil -m rsync -d -r -x '^mobile-preview/' dist/ "$BUCKET"
 
 echo "==> Setting cache headers for hashed assets..."
 gsutil -m setmeta -h "Cache-Control:public, max-age=31536000, immutable" \
