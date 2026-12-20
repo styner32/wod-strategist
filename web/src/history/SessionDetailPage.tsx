@@ -585,6 +585,22 @@ export function SessionDetailPage() {
     },
   });
 
+  const retryPreparation = useMutation({
+    mutationFn: (target: { sessionId: string; profileId: number }) =>
+      historyApi.retryChunkPreparation(target.sessionId, target.profileId),
+    onSettled: async (_result, _error, { sessionId, profileId }) => {
+      const sessionKey = ["session-analysis", sessionId];
+      resetHistoryPolling(queryClient, sessionKey);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: sessionKey }),
+        queryClient.invalidateQueries({ queryKey: ["analysis", sessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["history-infinite", profileId] }),
+      ]);
+    },
+  });
+  const retryingThisSession = retryPreparation.variables?.sessionId === sessionId &&
+    retryPreparation.variables?.profileId === profileId;
+
   const reprocessSensorMutation = useMutation({
     mutationFn: (target: { sessionId: string; profileId: number }) =>
       historyApi.reprocessSensor(target.sessionId, target.profileId),
@@ -1188,6 +1204,26 @@ export function SessionDetailPage() {
 
       {isArchived && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">보관한 기록입니다. 피로도·훈련 부하·운동 비교에서 제외되며, 분석과 수정은 복원 후 사용할 수 있습니다. 영상과 저장된 결과, 스트레칭은 보존됩니다.</p>}
       {!isArchived && analysis?.automatic_processing_cancelled_at && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">자동 분석이 중단된 기록입니다. 복원으로 분석이 자동 재개되지는 않습니다. 필요한 경우 새 재분석을 직접 실행할 수 있습니다.</p>}
+
+      {sessionAnalysis?.chunk_preparation?.can_retry &&
+        sessionId && sessionId === analysis?.session_id && profileId === analysis.profile_id &&
+        analysis.status === "FAILED" && !isArchived && !analysis.automatic_processing_cancelled_at && (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/30 bg-warning/5 p-4 text-sm text-warning">
+            <p role="alert">
+              {retryingThisSession && retryPreparation.isError
+                ? "영상 준비 재시도를 요청하지 못했습니다."
+                : "운동 영상을 준비하는 중에 오류가 발생했습니다."}
+            </p>
+            <button
+              type="button"
+              disabled={retryingThisSession && retryPreparation.isPending}
+              onClick={() => retryPreparation.mutate({ sessionId, profileId })}
+              className="min-h-10 rounded-lg border border-current px-3 py-2 font-medium hover:bg-bg-tertiary disabled:opacity-50"
+            >
+              {retryingThisSession && retryPreparation.isPending ? "요청 중…" : "영상 준비 재시도"}
+            </button>
+          </div>
+        )}
 
       <SessionReviewWorkspace
         key={sessionId}

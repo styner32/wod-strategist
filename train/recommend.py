@@ -121,20 +121,27 @@ def infer_title_movements(title: str) -> tuple[list[str], list[str]]:
 
 def _score_candidate(
     movements: list[str],
+    cand_day: str,
     sim_days: dict[str, set[str]],
     sim_reps: dict[str, int],
 ) -> tuple[int, list[str]]:
     score = 0
     unlock_2nd: list[str] = []
+    same_day_boost: list[str] = []
     new_core: list[str] = []
     new_other: list[str] = []
     low_boost: list[str] = []
     for mov in movements:
-        d_cnt = len(sim_days.get(mov, ()))
+        existing_days = sim_days.get(mov, set())
+        d_cnt = len(existing_days)
         r_cnt = int(sim_reps.get(mov, 0))
-        if d_cnt == 1:
+        is_new_day = bool(cand_day) and cand_day not in existing_days
+        if d_cnt == 1 and is_new_day:
             score += 100 + min(60, int(round(10.0 * math.log2(1 + r_cnt))))
             unlock_2nd.append(mov)
+        elif d_cnt == 1:
+            score += 10 if r_cnt < 20 else 5
+            same_day_boost.append(mov)
         elif d_cnt == 0 and mov in CORE_MISSING_MOVEMENTS:
             score += 45
             new_core.append(mov)
@@ -155,6 +162,8 @@ def _score_candidate(
         reasons.append(", ".join(new_other) + " 신규 동작")
     if low_boost:
         reasons.append(", ".join(low_boost) + " 소수 보강")
+    if same_day_boost:
+        reasons.append(", ".join(same_day_boost) + " 같은 날 표본 보강")
     if not reasons and movements:
         reasons.append(", ".join(movements) + " 추가 일차 보강")
     return score, reasons
@@ -215,7 +224,7 @@ def recommend_sessions(catalog: dict, rows: list[dict], *, limit: int = 10) -> d
         for idx, cand in enumerate(remaining):
             if not cand["movements"]:
                 continue
-            sc, reasons = _score_candidate(cand["movements"], sim_days, sim_reps)
+            sc, reasons = _score_candidate(cand["movements"], cand["day"], sim_days, sim_reps)
             if sc <= 0:
                 continue
             key = (-sc, -cand["sort"], cand["sid"])
@@ -297,5 +306,5 @@ def format_recommendations(result: dict, *, profile: int = 1, cmd_count: int = 5
     lines.append("")
     lines.append(f"실행 명령 (상위 {len(top)}건):")
     lines.append(f"  python3 train/run.py{prof_flag} sync {sess_args}")
-    lines.append(f"  train/.venv/bin/python train/run.py{prof_flag} pose --include-bouts --fast --qa-per-session 0")
+    lines.append(f"  train/.venv/bin/python train/run.py{prof_flag} pose {sess_args} --include-bouts --fast --qa-per-session 0")
     return "\n".join(lines)

@@ -35,6 +35,15 @@ REST_CLASS = "Rest"
 LEFT_RIGHT_PAIRS = ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16))
 
 
+def _is_rest_label(label: str) -> bool:
+    return str(label or "").strip().casefold() in ("rest", "휴식")
+
+
+def _canonical_movement(label: str) -> str:
+    cleaned = str(label or "").strip()
+    return REST_CLASS if _is_rest_label(cleaned) else cleaned
+
+
 def _label_fingerprint(pairs, *, feature_version: int = COUNTER_PREPROCESS_VERSION) -> str:
     items = sorted((str(rid), str(mov or "").strip()) for rid, mov in pairs)
     payload = {"feature_version": int(feature_version), "pairs": items}
@@ -149,11 +158,32 @@ def load_bout_tensors(
         present = np.asarray(z["target_present"], dtype=bool)
         if len(present) < 2:
             return None
-        coverage = float(z["target_coverage"]) if "target_coverage" in z else float(present.mean())
-        if not math.isfinite(coverage) or coverage < min_coverage:
-            return None
         kp_rel = np.asarray(z["keypoints_rel"], dtype=np.float32)
         frame_times = np.asarray(z["frame_times"], dtype=np.float32)
+        if "core_offset_start" in z and "core_offset_end" in z:
+            core_start = float(z["core_offset_start"])
+            core_end = float(z["core_offset_end"])
+        elif bout.get("core_offset_start") is not None and bout.get("core_offset_end") is not None:
+            core_start = float(bout["core_offset_start"])
+            core_end = float(bout["core_offset_end"])
+        elif bout.get("start_sec") is not None and bout.get("end_sec") is not None and bout.get("clip_start_sec") is not None:
+            cs_off = float(bout["clip_start_sec"])
+            core_start = float(bout["start_sec"]) - cs_off
+            core_end = float(bout["end_sec"]) - cs_off
+        else:
+            core_start = 0.0
+            core_end = 0.0
+    if core_end > core_start:
+        cmask = (frame_times >= core_start - 1e-6) & (frame_times < core_end - 1e-6)
+        if not np.any(cmask):
+            cmask = (frame_times >= core_start - 1e-6) & (frame_times <= core_end + 1e-6)
+        if not np.any(cmask):
+            return None
+        coverage = float(present[cmask].mean())
+    else:
+        coverage = float(present.mean())
+    if not math.isfinite(coverage) or coverage < min_coverage:
+        return None
 
     dur = float(frame_times[-1]) if len(frame_times) else 0.0
     if dur <= 0.0:
@@ -252,16 +282,26 @@ def load_bout_tensors(
 
 
 def resolve_bout_reps(bout: dict, session_rows: list[dict] | None = None) -> list[dict]:
-    """Attach review decisions and relabeled movement names onto bout rep_events."""
+    """Attach review decisions and relabeled movement names onto bout rep_events 1-to-1."""
     bout_id = bout.get("id", "")
     clip_start = float(bout.get("clip_start_sec", 0.0))
-    by_span: dict[tuple[float, float], list[dict]] = {}
-    for row in session_rows or ():
-        key = (round(float(row.get("start_sec", 0.0)), 2), round(float(row.get("end_sec", 0.0)), 2))
-        by_span.setdefault(key, []).append(row)
+    rows_list = list(session_rows or ())
 
-    resolved = []
-    for ev in bout.get("rep_events") or ():
+    def _row_orig_mov(row: dict) -> str:
+        return _canonical_movement(row.get("original_movement", row.get("movement", "")))
+
+    row_by_id: dict[str, int] = {}
+    by_span: dict[tuple[float, float], list[int]] = {}
+    for idx, row in enumerate(rows_list):
+        rid = str(row.get("id") or "").strip()
+        if rid and rid not in row_by_id:
+            row_by_id[rid] = idx
+        key = (round(float(row.get("start_sec", 0.0)), 2), round(float(row.get("end_sec", 0.0)), 2))
+        by_span.setdefault(key, []).append(idx)
+
+    valid_events = []
+    span_event_counts: Counter[tuple[float, float]] = Counter()
+    for ev_idx, ev in enumerate(bout.get("rep_events") or ()):
         s = float(ev.get("start_sec", 0.0))
         e = float(ev.get("end_sec", 0.0))
         if e <= s:
@@ -270,22 +310,60 @@ def resolve_bout_reps(bout: dict, session_rows: list[dict] | None = None) -> lis
         le = float(ev.get("local_end_sec", e - clip_start))
         if le <= ls:
             continue
-        ev_mov = str(ev.get("movement", "")).strip()
-        cands = by_span.get((round(s, 2), round(e, 2)), [])
-        match = None
-        if len(cands) == 1:
-            match = cands[0]
-        elif len(cands) > 1:
-            match = (
-                next((r for r in cands if bout_id and r.get("bout_id") == bout_id), None)
-                or next((r for r in cands if str(r.get("original_movement", r.get("movement", ""))).strip() == ev_mov), None)
-                or cands[0]
-            )
+        ev_mov_raw = str(ev.get("movement", "")).strip()
+        ev_mov = _canonical_movement(ev_mov_raw)
+        span = (round(s, 2), round(e, 2))
+        sample_id = str(ev.get("sample_id") or "").strip()
+        valid_events.append((ev_idx, s, e, ls, le, ev_mov, span, sample_id))
+        span_event_counts[span] += 1
+
+    used_indices: set[int] = set()
+    event_match: dict[int, tuple[int | None, bool]] = {}
+
+    # Pass 1: exact sample_id binding (1-to-1).
+    for ev_idx, _s, _e, _ls, _le, _ev_mov, _span, sample_id in valid_events:
+        if sample_id and sample_id in row_by_id:
+            r_idx = row_by_id[sample_id]
+            if r_idx not in used_indices:
+                event_match[ev_idx] = (r_idx, False)
+                used_indices.add(r_idx)
+
+    # Pass 2: deterministic (span, original_movement) 1-to-1 binding; defer when ambiguous.
+    remaining = [ev for ev in valid_events if ev[0] not in event_match]
+    remaining.sort(key=lambda item: (item[6], item[5], item[0]))
+    for ev_idx, _s, _e, _ls, _le, ev_mov, span, _sample_id in remaining:
+        avail = [i for i in by_span.get(span, ()) if i not in used_indices]
+        mov_matches = [i for i in avail if _row_orig_mov(rows_list[i]) == ev_mov]
+        match_idx: int | None = None
+        ambiguous = False
+        if len(mov_matches) == 1:
+            match_idx = mov_matches[0]
+        elif len(mov_matches) > 1:
+            bout_matches = [i for i in mov_matches if bout_id and rows_list[i].get("bout_id") == bout_id]
+            if len(bout_matches) == 1:
+                match_idx = bout_matches[0]
+            else:
+                ambiguous = True
+        elif span_event_counts[span] == 1 and len(avail) == 1 and "original_movement" not in rows_list[avail[0]]:
+            # Legacy single relabeled row without original_movement metadata.
+            match_idx = avail[0]
+        if match_idx is not None:
+            used_indices.add(match_idx)
+        event_match[ev_idx] = (match_idx, ambiguous)
+
+    resolved = []
+    for ev_idx, s, e, ls, le, ev_mov, _span, _sample_id in valid_events:
+        match_idx, ambiguous = event_match[ev_idx]
+        match = rows_list[match_idx] if match_idx is not None else None
         decision = str(match.get("decision", "pending")) if match is not None else "pending"
-        movement = str(match.get("movement", ev_mov)).strip() if match is not None else ev_mov
+        raw_orig_mov = str(match.get("original_movement", ev_mov)).strip() if match is not None else ev_mov
+        movement = _canonical_movement(match.get("movement", ev_mov)) if match is not None else ev_mov
         resolved.append({
+            "sample_id": str(match.get("id") or "") if match is not None else "",
             "movement": movement,
+            "original_movement": _canonical_movement(raw_orig_mov),
             "decision": decision,
+            "ambiguous": ambiguous,
             "start_sec": s,
             "end_sec": e,
             "local_start_sec": ls,
@@ -295,13 +373,19 @@ def resolve_bout_reps(bout: dict, session_rows: list[dict] | None = None) -> lis
     # N02 runtime recovery: fill overlapping rep rows omitted by older v2 bouts.json exports.
     bout_start = float(bout.get("start_sec", 0.0))
     bout_end = float(bout.get("end_sec", 0.0))
-    if session_rows and bout_end > bout_start:
-        seen_spans = {(round(r["start_sec"], 2), round(r["end_sec"], 2)) for r in resolved}
-        for row in session_rows:
+    if rows_list and bout_end > bout_start:
+        seen_keys = {
+            (round(r["start_sec"], 2), round(r["end_sec"], 2), _canonical_movement(r["original_movement"]))
+            for r in resolved
+        }
+        grouped_unused: dict[tuple[float, float, str], list[dict]] = {}
+        for idx, row in enumerate(rows_list):
+            if idx in used_indices:
+                continue
             if row.get("rest_source"):
                 continue
-            orig_mov = str(row.get("original_movement", row.get("movement", ""))).strip()
-            if not orig_mov or orig_mov.casefold() in ("rest", "휴식"):
+            orig_mov = _row_orig_mov(row)
+            if not orig_mov or _is_rest_label(orig_mov):
                 continue
             rs = float(row.get("start_sec", 0.0))
             re_ = float(row.get("end_sec", 0.0))
@@ -309,24 +393,35 @@ def resolve_bout_reps(bout: dict, session_rows: list[dict] | None = None) -> lis
                 continue
             if not (rs < bout_end - 1e-6 and re_ > bout_start + 1e-6):
                 continue
-            span_key = (round(rs, 2), round(re_, 2))
-            if span_key in seen_spans:
+            key = (round(rs, 2), round(re_, 2), orig_mov)
+            if key in seen_keys:
                 continue
-            ls = round(rs - clip_start, 4)
-            le = round(re_ - clip_start, 4)
-            if le <= ls:
-                continue
-            resolved.append({
-                "movement": str(row.get("movement", orig_mov)).strip(),
-                "decision": str(row.get("decision", "pending")),
-                "start_sec": rs,
-                "end_sec": re_,
-                "local_start_sec": ls,
-                "local_end_sec": le,
-            })
-            seen_spans.add(span_key)
+            grouped_unused.setdefault(key, []).append(row)
+        for key in sorted(grouped_unused):
+            group = grouped_unused[key]
+            amb = len(group) > 1
+            for row in group:
+                rs = float(row.get("start_sec", 0.0))
+                re_ = float(row.get("end_sec", 0.0))
+                ls = round(rs - clip_start, 4)
+                le = round(re_ - clip_start, 4)
+                if le <= ls:
+                    continue
+                orig_mov = key[2]
+                resolved.append({
+                    "sample_id": str(row.get("id") or ""),
+                    "movement": _canonical_movement(row.get("movement", orig_mov)),
+                    "original_movement": orig_mov,
+                    "decision": "pending" if amb else str(row.get("decision", "pending")),
+                    "ambiguous": amb,
+                    "start_sec": rs,
+                    "end_sec": re_,
+                    "local_start_sec": ls,
+                    "local_end_sec": le,
+                })
+            seen_keys.add(key)
 
-    resolved.sort(key=lambda r: (r["local_start_sec"], r["local_end_sec"], r["movement"]))
+    resolved.sort(key=lambda r: (r["local_start_sec"], r["local_end_sec"], r["original_movement"], r["movement"], r["sample_id"]))
     return resolved
 
 
@@ -339,6 +434,8 @@ def _rep_has_visible_supervision(
     end_inclusive: bool = True,
     min_rep_vis_frac: float = 0.2,
     check_owner: bool = True,
+    min_center_vis_frac: float = 0.50,
+    check_center: bool = True,
 ) -> bool:
     ls = float(rep["local_start_sec"])
     le = float(rep["local_end_sec"])
@@ -356,8 +453,22 @@ def _rep_has_visible_supervision(
     n_in = int(inside.sum())
     if n_in == 0:
         return False
-    n_vis = int((inside & (present > 0.5)).sum())
-    return n_vis >= 1 and (n_vis / n_in) >= min_rep_vis_frac
+    vis_mask = present > 0.5
+    n_vis = int((inside & vis_mask).sum())
+    if n_vis < 1 or (n_vis / n_in) < min_rep_vis_frac:
+        return False
+    if not check_center:
+        return True
+    sigma = float(np.clip(0.18 * (le - ls), 0.08, 0.30))
+    g = np.exp(-0.5 * ((t_grid - mid) / sigma) ** 2).astype(np.float32)
+    g_in = g * ((t_grid >= ls - 0.1) & (t_grid <= le + 0.1) & owned)
+    total_g = float(g_in.sum())
+    if total_g <= 1e-6:
+        return False
+    vis_g = float((g_in * vis_mask).sum())
+    owned_vis = owned & vis_mask
+    vis_peak = float(g[owned_vis].max()) if np.any(owned_vis) else 0.0
+    return (vis_g / total_g) >= min_center_vis_frac and vis_peak >= 0.50
 
 
 def build_bout_targets(
@@ -385,6 +496,9 @@ def build_bout_targets(
     count_mask = ((present > 0.5) & owned).astype(np.float32)
 
     active_reps = []
+    masked_spans: list[np.ndarray] = []
+    accepted_non_owned: list[tuple[dict, np.ndarray, str]] = []
+    accepted_owned: list[tuple[dict, np.ndarray, str]] = []
     for rep in reps:
         ls = float(rep["local_start_sec"])
         le = float(rep["local_end_sec"])
@@ -397,31 +511,51 @@ def build_bout_targets(
             or owner_local_end is None
             or _in_owner_span(mid, owner_local_start, owner_local_end, end_inclusive)
         )
-        mov = str(rep.get("movement", "")).strip()
+        mov = _canonical_movement(rep.get("movement", ""))
         dec = rep.get("decision", "pending")
-        if dec == "reject" or mov not in class_to_idx or mov == REST_CLASS:
-            cls_mask[inside] = 0.0
-            count_mask[inside] = 0.0
+        if rep.get("ambiguous") is True or dec == "reject" or mov not in class_to_idx or mov == REST_CLASS:
+            masked_spans.append(inside)
             continue
         if not _rep_has_visible_supervision(
             rep, t_grid, present, owner_local_start, owner_local_end, end_inclusive,
             check_owner=is_owned_rep,
+            check_center=is_owned_rep,
         ):
-            cls_mask[inside] = 0.0
-            count_mask[inside] = 0.0
+            masked_spans.append(inside)
             continue
-        active_reps.append(rep)
-        cls_target[inside] = class_to_idx[mov]
         if not is_owned_rep:
-            count_mask[inside] = 0.0
-            continue
+            accepted_non_owned.append((rep, inside, mov))
+        else:
+            accepted_owned.append((rep, inside, mov))
+
+    # Apply masks first so co-located rejected/unsupported/ambiguous candidates never erase valid accepted reps;
+    # apply non-owned overlapping reps last so boundary straddling reps keep count_mask=0 to avoid double counting.
+    for inside in masked_spans:
+        cls_mask[inside] = 0.0
+        count_mask[inside] = 0.0
+    vis_all = present > 0.5
+    for rep, inside, mov in accepted_owned:
+        active_reps.append(rep)
+        ls = float(rep["local_start_sec"])
+        le = float(rep["local_end_sec"])
+        mid = 0.5 * (ls + le)
+        cls_target[inside] = class_to_idx[mov]
+        vis_in = inside & vis_all
+        cls_mask[vis_in] = 1.0
+        count_mask[vis_in] = 1.0
         sigma = float(np.clip(0.18 * (le - ls), 0.08, 0.30))
         g = np.exp(-0.5 * ((t_grid - mid) / sigma) ** 2).astype(np.float32)
         peak_target = np.maximum(peak_target, g * owned.astype(np.float32))
         g_in = g * ((t_grid >= ls - 0.1) & (t_grid <= le + 0.1) & owned)
-        total_g = float(g_in.sum())
-        if total_g > 1e-6:
-            density_target += g_in / total_g
+        vis_g_in = g_in * vis_all.astype(np.float32)
+        vis_total = float(vis_g_in.sum())
+        if vis_total > 1e-6:
+            density_target += vis_g_in / vis_total
+    for rep, inside, mov in accepted_non_owned:
+        active_reps.append(rep)
+        cls_target[inside] = class_to_idx[mov]
+        cls_mask[inside & vis_all] = 1.0
+        count_mask[inside] = 0.0
 
     # Mask narrow inter-rep gaps of the same movement so classifier stays stable.
     active_reps.sort(key=lambda r: (r["local_start_sec"], r["local_end_sec"]))
@@ -810,19 +944,25 @@ def _predict_bout_arrays(
         )
 
 
-def _box_smooth_1d(arr: np.ndarray, width: int) -> np.ndarray:
-    if width <= 1 or len(arr) < width:
-        return arr
+def _masked_box_smooth_1d(arr: np.ndarray, valid: np.ndarray, width: int) -> np.ndarray:
+    arr_f = np.asarray(arr, dtype=np.float32)
+    valid_b = np.asarray(valid, dtype=bool)
+    masked = np.where(valid_b, arr_f, 0.0)
+    if width <= 1 or len(arr_f) < width:
+        return masked
     pad = width // 2
-    padded = np.pad(arr, (pad, pad), mode="edge")
-    kernel = np.ones((width,), dtype=np.float32) / float(width)
-    return np.convolve(padded, kernel, mode="valid")[:len(arr)]
+    kernel = np.ones((width,), dtype=np.float32)
+    num = np.convolve(np.pad(masked, (pad, pad), mode="constant", constant_values=0.0), kernel, mode="valid")[:len(arr_f)]
+    den = np.convolve(np.pad(valid_b.astype(np.float32), (pad, pad), mode="constant", constant_values=0.0), kernel, mode="valid")[:len(arr_f)]
+    return np.where(valid_b & (den > 0.0), num / np.maximum(den, 1.0), 0.0).astype(np.float32)
 
 
-def _box_smooth_2d(arr: np.ndarray, width: int) -> np.ndarray:
-    if width <= 1 or arr.shape[1] < width:
-        return arr
-    return np.stack([_box_smooth_1d(arr[c], width) for c in range(arr.shape[0])], axis=0)
+def _masked_box_smooth_2d(arr: np.ndarray, valid: np.ndarray, width: int) -> np.ndarray:
+    arr_f = np.asarray(arr, dtype=np.float32)
+    if width <= 1 or arr_f.shape[1] < width:
+        valid_b = np.asarray(valid, dtype=bool)
+        return np.where(valid_b[None, :], arr_f, 0.0).astype(np.float32)
+    return np.stack([_masked_box_smooth_1d(arr_f[c], valid, width) for c in range(arr_f.shape[0])], axis=0)
 
 
 def decode_bout_predictions(
@@ -847,14 +987,15 @@ def decode_bout_predictions(
     if T == 0:
         return {"segments": [], "totals_by_movement": {}, "total_reps": 0, "density_total_reps": 0.0, "timeline_fps": TARGET_FPS}
 
+    present_mask = np.asarray(target_present, dtype=np.float32) >= 0.5
     shifted = cls_logits - cls_logits.max(axis=0, keepdims=True)
     probs = np.exp(shifted)
     probs /= np.maximum(probs.sum(axis=0, keepdims=True), 1e-8)
-    probs_s = _box_smooth_2d(probs.astype(np.float32), 5)
+    probs_s = _masked_box_smooth_2d(probs.astype(np.float32), present_mask, 5)
 
     peak_p = 1.0 / (1.0 + np.exp(-np.clip(peak_logits.astype(np.float32), -20.0, 20.0)))
-    peak_s = _box_smooth_1d(peak_p, 3)
-    dens = np.maximum(density.astype(np.float32), 0.0)
+    peak_p = np.where(present_mask, peak_p, 0.0)
+    dens = np.where(present_mask, np.maximum(density.astype(np.float32), 0.0), 0.0)
 
     has_owner = owner_local_start is not None and owner_local_end is not None
     if has_owner:
@@ -912,29 +1053,39 @@ def decode_bout_predictions(
     density_total = 0.0
     dt_step = 1.0 / TARGET_FPS
     for c, s_i, e_i in filtered:
-        if c == 0:
+        if c == 0 or _is_rest_label(classes[c]):
             continue
         mov = classes[c]
         ref_dur = float(median_rep_sec.get(mov, 1.5))
         min_dist = max(3, int(round(0.45 * ref_dur * TARGET_FPS)))
-        seg_peak = peak_s[s_i:e_i]
+        # Only valid (target detected & above min_cls_prob) frames may supply peaks or density.
+        valid_seg = (
+            present_mask[s_i:e_i]
+            & (probs_s[c, s_i:e_i] >= min_cls_prob)
+            & (probs[c, s_i:e_i] >= min_cls_prob)
+        )
+        if not np.any(valid_seg):
+            continue
+        seg_peak = _masked_box_smooth_1d(peak_p[s_i:e_i], valid_seg, 3)
         # Pad 1 zero on both ends so boundary/single-rep peaks are detected cleanly.
         padded_peak = np.pad(seg_peak, (1, 1), mode="constant", constant_values=0.0)
         peaks, _ = find_peaks(padded_peak, height=peak_threshold, prominence=peak_prominence, distance=min_dist)
         peak_idxs = [
             int(p - 1) for p in peaks
             if 0 <= (p - 1) < len(seg_peak)
+            and bool(valid_seg[int(p - 1)])
             and (not has_owner or _in_owner_span(float(frame_times[s_i + int(p - 1)]), owner_local_start, owner_local_end, end_inclusive))
         ]
         seg_owned = owned_mask[s_i:e_i]
-        if has_owner and not np.any(seg_owned) and not peak_idxs:
+        valid_owned = seg_owned & valid_seg
+        if has_owner and not np.any(valid_owned) and not peak_idxs:
             continue
-        dens_reps = round(float(dens[s_i:e_i][seg_owned].sum()), 2)
+        dens_reps = round(float(dens[s_i:e_i][valid_owned].sum()), 2)
         if not peak_idxs and dens_reps < 0.5:
             continue
         rep_times = [round(float(frame_times[s_i + idx]), 3) for idx in peak_idxs]
         end_t = float(frame_times[e_i - 1]) + dt_step
-        conf_vals = probs_s[c, s_i:e_i][seg_owned] if np.any(seg_owned) else probs_s[c, s_i:e_i]
+        conf_vals = probs_s[c, s_i:e_i][valid_owned] if np.any(valid_owned) else probs_s[c, s_i:e_i][valid_seg]
         conf = round(float(conf_vals.mean()), 4)
         if conf < min_segment_conf:
             continue
@@ -999,50 +1150,76 @@ def evaluate_bout_prediction(
     target_present: np.ndarray | None = None,
 ) -> dict:
     """Evaluate frame segmentation, bout rep MAE, peak timing match, and masked FP split."""
+    has_owner = owner_local_start is not None and owner_local_end is not None
     active_true = []
     rejected_spans: list[tuple[float, float]] = []
     unsupported_spans: list[tuple[float, float]] = []
+    occluded_spans: list[tuple[float, float]] = []
+
+    def _span_for_mask(ls_v: float, le_v: float) -> tuple[float, float] | None:
+        if has_owner:
+            ov_s = max(ls_v, float(owner_local_start))
+            ov_e = min(le_v, float(owner_local_end))
+            return (ov_s, ov_e) if ov_e > ov_s + 1e-6 else None
+        return (ls_v, le_v)
+
     for r in true_reps:
         ls = float(r["local_start_sec"])
         le = float(r["local_end_sec"])
         mid = 0.5 * (ls + le)
-        if owner_local_start is not None and owner_local_end is not None:
-            if not _in_owner_span(mid, owner_local_start, owner_local_end, end_inclusive):
-                continue
-        mov = str(r.get("movement", "")).strip()
-        if r.get("decision") == "reject":
-            rejected_spans.append((ls, le))
+        mov = _canonical_movement(r.get("movement", ""))
+        dec = r.get("decision")
+        if r.get("ambiguous") is True or dec == "reject" or (mov not in ("", REST_CLASS) and mov not in classes):
+            sp = _span_for_mask(ls, le)
+            if sp is not None:
+                if r.get("ambiguous") is True or dec == "reject":
+                    rejected_spans.append(sp)
+                else:
+                    unsupported_spans.append(sp)
+            continue
+        if has_owner and not _in_owner_span(mid, owner_local_start, owner_local_end, end_inclusive):
             continue
         if mov in ("", REST_CLASS):
-            continue
-        if mov not in classes:
-            unsupported_spans.append((ls, le))
             continue
         if frame_times is not None and target_present is not None:
             if not _rep_has_visible_supervision(
                 r, frame_times, target_present, owner_local_start, owner_local_end, end_inclusive,
             ):
+                sp = _span_for_mask(ls, le)
+                if sp is not None:
+                    occluded_spans.append(sp)
                 continue
         active_true.append(r)
     true_by_mov: dict[str, list[float]] = {}
+    active_spans_by_mov: dict[str, list[tuple[float, float]]] = {}
     for r in active_true:
-        mid = 0.5 * (float(r["local_start_sec"]) + float(r["local_end_sec"]))
-        true_by_mov.setdefault(r["movement"], []).append(mid)
+        ls = float(r["local_start_sec"])
+        le = float(r["local_end_sec"])
+        mid = 0.5 * (ls + le)
+        m_canon = _canonical_movement(r["movement"])
+        true_by_mov.setdefault(m_canon, []).append(mid)
+        active_spans_by_mov.setdefault(m_canon, []).append((ls, le))
 
     pred_by_mov: dict[str, list[float]] = {}
     sup_pred_by_mov: dict[str, list[float]] = {}
     fp_on_unsupported = 0
     fp_on_rejected = 0
+    fp_on_occluded = 0
     fp_by_pred_mov: dict[str, int] = {}
     for seg in decoded.get("segments") or ():
         mov = seg["movement"]
         for pt in seg.get("rep_times") or ():
             pred_by_mov.setdefault(mov, []).append(pt)
-            if any(ls <= pt <= le for ls, le in unsupported_spans):
+            if any(ls - 1e-6 <= pt <= le + 1e-6 for ls, le in active_spans_by_mov.get(mov, ())):
+                sup_pred_by_mov.setdefault(mov, []).append(pt)
+            elif any(ls - 1e-6 <= pt <= le + 1e-6 for ls, le in unsupported_spans):
                 fp_on_unsupported += 1
                 fp_by_pred_mov[mov] = fp_by_pred_mov.get(mov, 0) + 1
-            elif any(ls <= pt <= le for ls, le in rejected_spans):
+            elif any(ls - 1e-6 <= pt <= le + 1e-6 for ls, le in rejected_spans):
                 fp_on_rejected += 1
+                fp_by_pred_mov[mov] = fp_by_pred_mov.get(mov, 0) + 1
+            elif any(ls - 1e-6 <= pt <= le + 1e-6 for ls, le in occluded_spans):
+                fp_on_occluded += 1
                 fp_by_pred_mov[mov] = fp_by_pred_mov.get(mov, 0) + 1
             else:
                 sup_pred_by_mov.setdefault(mov, []).append(pt)
@@ -1110,6 +1287,7 @@ def evaluate_bout_prediction(
         "sup_per_movement": sup_per_movement,
         "fp_on_unsupported": fp_on_unsupported,
         "fp_on_rejected": fp_on_rejected,
+        "fp_on_occluded": fp_on_occluded,
         "fp_by_pred_mov": dict(sorted(fp_by_pred_mov.items())),
         "y_true": yt,
         "y_pred": yp,
@@ -1172,6 +1350,7 @@ def _aggregate_bout_metrics(bout_evals: list[dict], classes: list[str]) -> dict:
 
     fp_unsup = sum(int(e.get("fp_on_unsupported", 0)) for e in bout_evals)
     fp_rej = sum(int(e.get("fp_on_rejected", 0)) for e in bout_evals)
+    fp_occ = sum(int(e.get("fp_on_occluded", 0)) for e in bout_evals)
     fp_by_mov: Counter[str] = Counter()
     for e in bout_evals:
         fp_by_mov.update(e.get("fp_by_pred_mov") or {})
@@ -1192,9 +1371,10 @@ def _aggregate_bout_metrics(bout_evals: list[dict], classes: list[str]) -> dict:
             "per_movement": sup_per_movement,
         },
         "masked_false_positives": {
-            "total": fp_unsup + fp_rej,
+            "total": fp_unsup + fp_rej + fp_occ,
             "on_unsupported": fp_unsup,
             "on_rejected": fp_rej,
+            "on_occluded": fp_occ,
             "by_predicted_movement": dict(sorted(fp_by_mov.items())),
         },
     }
@@ -1273,9 +1453,9 @@ def _prepare_counter_train(
         t_grid = it["tensors"]["frame_times"]
         present = it["tensors"]["target_present"]
         for r in it["reps"]:
-            if not _owned_rep_in_bout(r, it):
+            if not _owned_rep_in_bout(r, it) or r.get("ambiguous") is True:
                 continue
-            mov = str(r.get("movement", "")).strip()
+            mov = _canonical_movement(r.get("movement", ""))
             if r.get("decision") in allowed_dec and mov and mov != REST_CLASS:
                 if not _rep_has_visible_supervision(
                     r, t_grid, present, it["owner_local_start"], it["owner_local_end"], it["end_inclusive"],
@@ -1299,9 +1479,10 @@ def _prepare_counter_train(
         present = it["tensors"]["target_present"]
         has_eligible = any(
             _owned_rep_in_bout(r, it)
+            and r.get("ambiguous") is not True
             and r.get("decision") in allowed_dec
-            and r.get("movement") in class_to_idx
-            and r.get("movement") != REST_CLASS
+            and _canonical_movement(r.get("movement", "")) in class_to_idx
+            and _canonical_movement(r.get("movement", "")) != REST_CLASS
             and _rep_has_visible_supervision(
                 r, t_grid, present, it["owner_local_start"], it["owner_local_end"], it["end_inclusive"],
             )
@@ -1368,16 +1549,16 @@ def _prepare_eval_bouts(
         owned_active = [
             r for r in it["reps"]
             if _owned_rep_in_bout(r, it) and r.get("decision") in allowed_dec
-            and str(r.get("movement", "")).strip() not in ("", REST_CLASS)
+            and _canonical_movement(r.get("movement", "")) not in ("", REST_CLASS)
             and _rep_has_visible_supervision(
                 r, t_grid, present, it["owner_local_start"], it["owner_local_end"], it["end_inclusive"],
             )
         ]
         for r in owned_active:
-            mov = str(r.get("movement", "")).strip()
+            mov = _canonical_movement(r.get("movement", ""))
             if mov not in class_to_idx:
                 unsupported[mov] += 1
-        if not any(r["movement"] in class_to_idx for r in owned_active):
+        if not any(_canonical_movement(r.get("movement", "")) in class_to_idx for r in owned_active):
             excluded_bouts += 1
             continue
         targets = build_bout_targets(
@@ -1497,27 +1678,71 @@ def train_counter(
         oof_evals = []
         cv_excl_bouts = 0
         cv_unsup: Counter[str] = Counter()
+        completed_folds = 0
+        skipped_folds = 0
+        skipped_fold_bouts = 0
+        per_day: dict[str, dict] = {}
         for fold_i, (ftr, fte) in enumerate(gkf.split(np.arange(len(raw_items)), groups=all_days)):
             f_tr_raw = [raw_items[int(i)] for i in ftr]
             f_te_raw = [raw_items[int(i)] for i in fte]
+            fold_days = sorted({it["day"] for it in f_te_raw})
             f_tr_items, f_classes, f_medians, _, _, _ = _prepare_counter_train(f_tr_raw, allowed_dec, min_class_samples)
             if not f_tr_items:
                 cv_excl_bouts += len(f_te_raw)
+                skipped_folds += 1
+                skipped_fold_bouts += len(f_te_raw)
+                for d in fold_days:
+                    d_bouts = sum(1 for it in f_te_raw if it["day"] == d)
+                    per_day[d] = {
+                        "status": "skipped",
+                        "reason": "학습 분할의 유효 운동이 1종 미만입니다.",
+                        "bouts": d_bouts,
+                        "evaluated_bouts": 0,
+                        "excluded_bouts": d_bouts,
+                    }
                 continue
             f_te_items, f_excl, f_unsup = _prepare_eval_bouts(f_te_raw, allowed_dec, f_classes)
             cv_excl_bouts += f_excl
             cv_unsup.update(f_unsup)
             if not f_te_items:
+                skipped_folds += 1
+                skipped_fold_bouts += len(f_te_raw)
+                for d in fold_days:
+                    d_bouts = sum(1 for it in f_te_raw if it["day"] == d)
+                    per_day[d] = {
+                        "status": "skipped",
+                        "reason": "겹치는 지원 운동이 없습니다.",
+                        "bouts": d_bouts,
+                        "evaluated_bouts": 0,
+                        "excluded_bouts": d_bouts,
+                    }
                 continue
             f_model = _fit_counter_fold(
                 f_tr_items, len(f_classes), epochs=epochs, batch_size=batch_size,
                 lr=lr, device=torch_device, seed=seed + fold_i + 1,
             )
             oof_evals.extend(_eval_fold_bouts(f_model, f_te_items, f_classes, f_medians, torch_device))
+            completed_folds += 1
+            for d in fold_days:
+                d_total = sum(1 for it in f_te_raw if it["day"] == d)
+                d_eval = sum(1 for it in f_te_items if it["day"] == d)
+                per_day[d] = {
+                    "status": "evaluated" if d_eval > 0 else "skipped",
+                    "reason": "" if d_eval > 0 else "겹치는 지원 운동이 없습니다.",
+                    "bouts": d_total,
+                    "evaluated_bouts": d_eval,
+                    "excluded_bouts": max(0, d_total - d_eval),
+                }
+        cv_report["planned_folds"] = n_splits
+        cv_report["folds"] = completed_folds
+        cv_report["completed_folds"] = completed_folds
+        cv_report["skipped_folds"] = skipped_folds
+        cv_report["skipped_fold_bouts"] = skipped_fold_bouts
+        cv_report["per_day"] = dict(sorted(per_day.items()))
         cv_report["excluded_bouts"] = cv_excl_bouts
         cv_report["unsupported_movements"] = dict(sorted(cv_unsup.items()))
         if oof_evals:
-            cv_report.update(folds=n_splits, **_aggregate_bout_metrics(oof_evals, []))
+            cv_report.update(**_aggregate_bout_metrics(oof_evals, []))
         else:
             cv_report["reason"] = "날짜 간 겹치는 운동이 없어 교차 날짜 평가를 수행할 수 없습니다."
     else:
@@ -1582,8 +1807,13 @@ def train_counter(
             f" · 지원전용 MAE {sup_info['rep_mae']:.2f}/F1 {sup_info['timing_f1']:.3f} (마스킹오탐 {fp_info.get('total', 0)}회)"
             if fp_info.get("total", 0) > 0 else ""
         )
+        fold_txt = (
+            f"{cv_report['folds']}/{cv_report['planned_folds']}폴드, 보류 {cv_report['skipped_folds']}폴드"
+            if cv_report.get("skipped_folds", 0) > 0
+            else f"{cv_report['folds']}폴드"
+        )
         print(
-            f"교차 날짜({cv_report['folds']}폴드) 카운터 평가: 구간 {cv_report['bout_count']}개"
+            f"교차 날짜({fold_txt}) 카운터 평가: 구간 {cv_report['bout_count']}개"
             f" · rep MAE {cv_report['rep_mae']:.2f} · ±1회 {cv_report['within_1_rate']:.1%}"
             f" · 타이밍 F1 {cv_report['timing_f1']:.3f} · 프레임 F1 {cv_report['frame_macro_f1']:.3f}{extra}"
         )
@@ -1711,10 +1941,20 @@ def train_counter(
 
 
 def is_compatible_model(meta: dict) -> bool:
-    """Return True when a saved counter model matches the current feature schema."""
+    """Return True when a saved counter model matches the current feature schema and class contract."""
     if not isinstance(meta, dict):
         return False
     cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+    classes = meta.get("classes")
+    if not isinstance(classes, list) or len(classes) < 2:
+        return False
+    if classes[0] != REST_CLASS:
+        return False
+    if any(not isinstance(c, str) or not c.strip() or _is_rest_label(c) for c in classes[1:]):
+        return False
+    canon = [_canonical_movement(c) for c in classes]
+    if len(set(canon)) != len(canon):
+        return False
     return (
         meta.get("feature_version") == COUNTER_PREPROCESS_VERSION
         and cfg.get("preprocess_version") == COUNTER_PREPROCESS_VERSION
@@ -1736,6 +1976,12 @@ def load_counter_runtime(
     if not meta or not meta.get("classes"):
         raise ValueError(f"먼저 연속 카운터 모델을 학습하세요: counter_{mode}.json 없음")
     if not is_compatible_model(meta):
+        raw_cls = meta.get("classes") if isinstance(meta.get("classes"), list) else []
+        if len(raw_cls) >= 2 and any(isinstance(c, str) and _is_rest_label(c) for c in raw_cls[1:]):
+            raise ValueError(
+                f"구버전 휴식 별칭 클래스가 포함된 연속 카운터 모델입니다 ({raw_cls}). "
+                f"train-counter{' --preview' if preview else ''}로 재학습하세요."
+            )
         raise ValueError(
             f"구버전 연속 카운터 모델입니다 (현재 v{COUNTER_PREPROCESS_VERSION}/{POSE_FRAME_CHANNELS}ch). "
             f"train-counter{' --preview' if preview else ''}로 재학습하세요."
@@ -1820,23 +2066,34 @@ def predict_bout(
         mid = 0.5 * (float(r["local_start_sec"]) + float(r["local_end_sec"]))
         if not _in_owner_span(mid, own_ls, own_le, end_inc):
             continue
-        mov = str(r.get("movement", "")).strip()
-        if r.get("decision") == "reject" or not mov or mov == REST_CLASS:
+        dec = r.get("decision", "pending")
+        if dec == "reject":
+            continue
+        orig_mov = _canonical_movement(r.get("original_movement", r.get("movement", "")))
+        mov = _canonical_movement(r.get("movement", ""))
+        if dec == "pending":
+            if (orig_mov and orig_mov != REST_CLASS) or (mov and mov != REST_CLASS):
+                pending_reps += 1
+            if mov and mov != REST_CLASS:
+                auto_totals[mov] = auto_totals.get(mov, 0) + 1
+            continue
+        if not mov or mov == REST_CLASS:
             continue
         auto_totals[mov] = auto_totals.get(mov, 0) + 1
-        if r.get("decision") == "accept":
+        if dec == "accept":
             accepted_totals[mov] = accepted_totals.get(mov, 0) + 1
-        else:
-            pending_reps += 1
 
-    trained_ids = set(meta.get("trained_bout_ids") or ())
+    raw_trained = meta.get("trained_bout_ids")
+    has_provenance = isinstance(raw_trained, list) and len(raw_trained) > 0
+    trained_ids = set(raw_trained) if has_provenance else set()
     key = f"{session_id}:{bout.get('id', '')}" if session_id else str(bout.get("id", ""))
+    trained_state = ("trained" if key in trained_ids else "untrained") if has_provenance else "unknown"
     return {
         **decoded,
         "bout_id": bout.get("id", ""),
         "has_acc": bool(xh[0] > 0.5),
         "backend": backend,
-        "trained_state": "trained" if key in trained_ids else "untrained",
+        "trained_state": trained_state,
         "auto_totals": dict(sorted(auto_totals.items())),
         "auto_total_reps": sum(auto_totals.values()),
         "accepted_totals": dict(sorted(accepted_totals.items())),

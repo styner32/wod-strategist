@@ -27,6 +27,7 @@ interface ClipListPanelProps {
   brokenIds: ReadonlySet<string>
   bulkPendingCount: number
   hasBulkUndo: boolean
+  editBlocked?: boolean
   onStateFilterChange: (value: ClipFilter) => void
   onMovementFilterChange: (value: string) => void
   onSelectRow: (rowId: string) => void
@@ -47,6 +48,7 @@ export function ClipListPanel({
   brokenIds,
   bulkPendingCount,
   hasBulkUndo,
+  editBlocked = false,
   onStateFilterChange,
   onMovementFilterChange,
   onSelectRow,
@@ -121,7 +123,7 @@ export function ClipListPanel({
       <div className="mt-2 flex flex-wrap gap-1.5">
         <button
           type="button"
-          disabled={bulkPendingCount === 0}
+          disabled={editBlocked || bulkPendingCount === 0}
           onClick={onOpenBulkDialog}
           className="min-w-[110px] flex-1 cursor-pointer rounded-lg border border-[var(--line)] bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-default disabled:opacity-50"
         >
@@ -130,8 +132,9 @@ export function ClipListPanel({
         {hasBulkUndo && (
           <button
             type="button"
+            disabled={editBlocked}
             onClick={onUndoBulk}
-            className="min-w-[100px] flex-1 cursor-pointer rounded-lg border border-[var(--line)] bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--wash)]"
+            className="min-w-[100px] flex-1 cursor-pointer rounded-lg border border-[var(--line)] bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-default disabled:opacity-50"
           >
             일괄 되돌리기
           </button>

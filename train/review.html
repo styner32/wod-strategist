@@ -206,6 +206,7 @@ const overlay = $('overlay');
 const labels = {accept:'채택', reject:'제외', pending:'대기'};
 const tones = {accept:'green', reject:'red', pending:''};
 const allRows = sessions.flatMap(s => s.rows);
+const rowById = new Map(allRows.map(r => [r.id, r]));
 const decisions = new Map(allRows.map(r => [r.id, r.decision]));
 const relabels = new Map(allRows.filter(r => r.relabeled).map(r => [r.id, r.movement]));
 const initialRelabeledIds = new Set(allRows.filter(r => r.relabeled).map(r => r.id));
@@ -214,8 +215,13 @@ const fmt = n => Number(n).toFixed(2);
 const period = r => fmt(r.start_sec)+'–'+fmt(r.end_sec)+'초';
 const isWaiting = r => decisions.get(r.id)==='pending';
 const origMovement = r => r.original_movement || r.movement;
-const effectiveMovement = r => relabels.get(r.id) || origMovement(r);
-const isRelabeled = r => Boolean(r && relabels.has(r.id) && relabels.get(r.id) !== origMovement(r));
+const canonicalMovement = m => {
+  const cleaned = String(m || '').trim();
+  const low = cleaned.toLowerCase();
+  return (low === 'rest' || low === '휴식') ? 'Rest' : cleaned;
+};
+const effectiveMovement = r => canonicalMovement(relabels.get(r.id) || origMovement(r));
+const isRelabeled = r => Boolean(r && relabels.has(r.id) && canonicalMovement(relabels.get(r.id)) !== canonicalMovement(origMovement(r)));
 const isWarn = r => Boolean(r && (
   r.confirmation_status === 'rest_override' ||
   r.confirmation_status === 'confirmed_count_mismatch' ||
@@ -436,10 +442,10 @@ function updateBulkDialog(){
 }
 function applyRelabelValue(nextMov){
   if(!current) return;
-  const cleaned = nextMov.trim();
+  const cleaned = canonicalMovement(nextMov);
   if(!cleaned){note('교정할 동작명을 입력하세요.', true); return;}
   lastBulkUndo = null;
-  const orig = origMovement(current);
+  const orig = canonicalMovement(origMovement(current));
   if(cleaned === orig) relabels.delete(current.id);
   else relabels.set(current.id, cleaned);
   setDirty(true);
@@ -869,7 +875,7 @@ $('save').onclick = () => {
   for(const id of initialRelabeledIds){
     if(!relabels.has(id)) relabelOut[id] = '';
   }
-  const text = JSON.stringify({version:2,decisions:Object.fromEntries(decisions),relabels:relabelOut},null,2);
+  const text = JSON.stringify({version:2,decisions:Object.fromEntries(decisions),relabels:relabelOut,relabels_complete:true},null,2);
   a.href = URL.createObjectURL(new Blob([text],{type:'application/json'}));
   a.download = 'motion-decisions.json';
   document.body.append(a);
@@ -887,25 +893,55 @@ $('file').onchange = async e => {
   e.target.value = '';
   if(!file) return;
   try{
-    const data = JSON.parse(await file.text()), d = data.decisions;
+    const data = JSON.parse(await file.text());
+    if(!data || typeof data!=='object' || Array.isArray(data)) throw Error();
+    const d = data.decisions;
     if(data.version!==2 || !d || typeof d!=='object' || Array.isArray(d)) throw Error();
     const entries = Object.entries(d);
     if(entries.some(([,v])=>!['accept','reject','pending'].includes(v))) throw Error();
+    if(data.relabels_complete !== undefined && typeof data.relabels_complete !== 'boolean') throw Error();
+    const hasRelabels = data.relabels !== undefined && data.relabels !== null;
+    if(hasRelabels){
+      if(typeof data.relabels !== 'object' || Array.isArray(data.relabels)) throw Error();
+      if(Object.entries(data.relabels).some(([,v])=>typeof v !== 'string')) throw Error();
+    }
     const known = entries.filter(([id])=>decisions.has(id));
     if(!known.length) throw Error();
-    const conflicts = known.filter(([id,v])=>decisions.get(id)!=='pending' && decisions.get(id)!==v).length;
-    if((dirty || conflicts) && !confirm('같은 구간은 파일의 판정으로 바뀝니다. 이미 채택 또는 제외한 구간 중 '+conflicts+'개가 변경됩니다. 계속할까요?')) return;
-    for(const [id,v] of known) decisions.set(id,v);
-    let relabelApplied = 0;
-    if(data.relabels && typeof data.relabels === 'object' && !Array.isArray(data.relabels)){
+    const relabelUpdates = [];
+    let relabelConflicts = 0;
+    const seenRel = new Set();
+    if(hasRelabels){
       for(const [id,v] of Object.entries(data.relabels)){
-        if(!decisions.has(id) || typeof v !== 'string') continue;
-        const cleaned = v.trim();
-        if(!cleaned) relabels.delete(id);
-        else relabels.set(id, cleaned);
-        relabelApplied++;
+        if(!decisions.has(id)) continue;
+        seenRel.add(id);
+        const cleaned = canonicalMovement(v);
+        const orig = canonicalMovement(origMovement(rowById.get(id)));
+        const target = (!cleaned || cleaned === orig) ? '' : cleaned;
+        const cur = canonicalMovement(relabels.get(id) || '');
+        if(cur !== target){
+          relabelUpdates.push([id, target]);
+          if(cur !== '' || decisions.get(id) !== 'pending') relabelConflicts++;
+        }
       }
     }
+    if(data.relabels_complete === true){
+      for(const [id] of known){
+        if(seenRel.has(id)) continue;
+        const cur = canonicalMovement(relabels.get(id) || '');
+        if(cur !== ''){
+          relabelUpdates.push([id, '']);
+          relabelConflicts++;
+        }
+      }
+    }
+    const decisionConflicts = known.filter(([id,v])=>decisions.get(id)!=='pending' && decisions.get(id)!==v).length;
+    if((dirty || decisionConflicts || relabelConflicts) && !confirm('같은 구간은 파일의 판정·교정으로 바뀝니다. 기존 판정 '+decisionConflicts+'개 · 종목 교정 '+relabelConflicts+'개가 변경됩니다. 계속할까요?')) return;
+    for(const [id,v] of known) decisions.set(id,v);
+    for(const [id,target] of relabelUpdates){
+      if(!target) relabels.delete(id);
+      else relabels.set(id, target);
+    }
+    const relabelApplied = relabelUpdates.length;
     lastBulkUndo = null;
     initSessions();
     showTotal();

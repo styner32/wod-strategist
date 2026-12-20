@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import struct
@@ -33,6 +34,9 @@ STATUS_QUEUED_PREVIEW = 5
 TEMPORAL_FEATURE_VERSION = 2
 TEMPORAL_POSE_CHANNELS = 87
 TEMPORAL_ACC_CHANNELS = 5
+COUNTER_FEATURE_VERSION = 2
+COUNTER_POSE_CHANNELS = 86
+COUNTER_ACC_CHANNELS = 6
 
 
 def _is_compatible_temporal_meta(meta):
@@ -45,6 +49,27 @@ def _is_compatible_temporal_meta(meta):
         and cfg.get("preprocess_version") == TEMPORAL_FEATURE_VERSION
         and cfg.get("pose_channels") == TEMPORAL_POSE_CHANNELS
         and cfg.get("acc_channels") == TEMPORAL_ACC_CHANNELS
+    )
+
+
+def _is_compatible_counter_meta(meta):
+    """Return True when saved counter metadata matches schema and canonical Rest contract."""
+    if not isinstance(meta, dict):
+        return False
+    cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+    classes = meta.get("classes")
+    if not isinstance(classes, list) or len(classes) < 2 or classes[0] != "Rest":
+        return False
+    if any(not isinstance(c, str) or not c.strip() or c.strip().casefold() in ("rest", "휴식") for c in classes[1:]):
+        return False
+    canon = [_canonical_movement(c) for c in classes]
+    if len(set(canon)) != len(canon):
+        return False
+    return (
+        meta.get("feature_version") == COUNTER_FEATURE_VERSION
+        and cfg.get("preprocess_version") == COUNTER_FEATURE_VERSION
+        and cfg.get("pose_channels") == COUNTER_POSE_CHANNELS
+        and cfg.get("acc_channels") == COUNTER_ACC_CHANNELS
     )
 
 
@@ -108,6 +133,21 @@ def _parse_npy_1d(raw):
     return list(vals)
 
 
+def _canonical_movement(label):
+    cleaned = str(label or "").strip()
+    return "Rest" if cleaned.casefold() in ("rest", "휴식") else cleaned
+
+
+def _is_valid_temporal_cv_eval(cv):
+    return (
+        isinstance(cv, dict)
+        and cv.get("evaluated") is True
+        and isinstance(cv.get("exercise_scored"), int)
+        and not isinstance(cv.get("exercise_scored"), bool)
+        and cv["exercise_scored"] > 0
+    )
+
+
 def _npz_core_stats(pose_path, row):
     """Compute (core_frames, core_coverage) on [core_start, core_end) without numpy."""
     try:
@@ -134,6 +174,22 @@ def _npz_core_stats(pose_path, row):
         if not idxs:
             idxs = [i for i, t in enumerate(frame_times) if core_start - 1e-6 <= t <= core_end + 1e-6]
         if not idxs:
+            return 0, 0.0
+        if len(frame_times) >= 2:
+            diffs = sorted(float(frame_times[i] - frame_times[i - 1]) for i in range(1, len(frame_times)))
+            dt = diffs[len(diffs) // 2]
+            if not math.isfinite(dt) or dt <= 0.0:
+                dt = 1.0 / 30.0
+        else:
+            dt = 1.0 / 30.0
+        dt = max(1.0 / 60.0, min(dt, 0.25))
+        tol = max(0.15, 2.5 * dt)
+        first_t = float(frame_times[idxs[0]])
+        last_t = float(frame_times[idxs[-1]])
+        lead_gap = max(0.0, first_t - core_start)
+        trail_gap = max(0.0, core_end - (last_t + dt))
+        decoded_span = max(0.0, min(core_end, last_t + dt) - max(core_start, first_t))
+        if (lead_gap > tol or trail_gap > tol) and decoded_span < 0.70 * (core_end - core_start):
             return 0, 0.0
     else:
         idxs = list(range(len(frame_times)))
@@ -267,7 +323,7 @@ def _prediction_cache_fingerprint(mode, meta, data, models_dir, rows, pose_by_id
         ])
     row_sigs.sort()
     payload = {
-        "version": 2,
+        "version": 3,
         "preprocess_version": cfg.get("preprocess_version", 2),
         "min_coverage": float(cfg.get("min_coverage", 0.2)),
         "mode": mode,
@@ -293,7 +349,7 @@ def _load_temporal_predictions(data, rows, pose_by_id):
         import temporal as temporal_mod
     except ImportError:
         cache = read(models_dir / "temporal_predictions.json")
-        if not isinstance(cache, dict) or cache.get("version") != 2:
+        if not isinstance(cache, dict) or cache.get("version") != 3:
             return {}
         mode = cache.get("model_mode")
         if mode not in ("reviewed", "preview"):
@@ -320,7 +376,7 @@ def _load_temporal_predictions(data, rows, pose_by_id):
     return {}
 
 
-def next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, preview=False):
+def next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, preview=False, train_deferred=False):
     """Return context-aware (label, command) suggestions for the current dataset state."""
     base = _cmd_prefix(profile)
     review_cmd = f"open {data / 'review.html'}"
@@ -361,16 +417,22 @@ def next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, 
         pose_rel = p_meta.get("pose_file")
         if not pose_rel:
             continue
-        if "core_frames" in p_meta:
+        if p_meta.get("core_span_valid") is False:
+            continue
+        pose_path = data / pose_rel
+        if p_meta.get("core_span_valid") is True and "core_frames" in p_meta:
             frames = p_meta.get("core_frames")
             cov = p_meta.get("target_coverage")
-        else:
-            core_stats = _npz_core_stats(data / pose_rel, r) if (data / pose_rel).is_file() else None
+        elif pose_path.is_file():
+            core_stats = _npz_core_stats(pose_path, r)
             if core_stats is not None:
                 frames, cov = core_stats
             else:
-                frames = p_meta.get("frames")
+                frames = p_meta.get("core_frames", p_meta.get("frames"))
                 cov = p_meta.get("target_coverage")
+        else:
+            frames = p_meta.get("core_frames", p_meta.get("frames"))
+            cov = p_meta.get("target_coverage")
         if cov is not None and not (float(cov) >= min_cov):
             continue
         if frames is not None and int(frames) < 2:
@@ -388,9 +450,12 @@ def next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, 
         t_fv = int(temporal_model.get("feature_version", 2))
         t_cur_fp = learn.label_fingerprint(((r["id"], r.get("movement")) for r in posed_accepted), feature_version=t_fv)
         t_fp_stale = temporal_model["label_fingerprint"] != t_cur_fp
+    t_cv = (((temporal_model.get("evaluation") or {}).get("cross_day_group_kfold") or {}) if isinstance(temporal_model, dict) else {})
+    t_eval_stale = bool(t_cv.get("evaluated")) and not _is_valid_temporal_cv_eval(t_cv)
     temporal_stale = temporal_ready and (
         not temporal_model
         or not _is_compatible_temporal_meta(temporal_model)
+        or t_eval_stale
         or sorted(temporal_model.get("trained_sample_ids") or ()) != sorted(r["id"] for r in posed_accepted)
         or t_fp_stale
     )
@@ -468,7 +533,13 @@ def next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, 
         if action == "train-counter":
             c_mode = "preview" if preview else "reviewed"
             counter_target = read(data / f"models/counter_{c_mode}.json")
-            if counter_target:
+            if train_deferred:
+                steps.append(("연속 구간 포즈·검수 보강 후 재학습", f"{base} pose --include-bouts"))
+                if counter_target:
+                    has_ox = _has_model_onnx(data / "models", "counter", c_mode, counter_target)
+                    cmd_str = f"{base} count-bout" + (" --preview" if preview else "") + (" --use-onnx" if has_ox else "")
+                    steps.append(("기존 모델로 카운팅 확인 (이번 학습 보류됨)", cmd_str))
+            elif counter_target:
                 has_ox = _has_model_onnx(data / "models", "counter", c_mode, counter_target)
                 cmd_str = f"{base} count-bout" + (" --preview" if preview else "") + (" --use-onnx" if has_ox else "")
                 steps.append(("연속 구간 자동 카운팅 확인", cmd_str))
@@ -488,8 +559,11 @@ def next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, 
     return steps
 
 
-def print_next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, preview=False):
-    steps = next_steps(action, profile, data, catalog, rows, model, pose_by_id=pose_by_id, preview=preview)
+def print_next_steps(action, profile, data, catalog, rows, model, pose_by_id=None, *, preview=False, train_deferred=False):
+    steps = next_steps(
+        action, profile, data, catalog, rows, model,
+        pose_by_id=pose_by_id, preview=preview, train_deferred=train_deferred,
+    )
     if not steps:
         return
     print("다음 단계:")
@@ -637,6 +711,33 @@ def process(item, profile, api, data, *, extract_bouts=True, allow_upgrade=False
             if row["acc_file"]:
                 row["acc_file"] = f"sessions/{sid}/" + row["acc_file"]
             row.update(session_id=sid, day=item["day"])
+        # Attach exact sample_id onto bout rep_events (1-to-1 by span + original movement).
+        rep_rows_by_key = {}
+        for row in rows:
+            if row.get("rest_source") or row.get("sample_kind") == "rest":
+                continue
+            mov = _canonical_movement(row.get("original_movement", row.get("movement", "")))
+            if not mov or mov == "Rest":
+                continue
+            k = (round(float(row["start_sec"]), 2), round(float(row["end_sec"]), 2), mov)
+            rep_rows_by_key.setdefault(k, []).append(row)
+        for br in bout_rows:
+            bid = br.get("id", "")
+            used_row_ids = set()
+            for ev in br.get("rep_events") or ():
+                if not isinstance(ev, dict):
+                    continue
+                ev_mov = _canonical_movement(ev.get("movement", ""))
+                k = (round(float(ev["start_sec"]), 2), round(float(ev["end_sec"]), 2), ev_mov)
+                cands = [r for r in rep_rows_by_key.get(k, ()) if r["id"] not in used_row_ids]
+                if len(cands) == 1:
+                    ev["sample_id"] = cands[0]["id"]
+                    used_row_ids.add(cands[0]["id"])
+                elif len(cands) > 1:
+                    same_bout = [r for r in cands if bid and r.get("bout_id") == bid]
+                    if len(same_bout) == 1:
+                        ev["sample_id"] = same_bout[0]["id"]
+                        used_row_ids.add(same_bout[0]["id"])
         write(dest / "rows.json", rows)
         write(dest / "tracking.json", {
             "version": 1,
@@ -784,9 +885,13 @@ def samples(data, catalog):
                 orig_movement = row["movement"]
                 row["original_movement"] = orig_movement
                 custom = relabels.get(row["id"])
-                if isinstance(custom, str) and custom.strip() and custom.strip() != orig_movement:
-                    row["movement"] = custom.strip()
-                    row["relabeled"] = True
+                if isinstance(custom, str) and custom.strip():
+                    canon_custom = _canonical_movement(custom)
+                    if canon_custom != _canonical_movement(orig_movement):
+                        row["movement"] = canon_custom
+                        row["relabeled"] = True
+                    else:
+                        row["relabeled"] = False
                 else:
                     row["relabeled"] = False
                 is_rest = (row.get("movement") or "").strip().casefold() in ("rest", "휴식")
@@ -911,6 +1016,10 @@ def commit_decisions(data, catalog, file, replace):
     if not set(changes) <= valid or not set(changes.values()) <= {"pending", "accept", "reject"}:
         raise SourceError("샘플 ID나 판정 값이 현재 자료와 다릅니다.")
     relabel_updates = payload.get("relabels")
+    raw_complete = payload.get("relabels_complete")
+    if raw_complete is not None and not isinstance(raw_complete, bool):
+        raise SourceError("relabels_complete 값은 불리언(true/false)이어야 합니다.")
+    relabels_complete = bool(raw_complete)
     if relabel_updates is not None:
         if not isinstance(relabel_updates, dict) or not set(relabel_updates) <= valid:
             raise SourceError("종목 교정 항목의 샘플 ID가 현재 자료와 다릅니다.")
@@ -921,22 +1030,48 @@ def commit_decisions(data, catalog, file, replace):
         if not replace and any(saved.get(k, "pending") not in ("pending", v) for k, v in changes.items()):
             raise SourceError("기존 판정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
         saved_relabels = read(data / "relabels.json")
+        rel_path = data / "relabels.json"
+        orig_rel_bytes = None
+        rel_written = False
         if relabel_updates is not None:
             normalized = {}
             for k, v in relabel_updates.items():
-                cleaned = v.strip()
-                target = "" if (not cleaned or cleaned == orig_by_id[k]) else cleaned
-                if not replace and saved_relabels.get(k, "") not in ("", target):
+                cleaned = _canonical_movement(v)
+                target = "" if (not cleaned or cleaned == _canonical_movement(orig_by_id[k])) else cleaned
+                if not replace and _canonical_movement(saved_relabels.get(k, "")) not in ("", target):
                     raise SourceError("기존 종목 교정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
                 normalized[k] = target
+            if relabels_complete:
+                for k in changes:
+                    if k in normalized:
+                        continue
+                    if not replace and _canonical_movement(saved_relabels.get(k, "")) != "":
+                        raise SourceError("기존 종목 교정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
+                    normalized[k] = ""
+            orig_rel_bytes = rel_path.read_bytes() if rel_path.is_file() else None
             for k, target in normalized.items():
                 if target:
                     saved_relabels[k] = target
                 else:
                     saved_relabels.pop(k, None)
-            write(data / "relabels.json", saved_relabels)
+            write(rel_path, saved_relabels)
+            rel_written = True
         saved.update(changes)
-        write(data / "decisions.json", saved)
+        try:
+            write(data / "decisions.json", saved)
+        except BaseException as dec_exc:
+            if rel_written:
+                try:
+                    if orig_rel_bytes is not None:
+                        with tempfile.NamedTemporaryFile("wb", dir=rel_path.parent, delete=False) as f:
+                            f.write(orig_rel_bytes)
+                            tmp_rb = Path(f.name)
+                        tmp_rb.replace(rel_path)
+                    else:
+                        rel_path.unlink(missing_ok=True)
+                except BaseException as rb_exc:
+                    raise SourceError(f"판정 저장 실패 후 종목 교정 파일 복구에도 실패했습니다: write={dec_exc}; rollback={rb_exc}") from dec_exc
+            raise
 
 
 def repair_v2_bouts(sess_dir):
@@ -966,7 +1101,7 @@ def repair_v2_bouts(sess_dir):
         re_ = float(row.get("end_sec", 0.0))
         if re_ <= rs:
             continue
-        rep_rows.append((rs, re_, mov))
+        rep_rows.append((rs, re_, mov, str(row.get("id") or "")))
 
     repaired_bouts = 0
     total_added = 0
@@ -980,24 +1115,27 @@ def repair_v2_bouts(sess_dir):
         clip_start = float(bout.get("clip_start_sec", 0.0))
         existing_events = list(bout.get("rep_events") or [])
         existing_keys = {
-            (round(float(ev["start_sec"]), 2), round(float(ev["end_sec"]), 2))
+            (round(float(ev["start_sec"]), 2), round(float(ev["end_sec"]), 2), _canonical_movement(ev.get("movement", "")))
             for ev in existing_events
             if isinstance(ev, dict) and "start_sec" in ev and "end_sec" in ev
         }
         added_in_bout = 0
-        for rs, re_, mov in rep_rows:
+        for rs, re_, mov, sample_id in rep_rows:
             if not (rs < we - 1e-6 and re_ > ws + 1e-6):
                 continue
-            key = (round(rs, 2), round(re_, 2))
+            key = (round(rs, 2), round(re_, 2), _canonical_movement(mov))
             if key in existing_keys:
                 continue
-            existing_events.append({
+            ev_obj = {
                 "movement": mov,
                 "start_sec": round(rs, 4),
                 "end_sec": round(re_, 4),
                 "local_start_sec": round(rs - clip_start, 4),
                 "local_end_sec": round(re_ - clip_start, 4),
-            })
+            }
+            if sample_id:
+                ev_obj["sample_id"] = sample_id
+            existing_events.append(ev_obj)
             existing_keys.add(key)
             added_in_bout += 1
         if added_in_bout > 0:
@@ -1045,6 +1183,7 @@ def sync(data, catalog, args):
     extract_bouts = not getattr(args, "no_bouts", False)
     upgrade_v2 = getattr(args, "upgrade_v2", False)
     upgrade_failed = False
+    target_unavailable = False
     count = 0
     if target_sids:
         missing = [sid for sid in target_sids if sid not in catalog]
@@ -1085,6 +1224,10 @@ def sync(data, catalog, args):
                         upgrade_failed = True
                     write(data / "catalog.json", catalog)
                     print(item["status"], item.get("count", 0), item["note"], flush=True)
+                elif src_meta.get("schema_version", 1) < 2:
+                    print(f"[업그레이드 불가] {sid} · 서버 이력/영상 접근이 필요해 v2 업그레이드를 수행할 수 없습니다.", file=sys.stderr)
+                    if target_sids:
+                        target_unavailable = True
                 elif src_meta.get("schema_version", 1) >= 2:
                     repaired_bouts, added_reps = repair_v2_bouts(data / "sessions" / sid)
                     if repaired_bouts > 0:
@@ -1102,6 +1245,8 @@ def sync(data, catalog, args):
             write(data / "catalog.json", catalog)
             continue
         if item["source"] == "history" and not api:
+            if target_sids:
+                target_unavailable = True
             continue
         count += 1
         print(f"[{count}] {item['day']} {sid}", flush=True)
@@ -1114,6 +1259,11 @@ def sync(data, catalog, args):
         print(item["status"], item.get("count", 0), item["note"], flush=True)
         if count == 1 and args.limit != 1:
             render(data, catalog)
+    if target_sids:
+        other_failed = [sid for sid, it in catalog.items() if sid not in seen_targets and it["status"] == "failed"]
+        if other_failed:
+            print(f"참고: 미지정 과거 실패 세션 {len(other_failed)}건은 별도 유지됨 (--retry로 재시도 가능)")
+        return target_unavailable or upgrade_failed or any(catalog[sid]["status"] == "failed" for sid in target_sids)
     return unavailable or upgrade_failed or any(i["status"] == "failed" for i in catalog.values())
 
 
@@ -1140,7 +1290,7 @@ def main():
     predict = cmd.add_parser("predict", help="저장된 검수 모델로 한 구간 예측")
     predict.add_argument("sample", nargs="?", help="features.csv의 id. 기본은 첫 미검수 구간")
     pose_cmd = cmd.add_parser("pose", help="타인 제거 후 본인 17관절 포즈 시계열(.npz)과 QA 프리뷰 생성")
-    pose_cmd.add_argument("--session", help="특정 원본 session_id만 추출")
+    pose_cmd.add_argument("--session", action="append", dest="sessions", help="특정 원본 session_id만 추출 (여러 번 지정 가능)")
     pose_cmd.add_argument("--limit", type=int, help="처리할 최대 ready 세션 수")
     pose_cmd.add_argument("--include-bouts", action="store_true", help="연속 구간(bouts/*.mp4) 포즈도 함께 추출")
     pose_cmd.add_argument("--qa-per-session", type=int, default=5, help="세션당 생성할 QA 프리뷰 수 (기본 5)")
@@ -1264,10 +1414,23 @@ def main():
             det_stride = args.det_stride if args.det_stride is not None else (3 if args.fast else 1)
             if frame_stride < 1 or det_stride < 1:
                 parser.error("--frame-stride와 --det-stride는 1 이상이어야 합니다.")
+            target_sids = []
+            seen_pose_sids = set()
+            for raw_sid in getattr(args, "sessions", None) or []:
+                sid = str(raw_sid or "").strip()
+                if not sources.valid_id(sid, args.profile):
+                    raise SourceError(f"프로필 {args.profile}에 맞지 않는 세션 ID: {sid}")
+                if sid not in seen_pose_sids:
+                    seen_pose_sids.add(sid)
+                    target_sids.append(sid)
+            if target_sids:
+                missing_sids = [sid for sid in target_sids if sid not in catalog]
+                if missing_sids:
+                    raise SourceError(f"카탈로그에서 세션을 찾을 수 없습니다: {', '.join(missing_sids)}")
             try:
                 summary = pose_mod.run_pose_extraction(
                     data, catalog,
-                    session_id=args.session,
+                    session_ids=target_sids or None,
                     limit=args.limit,
                     include_bouts=args.include_bouts,
                     qa_per_session=args.qa_per_session,
@@ -1294,6 +1457,7 @@ def main():
                 rows = [r for _, batch in samples(data, catalog) for r in batch]
             else:
                 rows = render(data, catalog)
+            train_deferred = False
             if args.action in ("import", "train"):
                 try:
                     learn.train(rows, data / "models", getattr(args, "preview", False))
@@ -1307,7 +1471,7 @@ def main():
                         "시계열 학습 패키지가 필요합니다. train/.venv/bin/python train/run.py train-temporal 로 실행하세요."
                     ) from None
                 try:
-                    temporal_mod.train_temporal(
+                    t_summary = temporal_mod.train_temporal(
                         rows, data, _load_pose_index(data, catalog), data / "models",
                         preview=args.preview,
                         epochs=args.epochs,
@@ -1319,6 +1483,7 @@ def main():
                         seed=args.seed,
                         export_onnx=not args.no_onnx,
                     )
+                    train_deferred = isinstance(t_summary, dict) and t_summary.get("path") is None
                 finally:
                     rows = render(data, catalog)
             elif args.action == "predict-temporal":
@@ -1368,7 +1533,7 @@ def main():
                     raise SourceError(
                         f"연속 구간(bouts) 포즈 파일이 없습니다. 먼저 {_cmd_prefix(args.profile)} pose --include-bouts 를 실행하세요."
                     )
-                counter_mod.train_counter(
+                c_summary = counter_mod.train_counter(
                     rows, data, catalog, bout_poses, data / "models",
                     preview=args.preview,
                     epochs=args.epochs,
@@ -1380,6 +1545,7 @@ def main():
                     seed=args.seed,
                     export_onnx=not args.no_onnx,
                 )
+                train_deferred = isinstance(c_summary, dict) and c_summary.get("path") is None
             elif args.action == "count-bout":
                 try:
                     import counter as counter_mod
@@ -1580,25 +1746,37 @@ def main():
                     t_cnt = len(t_model.get("trained_sample_ids") or ())
                     t_legacy = "" if _is_compatible_temporal_meta(t_model) else " · 구버전(train-temporal 재학습 필요)"
                     cv = ((t_model.get("evaluation") or {}).get("cross_day_group_kfold") or {})
-                    if cv.get("evaluated"):
+                    if _is_valid_temporal_cv_eval(cv):
                         print(f"시계열 모델(TCN): {t_cls}종 · {t_cnt}샘플 반영 · 교차 날짜 macro-F1 {cv['macro_f1']:.3f} (acc {cv['accuracy']:.1%}){t_legacy}")
+                    elif cv.get("evaluated"):
+                        print(f"시계열 모델(TCN): {t_cls}종 · {t_cnt}샘플 반영 · 교차 날짜 평가 재검증 필요(구형/운동미포함 · train-temporal 재학습 필요){t_legacy}")
                     else:
                         print(f"시계열 모델(TCN): {t_cls}종 · {t_cnt}샘플 반영 · 교차 날짜 평가 보류{t_legacy}")
                 c_model = read(data / "models/counter_reviewed.json")
                 if c_model:
                     c_cls = len(c_model.get("classes") or ())
                     c_cnt = len(c_model.get("trained_bout_ids") or ())
+                    c_legacy = "" if _is_compatible_counter_meta(c_model) else " · 구버전/휴식별칭 포함(train-counter 재학습 필요)"
                     c_cv = ((c_model.get("evaluation") or {}).get("cross_day_group_kfold") or {})
                     if c_cv.get("evaluated"):
+                        c_planned = c_cv.get("planned_folds")
+                        c_skipped = c_cv.get("skipped_folds") or 0
+                        c_folds = c_cv.get("folds", "?")
+                        c_fold_txt = (
+                            f"{c_folds}/{c_planned}폴드"
+                            if (c_planned and c_skipped > 0)
+                            else f"{c_folds}폴드"
+                        )
                         print(
                             f"연속 카운터(TCN): {c_cls}종 · {c_cnt}구간 반영"
-                            f" · 교차 날짜 rep MAE {c_cv['rep_mae']:.2f} (타이밍 F1 {c_cv['timing_f1']:.3f})"
+                            f" · 교차 날짜({c_fold_txt}) rep MAE {c_cv['rep_mae']:.2f} (타이밍 F1 {c_cv['timing_f1']:.3f}){c_legacy}"
                         )
                     else:
-                        print(f"연속 카운터(TCN): {c_cls}종 · {c_cnt}구간 반영 · 교차 날짜 평가 보류")
+                        print(f"연속 카운터(TCN): {c_cls}종 · {c_cnt}구간 반영 · 교차 날짜 평가 보류{c_legacy}")
             print_next_steps(
                 args.action, args.profile, data, catalog, rows, read(data / "models/reviewed.json"),
                 preview=getattr(args, "preview", False),
+                train_deferred=train_deferred,
             )
         return int(error)
 

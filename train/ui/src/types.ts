@@ -101,6 +101,7 @@ export interface TemporalSummary {
   classes: number
   samples: number
   evaluated: boolean
+  eval_needs_refresh?: boolean
   accuracy?: number
   macro_f1?: number
 }
@@ -149,6 +150,7 @@ export interface ImportDecisionsRequest {
   version: number
   decisions: Record<string, Decision>
   relabels?: Record<string, string>
+  relabels_complete?: boolean
   replace?: boolean
 }
 

@@ -4,11 +4,13 @@ import {
   buildBulkAcceptMutation,
   buildBulkUndoMutation,
   bulkAcceptTargets,
+  canonicalMovement,
   computeContainedRect,
   effectiveMovement,
   isRelabeled,
   isRest,
   nextAfterDecision,
+  resolveSelectionAfterBootstrap,
   selectActiveAnchor,
 } from '../src/lib/reviewLogic.ts'
 import type { Decision, RowView, SessionView } from '../src/types.ts'
@@ -148,4 +150,44 @@ test('buildBulkAcceptMutation and buildBulkUndoMutation build payloads synchrono
   const empty = buildBulkAcceptMutation([], current)
   assert.deepEqual(empty.payload, {})
   assert.deepEqual(empty.undoEntries, [])
+})
+
+test('E02: canonicalMovement normalizes Rest variants while preserving original_movement', () => {
+  assert.equal(canonicalMovement('휴식'), 'Rest')
+  assert.equal(canonicalMovement('rest'), 'Rest')
+  assert.equal(canonicalMovement('  REST '), 'Rest')
+  assert.equal(canonicalMovement('Squat'), 'Squat')
+  const r = makeRow({ id: 'r1', movement: 'Squat', original_movement: 'Squat' })
+  const rel = new Map([['r1', '휴식']])
+  assert.equal(effectiveMovement(r, rel), 'Rest')
+  assert.equal(isRelabeled(r, rel), true)
+  const restRow = makeRow({ id: 'r2', movement: 'Rest', original_movement: 'Rest' })
+  assert.equal(isRelabeled(restRow, new Map([['r2', '휴식']])), false)
+})
+
+test('E06: resolveSelectionAfterBootstrap preserves session/row by ID and resets invalid movement filter', () => {
+  const sA: SessionView = {
+    session_id: 'sA', day: '2026-12-10', title: 'A', sort: 1, source: 'history', status: 'ready', count: 1, note: '',
+    rows: [makeRow({ id: 'a1', movement: 'Squat', original_movement: 'Squat' })],
+    train_status_code: '', train_status_label: '',
+  }
+  const sB: SessionView = {
+    session_id: 'sB', day: '2026-12-11', title: 'B', sort: 2, source: 'history', status: 'ready', count: 1, note: '',
+    rows: [makeRow({ id: 'b1', movement: 'Deadlift', original_movement: 'Deadlift' })],
+    train_status_code: '', train_status_label: '',
+  }
+  const dec = new Map<string, Decision>([['a1', 'accept'], ['b1', 'pending']])
+  const rel = new Map<string, string>()
+
+  // Prepending a new session keeps sA / a1 selected when preserveSelection=true.
+  const kept = resolveSelectionAfterBootstrap([sB, sA], 'sA', 'a1', 'all', 'Squat', dec, rel, true)
+  assert.equal(kept.sessionId, 'sA')
+  assert.equal(kept.rowId, 'a1')
+  assert.equal(kept.movementFilter, 'Squat')
+
+  // Switching to sB (preserveSelection=false) resets movement filter so Deadlift is visible.
+  const switched = resolveSelectionAfterBootstrap([sB, sA], 'sA', 'a1', 'all', 'Squat', dec, rel, false)
+  assert.equal(switched.sessionId, 'sB')
+  assert.equal(switched.rowId, 'b1')
+  assert.equal(switched.movementFilter, 'all')
 })

@@ -370,10 +370,18 @@ class TemporalModelTests(unittest.TestCase):
 
         # Reuses cache when fingerprint matches.
         fp1 = doc["fingerprint"]
+        self.assertEqual(doc["version"], temporal.PRED_CACHE_VERSION)
         cache_mtime = cache_path.stat().st_mtime_ns
         doc2 = temporal.predict_dataset(rows_with_low, self.data, pose_with_low, self.models, batch_size=4)
         self.assertEqual(doc2["fingerprint"], fp1)
         self.assertEqual(cache_path.stat().st_mtime_ns, cache_mtime)
+
+        # Legacy version 2 cache is recomputed and upgraded to v3.
+        legacy_doc = dict(doc, version=2)
+        cache_path.write_text(json.dumps(legacy_doc))
+        doc_up = temporal.predict_dataset(rows_with_low, self.data, pose_with_low, self.models, batch_size=4)
+        self.assertEqual(doc_up["version"], 3)
+        self.assertEqual(json.loads(cache_path.read_text())["version"], 3)
 
         # Invalidates cache when dataset rows change.
         extra_row, extra_meta = _write_synthetic_sample(
@@ -594,3 +602,79 @@ class TemporalModelTests(unittest.TestCase):
             target_coverage=np.float32(1.0),
         )
         self.assertIsNotNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_trunc/poses/legacy.npz"))
+
+    def test_d04_planned_vs_evaluated_folds_and_exact_per_day_accounting(self):
+        # Day1: Squat 3 + Rest 1 (total 4); Day2: Squat 3 + Rest 3 (total 6).
+        # With min_class_samples=3, Fold holding out Day1 has train=[Day2: Squat 3, Rest 3] -> evaluated (4 samples).
+        # Fold holding out Day2 has train=[Day1: Squat 3, Rest 1] -> only 1 class >= 3 -> skipped!
+        rows = []
+        poses = {}
+        seed = 200
+        for i in range(3):
+            r, p = _write_synthetic_sample(self.data, "d1", "2026-12-10", f"d1_sq{i}", "Squat", with_acc=False, seed=seed)
+            rows.append(r); poses[r["id"]] = p; seed += 1
+        r, p = _write_synthetic_sample(self.data, "d1", "2026-12-10", "d1_rs0", "Rest", with_acc=False, seed=seed)
+        rows.append(r); poses[r["id"]] = p; seed += 1
+        for i in range(3):
+            r, p = _write_synthetic_sample(self.data, "d2", "2026-12-11", f"d2_sq{i}", "Squat", with_acc=False, seed=seed)
+            rows.append(r); poses[r["id"]] = p; seed += 1
+        for i in range(3):
+            r, p = _write_synthetic_sample(self.data, "d2", "2026-12-11", f"d2_rs{i}", "Rest", with_acc=False, seed=seed)
+            rows.append(r); poses[r["id"]] = p; seed += 1
+
+        with redirect_stdout(io.StringIO()):
+            res = temporal.train_temporal(
+                rows, self.data, poses, self.data / "models_d04_fold",
+                epochs=2, batch_size=4, device="cpu", min_class_samples=3, export_onnx=False,
+            )
+        cv = res["evaluation"]["cross_day_group_kfold"]
+        self.assertTrue(cv["evaluated"])
+        self.assertEqual(cv["planned_folds"], 2)
+        self.assertEqual(cv["folds"], 1)
+        self.assertEqual(cv["skipped_folds"], 1)
+        self.assertEqual(cv["scored"], 4)
+        self.assertEqual(cv["excluded_unsupported"], {"Rest": 3})
+        self.assertEqual(cv["skipped_fold_samples"], {"Squat": 3})
+        total_acct = (
+            cv["scored"]
+            + sum(cv["excluded_unsupported"].values())
+            + sum(cv["skipped_fold_samples"].values())
+        )
+        self.assertEqual(total_acct, 10)
+        d1 = cv["per_day"]["2026-12-10"]
+        d2 = cv["per_day"]["2026-12-11"]
+        self.assertEqual(d1["exercise_scored"] + d1["rest_scored"] + sum(d1["excluded_unsupported"].values()) + d1["skipped_fold"], 4)
+        self.assertEqual(d2["exercise_scored"] + d2["rest_scored"] + sum(d2["excluded_unsupported"].values()) + d2["skipped_fold"], 6)
+        self.assertEqual(d2["skipped_fold"], 3)
+
+    def test_n04_truncated_clip_with_two_remaining_core_frames_is_rejected(self):
+        sess = self.data / "sessions/s_n04_2f"
+        (sess / "poses").mkdir(parents=True)
+
+        # 30fps truncated at frame 47 (t=0..46/30=1.533s), core=[1.5, 3.5] -> only 2 core frames remain.
+        ft_trunc = np.arange(0, 47, dtype=np.float32) / 30.0
+        kp_trunc = np.full((47, 17, 3), 0.5, dtype=np.float32)
+        np.savez_compressed(
+            sess / "poses/trunc2f.npz",
+            keypoints_rel=kp_trunc,
+            target_present=np.ones((47,), dtype=bool),
+            frame_times=ft_trunc,
+            core_offset_start=np.float32(1.5),
+            core_offset_end=np.float32(3.5),
+            target_coverage=np.float32(1.0),
+        )
+        self.assertIsNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_2f/poses/trunc2f.npz"))
+
+        # Normal clip 1 frame short of core end (3.467s vs 3.5s) -> still loads.
+        ft_ok = np.arange(0, 105, dtype=np.float32) / 30.0
+        kp_ok = np.full((105, 17, 3), 0.5, dtype=np.float32)
+        np.savez_compressed(
+            sess / "poses/ok_1f.npz",
+            keypoints_rel=kp_ok,
+            target_present=np.ones((105,), dtype=bool),
+            frame_times=ft_ok,
+            core_offset_start=np.float32(1.5),
+            core_offset_end=np.float32(3.5),
+            target_coverage=np.float32(1.0),
+        )
+        self.assertIsNotNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_2f/poses/ok_1f.npz"))

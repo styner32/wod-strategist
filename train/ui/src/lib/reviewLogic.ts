@@ -34,18 +34,25 @@ export function rowNumberLabel(indexInSession: number): string {
   return String(indexInSession + 1).padStart(3, '0')
 }
 
+export function canonicalMovement(name: string): string {
+  const cleaned = String(name ?? '').trim()
+  const low = cleaned.toLowerCase()
+  return low === 'rest' || low === '휴식' ? 'Rest' : cleaned
+}
+
 export function origMovement(r: RowView): string {
   return r.original_movement || r.movement
 }
 
 export function effectiveMovement(r: RowView, relabels: ReadonlyMap<string, string>): string {
-  return relabels.get(r.id) || origMovement(r)
+  return canonicalMovement(relabels.get(r.id) || origMovement(r))
 }
 
 export function isRelabeled(r: RowView | null | undefined, relabels: ReadonlyMap<string, string>): boolean {
   if (!r) return false
   const val = relabels.get(r.id)
-  return Boolean(val && val !== origMovement(r))
+  if (!val) return false
+  return canonicalMovement(val) !== canonicalMovement(origMovement(r))
 }
 
 export function isRest(r: RowView | null | undefined, relabels: ReadonlyMap<string, string>): boolean {
@@ -306,4 +313,60 @@ export function statusBadgeTone(code: string): 'ok' | 'warn' | 'neutral' {
   if (code === 'trained') return 'ok'
   if (['untrained', 'needs_retrain', 'stale', 'partial_trained'].includes(code)) return 'warn'
   return 'neutral'
+}
+
+export interface SelectionState {
+  sessionId: string | null
+  rowId: string | null
+  stateFilter: ClipFilter
+  movementFilter: string
+}
+
+export function resolveSelectionAfterBootstrap(
+  sessions: readonly SessionView[],
+  prevSessionId: string | null,
+  prevRowId: string | null,
+  prevStateFilter: ClipFilter,
+  prevMovementFilter: string,
+  decisions: ReadonlyMap<string, Decision>,
+  relabels: ReadonlyMap<string, string>,
+  preserveSelection: boolean,
+): SelectionState {
+  if (sessions.length === 0) {
+    return {
+      sessionId: null,
+      rowId: null,
+      stateFilter: 'all',
+      movementFilter: 'all',
+    }
+  }
+  if (preserveSelection && prevSessionId) {
+    const kept = sessions.find((s) => s.session_id === prevSessionId)
+    if (kept) {
+      const movs = new Set(kept.rows.map((r) => effectiveMovement(r, relabels)))
+      const nextMovFilter =
+        prevMovementFilter === 'all' || movs.has(prevMovementFilter) ? prevMovementFilter : 'all'
+      const keptRow = prevRowId ? kept.rows.find((r) => r.id === prevRowId) : undefined
+      const nextRow =
+        keptRow ?? kept.rows.find((r) => decisions.get(r.id) === 'pending') ?? kept.rows[0] ?? null
+      return {
+        sessionId: kept.session_id,
+        rowId: nextRow?.id ?? null,
+        stateFilter: prevStateFilter,
+        movementFilter: nextMovFilter,
+      }
+    }
+  }
+  const firstWaiting = sessions.find((s) =>
+    s.rows.some((r) => decisions.get(r.id) === 'pending'),
+  )
+  const target = firstWaiting ?? sessions[0]
+  const nextRow =
+    target.rows.find((r) => decisions.get(r.id) === 'pending') ?? target.rows[0] ?? null
+  return {
+    sessionId: target.session_id,
+    rowId: nextRow?.id ?? null,
+    stateFilter: 'all',
+    movementFilter: 'all',
+  }
 }

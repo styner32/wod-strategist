@@ -19,6 +19,8 @@ import counter as counter_mod
 import temporal as temporal_mod
 
 DEFAULT_THRESHOLDS = (0.70, 0.80, 0.85, 0.90, 0.95)
+MIN_UNSEEN_READY_SAMPLES = 5
+MIN_UNSEEN_READY_COV_85 = 0.70
 
 
 def _read_json(path: Path) -> dict:
@@ -47,8 +49,31 @@ def _is_rest_label(label: str) -> bool:
     return str(label or "").strip().casefold() in ("rest", "휴식")
 
 
-def _is_rest_row(row: dict) -> bool:
-    return bool(row.get("rest_source")) or row.get("sample_kind") == "rest" or _is_rest_label(row.get("movement", ""))
+def _canonical_movement(label: str) -> str:
+    cleaned = str(label or "").strip()
+    return "Rest" if _is_rest_label(cleaned) else cleaned
+
+
+def _is_original_rest_candidate(row: dict) -> bool:
+    if row.get("rest_source"):
+        return True
+    orig = str(row.get("original_movement") or "").strip()
+    if orig:
+        return _is_rest_label(orig)
+    mov = str(row.get("movement") or "").strip()
+    if mov:
+        return _is_rest_label(mov)
+    return row.get("sample_kind") == "rest"
+
+
+def _is_valid_temporal_cv(cv: dict) -> bool:
+    return (
+        isinstance(cv, dict)
+        and cv.get("evaluated") is True
+        and isinstance(cv.get("exercise_scored"), int)
+        and not isinstance(cv.get("exercise_scored"), bool)
+        and cv["exercise_scored"] > 0
+    )
 
 
 def _load_temporal_runtime(
@@ -190,6 +215,45 @@ def _extract_cv_f1_map(cv: dict) -> dict[str, float]:
     return out
 
 
+def _movement_binary_metrics(
+    pool: list[dict],
+    mov: str,
+    *,
+    threshold: float = 0.85,
+) -> dict:
+    pos_recs = [rec for rec in pool if rec["decision"] == "accept" and rec["true_movement"] == mov]
+    neg_recs = [rec for rec in pool if not (rec["decision"] == "accept" and rec["true_movement"] == mov)]
+    n_pos = len(pos_recs)
+    n_neg = len(neg_recs)
+    pos_pass_85 = [rec for rec in pos_recs if rec["conf"] >= threshold]
+    tp_85 = sum(1 for rec in pos_pass_85 if rec["pred"] == mov)
+    fp_85 = sum(1 for rec in neg_recs if rec["pred"] == mov and rec["conf"] >= threshold)
+    pred_pos_85 = tp_85 + fp_85
+    cov_85 = round(len(pos_pass_85) / n_pos, 4) if n_pos else None
+    acc_85 = round(tp_85 / len(pos_pass_85), 4) if pos_pass_85 else None
+    recall_85 = round(tp_85 / n_pos, 4) if n_pos else None
+    precision_85 = round(tp_85 / pred_pos_85, 4) if pred_pos_85 > 0 else None
+    if precision_85 is not None and recall_85 is not None and (precision_85 + recall_85) > 0:
+        f1_85 = round(2.0 * precision_85 * recall_85 / (precision_85 + recall_85), 4)
+    elif n_pos > 0 and pred_pos_85 > 0:
+        f1_85 = 0.0
+    else:
+        f1_85 = None
+    shadow_acc = round(sum(1 for rec in pos_recs if rec["pred"] == mov) / n_pos, 4) if n_pos else None
+    return {
+        "pos_n": n_pos,
+        "neg_n": n_neg,
+        "shadow_acc": shadow_acc,
+        "cov_85": cov_85,
+        "acc_85": acc_85,
+        "precision_85": precision_85,
+        "recall_85": recall_85,
+        "f1_85": f1_85,
+        "tp_85": tp_85,
+        "fp_85": fp_85,
+    }
+
+
 def _evaluate_temporal_shadow(
     rows: list[dict],
     data_dir: Path,
@@ -203,7 +267,34 @@ def _evaluate_temporal_shadow(
     classes = list(runtime["classes"])
     class_set = set(classes)
     backend = str(runtime["backend"])
-    trained_ids = set(meta.get("trained_sample_ids") or ())
+    raw_trained = meta.get("trained_sample_ids")
+    has_provenance = isinstance(raw_trained, list) and len(raw_trained) > 0
+    trained_ids = {str(x) for x in raw_trained} if has_provenance else set()
+    raw_trained_sessions = meta.get("trained_sessions")
+    if isinstance(raw_trained_sessions, dict) and raw_trained_sessions:
+        trained_session_ids = {str(s) for s in raw_trained_sessions}
+        trained_days = {
+            str(v.get("day") or "").strip()
+            for v in raw_trained_sessions.values()
+            if isinstance(v, dict)
+        } - {""}
+        has_day_provenance = len(trained_days) > 0
+    elif has_provenance and trained_ids <= {str(r.get("id") or "") for r in rows}:
+        trained_days = {
+            str(r.get("day") or "").strip()
+            for r in rows
+            if str(r.get("id") or "") in trained_ids
+        } - {""}
+        trained_session_ids = {
+            str(r.get("session_id") or "").strip()
+            for r in rows
+            if str(r.get("id") or "") in trained_ids
+        } - {""}
+        has_day_provenance = len(trained_days) > 0
+    else:
+        trained_session_ids = set()
+        trained_days = set()
+        has_day_provenance = False
     min_cov = float((meta.get("config") or {}).get("min_coverage", 0.2))
 
     skipped_pending = 0
@@ -244,98 +335,178 @@ def _evaluate_temporal_shadow(
             probs = np.exp(shifted)
             probs /= np.maximum(probs.sum(), 1e-8)
             i1 = int(np.argmax(probs))
-            true_mov = str(row.get("movement") or "").strip()
-            orig_mov = str(row.get("original_movement") or true_mov).strip()
+            true_mov = _canonical_movement(row.get("movement") or "")
+            orig_mov = _canonical_movement(row.get("original_movement") or true_mov)
             rid = str(row["id"])
+            sid = str(row.get("session_id") or "")
+            day = str(row.get("day") or "").strip()
             records.append({
                 "id": rid,
-                "day": str(row.get("day") or ""),
+                "session_id": sid,
+                "day": day,
                 "decision": str(row.get("decision") or ""),
                 "true_movement": true_mov,
                 "original_movement": orig_mov,
                 "relabeled": bool(row.get("relabeled")) or (orig_mov != true_mov),
-                "is_rest_candidate": _is_rest_row(row),
+                "is_rest_candidate": _is_original_rest_candidate(row),
                 "supported": true_mov in class_set,
                 "pred": classes[i1],
                 "conf": round(float(probs[i1]), 4),
-                "trained": rid in trained_ids,
+                "trained": (rid in trained_ids) if has_provenance else None,
+                "unseen_session": (bool(sid) and sid not in trained_session_ids) if has_day_provenance else None,
+                "unseen_day": (
+                    bool(day) and day not in trained_days and (not trained_session_ids or sid not in trained_session_ids)
+                ) if has_day_provenance else None,
             })
 
-    unseen_recs = [rec for rec in records if not rec["trained"]]
-    trained_recs = [rec for rec in records if rec["trained"]]
+    unseen_recs = [rec for rec in records if rec["trained"] is False] if has_provenance else []
+    trained_recs = [rec for rec in records if rec["trained"] is True] if has_provenance else []
+    unseen_day_recs = [rec for rec in unseen_recs if rec["unseen_day"] is True]
+    same_day_unseen_count = len(unseen_recs) - len(unseen_day_recs)
 
     cv = ((meta.get("evaluation") or {}).get("cross_day_group_kfold") or {})
-    cv_f1_map = _extract_cv_f1_map(cv)
-    days_by_mov: dict[str, set[str]] = {}
-    samples_by_mov: Counter[str] = Counter()
+    cv_valid = _is_valid_temporal_cv(cv)
+    cv_f1_map = _extract_cv_f1_map(cv) if cv_valid else {}
+    collected_days_by_mov: dict[str, set[str]] = {}
+    collected_samples_by_mov: Counter[str] = Counter()
     for row in rows:
         if row.get("decision") != "accept":
             continue
-        mov = str(row.get("movement") or "").strip()
+        mov = _canonical_movement(row.get("movement") or "")
         if not mov or _is_rest_label(mov):
             continue
-        samples_by_mov[mov] += 1
-        days_by_mov.setdefault(mov, set()).add(str(row.get("day") or ""))
+        collected_samples_by_mov[mov] += 1
+        row_day = str(row.get("day") or "").strip()
+        if row_day:
+            collected_days_by_mov.setdefault(mov, set()).add(row_day)
 
+    eval_days_by_mov: dict[str, set[str]] = {}
+    eval_samples_by_mov: Counter[str] = Counter()
+    for rec in records:
+        if rec["decision"] != "accept":
+            continue
+        mov = rec["true_movement"]
+        if not mov or _is_rest_label(mov):
+            continue
+        eval_samples_by_mov[mov] += 1
+        if rec["day"]:
+            eval_days_by_mov.setdefault(mov, set()).add(rec["day"])
+
+    provenance_ok = has_provenance and has_day_provenance
     per_movement = []
     for mov in sorted(c for c in classes if not _is_rest_label(c)):
-        days = len(days_by_mov.get(mov, ()))
-        samples = int(samples_by_mov.get(mov, 0))
+        eval_days = len(eval_days_by_mov.get(mov, ()))
+        eval_samples = int(eval_samples_by_mov.get(mov, 0))
+        collected_days = len(collected_days_by_mov.get(mov, ()))
+        collected_samples = int(collected_samples_by_mov.get(mov, 0))
         cv_f1 = cv_f1_map.get(mov)
-        u_mov = [rec for rec in unseen_recs if rec["decision"] == "accept" and rec["true_movement"] == mov]
-        a_mov = [rec for rec in records if rec["decision"] == "accept" and rec["true_movement"] == mov]
-        if len(u_mov) >= 3:
-            scope = "unseen"
-            scoped = u_mov
-        else:
-            scope = "all"
-            scoped = a_mov
-        sh_n = len(scoped)
-        sh_acc = round(sum(1 for rec in scoped if rec["pred"] == mov) / sh_n, 4) if sh_n else None
-        p85 = [rec for rec in scoped if rec["conf"] >= 0.85]
-        cov_85 = round(len(p85) / sh_n, 4) if sh_n else None
-        acc_85 = round(sum(1 for rec in p85 if rec["pred"] == mov) / len(p85), 4) if p85 else None
+        u_all_mov = [rec for rec in unseen_recs if rec["decision"] == "accept" and rec["true_movement"] == mov]
+        u_day_mov = [rec for rec in unseen_day_recs if rec["decision"] == "accept" and rec["true_movement"] == mov]
+        u_n = len(u_all_mov)
+        u_day_n = len(u_day_mov)
+        same_day_unseen_n = u_n - u_day_n
 
-        if days >= 2 and samples >= 20 and (
-            (cv_f1 is not None and cv_f1 >= 0.85)
-            or (cv_f1 is None and acc_85 is not None and acc_85 >= 0.90)
-        ):
+        if provenance_ok and u_day_n >= 3:
+            scope = "unseen_day"
+            pool = unseen_day_recs
+        elif has_provenance and u_n >= 3:
+            scope = "unseen_same_day"
+            pool = unseen_recs
+        else:
+            scope = "in_sample"
+            pool = records
+        scoped_metrics = _movement_binary_metrics(pool, mov)
+        u_day = _movement_binary_metrics(unseen_day_recs, mov)
+
+        has_negatives = u_day["neg_n"] >= 1
+        u_day_sufficient = provenance_ok and u_day["pos_n"] >= MIN_UNSEEN_READY_SAMPLES and has_negatives
+        u_day_ready = (
+            u_day_sufficient
+            and u_day["cov_85"] is not None and u_day["cov_85"] >= MIN_UNSEEN_READY_COV_85
+            and u_day["acc_85"] is not None and u_day["acc_85"] >= 0.90
+            and u_day["precision_85"] is not None and u_day["precision_85"] >= 0.90
+            and u_day["f1_85"] is not None and u_day["f1_85"] >= 0.85
+        )
+        cv_blocked_by_unseen_fp = (
+            u_day["fp_85"] > 0
+            and u_day["precision_85"] is not None
+            and u_day["precision_85"] < 0.90
+        )
+        cv_ready = (
+            provenance_ok
+            and cv_valid
+            and cv_f1 is not None
+            and cv_f1 >= 0.85
+            and not u_day_sufficient
+            and not cv_blocked_by_unseen_fp
+        )
+        if eval_days >= 2 and eval_samples >= 20 and (u_day_ready or cv_ready):
             readiness = "ready"
-        elif days >= 2 and samples >= 10:
+            readiness_reason = ""
+        elif eval_days >= 2 and eval_samples >= 10:
             readiness = "watch"
+            if not provenance_ok:
+                readiness_reason = "학습 이력 미확인"
+            elif u_day["pos_n"] >= MIN_UNSEEN_READY_SAMPLES and not has_negatives:
+                readiness_reason = "비교 대조 표본 부족"
+            elif (u_day_sufficient and not u_day_ready) or cv_blocked_by_unseen_fp:
+                readiness_reason = "오탐 과다(정밀도/F1 미달)"
+            else:
+                readiness_reason = "새 운동일 미학습/CV 근거 부족"
         else:
             readiness = "needs_data"
+            readiness_reason = "평가 가능 일수·표본 부족"
 
         per_movement.append({
             "movement": mov,
-            "days": days,
-            "samples": samples,
+            "days": eval_days,
+            "samples": eval_samples,
+            "eval_days": eval_days,
+            "eval_samples": eval_samples,
+            "collected_days": collected_days,
+            "collected_samples": collected_samples,
             "cv_f1": round(cv_f1, 4) if cv_f1 is not None else None,
             "shadow_scope": scope,
-            "shadow_n": sh_n,
-            "shadow_acc": sh_acc,
-            "cov_85": cov_85,
-            "acc_85": acc_85,
+            "shadow_n": scoped_metrics["pos_n"],
+            "shadow_acc": scoped_metrics["shadow_acc"],
+            "cov_85": scoped_metrics["cov_85"],
+            "acc_85": scoped_metrics["acc_85"],
+            "precision_85": scoped_metrics["precision_85"],
+            "recall_85": scoped_metrics["recall_85"],
+            "f1_85": scoped_metrics["f1_85"],
+            "fp_85": scoped_metrics["fp_85"],
+            "neg_n": scoped_metrics["neg_n"],
+            "unseen_n": u_n,
+            "unseen_day_n": u_day_n,
+            "same_day_unseen_n": same_day_unseen_n,
             "readiness": readiness,
+            "readiness_reason": readiness_reason,
         })
 
     return {
         "mode": runtime["mode"],
         "backend": backend,
         "classes": classes,
+        "provenance_known": has_provenance,
+        "day_provenance_known": has_day_provenance,
+        "cv_valid": cv_valid,
         "skipped_pending": skipped_pending,
         "skipped_no_pose": skipped_no_pose,
         "unseen_count": len(unseen_recs),
+        "unseen_day_count": len(unseen_day_recs),
+        "same_day_unseen_count": same_day_unseen_count,
         "trained_count": len(trained_recs),
         "unseen": _summarize_clip_subset(unseen_recs, thresholds),
+        "unseen_day": _summarize_clip_subset(unseen_day_recs, thresholds),
         "all": _summarize_clip_subset(records, thresholds),
         "per_movement": per_movement,
         "cross_day_cv": {
             "evaluated": bool(cv.get("evaluated")),
+            "valid": cv_valid,
             "folds": cv.get("folds"),
-            "accuracy": cv.get("accuracy"),
-            "macro_f1": cv.get("macro_f1"),
-            "exercise_macro_f1": cv.get("exercise_macro_f1"),
+            "accuracy": cv.get("accuracy") if cv_valid else None,
+            "macro_f1": cv.get("macro_f1") if cv_valid else None,
+            "exercise_macro_f1": cv.get("exercise_macro_f1") if cv_valid else None,
             "scored": cv.get("scored"),
             "exercise_scored": cv.get("exercise_scored"),
             "rest_scored": cv.get("rest_scored"),
@@ -408,6 +579,8 @@ def _evaluate_counter_shadow(
     ]
     ready_items.sort(key=lambda x: (str(x.get("day") or ""), str(x.get("session_id") or "")))
 
+    raw_trained = meta.get("trained_bout_ids")
+    has_provenance = isinstance(raw_trained, list) and len(raw_trained) > 0
     bout_records: list[dict] = []
     session_summaries: list[dict] = []
     skipped_pending_bouts = 0
@@ -472,8 +645,8 @@ def _evaluate_counter_shadow(
                 mid = 0.5 * (float(r["local_start_sec"]) + float(r["local_end_sec"]))
                 if not counter_mod._in_owner_span(mid, own_ls, own_le, end_inc):
                     continue
-                mov = str(r.get("movement", "")).strip()
-                if not mov or _is_rest_label(mov):
+                orig_mov = _canonical_movement(r.get("original_movement", r.get("movement", "")))
+                if not orig_mov or _is_rest_label(orig_mov):
                     continue
                 if r.get("decision") == "pending":
                     continue
@@ -481,13 +654,16 @@ def _evaluate_counter_shadow(
 
             local_reps = int(res.get("total_reps", 0))
             accepted_reps = int(res.get("accepted_total_reps", res.get("true_total_reps", 0)))
-            trained = res.get("trained_state") == "trained"
+            t_state = res.get("trained_state")
+            trained_flag = (
+                True if t_state == "trained" else False if t_state == "untrained" else None
+            ) if has_provenance else None
 
             bout_records.append({
                 "session_id": sid,
                 "day": day,
                 "bout_id": bid,
-                "trained": trained,
+                "trained": trained_flag,
                 "local_reps": local_reps,
                 "gemini_raw_reps": gem_raw_reps,
                 "human_accepted_reps": accepted_reps,
@@ -496,7 +672,7 @@ def _evaluate_counter_shadow(
             sess_gem_raw += gem_raw_reps
             sess_accepted += accepted_reps
             sess_eval_bouts += 1
-            if not trained:
+            if trained_flag is False:
                 sess_untrained_bouts += 1
             sess_spans.append((float(own_s), float(own_e)))
             for rec in res.get("confirmed_records") or ():
@@ -544,13 +720,14 @@ def _evaluate_counter_shadow(
             "excluded_partial_confirmed": excluded_partial,
         })
 
-    untrained_bouts = [b for b in bout_records if not b["trained"]]
-    trained_bouts = [b for b in bout_records if b["trained"]]
+    untrained_bouts = [b for b in bout_records if b["trained"] is False]
+    trained_bouts = [b for b in bout_records if b["trained"] is True]
     cv = ((meta.get("evaluation") or {}).get("cross_day_group_kfold") or {})
     return {
         "mode": mode,
         "backend": str(runtime["backend"]),
         "classes": list(runtime["classes"]),
+        "provenance_known": has_provenance,
         "skipped_pending_bouts": skipped_pending_bouts,
         "skipped_no_pose_bouts": skipped_no_pose_bouts,
         "untrained": _summarize_bout_subset(untrained_bouts),
@@ -560,6 +737,8 @@ def _evaluate_counter_shadow(
         "cross_day_cv": {
             "evaluated": bool(cv.get("evaluated")),
             "folds": cv.get("folds"),
+            "planned_folds": cv.get("planned_folds"),
+            "skipped_folds": cv.get("skipped_folds"),
             "bout_count": cv.get("bout_count"),
             "rep_mae": cv.get("rep_mae"),
             "within_1_rate": cv.get("within_1_rate"),
@@ -640,14 +819,20 @@ def format_shadow_report(report: dict) -> str:
         lines.append("")
         lines.append(
             f"[1] 시계열 클립 분류 (TCN · {len(temp['classes'])}종"
-            f" · 미학습 {temp['unseen_count']}개 / 학습포함 {temp['trained_count']}개"
+            f" · 미학습 {temp['unseen_count']}개(새운동일 {temp.get('unseen_day_count', 0)}) / 학습포함 {temp['trained_count']}개"
             f" · 대기제외 {temp['skipped_pending']}개)"
         )
-        if temp["unseen_count"] == 0:
+        if not temp.get("provenance_known", True) or not temp.get("day_provenance_known", True):
+            lines.append("  참고: 모델에 학습 표본/날짜 이력(trained_sample_ids/trained_sessions)이 없어 새 운동일 검증이 불가능합니다. ready 판정이 보류됩니다.")
+            scope_key, scope_label = "all", "이력미확인 전체"
+        elif temp["unseen_count"] == 0:
             lines.append("  참고: 미학습 클립이 0개입니다. 아래 수치는 학습 포함(in-sample) 참고값이며, 일반화 성능은 교차 날짜 CV를 기준으로 보세요.")
             scope_key, scope_label = "all", "학습포함 전체"
+        elif temp.get("unseen_day_count", 0) > 0:
+            scope_key, scope_label = "unseen_day", "새 운동일 미학습"
         else:
-            scope_key, scope_label = "unseen", "미학습 전용"
+            lines.append("  참고: 학습에 없던 날짜의 미학습 클립이 0개입니다(동일일 미학습만 존재). ready 판정에는 새 운동일 평가 또는 교차 날짜 CV가 필요합니다.")
+            scope_key, scope_label = "unseen", "동일일 미학습"
         sub = temp[scope_key]
         gem = sub["gemini"]
         loc = sub["local"]
@@ -674,20 +859,30 @@ def format_shadow_report(report: dict) -> str:
                 f" · 기각운동오탐 {row['rejected_ex_fp']}"
             )
         cv = temp.get("cross_day_cv") or {}
-        if cv.get("evaluated"):
+        if cv.get("valid"):
             lines.append(
                 f"  교차 날짜 CV ({cv['folds']}폴드): acc {_fmt_pct(cv['accuracy'])}"
                 f" · macro-F1 {_fmt_num(cv['macro_f1'], 3)}"
                 f" · 운동 macro-F1 {_fmt_num(cv['exercise_macro_f1'], 3)}"
             )
+        elif cv.get("evaluated"):
+            lines.append("  교차 날짜 CV: 재평가 필요 (운동 표본 수 미기록 또는 0건 · train-temporal 재학습 필요)")
         if temp.get("per_movement"):
             lines.append("  동작별 준비 상태:")
             for m in temp["per_movement"]:
+                eval_d = m.get("eval_days", m["days"])
+                eval_s = m.get("eval_samples", m["samples"])
+                col_d = m.get("collected_days", eval_d)
+                col_s = m.get("collected_samples", eval_s)
+                col_note = f"(수집 {col_d}일/{col_s}개)" if (col_d != eval_d or col_s != eval_s) else ""
+                reason_note = f" · 보류: {m['readiness_reason']}" if m.get("readiness_reason") else ""
                 lines.append(
-                    f"    {m['movement']}: [{m['readiness']}] {m['days']}일/{m['samples']}개"
+                    f"    {m['movement']}: [{m['readiness']}] {eval_d}일/{eval_s}개{col_note}"
                     f" · CV F1 {_fmt_num(m['cv_f1'], 3)}"
-                    f" · Shadow({m['shadow_scope']}, n={m['shadow_n']}) {_fmt_pct(m['shadow_acc'])}"
-                    f" · @0.85 {_fmt_pct(m['cov_85'])}/{_fmt_pct(m['acc_85'])}"
+                    f" · Shadow({m['shadow_scope']}, n={m['shadow_n']}, neg={m.get('neg_n', 0)}) {_fmt_pct(m['shadow_acc'])}"
+                    f" · @0.85 cov {_fmt_pct(m['cov_85'])} P {_fmt_pct(m.get('precision_85'))}"
+                    f" R {_fmt_pct(m.get('recall_85'))} F1 {_fmt_num(m.get('f1_85'), 3)}"
+                    f" FP {m.get('fp_85', 0)}{reason_note}"
                 )
     else:
         lines.append("")
@@ -703,7 +898,10 @@ def format_shadow_report(report: dict) -> str:
             f" · 미학습 {u['bout_count']}구간 / 전체 {a['bout_count']}구간"
             f" · 대기제외 {cnt['skipped_pending_bouts']}구간)"
         )
-        if u["bout_count"] == 0:
+        if not cnt.get("provenance_known", True):
+            lines.append("  참고: 카운터 모델에 학습 구간 이력(trained_bout_ids)이 없어 미학습/학습포함을 구분할 수 없습니다.")
+            c_sub, c_label = a, "이력미확인 전체"
+        elif u["bout_count"] == 0:
             lines.append("  참고: 미학습 구간이 0개입니다. 아래 합계는 학습 포함(in-sample) 참고값입니다.")
             c_sub, c_label = a, "전체"
         else:
@@ -718,8 +916,15 @@ def format_shadow_report(report: dict) -> str:
         c_cv = cnt.get("cross_day_cv") or {}
         if c_cv.get("evaluated"):
             fp_total = ((c_cv.get("masked_false_positives") or {}).get("total", 0))
+            planned = c_cv.get("planned_folds")
+            skipped = c_cv.get("skipped_folds") or 0
+            fold_txt = (
+                f"{c_cv['folds']}/{planned}폴드, 보류 {skipped}폴드"
+                if (planned and skipped > 0)
+                else f"{c_cv['folds']}폴드"
+            )
             lines.append(
-                f"  교차 날짜 CV ({c_cv['folds']}폴드, {c_cv['bout_count']}구간):"
+                f"  교차 날짜 CV ({fold_txt}, {c_cv['bout_count']}구간):"
                 f" rep MAE {_fmt_num(c_cv['rep_mae'])} · ±1회 {_fmt_pct(c_cv['within_1_rate'])}"
                 f" · 타이밍 F1 {_fmt_num(c_cv['timing_f1'], 3)} · 마스킹오탐 {fp_total}회"
             )

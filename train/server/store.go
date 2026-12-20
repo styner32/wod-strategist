@@ -560,6 +560,14 @@ func (s *Store) loadSessionRawRows(cat map[string]CatalogItem) (map[string][]Raw
 	return bySID, origByID, nil
 }
 
+func canonicalMovement(s string) string {
+	cleaned := strings.TrimSpace(s)
+	if isRestMovement(cleaned) {
+		return "Rest"
+	}
+	return cleaned
+}
+
 func normalizeRow(r RawRow, decisions, relabels map[string]string) RowView {
 	dec := decisions[r.ID]
 	if !validDecisions[dec] {
@@ -569,8 +577,8 @@ func normalizeRow(r RawRow, decisions, relabels map[string]string) RowView {
 	effMov := origMov
 	relabeled := false
 	if custom, ok := relabels[r.ID]; ok {
-		cleaned := strings.TrimSpace(custom)
-		if cleaned != "" && cleaned != origMov {
+		cleaned := canonicalMovement(custom)
+		if cleaned != "" && cleaned != canonicalMovement(origMov) {
 			effMov = cleaned
 			relabeled = true
 		}
@@ -919,7 +927,7 @@ func predictionCacheFingerprint(mode string, meta *TemporalModelMeta, dataDir, m
 		PreprocessVersion: pv,
 		Rows:              rowSigs,
 		TrainedSampleIDs:  trainedIDs,
-		Version:           2,
+		Version:           3,
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -937,7 +945,7 @@ func (s *Store) loadPredictionCache(rawRows []RawRow, poseByID map[string]PoseCl
 	modelsDir := filepath.Join(s.DataDir, "models")
 	var cache PredictionCacheDoc
 	ok, err := readJSONFile(filepath.Join(modelsDir, "temporal_predictions.json"), &cache)
-	if err != nil || !ok || cache.Version != 2 || cache.Fingerprint == "" {
+	if err != nil || !ok || cache.Version != 3 || cache.Fingerprint == "" {
 		return emptyMeta, nil
 	}
 	selMode, selMeta := selectPredictionModel(modelsDir)
@@ -983,12 +991,14 @@ func (s *Store) loadModelSummary(allRows []RowView, baseline *ReviewedModelMeta,
 		summary.Temporal.Classes = len(tMeta.Classes)
 		summary.Temporal.Samples = len(tMeta.TrainedSampleIDs)
 		cv := tMeta.Evaluation.CrossDayGroupKFold
-		if cv.Evaluated {
+		if cv.Evaluated && cv.ExerciseScored != nil && *cv.ExerciseScored > 0 {
 			acc := cv.Accuracy
 			f1 := cv.MacroF1
 			summary.Temporal.Evaluated = true
 			summary.Temporal.Accuracy = &acc
 			summary.Temporal.MacroF1 = &f1
+		} else if cv.Evaluated {
+			summary.Temporal.EvalNeedsRefresh = true
 		}
 	}
 
@@ -1220,8 +1230,8 @@ func (s *Store) PatchRelabels(updates map[string]string) (PatchRelabelsResponse,
 			return err
 		}
 		for id, val := range updates {
-			cleaned := strings.TrimSpace(val)
-			if cleaned == "" || cleaned == origByID[id] {
+			cleaned := canonicalMovement(val)
+			if cleaned == "" || cleaned == canonicalMovement(origByID[id]) {
 				delete(relabels, id)
 			} else {
 				relabels[id] = cleaned
@@ -1283,18 +1293,29 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 			if _, ok := origByID[id]; !ok {
 				return fmt.Errorf("%w: 종목 교정 항목의 샘플 ID가 현재 자료와 다릅니다 (%s)", ErrValidation, id)
 			}
-			cleaned := strings.TrimSpace(val)
+			cleaned := canonicalMovement(val)
 			target := ""
-			if cleaned != "" && cleaned != origByID[id] {
+			if cleaned != "" && cleaned != canonicalMovement(origByID[id]) {
 				target = cleaned
 			}
 			if !req.Replace {
-				cur := relabels[id]
+				cur := canonicalMovement(relabels[id])
 				if cur != "" && cur != target {
 					conflicts++
 				}
 			}
 			normalizedRelabels[id] = target
+		}
+		if req.Relabels != nil && req.RelabelsComplete {
+			for id := range req.Decisions {
+				if _, listed := normalizedRelabels[id]; listed {
+					continue
+				}
+				if !req.Replace && canonicalMovement(relabels[id]) != "" {
+					conflicts++
+				}
+				normalizedRelabels[id] = ""
+			}
 		}
 		if conflicts > 0 {
 			return &ConflictError{
@@ -1319,11 +1340,19 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 		if err := s.writeJSON(decPath, decisions); err != nil {
 			return err
 		}
+		relabelsChanged := 0
 		if req.Relabels != nil {
 			for id, target := range normalizedRelabels {
+				cur := canonicalMovement(relabels[id])
 				if target == "" {
+					if cur != "" {
+						relabelsChanged++
+					}
 					delete(relabels, id)
 				} else {
+					if cur != target {
+						relabelsChanged++
+					}
 					relabels[id] = target
 				}
 			}
@@ -1346,7 +1375,7 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 		statuses, counts, baseStatus := computeStatusesAndCounts(cat, rawBySID, decisions, relabels, baseline)
 		resp = ImportDecisionsResponse{
 			Applied:         len(req.Decisions),
-			RelabelsApplied: len(normalizedRelabels),
+			RelabelsApplied: relabelsChanged,
 			Counts:          counts,
 			SessionStatuses: statuses,
 			BaselineStatus:  baseStatus,
@@ -1383,16 +1412,17 @@ func (s *Store) ExportDecisions() ([]byte, error) {
 		expRel := map[string]string{}
 		for id, mov := range relabels {
 			if orig, ok := origByID[id]; ok {
-				cleaned := strings.TrimSpace(mov)
-				if cleaned != "" && cleaned != orig {
+				cleaned := canonicalMovement(mov)
+				if cleaned != "" && cleaned != canonicalMovement(orig) {
 					expRel[id] = cleaned
 				}
 			}
 		}
 		doc := ExportDecisionsDoc{
-			Version:   2,
-			Decisions: expDec,
-			Relabels:  expRel,
+			Version:          2,
+			Decisions:        expDec,
+			Relabels:         expRel,
+			RelabelsComplete: true,
 		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)

@@ -318,7 +318,7 @@ print(run._prediction_cache_fingerprint("reviewed", meta, data, data / "models",
 	}
 
 	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
-		"version":       2,
+		"version":       3,
 		"model_mode":    "reviewed",
 		"backend":       "onnx",
 		"model_classes": []string{"Clean & Jerk", "Squat"},
@@ -329,18 +329,37 @@ print(run._prediction_cache_fingerprint("reviewed", meta, data, data / "models",
 	}
 	boot2, err := store.LoadBootstrap()
 	if err != nil {
-		t.Fatalf("LoadBootstrap v2 failed: %v", err)
+		t.Fatalf("LoadBootstrap v3 failed: %v", err)
 	}
 	if boot2.PredMeta.Mode != "reviewed" || boot2.Sessions[0].Rows[0].PredMovement != "Clean & Jerk" {
-		t.Fatalf("expected compatible v2 predictions to load: %+v / %+v", boot2.PredMeta, boot2.Sessions[0].Rows[0])
+		t.Fatalf("expected compatible v3 predictions to load: %+v / %+v", boot2.PredMeta, boot2.Sessions[0].Rows[0])
 	}
 	if !boot2.Models.Temporal.Compatible {
 		t.Fatalf("expected Temporal.Compatible=true")
 	}
 
-	// D05: stale fingerprint -> ignored.
+	// N04: legacy v2 prediction cache -> ignored.
 	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
 		"version":       2,
+		"model_mode":    "reviewed",
+		"backend":       "onnx",
+		"model_classes": []string{"Clean & Jerk", "Squat"},
+		"fingerprint":   gotFP,
+		"predictions":   map[string]any{"r1": map[string]any{"pred": "Deadlift", "conf": 0.99}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bootLegacyV2, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatalf("LoadBootstrap legacy v2 failed: %v", err)
+	}
+	if bootLegacyV2.PredMeta.Mode != "" || bootLegacyV2.Sessions[0].Rows[0].PredMovement != "" {
+		t.Fatalf("expected legacy v2 prediction cache to be ignored: %+v", bootLegacyV2.PredMeta)
+	}
+
+	// D05: stale fingerprint -> ignored.
+	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
+		"version":       3,
 		"model_mode":    "reviewed",
 		"backend":       "onnx",
 		"model_classes": []string{"Clean & Jerk", "Squat"},
@@ -359,7 +378,7 @@ print(run._prediction_cache_fingerprint("reviewed", meta, data, data / "models",
 
 	// D05: valid fingerprint but modified .npz input file -> ignored.
 	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
-		"version":       2,
+		"version":       3,
 		"model_mode":    "reviewed",
 		"backend":       "onnx",
 		"model_classes": []string{"Clean & Jerk", "Squat"},
@@ -569,5 +588,154 @@ func TestStoreD07ValidationBeforeWriteAndImportRollback(t *testing.T) {
 	}
 	if !bytes.Equal(rolledBackDec, origDec) {
 		t.Fatalf("decisions.json was not rolled back after relabels write failure:\n got=%s\nwant=%s", rolledBackDec, origDec)
+	}
+}
+
+func TestStoreE02CanonicalRestE04RelabelsCompleteAndD04EvalRefresh(t *testing.T) {
+	dataDir, store := setupTestDataDir(t)
+
+	// E02: "휴식" and "rest" canonicalize to "Rest", preserving OriginalMovement for reset.
+	if _, err := store.PatchRelabels(map[string]string{"r1": "휴식", "r2": "rest"}); err != nil {
+		t.Fatalf("PatchRelabels failed: %v", err)
+	}
+	boot, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row1 := boot.Sessions[0].Rows[0]
+	row2 := boot.Sessions[0].Rows[1]
+	if row1.Movement != "Rest" || row1.OriginalMovement != "Clean & Jerk" || row1.SampleKind != "rest" {
+		t.Fatalf("expected r1 canonical Rest preserving original, got %+v", row1)
+	}
+	if row2.Movement != "Rest" {
+		t.Fatalf("expected r2 canonical Rest, got %+v", row2)
+	}
+	// Resetting r1/r2 restores originals.
+	if _, err := store.PatchRelabels(map[string]string{"r1": "", "r2": ""}); err != nil {
+		t.Fatal(err)
+	}
+
+	// E04: ExportDecisions sets relabels_complete=true; full restore with Replace clears later relabels.
+	backupBytes, err := store.ExportDecisions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backup ExportDecisionsDoc
+	if err := json.Unmarshal(backupBytes, &backup); err != nil {
+		t.Fatal(err)
+	}
+	if !backup.RelabelsComplete {
+		t.Fatalf("expected ExportDecisions to set relabels_complete=true")
+	}
+	if _, err := store.PatchDecisions(map[string]string{"r1": "reject"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PatchRelabels(map[string]string{"r1": "Deadlift"}); err != nil {
+		t.Fatal(err)
+	}
+	var conflict *ConflictError
+	_, err = store.ImportDecisions(ImportDecisionsRequest{
+		Version:          backup.Version,
+		Decisions:        backup.Decisions,
+		Relabels:         backup.Relabels,
+		RelabelsComplete: backup.RelabelsComplete,
+		Replace:          false,
+	})
+	if !errors.As(err, &conflict) || conflict.Conflicts < 2 {
+		t.Fatalf("expected conflict on decision + omitted relabel, got %v", err)
+	}
+	reimpResp, err := store.ImportDecisions(ImportDecisionsRequest{
+		Version:          backup.Version,
+		Decisions:        backup.Decisions,
+		Relabels:         backup.Relabels,
+		RelabelsComplete: backup.RelabelsComplete,
+		Replace:          true,
+	})
+	if err != nil {
+		t.Fatalf("full backup restore failed: %v", err)
+	}
+	// E04: only the 1 actually cleared relabel counts as RelabelsApplied.
+	if reimpResp.RelabelsApplied != 1 {
+		t.Fatalf("expected RelabelsApplied=1 when clearing 1 relabel, got %d", reimpResp.RelabelsApplied)
+	}
+	// Re-importing the exact same backup reports RelabelsApplied=0.
+	noopResp, err := store.ImportDecisions(ImportDecisionsRequest{
+		Version:          backup.Version,
+		Decisions:        backup.Decisions,
+		Relabels:         backup.Relabels,
+		RelabelsComplete: backup.RelabelsComplete,
+		Replace:          true,
+	})
+	if err != nil {
+		t.Fatalf("noop full backup restore failed: %v", err)
+	}
+	if noopResp.RelabelsApplied != 0 {
+		t.Fatalf("expected RelabelsApplied=0 on unchanged full backup, got %d", noopResp.RelabelsApplied)
+	}
+	bootRestored, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootRestored.Sessions[0].Rows[0].Decision != "accept" || bootRestored.Sessions[0].Rows[0].Movement != "Clean & Jerk" || bootRestored.Sessions[0].Rows[0].Relabeled {
+		t.Fatalf("expected r1 restored to Clean & Jerk / accept, got %+v", bootRestored.Sessions[0].Rows[0])
+	}
+
+	// Partial import without relabels_complete leaves untouched relabels intact.
+	if _, err := store.PatchRelabels(map[string]string{"r1": "Power Clean"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ImportDecisions(ImportDecisionsRequest{
+		Version:   2,
+		Decisions: map[string]string{"r1": "accept"},
+		Relabels:  map[string]string{},
+		Replace:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bootMerged, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootMerged.Sessions[0].Rows[0].Movement != "Power Clean" {
+		t.Fatalf("expected partial merge import to preserve r1 relabel, got %+v", bootMerged.Sessions[0].Rows[0])
+	}
+
+	// D04-b: legacy temporal_reviewed.json with evaluated=true and missing/0 exercise_scored -> EvalNeedsRefresh=true.
+	pv, pc, ac := 2, 87, 5
+	tPath := filepath.Join(dataDir, "models", "temporal_reviewed.json")
+	writeMeta := func(cv map[string]any) {
+		if err := writeJSONAtomic(tPath, map[string]any{
+			"feature_version": pv,
+			"mode":            "reviewed",
+			"classes":         []string{"Rest", "Squat"},
+			"evaluation":      map[string]any{"cross_day_group_kfold": cv},
+			"config":          map[string]any{"preprocess_version": pv, "pose_channels": pc, "acc_channels": ac},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMeta(map[string]any{"evaluated": true, "accuracy": 1.0, "macro_f1": 1.0})
+	bLegacy, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bLegacy.Models.Temporal.Evaluated || !bLegacy.Models.Temporal.EvalNeedsRefresh {
+		t.Fatalf("expected missing exercise_scored to flag EvalNeedsRefresh, got %+v", bLegacy.Models.Temporal)
+	}
+	writeMeta(map[string]any{"evaluated": true, "accuracy": 0.9, "macro_f1": 0.85, "exercise_scored": 0})
+	bZero, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bZero.Models.Temporal.Evaluated || !bZero.Models.Temporal.EvalNeedsRefresh {
+		t.Fatalf("expected exercise_scored=0 to flag EvalNeedsRefresh, got %+v", bZero.Models.Temporal)
+	}
+	writeMeta(map[string]any{"evaluated": true, "accuracy": 0.9, "macro_f1": 0.85, "exercise_scored": 12})
+	bValid, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bValid.Models.Temporal.Evaluated || bValid.Models.Temporal.EvalNeedsRefresh {
+		t.Fatalf("expected exercise_scored=12 to be valid, got %+v", bValid.Models.Temporal)
 	}
 }

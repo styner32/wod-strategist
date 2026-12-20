@@ -20,6 +20,7 @@ import {
   buildBulkAcceptMutation,
   buildBulkUndoMutation,
   bulkAcceptTargets,
+  canonicalMovement,
   clipDuration,
   clipMatchesFilter,
   effectiveMovement,
@@ -30,10 +31,12 @@ import {
   isRest,
   nextAfterDecision,
   origMovement,
+  resolveSelectionAfterBootstrap,
   rowNumberLabel,
   sessionMatchesFilter,
 } from './lib/reviewLogic.ts'
 import { createSaveQueue, type SaveQueueState } from './lib/saveQueue.ts'
+import { runDiscardAndReload, runImportWithReload } from './lib/studioSync.ts'
 import type {
   BootstrapResponse,
   ClipFilter,
@@ -84,7 +87,7 @@ export default function App() {
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all')
   const [stateFilter, setStateFilter] = useState<ClipFilter>('all')
   const [movementFilter, setMovementFilter] = useState('all')
-  const [activeSessionIndex, setActiveSessionIndex] = useState(0)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [activeRowId, setActiveRowId] = useState<string | null>(null)
   const [speed, setSpeed] = useState(1)
   const [showOverlay, setShowOverlay] = useState(true)
@@ -94,6 +97,7 @@ export default function App() {
   const [lastBulkUndo, setLastBulkUndo] = useState<Array<[string, Decision]> | null>(null)
   const [message, setMessage] = useState<{ text: string; warning: boolean }>({ text: '', warning: false })
   const [syncBusy, setSyncBusy] = useState(false)
+  const [desyncedReason, setDesyncedReason] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<SaveQueueState>({
     pendingCount: 0,
     lastSavedAt: null,
@@ -103,11 +107,21 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const syncBusyRef = useRef(false)
+  const desyncedRef = useRef(false)
+  const activeSessionIdRef = useRef<string | null>(null)
+  const activeRowIdRef = useRef<string | null>(null)
+  const stateFilterRef = useRef<ClipFilter>('all')
+  const movementFilterRef = useRef('all')
+  activeSessionIdRef.current = activeSessionId
+  activeRowIdRef.current = activeRowId
+  stateFilterRef.current = stateFilter
+  movementFilterRef.current = movementFilter
   const saveQueueRef = useRef<ReturnType<typeof createSaveQueue> | null>(null)
   if (saveQueueRef.current === null) {
     saveQueueRef.current = createSaveQueue((next) => setSaveState(next))
   }
-  const syncActionBlocked = saveState.pendingCount > 0 || saveState.error !== null || syncBusy
+  const editBlocked = syncBusy || desyncedReason !== null
+  const syncActionBlocked = saveState.pendingCount > 0 || saveState.error !== null || syncBusy || desyncedReason !== null
 
   const predClasses = useMemo(
     () => new Set(data?.pred_meta.classes ?? []),
@@ -149,25 +163,31 @@ export default function App() {
       for (const r of s.rows) {
         decMap.set(r.id, r.decision)
         if (r.relabeled) {
-          relMap.set(r.id, r.movement)
+          relMap.set(r.id, canonicalMovement(r.movement))
         }
       }
     }
+    const sel = resolveSelectionAfterBootstrap(
+      boot.sessions,
+      activeSessionIdRef.current,
+      activeRowIdRef.current,
+      stateFilterRef.current,
+      movementFilterRef.current,
+      decMap,
+      relMap,
+      preserveSelection,
+    )
+    desyncedRef.current = false
+    setDesyncedReason(null)
     setData(boot)
     setSessions(boot.sessions)
     setDecisions(decMap)
     setRelabels(relMap)
     setLastBulkUndo(null)
-    if (!preserveSelection) {
-      const firstWaiting = boot.sessions.findIndex((s) =>
-        s.rows.some((r) => decMap.get(r.id) === 'pending'),
-      )
-      const startIdx = firstWaiting >= 0 ? firstWaiting : 0
-      setActiveSessionIndex(startIdx)
-      const startRows = boot.sessions[startIdx]?.rows ?? []
-      const startRow = startRows.find((r) => decMap.get(r.id) === 'pending') ?? startRows[0] ?? null
-      setActiveRowId(startRow?.id ?? null)
-    }
+    setActiveSessionId(sel.sessionId)
+    setActiveRowId(sel.rowId)
+    setStateFilter(sel.stateFilter)
+    setMovementFilter(sel.movementFilter)
   }, [])
 
   const loadData = useCallback(async (preserveSelection = false, skipGuard = false) => {
@@ -217,6 +237,11 @@ export default function App() {
     return out
   }, [decisions, predClasses, relabels, sessionFilter, sessions])
 
+  const activeSessionIndex = useMemo(
+    () => (activeSessionId ? sessions.findIndex((s) => s.session_id === activeSessionId) : -1),
+    [activeSessionId, sessions],
+  )
+
   const effectiveSessionIndex = visibleSessionIndices.includes(activeSessionIndex)
     ? activeSessionIndex
     : (visibleSessionIndices[0] ?? -1)
@@ -237,12 +262,15 @@ export default function App() {
     return Array.from(set).sort()
   }, [activeSession, relabels])
 
+  const effectiveMovementFilter =
+    movementFilter === 'all' || movementsInSession.includes(movementFilter) ? movementFilter : 'all'
+
   const filtered = useMemo(() => {
     if (!activeSession) return []
     return activeSession.rows.filter((r) =>
-      clipMatchesFilter(r, stateFilter, movementFilter, decisions, relabels, predClasses),
+      clipMatchesFilter(r, stateFilter, effectiveMovementFilter, decisions, relabels, predClasses),
     )
-  }, [activeSession, decisions, movementFilter, predClasses, relabels, stateFilter])
+  }, [activeSession, decisions, effectiveMovementFilter, predClasses, relabels, stateFilter])
 
   const currentRow = useMemo(() => {
     if (!filtered.length) return null
@@ -274,7 +302,7 @@ export default function App() {
   const selectSession = useCallback(
     (index: number) => {
       const s = sessions[index]
-      setActiveSessionIndex(index)
+      setActiveSessionId(s?.session_id ?? null)
       setStateFilter('all')
       setMovementFilter('all')
       const nextRow = s?.rows.find((r) => decisions.get(r.id) === 'pending') ?? s?.rows[0] ?? null
@@ -286,7 +314,7 @@ export default function App() {
 
   const handleMark = useCallback(
     (value: Decision) => {
-      if (syncBusyRef.current) return
+      if (syncBusyRef.current || desyncedRef.current) return
       if (!currentRow || !activeSession) return
       if (isCurrentBroken && value === 'accept') return
 
@@ -309,7 +337,7 @@ export default function App() {
       )
       if (nextSessionIndex !== null) {
         const ns = sessions[nextSessionIndex]
-        setActiveSessionIndex(nextSessionIndex)
+        setActiveSessionId(ns?.session_id ?? null)
         setStateFilter('all')
         setMovementFilter('all')
         const nr = ns?.rows.find((r) => nextDecisions.get(r.id) === 'pending') ?? ns?.rows[0] ?? null
@@ -344,14 +372,14 @@ export default function App() {
 
   const handleApplyRelabel = useCallback(
     (nextMov: string) => {
-      if (syncBusyRef.current) return
+      if (syncBusyRef.current || desyncedRef.current) return
       if (!currentRow) return
-      const cleaned = nextMov.trim()
+      const cleaned = canonicalMovement(nextMov)
       if (!cleaned) {
         setMessage({ text: '교정할 동작명을 입력하세요.', warning: true })
         return
       }
-      const orig = origMovement(currentRow)
+      const orig = canonicalMovement(origMovement(currentRow))
       const rowId = currentRow.id
       setLastBulkUndo(null)
       setRelabels((prev) => {
@@ -373,7 +401,7 @@ export default function App() {
   )
 
   const handleResetRelabel = useCallback(() => {
-    if (syncBusyRef.current) return
+    if (syncBusyRef.current || desyncedRef.current) return
     if (!currentRow) return
     const rowId = currentRow.id
     setLastBulkUndo(null)
@@ -390,6 +418,7 @@ export default function App() {
   }, [applyServerStatuses, currentRow])
 
   const handleOpenBulkDialog = useCallback(() => {
+    if (syncBusyRef.current || desyncedRef.current) return
     const waiting = filtered.filter((r) => activeSessionRowIds.has(r.id) && decisions.get(r.id) === 'pending')
     if (waiting.length === 0) return
     setBulkSnapshot(waiting)
@@ -398,7 +427,7 @@ export default function App() {
 
   const handleConfirmBulk = useCallback(
     (targets: RowView[]) => {
-      if (syncBusyRef.current) return
+      if (syncBusyRef.current || desyncedRef.current) return
       if (targets.length === 0) {
         setMessage({ text: '일괄 채택할 대상이 없습니다.', warning: true })
         return
@@ -430,7 +459,7 @@ export default function App() {
   )
 
   const handleUndoBulk = useCallback(() => {
-    if (syncBusyRef.current) return
+    if (syncBusyRef.current || desyncedRef.current || saveQueueRef.current!.getState().error !== null) return
     if (!lastBulkUndo) return
     const undoEntries = lastBulkUndo
     const payload = buildBulkUndoMutation(undoEntries)
@@ -451,9 +480,11 @@ export default function App() {
   }, [applyServerStatuses, lastBulkUndo])
 
   const handleExport = useCallback(() => {
-    if (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current) {
+    if (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current || desyncedRef.current) {
       setMessage({
-        text: '저장이 완료된 뒤 백업할 수 있습니다. 미저장 변경 사항을 먼저 저장하세요.',
+        text: desyncedRef.current
+          ? '최신 상태를 다시 불러온 뒤 백업할 수 있습니다.'
+          : '저장이 완료된 뒤 백업할 수 있습니다. 미저장 변경 사항을 먼저 저장하세요.',
         warning: true,
       })
       return
@@ -470,18 +501,42 @@ export default function App() {
     if (!window.confirm('저장되지 않은 변경 사항을 버리고 서버의 최신 판정으로 다시 불러올까요?')) {
       return
     }
-    saveQueueRef.current!.discardPending()
-    await loadData(true)
-  }, [loadData])
+    syncBusyRef.current = true
+    setSyncBusy(true)
+    try {
+      await runDiscardAndReload({
+        queue: saveQueueRef.current!,
+        fetchBootstrapFn: fetchBootstrap,
+        onBeforeDiscard: () => {
+          setLastBulkUndo(null)
+          setLoadError(null)
+        },
+        onBootstrapLoaded: (boot) => {
+          applyBootstrap(boot, true)
+          setMessage({ text: '서버의 최신 판정으로 다시 불러왔습니다.', warning: false })
+        },
+        onDesynced: (reason) => {
+          desyncedRef.current = true
+          setDesyncedReason(reason)
+          setMessage({ text: reason, warning: true })
+        },
+      })
+    } finally {
+      syncBusyRef.current = false
+      setSyncBusy(false)
+    }
+  }, [applyBootstrap])
 
   const handleImportFile = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0]
       e.target.value = ''
       if (!file) return
-      if (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current) {
+      if (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current || desyncedRef.current) {
         setMessage({
-          text: '미저장 변경 사항 또는 저장 오류가 남아 있습니다. 먼저 저장을 완료하거나 재시도하세요.',
+          text: desyncedRef.current
+            ? '최신 상태를 다시 불러온 뒤 가져올 수 있습니다.'
+            : '미저장 변경 사항 또는 저장 오류가 남아 있습니다. 먼저 저장을 완료하거나 재시도하세요.',
           warning: true,
         })
         return
@@ -493,31 +548,40 @@ export default function App() {
         if (parsed.version !== 2 || !parsed.decisions || typeof parsed.decisions !== 'object' || Array.isArray(parsed.decisions)) {
           throw new Error('현재 검수 화면에서 내보낸 v2 motion-decisions.json이 필요합니다.')
         }
-        await saveQueueRef.current!.runExclusive(async () => {
-          let resp
-          let replaced = false
-          try {
-            resp = await importDecisions({ ...parsed, replace: false })
-          } catch (err) {
-            if (err instanceof ApiError && err.status === 409) {
-              const count = err.conflicts ?? 0
-              if (!window.confirm(`기존 판정 또는 교정 ${count}건과 충돌합니다. 파일의 값으로 덮어쓸까요?`)) {
-                return
-              }
-              resp = await importDecisions({ ...parsed, replace: true })
-              replaced = true
-            } else {
-              throw err
-            }
-          }
-          const boot = await fetchBootstrap()
-          applyBootstrap(boot, false)
-          setMessage({
-            text:
-              `판정 ${resp.applied}개 ${replaced ? '덮어쓰기' : '가져오기'} 완료` +
-              (resp.relabels_applied ? ` · 교정 ${resp.relabels_applied}건` : ''),
-            warning: false,
-          })
+        await runImportWithReload({
+          parsed,
+          queue: saveQueueRef.current!,
+          importFn: importDecisions,
+          confirmReplace: (count) =>
+            window.confirm(`기존 판정 또는 교정 ${count}건과 충돌합니다. 파일의 값으로 덮어쓸까요?`),
+          isConflictError: (err) => ({
+            isConflict: err instanceof ApiError && err.status === 409,
+            conflicts: err instanceof ApiError ? (err.conflicts ?? 0) : 0,
+          }),
+          isExplicitRejection: (err) => err instanceof ApiError && err.status >= 400 && err.status < 500,
+          fetchBootstrapFn: fetchBootstrap,
+          onImportCommitted: () => {
+            setLastBulkUndo(null)
+            setLoadError(null)
+          },
+          onImportUncertain: () => {
+            setLastBulkUndo(null)
+            setLoadError(null)
+          },
+          onBootstrapLoaded: (boot, resp, replaced) => {
+            applyBootstrap(boot, false)
+            setMessage({
+              text:
+                `판정 ${resp.applied}개 ${replaced ? '덮어쓰기' : '가져오기'} 완료` +
+                (resp.relabels_applied ? ` · 교정 ${resp.relabels_applied}건` : ''),
+              warning: false,
+            })
+          },
+          onDesynced: (reason) => {
+            desyncedRef.current = true
+            setDesyncedReason(reason)
+            setMessage({ text: reason, warning: true })
+          },
         })
       } catch (err) {
         setMessage({
@@ -708,6 +772,23 @@ export default function App() {
           </div>
         )}
 
+        {desyncedReason && (
+          <div
+            role="alert"
+            className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#ebbdb2] bg-[#fff4f1] px-4 py-2.5 text-sm text-[var(--no)]"
+          >
+            <span>{desyncedReason}</span>
+            <button
+              type="button"
+              disabled={syncBusy}
+              onClick={() => void loadData(true, true)}
+              className="cursor-pointer rounded-lg border border-[var(--no)] bg-white px-3 py-1 text-xs font-semibold text-[var(--no)] hover:bg-[#fdeae6] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              최신 상태 다시 불러오기
+            </button>
+          </div>
+        )}
+
         {loadError && (
           <div
             role="alert"
@@ -850,6 +931,7 @@ export default function App() {
                 predMeta={data.pred_meta}
                 relabels={relabels}
                 predClasses={predClasses}
+                disabled={editBlocked}
                 onApplyPrediction={handleApplyRelabel}
               />
 
@@ -857,6 +939,7 @@ export default function App() {
                 row={currentRow}
                 knownMovements={data.movements}
                 relabels={relabels}
+                disabled={editBlocked}
                 onApplyRelabel={handleApplyRelabel}
                 onResetRelabel={handleResetRelabel}
               />
@@ -864,7 +947,7 @@ export default function App() {
               <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
-                  disabled={!currentRow || isCurrentBroken}
+                  disabled={!currentRow || isCurrentBroken || editBlocked}
                   onClick={() => handleMark('accept')}
                   className="min-w-[86px] flex-1 cursor-pointer rounded-lg border border-[var(--ok)] bg-[var(--ok)] px-1 py-3 font-semibold text-white hover:brightness-95 disabled:cursor-default disabled:opacity-50"
                 >
@@ -873,7 +956,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  disabled={!currentRow}
+                  disabled={!currentRow || editBlocked}
                   onClick={() => handleMark('reject')}
                   className="min-w-[86px] flex-1 cursor-pointer rounded-lg border border-[#e7cabe] bg-[#fff0ea] px-1 py-3 font-semibold text-[var(--no)] hover:brightness-95 disabled:cursor-default disabled:opacity-50"
                 >
@@ -882,7 +965,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  disabled={!currentRow}
+                  disabled={!currentRow || editBlocked}
                   onClick={() => handleMark('pending')}
                   className="min-w-[86px] flex-1 cursor-pointer rounded-lg border border-[var(--line)] bg-white px-1 py-3 font-semibold hover:bg-[var(--wash)] disabled:cursor-default disabled:opacity-50"
                 >
@@ -908,7 +991,7 @@ export default function App() {
               filtered={filtered}
               activeRowId={currentRow?.id ?? null}
               stateFilter={stateFilter}
-              movementFilter={movementFilter}
+              movementFilter={effectiveMovementFilter}
               movementsInSession={movementsInSession}
               decisions={decisions}
               relabels={relabels}
@@ -916,6 +999,7 @@ export default function App() {
               brokenIds={brokenIds}
               bulkPendingCount={bulkPendingCount}
               hasBulkUndo={Boolean(lastBulkUndo)}
+              editBlocked={editBlocked}
               onStateFilterChange={setStateFilter}
               onMovementFilterChange={setMovementFilter}
               onSelectRow={(id) => {

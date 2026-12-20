@@ -12,6 +12,7 @@ interface PredictionBarProps {
   predMeta: PredMeta
   relabels: ReadonlyMap<string, string>
   predClasses: ReadonlySet<string>
+  disabled?: boolean
   onApplyPrediction: (movement: string) => void
 }
 
@@ -20,6 +21,7 @@ export function PredictionBar({
   predMeta,
   relabels,
   predClasses,
+  disabled = false,
   onApplyPrediction,
 }: PredictionBarProps) {
   if (!row || !hasPred(row)) return null
@@ -49,8 +51,9 @@ export function PredictionBar({
       {showApply && (
         <button
           type="button"
+          disabled={disabled}
           onClick={() => onApplyPrediction(row.pred_movement)}
-          className="cursor-pointer rounded-md border border-[var(--line)] bg-white px-2.5 py-1 text-xs font-semibold hover:bg-[var(--wash)]"
+          className="cursor-pointer rounded-md border border-[var(--line)] bg-white px-2.5 py-1 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-default disabled:opacity-50"
         >
           예측값으로 교정
         </button>

@@ -613,7 +613,7 @@ class LocalQueue(unittest.TestCase):
         pose_idx = {"r1": dict(pose_file=pose_file, target_coverage=0.95)}
         fp = run._prediction_cache_fingerprint("preview", prev_meta, self.data, self.data / "models", [row], pose_idx)
         run.write(self.data / "models/temporal_predictions.json", {
-            "version": 2,
+            "version": 3,
             "model_mode": "preview",
             "model_classes": ["Deadlift", "Squat"],
             "fingerprint": fp,
@@ -777,7 +777,7 @@ class LocalQueue(unittest.TestCase):
         run.write(self.data / "models/temporal_preview.json", prev_meta)
         fp = run._prediction_cache_fingerprint("preview", prev_meta, self.data, self.data / "models", rows, pose_idx)
         run.write(self.data / "models/temporal_predictions.json", {
-            "version": 2,
+            "version": 3,
             "model_mode": "preview",
             "model_classes": ["Deadlift", "Squat"],
             "fingerprint": fp,
@@ -1381,13 +1381,231 @@ console.log(JSON.stringify({ restBefore, restAfter, titleAfter, cueAfter, afterW
         self.assertEqual(order[-1], "WOD-COND")
         txt = recommend.format_recommendations(res, profile=1, cmd_count=3)
         self.assertIn("sync --session WOD-HOLL", txt)
-        self.assertIn("pose --include-bouts --fast --qa-per-session 0", txt)
+        self.assertIn("pose --session WOD-HOLL --session WOD-DT --session WOD-ANNIE --include-bouts --fast --qa-per-session 0", txt)
 
         # Confirm "Jackie" does not trigger the "JACK" benchmark tag.
         movs_j, tags_j = recommend.infer_title_movements("Jackie")
         self.assertEqual(tags_j, ["Jackie"])
         self.assertIn("Thruster", movs_j)
         self.assertNotIn("KB Swing", movs_j)
+
+    def _seed_ready_session_for_commit(self, sid, rows):
+        sess_dir = self.data / "sessions" / sid
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        run.write(sess_dir / "rows.json", rows)
+        return {
+            sid: dict(session_id=sid, day="2026-12-16", status="ready", sort=1, count=len(rows), note="ok", title="T", source="history"),
+        }
+
+    def test_e02_commit_and_samples_canonicalize_rest_variants_preserving_original(self):
+        rows = [
+            dict(id="r1", session_id=self.active, day="2026-12-16", movement="Squat", start_sec=0.0, end_sec=1.0, seconds=1.0, clip="r1.mp4", black_frames_10fps=0),
+            dict(id="r2", session_id=self.active, day="2026-12-16", movement="Squat", start_sec=2.0, end_sec=3.0, seconds=1.0, clip="r2.mp4", black_frames_10fps=0),
+        ]
+        cat = self._seed_ready_session_for_commit(self.active, rows)
+        imp = self.data / "imp.json"
+        run.write(imp, {"version": 2, "decisions": {"r1": "accept", "r2": "accept"}, "relabels": {"r1": "휴식", "r2": "rest"}})
+        run.commit_decisions(self.data, cat, imp, replace=False)
+        saved_rel = run.read(self.data / "relabels.json")
+        self.assertEqual(saved_rel, {"r1": "Rest", "r2": "Rest"})
+        loaded = [r for _, b in run.samples(self.data, cat) for r in b]
+        self.assertEqual([(r["movement"], r["original_movement"], r["sample_kind"]) for r in loaded], [
+            ("Rest", "Squat", "rest"), ("Rest", "Squat", "rest"),
+        ])
+
+        # Legacy unnormalized "휴식" on disk is also canonicalized on read.
+        run.write(self.data / "relabels.json", {"r1": "휴식"})
+        loaded_leg = [r for _, b in run.samples(self.data, cat) for r in b]
+        self.assertEqual(loaded_leg[0]["movement"], "Rest")
+        self.assertEqual(loaded_leg[0]["original_movement"], "Squat")
+
+    def test_e03_commit_decisions_rolls_back_relabels_on_decisions_write_failure(self):
+        rows = [
+            dict(id="r1", session_id=self.active, day="2026-12-16", movement="Squat", start_sec=0.0, end_sec=1.0, seconds=1.0, clip="r1.mp4", black_frames_10fps=0),
+        ]
+        cat = self._seed_ready_session_for_commit(self.active, rows)
+        run.write(self.data / "decisions.json", {"r1": "accept"})
+        run.write(self.data / "relabels.json", {})
+        imp = self.data / "imp.json"
+        run.write(imp, {"version": 2, "decisions": {"r1": "reject"}, "relabels": {"r1": "Deadlift"}})
+
+        orig_write = run.write
+        def fail_decisions(path, payload):
+            if Path(path).name == "decisions.json":
+                raise OSError("disk full")
+            return orig_write(path, payload)
+
+        with patch.object(run, "write", side_effect=fail_decisions):
+            with self.assertRaises(OSError):
+                run.commit_decisions(self.data, cat, imp, replace=True)
+        self.assertEqual(run.read(self.data / "decisions.json"), {"r1": "accept"})
+        self.assertEqual(run.read(self.data / "relabels.json"), {})
+
+    def test_e04_commit_decisions_relabels_complete_clears_omitted_relabels_on_replace(self):
+        rows = [
+            dict(id="r1", session_id=self.active, day="2026-12-16", movement="Clean & Jerk", start_sec=0.0, end_sec=1.0, seconds=1.0, clip="r1.mp4", black_frames_10fps=0),
+        ]
+        cat = self._seed_ready_session_for_commit(self.active, rows)
+        run.write(self.data / "decisions.json", {"r1": "reject"})
+        run.write(self.data / "relabels.json", {"r1": "Deadlift"})
+        backup = self.data / "backup.json"
+        run.write(backup, {"version": 2, "decisions": {"r1": "accept"}, "relabels": {}, "relabels_complete": True})
+
+        with self.assertRaises(sources.SourceError):
+            run.commit_decisions(self.data, cat, backup, replace=False)
+        run.commit_decisions(self.data, cat, backup, replace=True)
+        self.assertEqual(run.read(self.data / "decisions.json"), {"r1": "accept"})
+        self.assertEqual(run.read(self.data / "relabels.json"), {})
+
+        # E04: non-boolean relabels_complete ("false") must be rejected without deleting existing relabels.
+        run.write(self.data / "relabels.json", {"r1": "Deadlift"})
+        bad_backup = self.data / "bad_backup.json"
+        run.write(bad_backup, {"version": 2, "decisions": {"r1": "accept"}, "relabels": {}, "relabels_complete": "false"})
+        with self.assertRaises(sources.SourceError):
+            run.commit_decisions(self.data, cat, bad_backup, replace=True)
+        self.assertEqual(run.read(self.data / "relabels.json"), {"r1": "Deadlift"})
+
+    def test_e11_recommend_does_not_award_second_day_bonus_to_same_day_candidate(self):
+        import recommend
+
+        rows = [dict(movement="Deadlift", decision="accept", day="2026-12-10")]
+        cat = {
+            "WOD-SAME": dict(session_id="WOD-SAME", day="2026-12-10", status="queued", sort=200, title="Deadlift"),
+            "WOD-OTHER": dict(session_id="WOD-OTHER", day="2026-10-23", status="queued", sort=100, title="Deadlift"),
+        }
+        res = recommend.recommend_sessions(cat, rows, limit=2)
+        self.assertEqual(res["recommendations"][0]["session_id"], "WOD-OTHER")
+        self.assertIn("2일차 확보", res["recommendations"][0]["reason"])
+        self.assertNotIn("2일차 확보", res["recommendations"][1]["reason"])
+
+    def test_e12_sync_targeted_session_ignores_unrelated_failed_exit_code(self):
+        s_ok = "WOD-20261210-01M9HBMAM2QNBS3GXPVEM7K6DQ"
+        s_fail = "WOD-20261023-01M5K6E1XJGMRYKYT3VB70TH1T"
+        cat = {
+            s_ok: dict(session_id=s_ok, day="2026-12-10", status="queued", sort=100, count=0, note="", title="Holleyman", source="history"),
+            s_fail: dict(session_id=s_fail, day="2026-10-23", status="failed", sort=90, count=0, note="old error", title="Annie", source="history"),
+        }
+        self.api.history = Mock(return_value={})
+        args = argparse.Namespace(offline=False, limit=None, retry=False, profile=1, sessions=[s_ok])
+
+        def mark_ready(item, *_a, **_kw):
+            item.update(status="ready", count=1, note="ok")
+            sdir = self.data / "sessions" / item["session_id"]
+            sdir.mkdir(parents=True, exist_ok=True)
+            run.write(sdir / "rows.json", [
+                dict(id="r1", session_id=item["session_id"], day=item["day"], movement="Squat",
+                     start_sec=0.0, end_sec=1.0, seconds=1.0, clip="r1.mp4", black_frames_10fps=0,
+                     **{f"video_{i}": 0.125 for i in range(8)}, **dict.fromkeys(features.ACC)),
+            ])
+
+        with patch.object(run, "process", side_effect=mark_ready):
+            self.assertFalse(run.sync(self.data, cat, args))
+        self.assertEqual(cat[s_ok]["status"], "ready")
+        self.assertEqual(cat[s_fail]["status"], "failed")
+
+    def test_d04_legacy_rest_only_temporal_cv_flagged_for_reeval_in_status_and_next_steps(self):
+        rows = [
+            dict(id="r1", session_id=self.active, day="2026-12-16", movement="Squat", decision="accept", start_sec=0.0, end_sec=1.0, seconds=1.0, clip="r1.mp4", black_frames_10fps=0),
+            dict(id="r2", session_id=self.active, day="2026-12-16", movement="Deadlift", decision="accept", start_sec=2.0, end_sec=3.0, seconds=1.0, clip="r2.mp4", black_frames_10fps=0),
+        ]
+        cat = self._seed_ready_session_for_commit(self.active, rows)
+        (self.data / "models").mkdir(exist_ok=True)
+        run.write(self.data / "models/temporal_reviewed.json", {
+            "feature_version": 2,
+            "classes": ["Deadlift", "Squat"],
+            "trained_sample_ids": ["r1", "r2"],
+            "evaluation": {"cross_day_group_kfold": {"evaluated": True, "accuracy": 1.0, "macro_f1": 1.0, "exercise_scored": 0}},
+            "config": {"preprocess_version": 2, "pose_channels": 87, "acc_channels": 5, "min_coverage": 0.2},
+        })
+        pose_idx = {"r1": {"pose_file": "p1.npz", "core_frames": 30, "target_coverage": 1.0}, "r2": {"pose_file": "p2.npz", "core_frames": 30, "target_coverage": 1.0}}
+        steps = run.next_steps("status", 1, self.data, cat, rows, {}, pose_by_id=pose_idx)
+        self.assertTrue(any("train-temporal" in cmd for _, cmd in steps))
+
+    def test_n04_npz_core_stats_rejects_severely_truncated_two_frame_core(self):
+        import struct, zipfile
+        def _npy_1d(vals, descr, fmt):
+            body = b"".join(struct.pack(fmt, v) for v in vals)
+            hdr = ("{'descr': '" + descr + "', 'fortran_order': False, 'shape': (" + str(len(vals)) + ",), }").encode("latin1")
+            pad = (16 - ((10 + len(hdr) + 1) % 16)) % 16
+            hdr = hdr + b" " * pad + b"\n"
+            return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + body
+
+        p = self.data / "trunc47.npz"
+        ft = [i / 30.0 for i in range(47)]
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr("frame_times.npy", _npy_1d(ft, "<f4", "<f"))
+            zf.writestr("target_present.npy", _npy_1d([True] * 47, "|b1", "?"))
+            zf.writestr("core_offset_start.npy", _npy_1d([1.5], "<f4", "<f"))
+            zf.writestr("core_offset_end.npy", _npy_1d([3.5], "<f4", "<f"))
+        self.assertEqual(run._npz_core_stats(p, {}), (0, 0.0))
+
+        # N04: next_steps ignores truncated .npz even when pose_index lacks core_span_valid.
+        sess_dir = self.data / "sessions" / self.active
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        run.write(sess_dir / "source.json", {"schema_version": 2})
+        cat = {self.active: dict(session_id=self.active, day="2026-12-16", title="N04", sort=1, status="ready")}
+        rows = [
+            dict(id="t1", session_id=self.active, day="2026-12-16", movement="Squat", decision="accept"),
+            dict(id="t2", session_id=self.active, day="2026-12-16", movement="Deadlift", decision="accept"),
+        ]
+        poses = {
+            "t1": {"pose_file": "trunc47.npz", "core_frames": 2, "target_coverage": 1.0},
+            "t2": {"pose_file": "trunc47.npz", "core_frames": 2, "target_coverage": 1.0},
+        }
+        steps = run.next_steps("status", 1, self.data, cat, rows, {}, pose_by_id=poses)
+        self.assertFalse(any("train-temporal" in cmd for _, cmd in steps), steps)
+
+        # N04: legacy v2 temporal_predictions.json cache is ignored by pure-stdlib loader.
+        (self.data / "models").mkdir(exist_ok=True)
+        prev_meta = {
+            "feature_version": 2, "classes": ["Deadlift", "Squat"],
+            "artifacts": {"pt": "temporal_preview.pt", "onnx": ""},
+            "config": {"preprocess_version": 2, "pose_channels": 87, "acc_channels": 5, "min_coverage": 0.2},
+        }
+        (self.data / "models/temporal_preview.pt").write_bytes(b"pt-stub")
+        run.write(self.data / "models/temporal_preview.json", prev_meta)
+        fp = run._prediction_cache_fingerprint("preview", prev_meta, self.data, self.data / "models", [dict(id="t1", acc_file="")], {"t1": {"pose_file": "trunc47.npz"}})
+        run.write(self.data / "models/temporal_predictions.json", {
+            "version": 2, "model_mode": "preview", "model_classes": ["Deadlift", "Squat"],
+            "fingerprint": fp, "predictions": {"t1": {"pred": "Squat", "conf": 0.99}},
+        })
+        with patch.dict("sys.modules", {"temporal": None}):
+            self.assertEqual(run._load_temporal_predictions(self.data, [dict(id="t1", acc_file="")], {"t1": {"pose_file": "trunc47.npz"}}), {})
+
+    def test_e12_targeted_upgrade_v2_fails_when_history_api_unavailable_but_replay_succeeds(self):
+        s_hist = "WOD-20261210-01M9HBMAM2QNBS3GXPVEM7K6DQ"
+        s_rep = "WOD-20261211-01M9HBMAM2QNBS3GXPVEM7K6DR"
+        for sid in (s_hist, s_rep):
+            sdir = self.data / "sessions" / sid
+            sdir.mkdir(parents=True, exist_ok=True)
+            run.write(sdir / "source.json", {"schema_version": 1, "session_id": sid})
+            run.write(sdir / "rows.json", [])
+        cat = {
+            s_hist: dict(session_id=s_hist, day="2026-12-10", status="ready", sort=1, count=0, note="", title="H", source="history"),
+            s_rep: dict(session_id=s_rep, day="2026-12-11", status="ready", sort=2, count=0, note="", title="R", source="replay"),
+        }
+        self.api.history = Mock(side_effect=sources.SourceError("offline"))
+        args_hist = argparse.Namespace(offline=False, limit=None, retry=False, upgrade_v2=True, profile=1, sessions=[s_hist])
+        self.assertTrue(run.sync(self.data, dict(cat), args_hist))
+
+        args_rep = argparse.Namespace(offline=False, limit=None, retry=False, upgrade_v2=True, profile=1, sessions=[s_rep])
+        with patch.object(run, "process") as mock_proc:
+            self.assertFalse(run.sync(self.data, dict(cat), args_rep))
+        mock_proc.assert_called_once()
+
+    def test_e07_train_sh_shebang_and_deferred_counter_next_steps(self):
+        sh_path = Path(__file__).resolve().parent / "scripts" / "train.sh"
+        content = sh_path.read_text(encoding="utf-8")
+        self.assertTrue(content.startswith("#!/bin/bash\n"))
+        self.assertIn("연속 카운터 학습 보류", content)
+        self.assertEqual(subprocess.run(["bash", "-n", str(sh_path)]).returncode, 0)
+
+        (self.data / "models").mkdir(exist_ok=True)
+        run.write(self.data / "models/counter_reviewed.json", {"classes": ["Rest", "Squat"], "artifacts": {"pt": "counter_reviewed.pt", "onnx": ""}})
+        steps = run.next_steps("train-counter", 1, self.data, {}, [], {}, train_deferred=True)
+        labels = [lbl for lbl, _ in steps]
+        self.assertTrue(any("이번 학습 보류됨" in lbl for lbl in labels))
+        self.assertFalse(any("--use-onnx" in cmd for _, cmd in steps))
 
 
 ORIGINAL_REPLAYS = sources.replays

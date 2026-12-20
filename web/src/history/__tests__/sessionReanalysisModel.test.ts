@@ -7,12 +7,12 @@ import {
 } from '../sessionReanalysisModel';
 
 describe('SessionReanalysisPanel model selection', () => {
-  it('defaults to gemini-4-carbon and exposes carbon and hydrogen options in order', () => {
+  it('defaults to gemini-4-carbon and lists Carbon, Hydrogen and Helium in order', () => {
     expect(DEFAULT_SESSION_REANALYSIS_MODEL).toBe('gemini-4-carbon');
-    expect(SESSION_REANALYSIS_MODEL_OPTIONS).toHaveLength(2);
     expect(SESSION_REANALYSIS_MODEL_OPTIONS.map((opt) => opt.value)).toEqual([
       'gemini-4-carbon',
       'gemini-4-hydrogen',
+      'gemini-helium',
     ]);
     for (const option of SESSION_REANALYSIS_MODEL_OPTIONS) {
       expect(option.label.trim().length).toBeGreaterThan(0);
@@ -23,11 +23,21 @@ describe('SessionReanalysisPanel model selection', () => {
   it('normalizes missing or unknown selections back to gemini-4-carbon', () => {
     expect(resolveSelectedReanalysisModel(undefined)).toBe('gemini-4-carbon');
     expect(resolveSelectedReanalysisModel('unknown-model')).toBe('gemini-4-carbon');
-    expect(resolveSelectedReanalysisModel('gemini-4-hydrogen')).toBe('gemini-4-hydrogen');
-    expect(resolveSelectedReanalysisModel('gemini-4-carbon')).toBe('gemini-4-carbon');
+    expect(resolveSelectedReanalysisModel('gemini-4-helium')).toBe('gemini-4-carbon');
   });
 
-  it('passes the selected model as the 4th positional argument to createSessionReanalysis', () => {
+  it.each(SESSION_REANALYSIS_MODEL_OPTIONS)('passes $value through selection and the API arguments', ({ value }) => {
+    const model = resolveSelectedReanalysisModel(value);
+    expect(model).toBe(value);
+    const args = buildSessionReanalysisCallArgs({
+      sessionId: 'WOD-20261201-01JTEST',
+      clientRequestId: 'req-model',
+      model,
+    });
+    expect(args[3]).toBe(value);
+  });
+
+  it('preserves the default model and trims optional API arguments', () => {
     expect(
       buildSessionReanalysisCallArgs({
         sessionId: 'WARMUP-20261201-01JTEST',

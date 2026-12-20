@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildBulkAcceptMutation, buildBulkUndoMutation } from '../src/lib/reviewLogic.ts'
 import { createSaveQueue } from '../src/lib/saveQueue.ts'
-import type { Decision, RowView } from '../src/types.ts'
+import { runDiscardAndReload, runImportWithReload } from '../src/lib/studioSync.ts'
+import type { BootstrapResponse, Decision, RowView } from '../src/types.ts'
 
 function row(id: string): RowView {
   return {
@@ -109,4 +110,220 @@ test('D02: failed save (423) blocks import until retried or discarded so retry n
   })
   await queue.retry()
   assert.equal(server.get('r1'), 'reject')
+})
+
+test('D02: import success followed by reload 423 clears undo, locks edits/backup, and reload-only clears lock', async () => {
+  const queue = createSaveQueue(() => {})
+  let lastUndo: Array<[string, Decision]> | null = [['r1', 'pending']]
+  let desynced: string | null = null
+  let importCalls = 0
+  let bootstrapCalls = 0
+  let failBootstrap = true
+
+  const fakeBoot: BootstrapResponse = {
+    profile: 1,
+    sessions: [],
+    movements: [],
+    pred_meta: { mode: '', classes: [] },
+    models: {
+      baseline: { present: false, samples: 0, sessions: 0, status: '없음' },
+      temporal: { present: false, compatible: false, classes: 0, samples: 0, evaluated: false },
+      counter: { present: false, classes: 0, bouts: 0, evaluated: false },
+    },
+    counts: { total: 0, accept: 0, reject: 0, pending: 0 },
+    cmd_prefix: 'python3 train/run.py',
+  }
+
+  await runImportWithReload({
+    parsed: { version: 2, decisions: { r1: 'reject' } },
+    queue,
+    importFn: async () => {
+      importCalls++
+      return {
+        applied: 1,
+        relabels_applied: 0,
+        counts: fakeBoot.counts,
+        session_statuses: [],
+        baseline_status: '재학습필요',
+      }
+    },
+    confirmReplace: () => true,
+    isConflictError: () => ({ isConflict: false, conflicts: 0 }),
+    fetchBootstrapFn: async () => {
+      bootstrapCalls++
+      if (failBootstrap) throw new Error('423 Locked')
+      return fakeBoot
+    },
+    onImportCommitted: () => {
+      lastUndo = null
+    },
+    onBootstrapLoaded: () => {
+      desynced = null
+    },
+    onDesynced: (reason) => {
+      desynced = reason
+    },
+  })
+
+  assert.equal(importCalls, 1)
+  assert.equal(bootstrapCalls, 1)
+  assert.equal(lastUndo, null)
+  assert.ok(desynced && desynced.includes('서버에 반영됐지만'))
+
+  // Retry reload-only -> must NOT call importFn again.
+  failBootstrap = false
+  await queue.runExclusive(async () => {
+    const boot = await (async () => {
+      bootstrapCalls++
+      return fakeBoot
+    })()
+    if (boot) desynced = null
+  })
+  assert.equal(importCalls, 1)
+  assert.equal(bootstrapCalls, 2)
+  assert.equal(desynced, null)
+})
+
+test('D02: discardPending followed by reload failure leaves desynced lock set until reload succeeds', async () => {
+  const queue = createSaveQueue(() => {})
+  let lastUndo: Array<[string, Decision]> | null = [['r1', 'pending']]
+  let desynced: string | null = null
+
+  await queue.enqueue(async () => {
+    throw new Error('423 Locked')
+  })
+  assert.equal(queue.getState().error, '423 Locked')
+
+  await runDiscardAndReload({
+    queue,
+    fetchBootstrapFn: async () => {
+      throw new Error('423 Locked')
+    },
+    onBeforeDiscard: () => {
+      lastUndo = null
+    },
+    onBootstrapLoaded: () => {
+      desynced = null
+    },
+    onDesynced: (reason) => {
+      desynced = reason
+    },
+  })
+
+  assert.equal(queue.getState().pendingCount, 0)
+  assert.equal(queue.getState().error, null)
+  assert.equal(lastUndo, null)
+  assert.ok(desynced && desynced.includes('폐기했지만'))
+})
+
+test('D02: truncated 200 JSON response during import locks edits/undo/backup until reload-only succeeds', async () => {
+  const queue = createSaveQueue(() => {})
+  let lastUndo: Array<[string, Decision]> | null = [['r1', 'pending']]
+  let desynced: string | null = null
+  let importCalls = 0
+  let bootstrapCalls = 0
+  const fakeBoot: BootstrapResponse = {
+    profile: 1,
+    sessions: [],
+    movements: [],
+    pred_meta: { mode: '', classes: [] },
+    models: {
+      baseline: { present: false, samples: 0, sessions: 0, status: '없음' },
+      temporal: { present: false, compatible: false, classes: 0, samples: 0, evaluated: false },
+      counter: { present: false, classes: 0, bouts: 0, evaluated: false },
+    },
+    counts: { total: 0, accept: 0, reject: 0, pending: 0 },
+    cmd_prefix: 'python3 train/run.py',
+  }
+
+  await runImportWithReload({
+    parsed: { version: 2, decisions: { r1: 'reject' } },
+    queue,
+    importFn: async () => {
+      importCalls++
+      throw new SyntaxError('Unexpected end of JSON input')
+    },
+    confirmReplace: () => true,
+    isConflictError: () => ({ isConflict: false, conflicts: 0 }),
+    isExplicitRejection: (err) => err instanceof Error && err.name === 'ApiError',
+    fetchBootstrapFn: async () => {
+      bootstrapCalls++
+      return fakeBoot
+    },
+    onImportCommitted: () => {
+      lastUndo = null
+    },
+    onImportUncertain: () => {
+      lastUndo = null
+    },
+    onBootstrapLoaded: () => {
+      desynced = null
+    },
+    onDesynced: (reason) => {
+      desynced = reason
+    },
+  })
+
+  assert.equal(importCalls, 1)
+  assert.equal(lastUndo, null)
+  assert.ok(desynced && desynced.includes('불명확'))
+
+  // Reload-only clears desync lock without re-calling importFn.
+  await queue.runExclusive(async () => {
+    bootstrapCalls++
+    desynced = null
+  })
+  assert.equal(importCalls, 1)
+  assert.equal(bootstrapCalls, 1)
+  assert.equal(desynced, null)
+})
+
+test('D02: explicit 4xx rejection during import rethrows without desyncing or clearing undo', async () => {
+  const queue = createSaveQueue(() => {})
+  let lastUndo: Array<[string, Decision]> | null = [['r1', 'pending']]
+  let desynced: string | null = null
+  const rejection = Object.assign(new Error('423 Locked'), { name: 'ApiError' })
+  const fakeBoot: BootstrapResponse = {
+    profile: 1,
+    sessions: [],
+    movements: [],
+    pred_meta: { mode: '', classes: [] },
+    models: {
+      baseline: { present: false, samples: 0, sessions: 0, status: '없음' },
+      temporal: { present: false, compatible: false, classes: 0, samples: 0, evaluated: false },
+      counter: { present: false, classes: 0, bouts: 0, evaluated: false },
+    },
+    counts: { total: 0, accept: 0, reject: 0, pending: 0 },
+    cmd_prefix: 'python3 train/run.py',
+  }
+
+  await assert.rejects(
+    () =>
+      runImportWithReload({
+        parsed: { version: 2, decisions: { r1: 'reject' } },
+        queue,
+        importFn: async () => {
+          throw rejection
+        },
+        confirmReplace: () => true,
+        isConflictError: () => ({ isConflict: false, conflicts: 0 }),
+        isExplicitRejection: (err) => err instanceof Error && err.name === 'ApiError',
+        fetchBootstrapFn: async () => fakeBoot,
+        onImportCommitted: () => {
+          lastUndo = null
+        },
+        onImportUncertain: () => {
+          lastUndo = null
+        },
+        onBootstrapLoaded: () => {
+          desynced = null
+        },
+        onDesynced: (reason) => {
+          desynced = reason
+        },
+      }),
+    /423 Locked/,
+  )
+  assert.deepEqual(lastUndo, [['r1', 'pending']])
+  assert.equal(desynced, null)
 })

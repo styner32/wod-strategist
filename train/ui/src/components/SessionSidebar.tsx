@@ -74,12 +74,20 @@ export function SessionSidebar({
         </span>
         {models.temporal.present && (
           <span
-            className={`rounded-full px-2 py-0.5 font-semibold ${models.temporal.compatible ? 'bg-[#e9f0ff] text-[#173b82]' : 'bg-[#fdeae6] text-[var(--no)]'}`}
+            className={`rounded-full px-2 py-0.5 font-semibold ${
+              !models.temporal.compatible
+                ? 'bg-[#fdeae6] text-[var(--no)]'
+                : models.temporal.eval_needs_refresh
+                  ? 'bg-[#fff0db] text-[var(--amber)]'
+                  : 'bg-[#e9f0ff] text-[#173b82]'
+            }`}
           >
             {models.temporal.compatible
-              ? models.temporal.evaluated && models.temporal.macro_f1 !== undefined
-                ? `TCN · F1 ${models.temporal.macro_f1.toFixed(2)}`
-                : `TCN · ${models.temporal.classes}종`
+              ? models.temporal.eval_needs_refresh
+                ? 'TCN · 재평가 필요'
+                : models.temporal.evaluated && models.temporal.macro_f1 !== undefined
+                  ? `TCN · F1 ${models.temporal.macro_f1.toFixed(2)}`
+                  : `TCN · ${models.temporal.classes}종`
               : 'TCN · 구버전'}
           </span>
         )}

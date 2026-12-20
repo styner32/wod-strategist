@@ -206,6 +206,7 @@ export interface SessionAnalysisResponse {
   session_id: string;
   wod_description?: string;
   analysis?: AnalysisResult | null;
+  chunk_preparation?: { can_retry: boolean };
   chunks?: ChunkAnalysisResult[];
   feedback?: AnalysisFeedback[];
   movement_hints?: string[];
@@ -477,6 +478,12 @@ export const historyApi = {
 
   getSessionAnalysis: (sessionId: string) =>
     api.get<SessionAnalysisResponse>(`/sessions/${sessionId}/analysis`),
+
+  retryChunkPreparation: (sessionId: string, profileId: number) =>
+    api.post<{ task_id: string; session_id: string }>(
+      "/retry-analysis",
+      { session_id: sessionId, profile_id: profileId },
+    ),
 
   getMovementSuggestions: () => api.get<string[]>("/movements"),
 

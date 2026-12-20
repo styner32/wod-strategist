@@ -140,6 +140,28 @@ def core_frame_mask(frame_times: np.ndarray, core_start: float, core_end: float)
     return np.ones((len(frame_times),), dtype=bool)
 
 
+def core_span_valid(frame_times: np.ndarray, core_start: float, core_end: float) -> bool:
+    """Match temporal/run decoded-span validation for core [core_start, core_end)."""
+    if len(frame_times) < 2:
+        return False
+    if core_end > core_start:
+        if core_start > float(frame_times[-1]) + 1e-6:
+            return False
+        core_times = frame_times[core_frame_mask(frame_times, core_start, core_end)]
+        if len(core_times) < 2:
+            return False
+        dt_raw = float(np.median(np.diff(frame_times)))
+        dt = dt_raw if (math.isfinite(dt_raw) and dt_raw > 0.0) else (1.0 / 30.0)
+        dt = max(1.0 / 60.0, min(dt, 0.25))
+        tol = max(0.15, 2.5 * dt)
+        lead_gap = max(0.0, float(core_times[0]) - core_start)
+        trail_gap = max(0.0, core_end - (float(core_times[-1]) + dt))
+        decoded_span = max(0.0, min(core_end, float(core_times[-1]) + dt) - max(core_start, float(core_times[0])))
+        if (lead_gap > tol or trail_gap > tol) and decoded_span < 0.70 * (core_end - core_start):
+            return False
+    return True
+
+
 def normalize_pose_sequence(
     keypoints_xy: np.ndarray,
     scores: np.ndarray,
@@ -714,6 +736,7 @@ def slice_clip_pose_from_bout(
     return {
         "frames": int(len(times_arr)),
         "core_frames": core_frames,
+        "core_span_valid": bool(core_span_valid(times_arr, core_offset_start, core_offset_end)),
         "fps": round(fps, 3),
         "target_coverage": target_coverage,
         "clip_target_coverage": clip_target_coverage,
@@ -723,17 +746,26 @@ def slice_clip_pose_from_bout(
     }
 
 
+def _qa_sig_hash(sig: dict) -> str:
+    raw = json.dumps(sig, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _local_model_file_sig(src: str | None) -> str | None:
     if not isinstance(src, str) or not src or src.startswith(("http://", "https://")):
         return None
     p = Path(src)
     if not p.is_file():
         return None
-    digest = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _file_sha256(p)
 
 
 def _recompute_npz_core_meta(npz_path: Path, core_offset_start: float, core_offset_end: float) -> dict | None:
@@ -757,6 +789,7 @@ def _recompute_npz_core_meta(npz_path: Path, core_offset_start: float, core_offs
     mean_kpt_score = round(float(core_scores[core_present].mean()), 4) if np.any(core_present) else 0.0
     return {
         "core_frames": core_frames,
+        "core_span_valid": bool(core_span_valid(frame_times, cs, ce)),
         "target_coverage": target_coverage,
         "clip_target_coverage": clip_target_coverage,
         "mean_kpt_score": mean_kpt_score,
@@ -865,8 +898,13 @@ def extract_clip_pose(
         if qa_video_path is not None:
             qa_video_path = Path(qa_video_path)
             qa_video_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            qa_tmp = qa_video_path.with_suffix(".tmp.mp4")
-            qa_tmp.unlink(missing_ok=True)
+            with NamedTemporaryFile(
+                dir=qa_video_path.parent,
+                prefix=f".{qa_video_path.stem}.",
+                suffix=".tmp.mp4",
+                delete=False,
+            ) as tmp_f:
+                qa_tmp = Path(tmp_f.name)
             ff_proc = subprocess.Popen(
                 [
                     "ffmpeg", "-y", "-loglevel", "error", "-nostdin",
@@ -884,6 +922,7 @@ def extract_clip_pose(
         src_frame_idx = 0
         step_idx = 0
         prop_box: np.ndarray | None = None
+        completed = False
         try:
             while True:
                 if eff_frame_stride > 1 and (src_frame_idx % eff_frame_stride) != 0:
@@ -971,6 +1010,7 @@ def extract_clip_pose(
                     ff_proc.stdin.write(annotated.tobytes())
                 step_idx += 1
                 src_frame_idx += 1
+            completed = True
         finally:
             if ff_proc is not None:
                 if ff_proc.stdin is not None:
@@ -980,12 +1020,17 @@ def extract_clip_pose(
                     stderr = ff_proc.stderr.read()
                     ff_proc.stderr.close()
                 rc = ff_proc.wait()
-                if rc != 0:
+                if not completed:
+                    if qa_tmp is not None:
+                        qa_tmp.unlink(missing_ok=True)
+                elif rc != 0:
                     if qa_tmp is not None:
                         qa_tmp.unlink(missing_ok=True)
                     raise RuntimeError(f"QA 프리뷰 인코딩 실패: {stderr.decode(errors='ignore')[:200]}")
-                if qa_tmp is not None and qa_tmp.is_file():
+                elif qa_tmp is not None and qa_tmp.is_file():
                     qa_tmp.replace(qa_video_path)
+                elif qa_tmp is not None:
+                    qa_tmp.unlink(missing_ok=True)
     finally:
         cap.release()
 
@@ -1031,6 +1076,7 @@ def extract_clip_pose(
     return {
         "frames": T,
         "core_frames": core_frames,
+        "core_span_valid": bool(core_span_valid(times_arr, core_offset_start, core_offset_end)),
         "fps": round(out_fps, 3),
         "target_coverage": target_coverage,
         "clip_target_coverage": clip_target_coverage,
@@ -1040,11 +1086,157 @@ def extract_clip_pose(
     }
 
 
+def _nearest_anchor_box(local_anchors: list[dict], t_local: float, width: int, height: int) -> np.ndarray | None:
+    best_anchor = None
+    best_dt = None
+    for a in local_anchors:
+        dt = abs(float(a["t"]) - t_local)
+        if dt > 6.0:
+            continue
+        if best_dt is None or dt < best_dt:
+            best_dt = dt
+            best_anchor = a
+    if best_anchor is None:
+        return None
+    return anchor_to_xyxy(best_anchor["box_2d"], width, height)
+
+
+def render_qa_preview_from_npz(
+    clip_path: Path,
+    clip_start_sec: float,
+    npz_path: Path,
+    session_anchors: list[dict],
+    qa_video_path: Path,
+    *,
+    label: str = "",
+    mask_bystanders: bool = False,
+    detect_persons=None,
+) -> None:
+    """Render QA preview strictly from the saved learning .npz target track and keypoints."""
+    loaded = _load_bout_npz(npz_path)
+    if loaded is None:
+        raise ValueError(f"QA 프리뷰용 포즈 파일이 올바르지 않습니다: {npz_path}")
+    kp_img = loaded["keypoints_img"]
+    bbox_arr = loaded["target_bbox"]
+    present_arr = loaded["target_present"]
+    npz_times = np.asarray(loaded["frame_times"], dtype=np.float64)
+    npz_fps = float(loaded["fps"])
+    npz_w = float(loaded["width"])
+    npz_h = float(loaded["height"])
+    tol = max(0.08, 1.5 / max(npz_fps, 1.0))
+
+    cap = cv2.VideoCapture(str(clip_path))
+    if not cap.isOpened():
+        raise ValueError(f"클립을 열 수 없습니다: {clip_path}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not math.isfinite(fps) or fps <= 1.0:
+            fps = 30.0
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        est_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        est_dur = (est_frames / fps) if est_frames > 0 else 600.0
+        if width <= 0 or height <= 0:
+            raise ValueError(f"영상 해상도가 올바르지 않습니다: {clip_path}")
+        sx = float(width) / npz_w
+        sy = float(height) / npz_h
+
+        local_anchors = []
+        for a in session_anchors or ():
+            t_loc = float(a["t"]) - float(clip_start_sec)
+            if -6.0 <= t_loc <= est_dur + 6.0:
+                local_anchors.append(dict(a, t=t_loc))
+
+        qa_video_path = Path(qa_video_path)
+        qa_video_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with NamedTemporaryFile(
+            dir=qa_video_path.parent,
+            prefix=f".{qa_video_path.stem}.",
+            suffix=".tmp.mp4",
+            delete=False,
+        ) as tmp_f:
+            qa_tmp = Path(tmp_f.name)
+        ff_proc = subprocess.Popen(
+            [
+                "ffmpeg", "-y", "-loglevel", "error", "-nostdin",
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "-",
+                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-preset", "veryfast", "-crf", "22", "-movflags", "+faststart",
+                str(qa_tmp),
+            ],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        src_frame_idx = 0
+        completed = False
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                t_local = src_frame_idx / fps
+                hi = int(np.searchsorted(npz_times, t_local, side="left"))
+                if hi == 0:
+                    idx = 0
+                elif hi >= len(npz_times):
+                    idx = len(npz_times) - 1
+                else:
+                    idx = hi - 1 if abs(npz_times[hi - 1] - t_local) <= abs(npz_times[hi] - t_local) else hi
+                matched = abs(float(npz_times[idx]) - t_local) <= tol and bool(present_arr[idx])
+                if matched:
+                    tb = bbox_arr[idx]
+                    target_box = np.array([tb[0] * sx, tb[1] * sy, tb[2] * sx, tb[3] * sy], dtype=np.float32)
+                    kpts_xy = np.empty((17, 2), dtype=np.float32)
+                    kpts_xy[:, 0] = kp_img[idx, :, 0] * float(width)
+                    kpts_xy[:, 1] = kp_img[idx, :, 1] * float(height)
+                    kpts_score = kp_img[idx, :, 2].astype(np.float32)
+                else:
+                    target_box = None
+                    kpts_xy = None
+                    kpts_score = None
+                if detect_persons is not None:
+                    det_boxes, _ = detect_persons(frame)
+                    det_boxes = np.asarray(det_boxes, dtype=np.float32) if len(det_boxes) else np.empty((0, 4), dtype=np.float32)
+                else:
+                    det_boxes = np.empty((0, 4), dtype=np.float32)
+                anchor_box = _nearest_anchor_box(local_anchors, t_local, width, height)
+                annotated = _annotate_frame(
+                    frame, det_boxes, target_box, None, anchor_box,
+                    kpts_xy, kpts_score, label, t_local, mask_bystanders,
+                )
+                ff_proc.stdin.write(annotated.tobytes())
+                src_frame_idx += 1
+            if src_frame_idx == 0:
+                raise ValueError(f"프레임이 없습니다: {clip_path}")
+            completed = True
+        finally:
+            if ff_proc.stdin is not None:
+                ff_proc.stdin.close()
+            stderr = b""
+            if ff_proc.stderr is not None:
+                stderr = ff_proc.stderr.read()
+                ff_proc.stderr.close()
+            rc = ff_proc.wait()
+            if not completed:
+                qa_tmp.unlink(missing_ok=True)
+            elif rc != 0:
+                qa_tmp.unlink(missing_ok=True)
+                raise RuntimeError(f"QA 프리뷰 인코딩 실패: {stderr.decode(errors='ignore')[:200]}")
+            elif qa_tmp.is_file():
+                qa_tmp.replace(qa_video_path)
+            else:
+                qa_tmp.unlink(missing_ok=True)
+    finally:
+        cap.release()
+
+
 def run_pose_extraction(
     data: Path,
     catalog: dict,
     *,
     session_id: str | None = None,
+    session_ids: list[str] | tuple[str, ...] | set[str] | None = None,
     limit: int | None = None,
     include_bouts: bool = False,
     qa_per_session: int = 5,
@@ -1065,13 +1257,18 @@ def run_pose_extraction(
         raise ValueError("frame_stride와 det_stride는 1 이상이어야 합니다.")
     os.umask(0o077)
     data = Path(data)
+    target_sids: set[str] = set()
+    if session_id:
+        target_sids.add(str(session_id))
+    if session_ids:
+        target_sids.update(str(s) for s in session_ids if s)
     ready_items = [
         item for item in sorted(
             catalog.values(),
             key=lambda x: (x.get("sort", 0), x.get("record_id", 0), x["session_id"]),
             reverse=True,
         )
-        if item.get("status") == "ready" and (session_id is None or item["session_id"] == session_id)
+        if item.get("status") == "ready" and (not target_sids or item["session_id"] in target_sids)
     ]
     if limit is not None:
         ready_items = ready_items[:limit]
@@ -1099,7 +1296,7 @@ def run_pose_extraction(
         pose_sig["frame_stride"] = int(frame_stride)
     if det_stride > 1:
         pose_sig["det_stride"] = int(det_stride)
-    qa_sig = {**base_sig, "mask_bystanders": bool(mask_bystanders)}
+    qa_sig = {**base_sig, "qa_version": 2, "mask_bystanders": bool(mask_bystanders)}
     if detect_persons is None or estimate_pose is None:
         detect_persons, estimate_pose, used_device = build_models(
             mode=mode, device=device, det_model=det_model, pose_model=pose_model,
@@ -1121,9 +1318,9 @@ def run_pose_extraction(
             anchors = []
 
         index_path = sess_dir / "pose_index.json"
-        existing = _read_json(index_path) if (index_path.is_file() and not force) else {}
-        clips_idx = dict((existing.get("clips") if isinstance(existing, dict) else None) or {})
-        bouts_idx = dict((existing.get("bouts") if isinstance(existing, dict) else None) or {})
+        existing = _read_json(index_path) if index_path.is_file() else {}
+        clips_idx = {} if force else dict((existing.get("clips") if isinstance(existing, dict) else None) or {})
+        bouts_idx = {} if (force and include_bouts) else dict((existing.get("bouts") if isinstance(existing, dict) else None) or {})
 
         print(f"[pose] {item.get('day', '')} {sid} · 클립 {len(rows)}개 · 앵커 {len(anchors)}개 · device={used_device}{stride_tag}", flush=True)
 
@@ -1225,7 +1422,7 @@ def run_pose_extraction(
             pose_path = data / pose_rel
             if pose_path.is_file() and rid in clips_idx and _pose_sig_compatible(clips_idx[rid].get("pose_sig"), pose_sig) and not force:
                 meta = clips_idx[rid]
-                if "core_frames" not in meta or "clip_target_coverage" not in meta:
+                if "core_frames" not in meta or "clip_target_coverage" not in meta or "core_span_valid" not in meta:
                     recomputed = _recompute_npz_core_meta(
                         pose_path, float(row.get("core_offset_start", 0.0)), float(row.get("core_offset_end", row["seconds"])),
                     )
@@ -1278,11 +1475,15 @@ def run_pose_extraction(
                     clips_idx[rid] = meta
                     total_clips += 1
                     sess_direct += 1
+            if int(meta.get("frames", 0)) < 2 or _load_bout_npz(pose_path) is None:
+                print(f"  [qa] 건너뜀 ({key}): QA 불가 (프레임 {meta.get('frames', 0)}개)", flush=True)
+                continue
             qa_candidates.append(dict(
                 id=rid,
                 key=key,
                 movement=row.get("movement", ""),
                 clip_path=clip_path,
+                pose_path=pose_path,
                 clip_start_sec=float(row.get("clip_start_sec", row["start_sec"])),
                 core_offset_start=float(row.get("core_offset_start", 0.0)),
                 core_offset_end=float(row.get("core_offset_end", row["seconds"])),
@@ -1297,40 +1498,84 @@ def run_pose_extraction(
             )
 
         selected_qa = select_qa_clips(qa_candidates, max_qa=qa_per_session) if (qa_per_session > 0 and qa_candidates) else []
-        selected_ids = {cand["id"] for cand in selected_qa}
-        # Unlink stale QA preview pointers when selection shrinks or qa_sig changes (keep files on disk).
+        expected_qa_sigs = {
+            cand["id"]: {**qa_sig, "pose_sha256": _file_sha256(cand["pose_path"])}
+            for cand in selected_qa
+            if cand["pose_path"].is_file()
+        }
+        prev_qa_rels = {
+            str(entry.get("qa_preview"))
+            for entry in clips_idx.values()
+            if isinstance(entry, dict) and entry.get("qa_preview")
+        }
+        # Unlink stale QA preview pointers when selection shrinks, qa_sig changes, or clip .npz changes.
         for rid, entry in clips_idx.items():
             if not isinstance(entry, dict):
                 continue
-            if rid not in selected_ids or entry.get("qa_sig") != qa_sig:
+            want_sig = expected_qa_sigs.get(rid)
+            if want_sig is None or entry.get("qa_sig") != want_sig:
                 entry["qa_preview"] = ""
                 entry.pop("qa_sig", None)
-        for cand in selected_qa:
-            qa_rel = f"qa_previews/{sid}_{cand['key']}.mp4"
-            qa_path = data / qa_rel
-            if qa_path.is_file() and clips_idx[cand["id"]].get("qa_preview") == qa_rel and clips_idx[cand["id"]].get("qa_sig") == qa_sig and not force:
-                continue
-            extract_clip_pose(
-                cand["clip_path"], cand["clip_start_sec"],
-                cand["core_offset_start"], cand["core_offset_end"],
-                anchors, None,
-                detect_persons=detect_persons, estimate_pose=estimate_pose,
-                tracker_factory=tracker_factory,
-                qa_video_path=qa_path,
-                label=cand["movement"],
-                mask_bystanders=mask_bystanders,
-            )
-            clips_idx[cand["id"]]["qa_preview"] = qa_rel
-            clips_idx[cand["id"]]["qa_sig"] = dict(qa_sig)
-            total_qa += 1
+                entry.pop("qa_sha256", None)
+        created_qa_paths: list[Path] = []
+        qa_created_here = 0
+        try:
+            for cand in selected_qa:
+                want_sig = expected_qa_sigs.get(cand["id"])
+                if want_sig is None:
+                    continue
+                qa_rel = f"qa_previews/{sid}_{cand['key']}_{_qa_sig_hash(want_sig)}.mp4"
+                qa_path = data / qa_rel
+                cur_entry = clips_idx[cand["id"]]
+                cached_sha = cur_entry.get("qa_sha256")
+                cache_ok = (
+                    not force
+                    and qa_path.is_file()
+                    and cur_entry.get("qa_preview") == qa_rel
+                    and cur_entry.get("qa_sig") == want_sig
+                    and isinstance(cached_sha, str)
+                    and bool(cached_sha)
+                    and _file_sha256(qa_path) == cached_sha
+                )
+                if cache_ok:
+                    continue
+                pre_existed = qa_path.is_file()
+                render_qa_preview_from_npz(
+                    cand["clip_path"], cand["clip_start_sec"], cand["pose_path"],
+                    anchors, qa_path,
+                    label=cand["movement"],
+                    mask_bystanders=mask_bystanders,
+                    detect_persons=detect_persons,
+                )
+                if not pre_existed and qa_rel not in prev_qa_rels:
+                    created_qa_paths.append(qa_path)
+                cur_entry["qa_preview"] = qa_rel
+                cur_entry["qa_sig"] = dict(want_sig)
+                cur_entry["qa_sha256"] = _file_sha256(qa_path)
+                qa_created_here += 1
 
-        _write_json(index_path, {
-            "version": 1,
-            "mode": mode,
-            "device": used_device,
-            "clips": clips_idx,
-            "bouts": bouts_idx,
-        })
+            _write_json(index_path, {
+                "version": 1,
+                "mode": mode,
+                "device": used_device,
+                "clips": clips_idx,
+                "bouts": bouts_idx,
+            })
+        except BaseException:
+            for new_qa in created_qa_paths:
+                new_qa.unlink(missing_ok=True)
+            raise
+        total_qa += qa_created_here
+        cur_qa_rels = {
+            str(entry.get("qa_preview"))
+            for entry in clips_idx.values()
+            if isinstance(entry, dict) and entry.get("qa_preview")
+        }
+        qa_root = (data / "qa_previews").resolve()
+        for old_rel in prev_qa_rels - cur_qa_rels:
+            old_path = (data / old_rel).resolve()
+            if qa_root in old_path.parents:
+                old_path.unlink(missing_ok=True)
 
     return {
         "sessions": len(ready_items),

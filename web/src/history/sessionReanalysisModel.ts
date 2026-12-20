@@ -1,4 +1,4 @@
-export type SessionReanalysisModelId = 'gemini-4-carbon' | 'gemini-4-hydrogen';
+export type SessionReanalysisModelId = 'gemini-4-carbon' | 'gemini-4-hydrogen' | 'gemini-helium';
 
 export interface SessionReanalysisModelOption {
   value: SessionReanalysisModelId;
@@ -19,13 +19,16 @@ export const SESSION_REANALYSIS_MODEL_OPTIONS: readonly SessionReanalysisModelOp
     label: '표준 재분석 (Gemini 4 Hydrogen)',
     description: '빠른 표준 모델로 전체 영상을 재평가합니다.',
   },
+  {
+    value: 'gemini-helium',
+    label: '표준 재분석 (Gemini Helium)',
+    description: 'Helium으로 운동 구간을 다시 분석해 기존 결과와 비교할 수 있습니다.',
+  },
 ];
 
 export function resolveSelectedReanalysisModel(selected?: string): SessionReanalysisModelId {
-  if (selected === 'gemini-4-hydrogen') {
-    return 'gemini-4-hydrogen';
-  }
-  return DEFAULT_SESSION_REANALYSIS_MODEL;
+  return SESSION_REANALYSIS_MODEL_OPTIONS.find((option) => option.value === selected)?.value
+    ?? DEFAULT_SESSION_REANALYSIS_MODEL;
 }
 
 export interface SessionReanalysisRequestArgs {

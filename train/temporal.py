@@ -20,6 +20,7 @@ import torch.nn as nn
 from sklearn.model_selection import GroupKFold
 
 PREPROCESS_VERSION = 2
+PRED_CACHE_VERSION = 3
 SEQ_LEN = 64
 CORE_CONTEXT_MARGIN = 0.0
 POSE_CHANNELS = 87
@@ -136,6 +137,19 @@ def load_clip_tensors(
     core_kp = kp_rel[cmask]
     if len(core_times) < 2:
         return None
+    expected_dur = win_end - win_start
+    if len(frame_times) >= 2:
+        dt_raw = float(np.median(np.diff(frame_times)))
+        dt = dt_raw if (math.isfinite(dt_raw) and dt_raw > 0.0) else (1.0 / 30.0)
+    else:
+        dt = 1.0 / 30.0
+    dt = max(1.0 / 60.0, min(dt, 0.25))
+    tol = max(0.15, 2.5 * dt)
+    lead_gap = max(0.0, float(core_times[0]) - win_start)
+    trail_gap = max(0.0, win_end - (float(core_times[-1]) + dt))
+    decoded_span = max(0.0, min(win_end, float(core_times[-1]) + dt) - max(win_start, float(core_times[0])))
+    if (lead_gap > tol or trail_gap > tol) and decoded_span < 0.70 * expected_dur:
+        return None
     core_cov = float(core_present.mean())
     if not math.isfinite(core_cov) or core_cov < min_coverage:
         return None
@@ -147,6 +161,9 @@ def load_clip_tensors(
 
     for k, tg in enumerate(t_grid):
         tg_f = float(tg)
+        if tg_f < float(core_times[0]) - tol or tg_f > float(core_times[-1]) + tol:
+            pres_grid[k] = 0.0
+            continue
         if tg_f <= float(core_times[0]):
             pres_grid[k] = 1.0 if core_present[0] else 0.0
             if core_present[0]:
@@ -529,6 +546,11 @@ def _is_rest_label(label: str) -> bool:
     return str(label or "").strip().casefold() in ("rest", "휴식")
 
 
+def _canonical_movement(label: str) -> str:
+    cleaned = str(label or "").strip()
+    return "Rest" if _is_rest_label(cleaned) else cleaned
+
+
 def _exercise_breakdown(y_true: list[str], y_pred: list[str]) -> dict:
     ex_classes = sorted({yt for yt in y_true if not _is_rest_label(yt)})
     ex_scored = sum(1 for yt in y_true if not _is_rest_label(yt))
@@ -692,7 +714,8 @@ def train_temporal(
     allowed = {"accept", "pending"} if preview else {"accept"}
     mode = "preview" if preview else "reviewed"
     candidates = [
-        r for r in rows
+        dict(r, movement=_canonical_movement(r.get("movement", "")))
+        for r in rows
         if r.get("decision") in allowed and str(r.get("movement", "")).strip() != ""
     ]
     candidates.sort(key=lambda r: (r["day"], r["session_id"], r["id"]))
@@ -773,28 +796,40 @@ def train_temporal(
         gkf = GroupKFold(n_splits=n_splits)
         oof_true, oof_pred, oof_base = [], [], []
         excluded_unsup: Counter[str] = Counter()
+        skipped_fold_samples: Counter[str] = Counter()
+        evaluated_folds = 0
+        skipped_folds = 0
         per_day: dict[str, dict] = {}
         for fold_i, (ftr, fte) in enumerate(gkf.split(np.arange(len(loaded)), groups=all_days)):
             f_tr = [loaded[int(i)] for i in ftr]
             f_te = [loaded[int(i)] for i in fte]
             tr_counts_f = Counter(str(r["movement"]).strip() for r, _ in f_tr)
             tr_set_f = {m for m, c in tr_counts_f.items() if c >= min_class_samples}
-            for r, _ in f_te:
-                day_k = str(r["day"])
-                entry = per_day.setdefault(day_k, {"exercise_scored": 0, "rest_scored": 0, "excluded_unsupported": {}})
-                mov_k = str(r["movement"]).strip()
-                if mov_k not in tr_set_f:
-                    entry["excluded_unsupported"][mov_k] = entry["excluded_unsupported"].get(mov_k, 0) + 1
             f_res, f_unsup, _ = _fit_and_score_temporal_split(
                 f_tr, f_te,
                 min_class_samples=min_class_samples, epochs=epochs, batch_size=batch_size,
                 lr=lr, device=torch_device, seed=seed + fold_i + 1,
             )
+            for r, _ in f_te:
+                day_k = str(r["day"])
+                entry = per_day.setdefault(
+                    day_k, {"exercise_scored": 0, "rest_scored": 0, "excluded_unsupported": {}, "skipped_fold": 0},
+                )
+                mov_k = str(r["movement"]).strip()
+                if mov_k not in tr_set_f:
+                    entry["excluded_unsupported"][mov_k] = entry["excluded_unsupported"].get(mov_k, 0) + 1
+                elif f_res is None:
+                    entry["skipped_fold"] += 1
+                    skipped_fold_samples[mov_k] += 1
             excluded_unsup.update(f_unsup)
             if f_res is None:
+                skipped_folds += 1
                 continue
+            evaluated_folds += 1
             for day_k, mov_k in zip(f_res["y_days"], f_res["y_true"]):
-                entry = per_day.setdefault(day_k, {"exercise_scored": 0, "rest_scored": 0, "excluded_unsupported": {}})
+                entry = per_day.setdefault(
+                    day_k, {"exercise_scored": 0, "rest_scored": 0, "excluded_unsupported": {}, "skipped_fold": 0},
+                )
                 if _is_rest_label(mov_k):
                     entry["rest_scored"] += 1
                 else:
@@ -807,6 +842,7 @@ def train_temporal(
                 "exercise_scored": v["exercise_scored"],
                 "rest_scored": v["rest_scored"],
                 "excluded_unsupported": dict(sorted(v["excluded_unsupported"].items())),
+                "skipped_fold": v["skipped_fold"],
             }
             for d, v in sorted(per_day.items())
         }
@@ -815,7 +851,10 @@ def train_temporal(
         cross_day_report = {
             "evaluated": False,
             "days": len(unique_all_days),
-            "folds": n_splits,
+            "folds": evaluated_folds,
+            "planned_folds": n_splits,
+            "skipped_folds": skipped_folds,
+            "skipped_fold_samples": dict(sorted(skipped_fold_samples.items())),
             "exercise_scored": ex_stats["exercise_scored"],
             "rest_scored": ex_stats["rest_scored"],
             "per_day": per_day_sorted,
@@ -898,8 +937,13 @@ def train_temporal(
     if cross_day_report["evaluated"]:
         ex_f1 = cross_day_report.get("exercise_macro_f1")
         ex_str = f", 운동 macro-F1 {ex_f1:.3f}" if (cross_day_report.get("rest_scored", 0) > 0 and ex_f1 is not None) else ""
+        fold_txt = (
+            f"{cross_day_report['folds']}/{cross_day_report['planned_folds']}폴드"
+            if cross_day_report.get("skipped_folds", 0) > 0
+            else f"{cross_day_report['folds']}폴드"
+        )
         print(
-            f"교차 날짜({cross_day_report['folds']}폴드) 평가: {cross_day_report['correct']}/{cross_day_report['scored']}"
+            f"교차 날짜({fold_txt}) 평가: {cross_day_report['correct']}/{cross_day_report['scored']}"
             f" (acc {cross_day_report['accuracy']:.1%}, macro-F1 {cross_day_report['macro_f1']:.3f}{ex_str},"
             f" 메타 기준 {cross_day_report['baseline_accuracy']:.1%})"
         )
@@ -1114,7 +1158,7 @@ def prediction_fingerprint(
         ])
     row_sigs.sort()
     payload = {
-        "version": 2,
+        "version": PRED_CACHE_VERSION,
         "preprocess_version": cfg.get("preprocess_version", PREPROCESS_VERSION),
         "min_coverage": float(cfg.get("min_coverage", 0.2)),
         "mode": mode,
@@ -1151,7 +1195,7 @@ def predict_dataset(
     fp = prediction_fingerprint(mode, meta, folder, rows, pose_by_id, data_dir=data_dir)
     cache_path = folder / "temporal_predictions.json"
     cached = _read_json(cache_path)
-    if isinstance(cached, dict) and cached.get("version") == 2 and cached.get("fingerprint") == fp:
+    if isinstance(cached, dict) and cached.get("version") == PRED_CACHE_VERSION and cached.get("fingerprint") == fp:
         return cached
 
     classes = list(meta["classes"])
@@ -1211,7 +1255,7 @@ def predict_dataset(
                 }
 
     doc = {
-        "version": 2,
+        "version": PRED_CACHE_VERSION,
         "model_mode": mode,
         "backend": backend,
         "model_classes": classes,

@@ -6,6 +6,7 @@ interface RelabelBarProps {
   row: RowView | null
   knownMovements: readonly string[]
   relabels: ReadonlyMap<string, string>
+  disabled?: boolean
   onApplyRelabel: (movement: string) => void
   onResetRelabel: () => void
 }
@@ -16,6 +17,7 @@ export function RelabelBar({
   row,
   knownMovements,
   relabels,
+  disabled = false,
   onApplyRelabel,
   onResetRelabel,
 }: RelabelBarProps) {
@@ -61,7 +63,7 @@ export function RelabelBar({
       </label>
       <select
         id={selectId}
-        disabled={!row}
+        disabled={!row || disabled}
         value={selected}
         onChange={(e) => setSelected(e.target.value)}
         className="rounded-md border border-[var(--line)] bg-white px-2 py-1 text-[13px] text-[var(--ink)] disabled:opacity-50"
@@ -81,6 +83,7 @@ export function RelabelBar({
             id={customId}
             type="text"
             autoFocus
+            disabled={disabled}
             value={customValue}
             onChange={(e) => setCustomValue(e.target.value)}
             onKeyDown={(e) => {
@@ -99,7 +102,7 @@ export function RelabelBar({
 
       <button
         type="submit"
-        disabled={!row}
+        disabled={!row || disabled}
         className="cursor-pointer rounded-md border border-[var(--line)] bg-white px-2.5 py-1 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-default disabled:opacity-50"
       >
         교정
@@ -109,8 +112,9 @@ export function RelabelBar({
         <>
           <button
             type="button"
+            disabled={disabled}
             onClick={onResetRelabel}
-            className="cursor-pointer rounded-md border border-[var(--line)] bg-white px-2.5 py-1 text-xs font-semibold hover:bg-[var(--wash)]"
+            className="cursor-pointer rounded-md border border-[var(--line)] bg-white px-2.5 py-1 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-default disabled:opacity-50"
           >
             원래대로
           </button>

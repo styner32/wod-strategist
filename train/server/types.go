@@ -107,9 +107,10 @@ type TemporalArtifacts struct {
 
 // TemporalEvalCV mirrors cross_day_group_kfold in temporal evaluation reports.
 type TemporalEvalCV struct {
-	Evaluated bool    `json:"evaluated"`
-	Accuracy  float64 `json:"accuracy"`
-	MacroF1   float64 `json:"macro_f1"`
+	Evaluated      bool    `json:"evaluated"`
+	Accuracy       float64 `json:"accuracy"`
+	MacroF1        float64 `json:"macro_f1"`
+	ExerciseScored *int    `json:"exercise_scored,omitempty"`
 }
 
 // TemporalEvalDoc wraps temporal evaluation reports.
@@ -239,13 +240,14 @@ type BaselineSummary struct {
 
 // TemporalSummary summarizes models/temporal_reviewed.json.
 type TemporalSummary struct {
-	Present    bool     `json:"present"`
-	Compatible bool     `json:"compatible"`
-	Classes    int      `json:"classes"`
-	Samples    int      `json:"samples"`
-	Evaluated  bool     `json:"evaluated"`
-	Accuracy   *float64 `json:"accuracy,omitempty"`
-	MacroF1    *float64 `json:"macro_f1,omitempty"`
+	Present          bool     `json:"present"`
+	Compatible       bool     `json:"compatible"`
+	Classes          int      `json:"classes"`
+	Samples          int      `json:"samples"`
+	Evaluated        bool     `json:"evaluated"`
+	EvalNeedsRefresh bool     `json:"eval_needs_refresh,omitempty"`
+	Accuracy         *float64 `json:"accuracy,omitempty"`
+	MacroF1          *float64 `json:"macro_f1,omitempty"`
 }
 
 // CounterSummary summarizes models/counter_reviewed.json.
@@ -305,10 +307,11 @@ type PatchRelabelsResponse struct {
 
 // ImportDecisionsRequest is the body of POST /api/import.
 type ImportDecisionsRequest struct {
-	Version   int               `json:"version"`
-	Decisions map[string]string `json:"decisions"`
-	Relabels  map[string]string `json:"relabels,omitempty"`
-	Replace   bool              `json:"replace,omitempty"`
+	Version          int               `json:"version"`
+	Decisions        map[string]string `json:"decisions"`
+	Relabels         map[string]string `json:"relabels,omitempty"`
+	RelabelsComplete bool              `json:"relabels_complete,omitempty"`
+	Replace          bool              `json:"replace,omitempty"`
 }
 
 // ImportDecisionsResponse is returned by POST /api/import.
@@ -322,7 +325,8 @@ type ImportDecisionsResponse struct {
 
 // ExportDecisionsDoc is the downloadable v2 motion-decisions.json format.
 type ExportDecisionsDoc struct {
-	Version   int               `json:"version"`
-	Decisions map[string]string `json:"decisions"`
-	Relabels  map[string]string `json:"relabels"`
+	Version          int               `json:"version"`
+	Decisions        map[string]string `json:"decisions"`
+	Relabels         map[string]string `json:"relabels"`
+	RelabelsComplete bool              `json:"relabels_complete,omitempty"`
 }
