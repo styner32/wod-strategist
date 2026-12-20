@@ -250,20 +250,79 @@ func TestStoreBootstrapAndPredictionCompatibility(t *testing.T) {
 		t.Fatalf("expected nearest anchor fallback for r4: %+v", r4.Anchors)
 	}
 
-	// Compatible v2 temporal metadata + prediction cache must be loaded.
-	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_reviewed.json"), map[string]any{
-		"feature_version":    2,
-		"classes":            []string{"Clean & Jerk", "Squat"},
-		"trained_sample_ids": []string{"r1", "r3"},
-		"config":             map[string]any{"preprocess_version": 2, "pose_channels": 87, "acc_channels": 5},
-	}); err != nil {
+	// Compatible v2 temporal metadata + artifact + pose file + exact Python-parity prediction cache must be loaded.
+	s1 := "WOD-20261218-01TEST00000000000000000001"
+	poseRel := "sessions/" + s1 + "/poses/r1.npz"
+	poseFull := filepath.Join(dataDir, filepath.FromSlash(poseRel))
+	if err := os.MkdirAll(filepath.Dir(poseFull), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(poseFull, []byte("npz-stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	onnxFull := filepath.Join(dataDir, "models", "temporal_reviewed.onnx")
+	if err := os.WriteFile(onnxFull, []byte("onnx-stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	onnxName := "temporal_reviewed.onnx"
+	minCov := 0.2
+	pv := 2
+	pc := 87
+	ac := 5
+	tMetaObj := map[string]any{
+		"feature_version":    2,
+		"label_fingerprint":  "abc123",
+		"classes":            []string{"Clean & Jerk", "Squat"},
+		"trained_sample_ids": []string{"r3", "r1"},
+		"artifacts":          map[string]any{"pt": "temporal_reviewed.pt", "onnx": onnxName},
+		"onnx_max_diff":      json.RawMessage("1.4e-06"),
+		"config":             map[string]any{"preprocess_version": 2, "pose_channels": 87, "acc_channels": 5, "min_coverage": minCov},
+	}
+	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_reviewed.json"), tMetaObj); err != nil {
+		t.Fatal(err)
+	}
+	rawRows := []RawRow{{ID: "r1", AccFile: ""}}
+	poseMap := map[string]PoseClipMeta{"r1": {PoseFile: poseRel}}
+	tMetaStruct := &TemporalModelMeta{
+		FeatureVersion:   &pv,
+		LabelFingerprint: "abc123",
+		Classes:          []string{"Clean & Jerk", "Squat"},
+		TrainedSampleIDs: []string{"r3", "r1"},
+		Artifacts:        &TemporalArtifacts{PT: "temporal_reviewed.pt", ONNX: &onnxName},
+		ONNXMaxDiff:      json.RawMessage("1.4e-06"),
+		Config:           TemporalConfig{PreprocessVersion: &pv, PoseChannels: &pc, AccChannels: &ac, MinCoverage: &minCov},
+	}
+	gotFP, ok := predictionCacheFingerprint("reviewed", tMetaStruct, dataDir, filepath.Join(dataDir, "models"), rawRows, poseMap)
+	if !ok {
+		t.Fatal("expected predictionCacheFingerprint to succeed")
+	}
+
+	// Verify byte-for-byte SHA-256 parity with train/run.py _prediction_cache_fingerprint.
+	pyCmd := exec.Command("python3", "-c", `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, "..")
+import run
+data = Path(sys.argv[1])
+meta = json.loads((data / "models/temporal_reviewed.json").read_text())
+rows = [{"id": "r1", "acc_file": ""}]
+pose_idx = {"r1": {"pose_file": sys.argv[2]}}
+print(run._prediction_cache_fingerprint("reviewed", meta, data, data / "models", rows, pose_idx))
+`, dataDir, poseRel)
+	pyOut, err := pyCmd.Output()
+	if err != nil {
+		t.Fatalf("python parity check failed: %v", err)
+	}
+	if wantFP := strings.TrimSpace(string(pyOut)); gotFP != wantFP {
+		t.Fatalf("predictionCacheFingerprint mismatch:\n got=%s\nwant=%s", gotFP, wantFP)
+	}
+
 	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
 		"version":       2,
 		"model_mode":    "reviewed",
 		"backend":       "onnx",
 		"model_classes": []string{"Clean & Jerk", "Squat"},
+		"fingerprint":   gotFP,
 		"predictions":   map[string]any{"r1": map[string]any{"pred": "Clean & Jerk", "conf": 0.94, "top2": "Squat", "top2_conf": 0.06, "trained": true}},
 	}); err != nil {
 		t.Fatal(err)
@@ -277,6 +336,59 @@ func TestStoreBootstrapAndPredictionCompatibility(t *testing.T) {
 	}
 	if !boot2.Models.Temporal.Compatible {
 		t.Fatalf("expected Temporal.Compatible=true")
+	}
+
+	// D05: stale fingerprint -> ignored.
+	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
+		"version":       2,
+		"model_mode":    "reviewed",
+		"backend":       "onnx",
+		"model_classes": []string{"Clean & Jerk", "Squat"},
+		"fingerprint":   "wrong-fp",
+		"predictions":   map[string]any{"r1": map[string]any{"pred": "Deadlift", "conf": 0.99}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bootBadFP, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatalf("LoadBootstrap bad fp failed: %v", err)
+	}
+	if bootBadFP.PredMeta.Mode != "" || bootBadFP.Sessions[0].Rows[0].PredMovement != "" {
+		t.Fatalf("expected stale fingerprint cache to be ignored: %+v", bootBadFP.PredMeta)
+	}
+
+	// D05: valid fingerprint but modified .npz input file -> ignored.
+	if err := writeJSONAtomic(filepath.Join(dataDir, "models", "temporal_predictions.json"), map[string]any{
+		"version":       2,
+		"model_mode":    "reviewed",
+		"backend":       "onnx",
+		"model_classes": []string{"Clean & Jerk", "Squat"},
+		"fingerprint":   gotFP,
+		"predictions":   map[string]any{"r1": map[string]any{"pred": "Clean & Jerk", "conf": 0.94}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(poseFull, []byte("npz-stub-modified"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bootModNPZ, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatalf("LoadBootstrap mod npz failed: %v", err)
+	}
+	if bootModNPZ.PredMeta.Mode != "" || bootModNPZ.Sessions[0].Rows[0].PredMovement != "" {
+		t.Fatalf("expected cache after .npz mutation to be ignored: %+v", bootModNPZ.PredMeta)
+	}
+
+	// D05: deleted model weight artifact -> ignored.
+	if err := os.Remove(onnxFull); err != nil {
+		t.Fatal(err)
+	}
+	bootNoWeight, err := store.LoadBootstrap()
+	if err != nil {
+		t.Fatalf("LoadBootstrap no weight failed: %v", err)
+	}
+	if bootNoWeight.PredMeta.Mode != "" || bootNoWeight.Sessions[0].Rows[0].PredMovement != "" {
+		t.Fatalf("expected cache with missing weights to be ignored: %+v", bootNoWeight.PredMeta)
 	}
 }
 
@@ -352,19 +464,110 @@ func TestStorePatchImportExportPermissionsAndLock(t *testing.T) {
 		t.Fatalf("unexpected export doc: %+v", exp)
 	}
 
-	// External flock on .lock yields ErrLocked.
-	lockFile, err := os.OpenFile(filepath.Join(dataDir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	// External flock on pipeline .lock must NOT block Studio reads/writes/exports.
+	pipelineLock, err := os.OpenFile(filepath.Join(dataDir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	defer pipelineLock.Close()
+	if err := syscall.Flock(int(pipelineLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = syscall.Flock(int(pipelineLock.Fd()), syscall.LOCK_UN) }()
 
-	_, err = store.PatchDecisions(map[string]string{"r4": "accept"})
+	if _, err := store.LoadBootstrap(); err != nil {
+		t.Fatalf("LoadBootstrap should succeed while .lock is held: %v", err)
+	}
+	if _, err := store.PatchDecisions(map[string]string{"r4": "accept"}); err != nil {
+		t.Fatalf("PatchDecisions should succeed while .lock is held: %v", err)
+	}
+	if _, err := store.ExportDecisions(); err != nil {
+		t.Fatalf("ExportDecisions should succeed while .lock is held: %v", err)
+	}
+
+	// External flock on .decisions.lock yields ErrLocked.
+	decLock, err := os.OpenFile(filepath.Join(dataDir, ".decisions.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decLock.Close()
+	if err := syscall.Flock(int(decLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Flock(int(decLock.Fd()), syscall.LOCK_UN) }()
+
+	_, err = store.PatchDecisions(map[string]string{"r4": "pending"})
 	if !errors.Is(err, ErrLocked) {
-		t.Fatalf("expected ErrLocked, got %v", err)
+		t.Fatalf("expected ErrLocked when .decisions.lock is held, got %v", err)
+	}
+}
+
+func TestStoreD07ValidationBeforeWriteAndImportRollback(t *testing.T) {
+	dataDir, store := setupTestDataDir(t)
+	decPath := filepath.Join(dataDir, "decisions.json")
+	relPath := filepath.Join(dataDir, "relabels.json")
+	reviewedPath := filepath.Join(dataDir, "models", "reviewed.json")
+
+	origDec, err := os.ReadFile(decPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origReviewed, err := os.ReadFile(reviewedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt reviewed.json -> PatchDecisions, PatchRelabels, ImportDecisions fail WITHOUT mutating disk.
+	if err := os.WriteFile(reviewedPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PatchDecisions(map[string]string{"r2": "reject"}); err == nil {
+		t.Fatal("expected PatchDecisions to fail when reviewed.json is corrupt")
+	}
+	if _, err := store.PatchRelabels(map[string]string{"r1": "Power Clean"}); err == nil {
+		t.Fatal("expected PatchRelabels to fail when reviewed.json is corrupt")
+	}
+	if _, err := store.ImportDecisions(ImportDecisionsRequest{
+		Version:   2,
+		Decisions: map[string]string{"r2": "accept"},
+		Relabels:  map[string]string{"r1": "Power Clean"},
+	}); err == nil {
+		t.Fatal("expected ImportDecisions to fail when reviewed.json is corrupt")
+	}
+	afterDec, err := os.ReadFile(decPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterDec, origDec) {
+		t.Fatalf("decisions.json mutated on failed validation:\n got=%s\nwant=%s", afterDec, origDec)
+	}
+	if _, err := os.Stat(relPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("relabels.json should not be created on failed validation, err=%v", err)
+	}
+
+	// Restore valid reviewed.json and simulate failure on second write (relabels.json) during ImportDecisions.
+	if err := os.WriteFile(reviewedPath, origReviewed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.writeJSONFn = func(path string, payload any) error {
+		if filepath.Base(path) == "relabels.json" {
+			return errors.New("injected disk full on relabels.json")
+		}
+		return writeJSONAtomic(path, payload)
+	}
+	_, err = store.ImportDecisions(ImportDecisionsRequest{
+		Version:   2,
+		Decisions: map[string]string{"r2": "reject"},
+		Relabels:  map[string]string{"r1": "Power Clean"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "injected disk full") {
+		t.Fatalf("expected injected relabels write failure, got %v", err)
+	}
+	rolledBackDec, err := os.ReadFile(decPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rolledBackDec, origDec) {
+		t.Fatalf("decisions.json was not rolled back after relabels write failure:\n got=%s\nwant=%s", rolledBackDec, origDec)
 	}
 }

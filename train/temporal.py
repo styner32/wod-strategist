@@ -83,7 +83,7 @@ def resolve_device(device: str = "auto") -> torch.device:
 
 
 def core_frame_mask(frame_times: np.ndarray, core_start: float, core_end: float) -> np.ndarray:
-    """Select original frames in half-open [core_start, core_end) with safe fallbacks."""
+    """Select original frames in half-open [core_start, core_end); never fall back when explicit core is empty."""
     if len(frame_times) == 0:
         return np.zeros((0,), dtype=bool)
     if core_end > core_start:
@@ -93,6 +93,7 @@ def core_frame_mask(frame_times: np.ndarray, core_start: float, core_end: float)
         inc = (frame_times >= core_start - 1e-6) & (frame_times <= core_end + 1e-6)
         if np.any(inc):
             return inc
+        return np.zeros((len(frame_times),), dtype=bool)
     return np.ones((len(frame_times),), dtype=bool)
 
 
@@ -120,13 +121,14 @@ def load_clip_tensors(
     clip_dur = float(frame_times[-1]) if len(frame_times) else 0.0
     if clip_dur <= 0.0:
         clip_dur = max(float(row.get("clip_end_sec", 0.0)) - float(row.get("clip_start_sec", 0.0)), float(row.get("seconds", 0.0)))
-    if core_end <= core_start or core_start > clip_dur:
-        win_start, win_end = 0.0, max(clip_dur, 1e-3)
-        core_start, core_end = win_start, win_end
-    else:
+    if core_end > core_start:
+        if core_start > clip_dur + 1e-6:
+            return None
         win_start, win_end = core_start, core_end
-    if win_end <= win_start:
+    else:
         win_start, win_end = 0.0, max(clip_dur, 1e-3)
+    if win_end <= win_start:
+        return None
 
     cmask = core_frame_mask(frame_times, win_start, win_end)
     core_times = frame_times[cmask]
@@ -523,6 +525,42 @@ def _evaluate_metadata_baseline(
     return preds, {"baseline_accuracy": m["accuracy"], "baseline_macro_f1": m["macro_f1"]}
 
 
+def _is_rest_label(label: str) -> bool:
+    return str(label or "").strip().casefold() in ("rest", "휴식")
+
+
+def _exercise_breakdown(y_true: list[str], y_pred: list[str]) -> dict:
+    ex_classes = sorted({yt for yt in y_true if not _is_rest_label(yt)})
+    ex_scored = sum(1 for yt in y_true if not _is_rest_label(yt))
+    rest_scored = len(y_true) - ex_scored
+    if ex_scored == 0:
+        return {
+            "exercise_scored": 0,
+            "rest_scored": rest_scored,
+            "exercise_classes": [],
+            "exercise_correct": 0,
+            "exercise_accuracy": None,
+            "exercise_macro_f1": None,
+        }
+    ex_correct = sum(1 for a, b in zip(y_true, y_pred) if not _is_rest_label(a) and a == b)
+    f1s = []
+    for c in ex_classes:
+        tp = sum(1 for a, b in zip(y_true, y_pred) if a == c and b == c)
+        fp = sum(1 for a, b in zip(y_true, y_pred) if a != c and b == c)
+        fn = sum(1 for a, b in zip(y_true, y_pred) if a == c and b != c)
+        prec = tp / (tp + fp) if (tp + fp) else 0.0
+        rec = tp / (tp + fn) if (tp + fn) else 0.0
+        f1s.append((2 * prec * rec / (prec + rec)) if (prec + rec) else 0.0)
+    return {
+        "exercise_scored": ex_scored,
+        "rest_scored": rest_scored,
+        "exercise_classes": ex_classes,
+        "exercise_correct": ex_correct,
+        "exercise_accuracy": round(ex_correct / ex_scored, 4),
+        "exercise_macro_f1": round(sum(f1s) / len(f1s), 4) if f1s else None,
+    }
+
+
 def _fit_and_score_temporal_split(
     train_loaded: list[tuple[dict, dict]],
     test_loaded: list[tuple[dict, dict]],
@@ -559,6 +597,7 @@ def _fit_and_score_temporal_split(
     a_te = np.stack([t["x_acc"] for _, t in te_eligible], axis=0)
     h_te = np.asarray([float(t["has_acc"]) for _, t in te_eligible], dtype=np.float32)
     y_te_labels = [str(r["movement"]).strip() for r, _ in te_eligible]
+    y_te_days = [str(r["day"]) for r, _ in te_eligible]
 
     fold_model = _fit_fold(
         x_tr, a_tr, h_tr, y_tr, len(tr_classes),
@@ -575,6 +614,7 @@ def _fit_and_score_temporal_split(
         {
             "classes": tr_classes,
             "y_true": y_te_labels,
+            "y_days": y_te_days,
             "y_pred": pred_labels,
             "base_pred": base_labels,
             "majority_accuracy": majority_acc,
@@ -696,33 +736,55 @@ def train_temporal(
             "train_count": len(tr_loaded),
             "test_count": len(te_loaded),
             "unsupported": unsupported,
+            "excluded_unsupported": unsupported,
             "evaluated": False,
         }
         if res is None:
             chrono_report["reason"] = reason
-        elif len(set(res["y_true"])) < 2:
-            chrono_report["reason"] = "이전 날짜와 최신 날짜에 공통으로 등장한 동작이 2종 미만입니다."
         else:
-            eval_classes = sorted(set(res["y_true"]) | set(res["y_pred"]))
-            c2i = {c: i for i, c in enumerate(eval_classes)}
-            metrics = _classification_metrics(
-                [c2i[c] for c in res["y_true"]], [c2i[c] for c in res["y_pred"]], eval_classes,
-            )
+            ex_stats = _exercise_breakdown(res["y_true"], res["y_pred"])
+            base_ex = _exercise_breakdown(res["y_true"], res["base_pred"])
             chrono_report.update(
-                evaluated=True,
-                majority_accuracy=res["majority_accuracy"],
-                baseline_accuracy=res["baseline_accuracy"],
-                baseline_macro_f1=res["baseline_macro_f1"],
-                **metrics,
+                exercise_scored=ex_stats["exercise_scored"],
+                rest_scored=ex_stats["rest_scored"],
             )
+            if ex_stats["exercise_scored"] == 0:
+                chrono_report["reason"] = "최신 날짜 평가에 포함된 운동 표본이 없습니다(휴식 구간만 공통 등장)."
+            elif len(set(res["y_true"])) < 2:
+                chrono_report["reason"] = "이전 날짜와 최신 날짜에 공통으로 등장한 동작이 2종 미만입니다."
+            else:
+                eval_classes = sorted(set(res["y_true"]) | set(res["y_pred"]))
+                c2i = {c: i for i, c in enumerate(eval_classes)}
+                metrics = _classification_metrics(
+                    [c2i[c] for c in res["y_true"]], [c2i[c] for c in res["y_pred"]], eval_classes,
+                )
+                chrono_report.update(
+                    evaluated=True,
+                    majority_accuracy=res["majority_accuracy"],
+                    baseline_accuracy=res["baseline_accuracy"],
+                    baseline_macro_f1=res["baseline_macro_f1"],
+                    exercise_accuracy=ex_stats["exercise_accuracy"],
+                    exercise_macro_f1=ex_stats["exercise_macro_f1"],
+                    baseline_exercise_macro_f1=base_ex["exercise_macro_f1"],
+                    **metrics,
+                )
 
         n_splits = min(5, len(unique_all_days))
         gkf = GroupKFold(n_splits=n_splits)
         oof_true, oof_pred, oof_base = [], [], []
         excluded_unsup: Counter[str] = Counter()
+        per_day: dict[str, dict] = {}
         for fold_i, (ftr, fte) in enumerate(gkf.split(np.arange(len(loaded)), groups=all_days)):
             f_tr = [loaded[int(i)] for i in ftr]
             f_te = [loaded[int(i)] for i in fte]
+            tr_counts_f = Counter(str(r["movement"]).strip() for r, _ in f_tr)
+            tr_set_f = {m for m, c in tr_counts_f.items() if c >= min_class_samples}
+            for r, _ in f_te:
+                day_k = str(r["day"])
+                entry = per_day.setdefault(day_k, {"exercise_scored": 0, "rest_scored": 0, "excluded_unsupported": {}})
+                mov_k = str(r["movement"]).strip()
+                if mov_k not in tr_set_f:
+                    entry["excluded_unsupported"][mov_k] = entry["excluded_unsupported"].get(mov_k, 0) + 1
             f_res, f_unsup, _ = _fit_and_score_temporal_split(
                 f_tr, f_te,
                 min_class_samples=min_class_samples, epochs=epochs, batch_size=batch_size,
@@ -731,29 +793,57 @@ def train_temporal(
             excluded_unsup.update(f_unsup)
             if f_res is None:
                 continue
+            for day_k, mov_k in zip(f_res["y_days"], f_res["y_true"]):
+                entry = per_day.setdefault(day_k, {"exercise_scored": 0, "rest_scored": 0, "excluded_unsupported": {}})
+                if _is_rest_label(mov_k):
+                    entry["rest_scored"] += 1
+                else:
+                    entry["exercise_scored"] += 1
             oof_true.extend(f_res["y_true"])
             oof_pred.extend(f_res["y_pred"])
             oof_base.extend(f_res["base_pred"])
-        if oof_true:
+        per_day_sorted = {
+            d: {
+                "exercise_scored": v["exercise_scored"],
+                "rest_scored": v["rest_scored"],
+                "excluded_unsupported": dict(sorted(v["excluded_unsupported"].items())),
+            }
+            for d, v in sorted(per_day.items())
+        }
+        ex_stats = _exercise_breakdown(oof_true, oof_pred)
+        base_ex = _exercise_breakdown(oof_true, oof_base)
+        cross_day_report = {
+            "evaluated": False,
+            "days": len(unique_all_days),
+            "folds": n_splits,
+            "exercise_scored": ex_stats["exercise_scored"],
+            "rest_scored": ex_stats["rest_scored"],
+            "per_day": per_day_sorted,
+            "excluded_unsupported": dict(sorted(excluded_unsup.items())),
+        }
+        if not oof_true:
+            cross_day_report["reason"] = "날짜 간 겹치는 동작이 없어 교차 날짜 평가를 수행할 수 없습니다."
+        elif ex_stats["exercise_scored"] == 0:
+            cross_day_report["reason"] = "교차 날짜 평가에 포함된 운동 표본이 없습니다(휴식 구간만 공통 등장)."
+        elif len(set(oof_true)) < 2:
+            cross_day_report["reason"] = "교차 날짜 평가에 공통으로 등장한 클래스가 2종 미만입니다."
+        else:
             cv_classes = sorted(set(oof_true) | set(oof_pred) | set(oof_base))
             c2i = {c: i for i, c in enumerate(cv_classes)}
             base_m = _classification_metrics(
                 [c2i[c] for c in oof_true], [c2i[c] for c in oof_base], cv_classes,
             )
-            cross_day_report = {
-                "evaluated": True,
-                "days": len(unique_all_days),
-                "folds": n_splits,
-                "excluded_unsupported": dict(sorted(excluded_unsup.items())),
-                "baseline_accuracy": base_m["accuracy"],
-                "baseline_macro_f1": base_m["macro_f1"],
+            cross_day_report.update(
+                evaluated=True,
+                baseline_accuracy=base_m["accuracy"],
+                baseline_macro_f1=base_m["macro_f1"],
+                exercise_accuracy=ex_stats["exercise_accuracy"],
+                exercise_macro_f1=ex_stats["exercise_macro_f1"],
+                baseline_exercise_macro_f1=base_ex["exercise_macro_f1"],
                 **_classification_metrics(
                     [c2i[c] for c in oof_true], [c2i[c] for c in oof_pred], cv_classes,
                 ),
-            }
-        else:
-            cross_day_report["reason"] = "날짜 간 겹치는 동작이 없어 교차 날짜 평가를 수행할 수 없습니다."
-            cross_day_report["excluded_unsupported"] = dict(sorted(excluded_unsup.items()))
+            )
     else:
         latest_day = unique_all_days[0] if unique_all_days else ""
         chrono_report = {"day": latest_day, "evaluated": False, "reason": "최신일 평가를 위해 서로 다른 운동일이 2일 이상 필요합니다."}
@@ -796,19 +886,25 @@ def train_temporal(
         "skipped_rare_classes": rare_classes,
     }
     if chrono_report["evaluated"]:
+        ex_f1 = chrono_report.get("exercise_macro_f1")
+        ex_str = f", 운동 macro-F1 {ex_f1:.3f}" if (chrono_report.get("rest_scored", 0) > 0 and ex_f1 is not None) else ""
         print(
             f"최신일({latest_day}) 평가: {chrono_report['correct']}/{chrono_report['scored']}"
-            f" (acc {chrono_report['accuracy']:.1%}, macro-F1 {chrono_report['macro_f1']:.3f},"
+            f" (acc {chrono_report['accuracy']:.1%}, macro-F1 {chrono_report['macro_f1']:.3f}{ex_str},"
             f" 다수 기준 {chrono_report['majority_accuracy']:.1%}, 메타 기준 {chrono_report['baseline_accuracy']:.1%})"
         )
     else:
         print(f"최신일({latest_day}) 평가 보류 · {chrono_report['reason']}")
     if cross_day_report["evaluated"]:
+        ex_f1 = cross_day_report.get("exercise_macro_f1")
+        ex_str = f", 운동 macro-F1 {ex_f1:.3f}" if (cross_day_report.get("rest_scored", 0) > 0 and ex_f1 is not None) else ""
         print(
             f"교차 날짜({cross_day_report['folds']}폴드) 평가: {cross_day_report['correct']}/{cross_day_report['scored']}"
-            f" (acc {cross_day_report['accuracy']:.1%}, macro-F1 {cross_day_report['macro_f1']:.3f},"
+            f" (acc {cross_day_report['accuracy']:.1%}, macro-F1 {cross_day_report['macro_f1']:.3f}{ex_str},"
             f" 메타 기준 {cross_day_report['baseline_accuracy']:.1%})"
         )
+    elif cross_day_report.get("reason"):
+        print(f"교차 날짜 평가 보류 · {cross_day_report['reason']}")
 
     # Final model trained on all eligible samples.
     final_model = _fit_fold(

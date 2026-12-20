@@ -15,7 +15,9 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
+import time
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -125,15 +127,15 @@ def _npz_core_stats(pose_path, row):
     core_start = float(cs_vals[0]) if cs_vals else float(row.get("core_offset_start", 0.0))
     core_end = float(ce_vals[0]) if ce_vals else float(row.get("core_offset_end", row.get("seconds", 0.0)))
     clip_dur = float(frame_times[-1])
-    if core_end <= core_start or core_start > clip_dur:
-        win_start, win_end = 0.0, max(clip_dur, 1e-3)
+    if core_end > core_start:
+        if core_start > clip_dur + 1e-6:
+            return 0, 0.0
+        idxs = [i for i, t in enumerate(frame_times) if core_start - 1e-6 <= t < core_end - 1e-6]
+        if not idxs:
+            idxs = [i for i, t in enumerate(frame_times) if core_start - 1e-6 <= t <= core_end + 1e-6]
+        if not idxs:
+            return 0, 0.0
     else:
-        win_start, win_end = core_start, core_end
-
-    idxs = [i for i, t in enumerate(frame_times) if win_start - 1e-6 <= t < win_end - 1e-6]
-    if not idxs:
-        idxs = [i for i, t in enumerate(frame_times) if win_start - 1e-6 <= t <= win_end + 1e-6]
-    if not idxs:
         idxs = list(range(len(frame_times)))
     cov = sum(1 for i in idxs if present[i]) / len(idxs)
     return len(idxs), cov
@@ -155,6 +157,26 @@ def write(path, payload):
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
         f.write(payload)
     Path(f.name).replace(path)
+
+
+@contextmanager
+def _decisions_lock(data, timeout=2.0):
+    lock_path = data / ".decisions.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SourceError("검수 저장 잠금 대기 시간 초과 · 잠시 후 다시 시도하세요.") from None
+                time.sleep(0.025)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def ordered(catalog):
@@ -636,22 +658,23 @@ def process(item, profile, api, data, *, extract_bouts=True, allow_upgrade=False
             old_source = read(final / "source.json")
             old_rows = read(final / "rows.json")
             old_rows = old_rows if isinstance(old_rows, list) else []
-            decisions = read(data / "decisions.json")
             if old_source.get("video_sha256") != source_hash:
                 raise SourceError("영상 해시 불일치 · 기존 검수 세션 유지")
             new_ids = {r["id"] for r in rows}
-            if any(
-                decisions.get(old_row["id"]) in ("accept", "reject") and old_row["id"] not in new_ids
-                for old_row in old_rows
-            ):
-                raise SourceError("기존 판정 구간이 누락되어 업그레이드를 중단했습니다.")
-            backup = work / "backup_old"
-            final.rename(backup)
-            try:
-                dest.rename(final)
-            except BaseException:
-                backup.rename(final)
-                raise
+            with _decisions_lock(data):
+                decisions = read(data / "decisions.json")
+                if any(
+                    decisions.get(old_row["id"]) in ("accept", "reject") and old_row["id"] not in new_ids
+                    for old_row in old_rows
+                ):
+                    raise SourceError("기존 판정 구간이 누락되어 업그레이드를 중단했습니다.")
+                backup = work / "backup_old"
+                final.rename(backup)
+                try:
+                    dest.rename(final)
+                except BaseException:
+                    backup.rename(final)
+                    raise
         else:
             dest.rename(final)
         notes.extend(warnings[:2])
@@ -747,8 +770,9 @@ def _clip_local_anchors(anchors, clip_start, clip_end):
 
 
 def samples(data, catalog):
-    decisions = read(data / "decisions.json")
-    relabels = read(data / "relabels.json")
+    with _decisions_lock(data):
+        decisions = read(data / "decisions.json")
+        relabels = read(data / "relabels.json")
     for item in ordered(catalog):
         rows = []
         if item["status"] == "ready":
@@ -886,31 +910,111 @@ def commit_decisions(data, catalog, file, replace):
     valid = set(orig_by_id)
     if not set(changes) <= valid or not set(changes.values()) <= {"pending", "accept", "reject"}:
         raise SourceError("샘플 ID나 판정 값이 현재 자료와 다릅니다.")
-    saved = read(data / "decisions.json")
-    if not replace and any(saved.get(k, "pending") not in ("pending", v) for k, v in changes.items()):
-        raise SourceError("기존 판정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
-    saved_relabels = read(data / "relabels.json")
     relabel_updates = payload.get("relabels")
     if relabel_updates is not None:
         if not isinstance(relabel_updates, dict) or not set(relabel_updates) <= valid:
             raise SourceError("종목 교정 항목의 샘플 ID가 현재 자료와 다릅니다.")
         if not all(isinstance(v, str) for v in relabel_updates.values()):
             raise SourceError("종목 교정 값은 문자열이어야 합니다.")
-        normalized = {}
-        for k, v in relabel_updates.items():
-            cleaned = v.strip()
-            target = "" if (not cleaned or cleaned == orig_by_id[k]) else cleaned
-            if not replace and saved_relabels.get(k, "") not in ("", target):
-                raise SourceError("기존 종목 교정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
-            normalized[k] = target
-        for k, target in normalized.items():
-            if target:
-                saved_relabels[k] = target
-            else:
-                saved_relabels.pop(k, None)
-        write(data / "relabels.json", saved_relabels)
-    saved.update(changes)
-    write(data / "decisions.json", saved)
+    with _decisions_lock(data):
+        saved = read(data / "decisions.json")
+        if not replace and any(saved.get(k, "pending") not in ("pending", v) for k, v in changes.items()):
+            raise SourceError("기존 판정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
+        saved_relabels = read(data / "relabels.json")
+        if relabel_updates is not None:
+            normalized = {}
+            for k, v in relabel_updates.items():
+                cleaned = v.strip()
+                target = "" if (not cleaned or cleaned == orig_by_id[k]) else cleaned
+                if not replace and saved_relabels.get(k, "") not in ("", target):
+                    raise SourceError("기존 종목 교정과 충돌합니다. 의도한 수정인 경우에만 import 명령에 --replace를 붙이세요.")
+                normalized[k] = target
+            for k, target in normalized.items():
+                if target:
+                    saved_relabels[k] = target
+                else:
+                    saved_relabels.pop(k, None)
+            write(data / "relabels.json", saved_relabels)
+        saved.update(changes)
+        write(data / "decisions.json", saved)
+
+
+def repair_v2_bouts(sess_dir):
+    """Backfill omitted overlapping rep_events inside an existing v2 bouts.json without touching rows/decisions."""
+    rows_path = sess_dir / "rows.json"
+    bouts_path = sess_dir / "bouts.json"
+    if not rows_path.is_file() or not bouts_path.is_file():
+        return 0, 0
+    rows = read(rows_path)
+    bout_doc = read(bouts_path)
+    if not isinstance(rows, list) or not isinstance(bout_doc, dict):
+        return 0, 0
+    bouts = bout_doc.get("bouts")
+    if not isinstance(bouts, list) or not bouts:
+        return 0, 0
+
+    rep_rows = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("rest_source") or row.get("sample_kind") == "rest":
+            continue
+        mov = str(row.get("movement", "")).strip()
+        if not mov or mov.casefold() in ("rest", "휴식"):
+            continue
+        rs = float(row.get("start_sec", 0.0))
+        re_ = float(row.get("end_sec", 0.0))
+        if re_ <= rs:
+            continue
+        rep_rows.append((rs, re_, mov))
+
+    repaired_bouts = 0
+    total_added = 0
+    for bout in bouts:
+        if not isinstance(bout, dict):
+            continue
+        ws = float(bout.get("start_sec", 0.0))
+        we = float(bout.get("end_sec", 0.0))
+        if we <= ws:
+            continue
+        clip_start = float(bout.get("clip_start_sec", 0.0))
+        existing_events = list(bout.get("rep_events") or [])
+        existing_keys = {
+            (round(float(ev["start_sec"]), 2), round(float(ev["end_sec"]), 2))
+            for ev in existing_events
+            if isinstance(ev, dict) and "start_sec" in ev and "end_sec" in ev
+        }
+        added_in_bout = 0
+        for rs, re_, mov in rep_rows:
+            if not (rs < we - 1e-6 and re_ > ws + 1e-6):
+                continue
+            key = (round(rs, 2), round(re_, 2))
+            if key in existing_keys:
+                continue
+            existing_events.append({
+                "movement": mov,
+                "start_sec": round(rs, 4),
+                "end_sec": round(re_, 4),
+                "local_start_sec": round(rs - clip_start, 4),
+                "local_end_sec": round(re_ - clip_start, 4),
+            })
+            existing_keys.add(key)
+            added_in_bout += 1
+        if added_in_bout > 0:
+            existing_events.sort(key=lambda ev: (float(ev["start_sec"]), float(ev["end_sec"]), str(ev.get("movement", ""))))
+            bout["rep_events"] = existing_events
+            movements = list(bout.get("movements") or [])
+            for ev in existing_events:
+                m = str(ev.get("movement", "")).strip()
+                if m and m not in movements:
+                    movements.append(m)
+            bout["movements"] = movements
+            repaired_bouts += 1
+            total_added += added_in_bout
+
+    if repaired_bouts > 0:
+        write(bouts_path, bout_doc)
+    return repaired_bouts, total_added
 
 
 def sync(data, catalog, args):
@@ -964,6 +1068,10 @@ def sync(data, catalog, args):
                         upgrade_failed = True
                     write(data / "catalog.json", catalog)
                     print(item["status"], item.get("count", 0), item["note"], flush=True)
+                elif src_meta.get("schema_version", 1) >= 2:
+                    repaired_bouts, added_reps = repair_v2_bouts(data / "sessions" / sid)
+                    if repaired_bouts > 0:
+                        print(f"[bout 보정] {item['day']} {sid} · {repaired_bouts}구간 누락 반복 {added_reps}개 복구", flush=True)
             continue
         if item["status"] == "skipped" and not args.retry:
             continue
@@ -1019,6 +1127,9 @@ def main():
     pose_cmd.add_argument("--det-model", help="커스텀 YOLOX ONNX 경로 또는 URL")
     pose_cmd.add_argument("--pose-model", help="커스텀 RTMPose ONNX 경로 또는 URL")
     pose_cmd.add_argument("--mask-bystanders", action="store_true", help="QA 프리뷰에서 타인 영역 블러 처리")
+    pose_cmd.add_argument("--fast", action="store_true", help="고속 프리셋 (frame-stride=2, det-stride=3)")
+    pose_cmd.add_argument("--frame-stride", type=int, default=None, help="프레임 샘플링 간격 (기본 1, 2=15fps)")
+    pose_cmd.add_argument("--det-stride", type=int, default=None, help="YOLOX 탐지 실행 간격 (기본 1, 사이는 RTMPose 추적)")
     pose_cmd.add_argument("--force", action="store_true", help="기존 포즈 파일 덮어쓰기")
     tt_cmd = cmd.add_parser("train-temporal", help="포즈(.npz)+50Hz 가속도 기반 PyTorch 시계열 분류기(TCN) 학습")
     tt_cmd.add_argument("--preview", action="store_true", help="미검수 포함 예비 시계열 모델")
@@ -1085,6 +1196,10 @@ def main():
                 raise SourceError(
                     "포즈 추출 패키지가 필요합니다. train/.venv/bin/python train/run.py pose 로 실행하세요."
                 ) from None
+            frame_stride = args.frame_stride if args.frame_stride is not None else (2 if args.fast else 1)
+            det_stride = args.det_stride if args.det_stride is not None else (3 if args.fast else 1)
+            if frame_stride < 1 or det_stride < 1:
+                parser.error("--frame-stride와 --det-stride는 1 이상이어야 합니다.")
             try:
                 summary = pose_mod.run_pose_extraction(
                     data, catalog,
@@ -1098,6 +1213,8 @@ def main():
                     pose_model=args.pose_model,
                     mask_bystanders=args.mask_bystanders,
                     force=args.force,
+                    frame_stride=frame_stride,
+                    det_stride=det_stride,
                 )
                 print(
                     f"포즈 추출 완료 · 세션 {summary['sessions']}건 · 클립 {summary['clips_processed']}개"

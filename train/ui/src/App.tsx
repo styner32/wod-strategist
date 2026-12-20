@@ -17,6 +17,8 @@ import {
   CONF_LABELS,
   DECISION_LABELS,
   REST_SOURCE_LABELS,
+  buildBulkAcceptMutation,
+  buildBulkUndoMutation,
   bulkAcceptTargets,
   clipDuration,
   clipMatchesFilter,
@@ -91,6 +93,7 @@ export default function App() {
   const [bulkSnapshot, setBulkSnapshot] = useState<RowView[]>([])
   const [lastBulkUndo, setLastBulkUndo] = useState<Array<[string, Decision]> | null>(null)
   const [message, setMessage] = useState<{ text: string; warning: boolean }>({ text: '', warning: false })
+  const [syncBusy, setSyncBusy] = useState(false)
   const [saveState, setSaveState] = useState<SaveQueueState>({
     pendingCount: 0,
     lastSavedAt: null,
@@ -99,10 +102,12 @@ export default function App() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const syncBusyRef = useRef(false)
   const saveQueueRef = useRef<ReturnType<typeof createSaveQueue> | null>(null)
   if (saveQueueRef.current === null) {
     saveQueueRef.current = createSaveQueue((next) => setSaveState(next))
   }
+  const syncActionBlocked = saveState.pendingCount > 0 || saveState.error !== null || syncBusy
 
   const predClasses = useMemo(
     () => new Set(data?.pred_meta.classes ?? []),
@@ -137,45 +142,67 @@ export default function App() {
     }
   }, [])
 
-  const loadData = useCallback(async (preserveSelection = false) => {
-    setLoading(true)
-    setLoadError(null)
-    try {
-      const boot = await fetchBootstrap()
-      const decMap = new Map<string, Decision>()
-      const relMap = new Map<string, string>()
-      for (const s of boot.sessions) {
-        for (const r of s.rows) {
-          decMap.set(r.id, r.decision)
-          if (r.relabeled) {
-            relMap.set(r.id, r.movement)
-          }
+  const applyBootstrap = useCallback((boot: BootstrapResponse, preserveSelection: boolean) => {
+    const decMap = new Map<string, Decision>()
+    const relMap = new Map<string, string>()
+    for (const s of boot.sessions) {
+      for (const r of s.rows) {
+        decMap.set(r.id, r.decision)
+        if (r.relabeled) {
+          relMap.set(r.id, r.movement)
         }
       }
-      setData(boot)
-      setSessions(boot.sessions)
-      setDecisions(decMap)
-      setRelabels(relMap)
-      setLastBulkUndo(null)
-      if (!preserveSelection) {
-        const firstWaiting = boot.sessions.findIndex((s) =>
-          s.rows.some((r) => decMap.get(r.id) === 'pending'),
-        )
-        const startIdx = firstWaiting >= 0 ? firstWaiting : 0
-        setActiveSessionIndex(startIdx)
-        const startRows = boot.sessions[startIdx]?.rows ?? []
-        const startRow = startRows.find((r) => decMap.get(r.id) === 'pending') ?? startRows[0] ?? null
-        setActiveRowId(startRow?.id ?? null)
+    }
+    setData(boot)
+    setSessions(boot.sessions)
+    setDecisions(decMap)
+    setRelabels(relMap)
+    setLastBulkUndo(null)
+    if (!preserveSelection) {
+      const firstWaiting = boot.sessions.findIndex((s) =>
+        s.rows.some((r) => decMap.get(r.id) === 'pending'),
+      )
+      const startIdx = firstWaiting >= 0 ? firstWaiting : 0
+      setActiveSessionIndex(startIdx)
+      const startRows = boot.sessions[startIdx]?.rows ?? []
+      const startRow = startRows.find((r) => decMap.get(r.id) === 'pending') ?? startRows[0] ?? null
+      setActiveRowId(startRow?.id ?? null)
+    }
+  }, [])
+
+  const loadData = useCallback(async (preserveSelection = false, skipGuard = false) => {
+    if (!skipGuard && (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current)) {
+      setMessage({
+        text: '미저장 변경 사항 또는 저장 오류가 남아 있습니다. 먼저 저장을 완료하거나 재시도하세요.',
+        warning: true,
+      })
+      return
+    }
+    setLoading(true)
+    setLoadError(null)
+    syncBusyRef.current = true
+    setSyncBusy(true)
+    try {
+      const run = async () => {
+        const boot = await fetchBootstrap()
+        applyBootstrap(boot, preserveSelection)
+      }
+      if (skipGuard) {
+        await run()
+      } else {
+        await saveQueueRef.current!.runExclusive(run)
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '데이터를 불러오지 못했습니다.')
     } finally {
+      syncBusyRef.current = false
+      setSyncBusy(false)
       setLoading(false)
     }
-  }, [])
+  }, [applyBootstrap])
 
   useEffect(() => {
-    void loadData(false)
+    void loadData(false, true)
   }, [loadData])
 
   const counts = useMemo(() => computeCounts(sessions, decisions), [decisions, sessions])
@@ -259,6 +286,7 @@ export default function App() {
 
   const handleMark = useCallback(
     (value: Decision) => {
+      if (syncBusyRef.current) return
       if (!currentRow || !activeSession) return
       if (isCurrentBroken && value === 'accept') return
 
@@ -316,6 +344,7 @@ export default function App() {
 
   const handleApplyRelabel = useCallback(
     (nextMov: string) => {
+      if (syncBusyRef.current) return
       if (!currentRow) return
       const cleaned = nextMov.trim()
       if (!cleaned) {
@@ -344,6 +373,7 @@ export default function App() {
   )
 
   const handleResetRelabel = useCallback(() => {
+    if (syncBusyRef.current) return
     if (!currentRow) return
     const rowId = currentRow.id
     setLastBulkUndo(null)
@@ -368,26 +398,27 @@ export default function App() {
 
   const handleConfirmBulk = useCallback(
     (targets: RowView[]) => {
+      if (syncBusyRef.current) return
       if (targets.length === 0) {
         setMessage({ text: '일괄 채택할 대상이 없습니다.', warning: true })
         return
       }
-      const undoEntries: Array<[string, Decision]> = targets.map((r) => [
-        r.id,
-        decisions.get(r.id) ?? 'pending',
-      ])
-      const payload: Record<string, Decision> = {}
+      const { payload, undoEntries } = buildBulkAcceptMutation(targets, decisions)
+      const count = Object.keys(payload).length
+      if (count === 0) {
+        setMessage({ text: '일괄 채택할 대상이 없습니다.', warning: true })
+        return
+      }
       setDecisions((prev) => {
         const next = new Map(prev)
-        for (const r of targets) {
-          next.set(r.id, 'accept')
-          payload[r.id] = 'accept'
+        for (const [id, dec] of Object.entries(payload)) {
+          next.set(id, dec)
         }
         return next
       })
       setLastBulkUndo(undoEntries)
       setMessage({
-        text: `${targets.length}개 대기 구간을 일괄 채택해 자동 저장합니다.`,
+        text: `${count}개 대기 구간을 일괄 채택해 자동 저장합니다.`,
         warning: false,
       })
       void saveQueueRef.current!.enqueue(async () => {
@@ -399,14 +430,15 @@ export default function App() {
   )
 
   const handleUndoBulk = useCallback(() => {
+    if (syncBusyRef.current) return
     if (!lastBulkUndo) return
     const undoEntries = lastBulkUndo
-    const payload: Record<string, Decision> = {}
+    const payload = buildBulkUndoMutation(undoEntries)
+    if (Object.keys(payload).length === 0) return
     setDecisions((prev) => {
       const next = new Map(prev)
-      for (const [id, prevDec] of undoEntries) {
+      for (const [id, prevDec] of Object.entries(payload)) {
         next.set(id, prevDec)
-        payload[id] = prevDec
       }
       return next
     })
@@ -418,47 +450,86 @@ export default function App() {
     })
   }, [applyServerStatuses, lastBulkUndo])
 
+  const handleExport = useCallback(() => {
+    if (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current) {
+      setMessage({
+        text: '저장이 완료된 뒤 백업할 수 있습니다. 미저장 변경 사항을 먼저 저장하세요.',
+        warning: true,
+      })
+      return
+    }
+    const link = document.createElement('a')
+    link.href = EXPORT_URL
+    link.download = 'motion-decisions.json'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  }, [])
+
+  const handleDiscardAndReload = useCallback(async () => {
+    if (!window.confirm('저장되지 않은 변경 사항을 버리고 서버의 최신 판정으로 다시 불러올까요?')) {
+      return
+    }
+    saveQueueRef.current!.discardPending()
+    await loadData(true)
+  }, [loadData])
+
   const handleImportFile = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0]
       e.target.value = ''
       if (!file) return
+      if (saveQueueRef.current!.hasUnfinished() || syncBusyRef.current) {
+        setMessage({
+          text: '미저장 변경 사항 또는 저장 오류가 남아 있습니다. 먼저 저장을 완료하거나 재시도하세요.',
+          warning: true,
+        })
+        return
+      }
+      syncBusyRef.current = true
+      setSyncBusy(true)
       try {
         const parsed = JSON.parse(await file.text()) as ImportDecisionsRequest
         if (parsed.version !== 2 || !parsed.decisions || typeof parsed.decisions !== 'object' || Array.isArray(parsed.decisions)) {
           throw new Error('현재 검수 화면에서 내보낸 v2 motion-decisions.json이 필요합니다.')
         }
-        try {
-          const resp = await importDecisions({ ...parsed, replace: false })
+        await saveQueueRef.current!.runExclusive(async () => {
+          let resp
+          let replaced = false
+          try {
+            resp = await importDecisions({ ...parsed, replace: false })
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 409) {
+              const count = err.conflicts ?? 0
+              if (!window.confirm(`기존 판정 또는 교정 ${count}건과 충돌합니다. 파일의 값으로 덮어쓸까요?`)) {
+                return
+              }
+              resp = await importDecisions({ ...parsed, replace: true })
+              replaced = true
+            } else {
+              throw err
+            }
+          }
+          const boot = await fetchBootstrap()
+          applyBootstrap(boot, false)
           setMessage({
-            text: `판정 ${resp.applied}개 가져오기 완료` + (resp.relabels_applied ? ` · 교정 ${resp.relabels_applied}건` : ''),
+            text:
+              `판정 ${resp.applied}개 ${replaced ? '덮어쓰기' : '가져오기'} 완료` +
+              (resp.relabels_applied ? ` · 교정 ${resp.relabels_applied}건` : ''),
             warning: false,
           })
-          await loadData(false)
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 409) {
-            const count = err.conflicts ?? 0
-            if (!window.confirm(`기존 판정 또는 교정 ${count}건과 충돌합니다. 파일의 값으로 덮어쓸까요?`)) {
-              return
-            }
-            const resp = await importDecisions({ ...parsed, replace: true })
-            setMessage({
-              text: `판정 ${resp.applied}개 덮어쓰기 완료` + (resp.relabels_applied ? ` · 교정 ${resp.relabels_applied}건` : ''),
-              warning: false,
-            })
-            await loadData(false)
-          } else {
-            throw err
-          }
-        }
+        })
       } catch (err) {
         setMessage({
           text: err instanceof Error ? err.message : '판정 파일 형식을 확인하세요.',
           warning: true,
         })
+      } finally {
+        syncBusyRef.current = false
+        setSyncBusy(false)
       }
     },
-    [loadData],
+    [applyBootstrap],
   )
 
   const handlePrev = useCallback(() => {
@@ -577,8 +648,10 @@ export default function App() {
             </span>
             <button
               type="button"
+              disabled={syncActionBlocked}
+              title={syncActionBlocked ? '저장이 완료된 뒤 새로고침할 수 있습니다.' : undefined}
               onClick={() => void loadData(true)}
-              className="cursor-pointer rounded-lg border border-[var(--line)] bg-white px-3 py-2 text-xs font-semibold hover:bg-[var(--wash)]"
+              className="cursor-pointer rounded-lg border border-[var(--line)] bg-white px-3 py-2 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               새로고침
             </button>
@@ -591,18 +664,22 @@ export default function App() {
             />
             <button
               type="button"
+              disabled={syncActionBlocked}
+              title={syncActionBlocked ? '저장이 완료된 뒤 가져올 수 있습니다.' : undefined}
               onClick={() => fileInputRef.current?.click()}
-              className="cursor-pointer rounded-lg border border-[var(--line)] bg-white px-3 py-2 text-xs font-semibold hover:bg-[var(--wash)]"
+              className="cursor-pointer rounded-lg border border-[var(--line)] bg-white px-3 py-2 text-xs font-semibold hover:bg-[var(--wash)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               판정 JSON 가져오기
             </button>
-            <a
-              href={EXPORT_URL}
-              download="motion-decisions.json"
-              className="rounded-lg border border-[var(--blue)] bg-[var(--blue)] px-3 py-2 text-xs font-semibold text-white hover:brightness-95"
+            <button
+              type="button"
+              disabled={syncActionBlocked}
+              title={syncActionBlocked ? '저장이 완료된 뒤 백업할 수 있습니다.' : undefined}
+              onClick={handleExport}
+              className="cursor-pointer rounded-lg border border-[var(--blue)] bg-[var(--blue)] px-3 py-2 text-xs font-semibold text-white hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
             >
               JSON 백업
-            </a>
+            </button>
           </div>
         </div>
 
@@ -612,13 +689,22 @@ export default function App() {
             className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#ebbdb2] bg-[#fff4f1] px-4 py-2.5 text-sm text-[var(--no)]"
           >
             <span>자동 저장 실패: {saveState.error}</span>
-            <button
-              type="button"
-              onClick={() => void saveQueueRef.current?.retry()}
-              className="cursor-pointer rounded-lg border border-[var(--no)] bg-white px-3 py-1 text-xs font-semibold text-[var(--no)] hover:bg-[#fdeae6]"
-            >
-              재시도
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void saveQueueRef.current?.retry()}
+                className="cursor-pointer rounded-lg border border-[var(--no)] bg-white px-3 py-1 text-xs font-semibold text-[var(--no)] hover:bg-[#fdeae6]"
+              >
+                재시도
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDiscardAndReload()}
+                className="cursor-pointer rounded-lg border border-[var(--line)] bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--wash)]"
+              >
+                변경 버리고 새로고침
+              </button>
+            </div>
           </div>
         )}
 

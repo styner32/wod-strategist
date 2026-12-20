@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,8 +30,8 @@ const (
 )
 
 var (
-	// ErrLocked indicates train/data/<profile>/.lock is currently held by another process.
-	ErrLocked = errors.New("다른 명령(train/run.py 등)이 작업 중입니다. 잠시 후 다시 시도하세요.")
+	// ErrLocked indicates train/data/<profile>/.decisions.lock is currently held by another writer.
+	ErrLocked = errors.New("검수 파일이 다른 작업(import 등)에 의해 잠시 잠겨 있습니다. 잠시 후 다시 시도하세요.")
 	// ErrValidation indicates malformed or out-of-range user input.
 	ErrValidation = errors.New("입력 값이 올바르지 않습니다.")
 	// ErrForbiddenPath indicates a media path escaped the allowed directory or extension list.
@@ -63,9 +64,17 @@ var validDecisions = map[string]bool{
 
 // Store provides locked, atomic access to one profile directory under train/data/<profile>.
 type Store struct {
-	Profile  int
-	DataDir  string
-	RepoRoot string
+	Profile     int
+	DataDir     string
+	RepoRoot    string
+	writeJSONFn func(string, any) error
+}
+
+func (s *Store) writeJSON(filePath string, payload any) error {
+	if s.writeJSONFn != nil {
+		return s.writeJSONFn(filePath, payload)
+	}
+	return writeJSONAtomic(filePath, payload)
 }
 
 // NewStore creates a Store for the given profile directory.
@@ -77,11 +86,11 @@ func NewStore(profile int, dataDir, repoRoot string) *Store {
 	}
 }
 
-func (s *Store) withFileLock(fn func() error) error {
+func (s *Store) withDecisionsLock(fn func() error) error {
 	if err := os.MkdirAll(filepath.Join(s.DataDir, "sessions"), 0o700); err != nil {
 		return err
 	}
-	lockPath := filepath.Join(s.DataDir, ".lock")
+	lockPath := filepath.Join(s.DataDir, ".decisions.lock")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
@@ -122,16 +131,7 @@ func readJSONFile(filePath string, out any) (bool, error) {
 	return true, nil
 }
 
-func writeJSONAtomic(filePath string, payload any) error {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(payload); err != nil {
-		return err
-	}
-	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-
+func writeBytesAtomic(filePath string, data []byte) error {
 	dir := filepath.Dir(filePath)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -164,6 +164,18 @@ func writeJSONAtomic(filePath string, payload any) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func writeJSONAtomic(filePath string, payload any) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(payload); err != nil {
+		return err
+	}
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return writeBytesAtomic(filePath, data)
 }
 
 func orderedCatalog(cat map[string]CatalogItem) []CatalogItem {
@@ -667,20 +679,276 @@ func computeStatusesAndCounts(cat map[string]CatalogItem, rawBySID map[string][]
 	return statuses, counts, baseStatus
 }
 
-func (s *Store) loadPredictionCache() (PredMeta, map[string]CachedPrediction) {
+type pyFloat float64
+
+func (f pyFloat) MarshalJSON() ([]byte, error) {
+	v := float64(f)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, fmt.Errorf("non-finite float in fingerprint: %v", v)
+	}
+	if v == 0 {
+		if math.Signbit(v) {
+			return []byte("-0.0"), nil
+		}
+		return []byte("0.0"), nil
+	}
+	abs := math.Abs(v)
+	var s string
+	if abs >= 1e-4 && abs < 1e16 {
+		s = strconv.FormatFloat(v, 'f', -1, 64)
+		if !strings.ContainsRune(s, '.') {
+			s += ".0"
+		}
+	} else {
+		s = strconv.FormatFloat(v, 'e', -1, 64)
+	}
+	return []byte(s), nil
+}
+
+type fileSigTuple struct {
+	Exists  bool
+	MtimeNs int64
+	Size    int64
+}
+
+func statFileSig(p string) fileSigTuple {
+	if p == "" {
+		return fileSigTuple{}
+	}
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return fileSigTuple{}
+	}
+	return fileSigTuple{Exists: true, MtimeNs: st.ModTime().UnixNano(), Size: st.Size()}
+}
+
+type predictionRowSig struct {
+	ID       string
+	PoseFile string
+	PoseSig  fileSigTuple
+	AccFile  string
+	AccSig   fileSigTuple
+}
+
+func (r predictionRowSig) MarshalJSON() ([]byte, error) {
+	arr := [9]any{
+		r.ID, r.PoseFile, r.PoseSig.Exists, r.PoseSig.MtimeNs, r.PoseSig.Size,
+		r.AccFile, r.AccSig.Exists, r.AccSig.MtimeNs, r.AccSig.Size,
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(arr); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func compareBool(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if !a {
+		return -1
+	}
+	return 1
+}
+
+func compareFileSig(a, b fileSigTuple) int {
+	if c := compareBool(a.Exists, b.Exists); c != 0 {
+		return c
+	}
+	if a.MtimeNs != b.MtimeNs {
+		if a.MtimeNs < b.MtimeNs {
+			return -1
+		}
+		return 1
+	}
+	if a.Size != b.Size {
+		if a.Size < b.Size {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func resolveTemporalArtifact(modelsDir, mode string, meta *TemporalModelMeta) (string, string) {
+	if meta == nil {
+		return "", ""
+	}
+	if meta.Artifacts != nil && meta.Artifacts.ONNX != nil {
+		name := strings.TrimSpace(*meta.Artifacts.ONNX)
+		if name != "" {
+			cand := filepath.Join(modelsDir, name)
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return "onnx", cand
+			}
+		}
+	} else {
+		cand := filepath.Join(modelsDir, "temporal_"+mode+".onnx")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return "onnx", cand
+		}
+	}
+	ptName := "temporal_" + mode + ".pt"
+	if meta.Artifacts != nil && strings.TrimSpace(meta.Artifacts.PT) != "" {
+		ptName = strings.TrimSpace(meta.Artifacts.PT)
+	}
+	cand := filepath.Join(modelsDir, ptName)
+	if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+		return "torch", cand
+	}
+	return "", ""
+}
+
+func selectPredictionModel(modelsDir string) (string, *TemporalModelMeta) {
+	cands := map[string]*TemporalModelMeta{}
+	for _, mode := range []string{"reviewed", "preview"} {
+		var meta TemporalModelMeta
+		ok, err := readJSONFile(filepath.Join(modelsDir, "temporal_"+mode+".json"), &meta)
+		if err != nil || !ok || !isCompatibleTemporalMeta(&meta) || len(meta.Classes) < 2 {
+			continue
+		}
+		if _, artPath := resolveTemporalArtifact(modelsDir, mode, &meta); artPath != "" {
+			mCopy := meta
+			cands[mode] = &mCopy
+		}
+	}
+	if len(cands) == 0 {
+		return "", nil
+	}
+	rev, hasRev := cands["reviewed"]
+	prev, hasPrev := cands["preview"]
+	if hasRev && hasPrev {
+		if len(prev.Classes) > len(rev.Classes) {
+			return "preview", prev
+		}
+		return "reviewed", rev
+	}
+	if hasRev {
+		return "reviewed", rev
+	}
+	return "preview", prev
+}
+
+// predictionCacheFingerprint matches train/run.py _prediction_cache_fingerprint byte-for-byte.
+func predictionCacheFingerprint(mode string, meta *TemporalModelMeta, dataDir, modelsDir string, rawRows []RawRow, poseByID map[string]PoseClipMeta) (string, bool) {
+	_, artPath := resolveTemporalArtifact(modelsDir, mode, meta)
+	if artPath == "" {
+		return "", false
+	}
+	artStat, err := os.Stat(artPath)
+	if err != nil || artStat.IsDir() {
+		return "", false
+	}
+	artSig := [3]any{filepath.Base(artPath), artStat.ModTime().UnixNano(), artStat.Size()}
+
+	pv := temporalFeatureVersion
+	if meta.Config.PreprocessVersion != nil {
+		pv = *meta.Config.PreprocessVersion
+	}
+	minCov := 0.2
+	if meta.Config.MinCoverage != nil {
+		minCov = *meta.Config.MinCoverage
+	}
+	classes := make([]string, len(meta.Classes))
+	copy(classes, meta.Classes)
+	trainedIDs := make([]string, len(meta.TrainedSampleIDs))
+	copy(trainedIDs, meta.TrainedSampleIDs)
+	slices.Sort(trainedIDs)
+
+	onnxDiff := json.RawMessage("null")
+	if trimmed := bytes.TrimSpace(meta.ONNXMaxDiff); len(trimmed) > 0 {
+		onnxDiff = json.RawMessage(trimmed)
+	}
+
+	rowSigs := make([]predictionRowSig, 0, len(rawRows))
+	for _, r := range rawRows {
+		pm, ok := poseByID[r.ID]
+		if !ok || pm.PoseFile == "" {
+			continue
+		}
+		accFile := r.AccFile
+		accFull := ""
+		if accFile != "" {
+			accFull = filepath.Join(dataDir, filepath.FromSlash(accFile))
+		}
+		rowSigs = append(rowSigs, predictionRowSig{
+			ID:       r.ID,
+			PoseFile: pm.PoseFile,
+			PoseSig:  statFileSig(filepath.Join(dataDir, filepath.FromSlash(pm.PoseFile))),
+			AccFile:  accFile,
+			AccSig:   statFileSig(accFull),
+		})
+	}
+	slices.SortFunc(rowSigs, func(a, b predictionRowSig) int {
+		if a.ID != b.ID {
+			return strings.Compare(a.ID, b.ID)
+		}
+		if a.PoseFile != b.PoseFile {
+			return strings.Compare(a.PoseFile, b.PoseFile)
+		}
+		if c := compareFileSig(a.PoseSig, b.PoseSig); c != 0 {
+			return c
+		}
+		if a.AccFile != b.AccFile {
+			return strings.Compare(a.AccFile, b.AccFile)
+		}
+		return compareFileSig(a.AccSig, b.AccSig)
+	})
+
+	payload := struct {
+		Artifact          [3]any             `json:"artifact"`
+		Classes           []string           `json:"classes"`
+		LabelFingerprint  string             `json:"label_fingerprint"`
+		MinCoverage       pyFloat            `json:"min_coverage"`
+		Mode              string             `json:"mode"`
+		ONNXMaxDiff       json.RawMessage    `json:"onnx_max_diff"`
+		PreprocessVersion int                `json:"preprocess_version"`
+		Rows              []predictionRowSig `json:"rows"`
+		TrainedSampleIDs  []string           `json:"trained_sample_ids"`
+		Version           int                `json:"version"`
+	}{
+		Artifact:          artSig,
+		Classes:           classes,
+		LabelFingerprint:  meta.LabelFingerprint,
+		MinCoverage:       pyFloat(minCov),
+		Mode:              mode,
+		ONNXMaxDiff:       onnxDiff,
+		PreprocessVersion: pv,
+		Rows:              rowSigs,
+		TrainedSampleIDs:  trainedIDs,
+		Version:           2,
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return "", false
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), true
+}
+
+func (s *Store) loadPredictionCache(rawRows []RawRow, poseByID map[string]PoseClipMeta) (PredMeta, map[string]CachedPrediction) {
 	emptyMeta := PredMeta{Mode: "", Classes: []string{}}
 	modelsDir := filepath.Join(s.DataDir, "models")
 	var cache PredictionCacheDoc
 	ok, err := readJSONFile(filepath.Join(modelsDir, "temporal_predictions.json"), &cache)
-	if err != nil || !ok || cache.Version != 2 {
+	if err != nil || !ok || cache.Version != 2 || cache.Fingerprint == "" {
 		return emptyMeta, nil
 	}
-	if cache.ModelMode != "reviewed" && cache.ModelMode != "preview" {
+	selMode, selMeta := selectPredictionModel(modelsDir)
+	if selMeta == nil || selMode != cache.ModelMode {
 		return emptyMeta, nil
 	}
-	var meta TemporalModelMeta
-	mOK, err := readJSONFile(filepath.Join(modelsDir, "temporal_"+cache.ModelMode+".json"), &meta)
-	if err != nil || !mOK || !isCompatibleTemporalMeta(&meta) {
+	if !slices.Equal(cache.ModelClasses, selMeta.Classes) {
+		return emptyMeta, nil
+	}
+	expectedFP, ok := predictionCacheFingerprint(selMode, selMeta, s.DataDir, modelsDir, rawRows, poseByID)
+	if !ok || cache.Fingerprint != expectedFP {
 		return emptyMeta, nil
 	}
 	classes := cache.ModelClasses
@@ -745,10 +1013,10 @@ func (s *Store) loadModelSummary(allRows []RowView, baseline *ReviewedModelMeta,
 	return summary
 }
 
-// LoadBootstrap loads the full Studio state under the cooperative file lock.
+// LoadBootstrap loads the full Studio state under the cooperative decisions file lock.
 func (s *Store) LoadBootstrap() (BootstrapResponse, error) {
 	var resp BootstrapResponse
-	err := s.withFileLock(func() error {
+	err := s.withDecisionsLock(func() error {
 		cat, err := s.loadCatalog()
 		if err != nil {
 			return err
@@ -765,9 +1033,25 @@ func (s *Store) LoadBootstrap() (BootstrapResponse, error) {
 		if err != nil {
 			return err
 		}
-		predMeta, preds := s.loadPredictionCache()
-
 		items := orderedCatalog(cat)
+		poseBySID := make(map[string]map[string]PoseClipMeta, len(items))
+		allPoseClips := make(map[string]PoseClipMeta)
+		var allRawRows []RawRow
+		for _, item := range items {
+			allRawRows = append(allRawRows, rawBySID[item.SessionID]...)
+			if item.Status == "ready" {
+				sessDir := filepath.Join(s.DataDir, "sessions", item.SessionID)
+				var pDoc PoseIndexDoc
+				if ok, _ := readJSONFile(filepath.Join(sessDir, "pose_index.json"), &pDoc); ok && pDoc.Clips != nil {
+					poseBySID[item.SessionID] = pDoc.Clips
+					for rid, pm := range pDoc.Clips {
+						allPoseClips[rid] = pm
+					}
+				}
+			}
+		}
+		predMeta, preds := s.loadPredictionCache(allRawRows, allPoseClips)
+
 		sessions := make([]SessionView, 0, len(items))
 		var allRows []RowView
 		movementSet := map[string]bool{"Rest": true}
@@ -784,13 +1068,7 @@ func (s *Store) LoadBootstrap() (BootstrapResponse, error) {
 					anchors = tDoc.Anchors
 				}
 			}
-			poseClips := map[string]PoseClipMeta{}
-			if item.Status == "ready" {
-				var pDoc PoseIndexDoc
-				if ok, _ := readJSONFile(filepath.Join(sessDir, "pose_index.json"), &pDoc); ok && pDoc.Clips != nil {
-					poseClips = pDoc.Clips
-				}
-			}
+			poseClips := poseBySID[item.SessionID]
 			views := make([]RowView, 0, len(raws))
 			for _, r := range raws {
 				rv := normalizeRow(r, decisions, relabels)
@@ -870,7 +1148,7 @@ func (s *Store) PatchDecisions(updates map[string]string) (PatchDecisionsRespons
 	if len(updates) == 0 {
 		return resp, fmt.Errorf("%w: 변경할 판정이 비어 있습니다.", ErrValidation)
 	}
-	err := s.withFileLock(func() error {
+	err := s.withDecisionsLock(func() error {
 		cat, err := s.loadCatalog()
 		if err != nil {
 			return err
@@ -891,14 +1169,14 @@ func (s *Store) PatchDecisions(updates map[string]string) (PatchDecisionsRespons
 				return fmt.Errorf("%w: 허용되지 않은 판정 값 (%s)", ErrValidation, val)
 			}
 		}
+		baseline, err := loadReviewedModelMeta(filepath.Join(s.DataDir, "models", "reviewed.json"))
+		if err != nil {
+			return err
+		}
 		for id, val := range updates {
 			decisions[id] = val
 		}
-		if err := writeJSONAtomic(filepath.Join(s.DataDir, "decisions.json"), decisions); err != nil {
-			return err
-		}
-		baseline, err := loadReviewedModelMeta(filepath.Join(s.DataDir, "models", "reviewed.json"))
-		if err != nil {
+		if err := s.writeJSON(filepath.Join(s.DataDir, "decisions.json"), decisions); err != nil {
 			return err
 		}
 		statuses, counts, baseStatus := computeStatusesAndCounts(cat, rawBySID, decisions, relabels, baseline)
@@ -919,7 +1197,7 @@ func (s *Store) PatchRelabels(updates map[string]string) (PatchRelabelsResponse,
 	if len(updates) == 0 {
 		return resp, fmt.Errorf("%w: 변경할 종목 교정이 비어 있습니다.", ErrValidation)
 	}
-	err := s.withFileLock(func() error {
+	err := s.withDecisionsLock(func() error {
 		cat, err := s.loadCatalog()
 		if err != nil {
 			return err
@@ -937,6 +1215,10 @@ func (s *Store) PatchRelabels(updates map[string]string) (PatchRelabelsResponse,
 				return fmt.Errorf("%w: 알 수 없는 샘플 ID (%s)", ErrValidation, id)
 			}
 		}
+		baseline, err := loadReviewedModelMeta(filepath.Join(s.DataDir, "models", "reviewed.json"))
+		if err != nil {
+			return err
+		}
 		for id, val := range updates {
 			cleaned := strings.TrimSpace(val)
 			if cleaned == "" || cleaned == origByID[id] {
@@ -945,11 +1227,7 @@ func (s *Store) PatchRelabels(updates map[string]string) (PatchRelabelsResponse,
 				relabels[id] = cleaned
 			}
 		}
-		if err := writeJSONAtomic(filepath.Join(s.DataDir, "relabels.json"), relabels); err != nil {
-			return err
-		}
-		baseline, err := loadReviewedModelMeta(filepath.Join(s.DataDir, "models", "reviewed.json"))
-		if err != nil {
+		if err := s.writeJSON(filepath.Join(s.DataDir, "relabels.json"), relabels); err != nil {
 			return err
 		}
 		statuses, _, baseStatus := computeStatusesAndCounts(cat, rawBySID, decisions, relabels, baseline)
@@ -970,7 +1248,7 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 	if req.Version != 2 || len(req.Decisions) == 0 {
 		return resp, fmt.Errorf("%w: 현재 검수 화면에서 내보낸 v2 motion-decisions.json이 필요합니다.", ErrValidation)
 	}
-	err := s.withFileLock(func() error {
+	err := s.withDecisionsLock(func() error {
 		cat, err := s.loadCatalog()
 		if err != nil {
 			return err
@@ -1024,10 +1302,21 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 				Message:   fmt.Sprintf("기존 판정 또는 교정 %d건과 충돌합니다. 덮어쓰기를 확인하세요.", conflicts),
 			}
 		}
+		baseline, err := loadReviewedModelMeta(filepath.Join(s.DataDir, "models", "reviewed.json"))
+		if err != nil {
+			return err
+		}
+		decPath := filepath.Join(s.DataDir, "decisions.json")
+		origDecBytes, readErr := os.ReadFile(decPath)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return readErr
+		}
+		origDecExisted := readErr == nil
+
 		for id, val := range req.Decisions {
 			decisions[id] = val
 		}
-		if err := writeJSONAtomic(filepath.Join(s.DataDir, "decisions.json"), decisions); err != nil {
+		if err := s.writeJSON(decPath, decisions); err != nil {
 			return err
 		}
 		if req.Relabels != nil {
@@ -1038,13 +1327,21 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 					relabels[id] = target
 				}
 			}
-			if err := writeJSONAtomic(filepath.Join(s.DataDir, "relabels.json"), relabels); err != nil {
-				return err
+			relPath := filepath.Join(s.DataDir, "relabels.json")
+			if relErr := s.writeJSON(relPath, relabels); relErr != nil {
+				var rbErr error
+				if origDecExisted {
+					rbErr = writeBytesAtomic(decPath, origDecBytes)
+				} else {
+					if rmErr := os.Remove(decPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						rbErr = rmErr
+					}
+				}
+				if rbErr != nil {
+					return fmt.Errorf("종목 교정 저장 실패 후 판정 파일 복구에도 실패했습니다(부분 반영됨): write=%w; rollback=%v", relErr, rbErr)
+				}
+				return relErr
 			}
-		}
-		baseline, err := loadReviewedModelMeta(filepath.Join(s.DataDir, "models", "reviewed.json"))
-		if err != nil {
-			return err
 		}
 		statuses, counts, baseStatus := computeStatusesAndCounts(cat, rawBySID, decisions, relabels, baseline)
 		resp = ImportDecisionsResponse{
@@ -1062,7 +1359,7 @@ func (s *Store) ImportDecisions(req ImportDecisionsRequest) (ImportDecisionsResp
 // ExportDecisions returns formatted v2 motion-decisions.json bytes for all current ready-session samples.
 func (s *Store) ExportDecisions() ([]byte, error) {
 	var out []byte
-	err := s.withFileLock(func() error {
+	err := s.withDecisionsLock(func() error {
 		cat, err := s.loadCatalog()
 		if err != nil {
 			return err

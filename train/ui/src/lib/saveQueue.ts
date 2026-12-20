@@ -63,13 +63,36 @@ export function createSaveQueue(
     getState(): SaveQueueState {
       return state
     },
+    hasUnfinished(): boolean {
+      return running || queue.length > 0 || failedTask !== null
+    },
     enqueue(task: TaskFn): Promise<void> {
       queue.push(task)
       emit({ pendingCount: queue.length })
-      if (failedTask) {
+      if (failedTask || running) {
         return Promise.resolve()
       }
       return drain()
+    },
+    async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+      if (running || queue.length > 0 || failedTask !== null) {
+        throw new Error('미저장 변경 사항 또는 저장 오류가 남아 있습니다. 먼저 저장을 완료하거나 재시도하세요.')
+      }
+      running = true
+      try {
+        return await fn()
+      } finally {
+        running = false
+        if (queue.length > 0 && !failedTask) {
+          void drain()
+        }
+      }
+    },
+    discardPending() {
+      if (running) return
+      queue = []
+      failedTask = null
+      emit({ pendingCount: 0, error: null })
     },
     retry(): Promise<void> {
       if (!failedTask) {

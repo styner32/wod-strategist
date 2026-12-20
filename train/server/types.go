@@ -1,5 +1,7 @@
 package main
 
+import "encoding/json"
+
 // CatalogItem mirrors entries in train/data/<profile>/catalog.json.
 type CatalogItem struct {
 	SessionID   string `json:"session_id"`
@@ -34,6 +36,7 @@ type RawRow struct {
 	ConfirmationStatus string   `json:"confirmation_status,omitempty"`
 	TrackingBoxes      int      `json:"tracking_boxes,omitempty"`
 	RestSource         string   `json:"rest_source,omitempty"`
+	AccFile            string   `json:"acc_file,omitempty"`
 }
 
 // TrackingAnchor mirrors anchor entries in tracking.json and local clip anchors.
@@ -90,9 +93,16 @@ type ReviewedModelMeta struct {
 
 // TemporalConfig mirrors config inside models/temporal_*.json.
 type TemporalConfig struct {
-	PreprocessVersion *int `json:"preprocess_version,omitempty"`
-	PoseChannels      *int `json:"pose_channels,omitempty"`
-	AccChannels       *int `json:"acc_channels,omitempty"`
+	PreprocessVersion *int     `json:"preprocess_version,omitempty"`
+	PoseChannels      *int     `json:"pose_channels,omitempty"`
+	AccChannels       *int     `json:"acc_channels,omitempty"`
+	MinCoverage       *float64 `json:"min_coverage,omitempty"`
+}
+
+// TemporalArtifacts mirrors artifacts inside models/temporal_*.json.
+type TemporalArtifacts struct {
+	PT   string  `json:"pt,omitempty"`
+	ONNX *string `json:"onnx,omitempty"`
 }
 
 // TemporalEvalCV mirrors cross_day_group_kfold in temporal evaluation reports.
@@ -109,12 +119,15 @@ type TemporalEvalDoc struct {
 
 // TemporalModelMeta mirrors models/temporal_{reviewed,preview}.json.
 type TemporalModelMeta struct {
-	FeatureVersion   *int            `json:"feature_version,omitempty"`
-	Mode             string          `json:"mode"`
-	Classes          []string        `json:"classes"`
-	TrainedSampleIDs []string        `json:"trained_sample_ids"`
-	Evaluation       TemporalEvalDoc `json:"evaluation"`
-	Config           TemporalConfig  `json:"config"`
+	FeatureVersion   *int               `json:"feature_version,omitempty"`
+	LabelFingerprint string             `json:"label_fingerprint,omitempty"`
+	Mode             string             `json:"mode"`
+	Classes          []string           `json:"classes"`
+	TrainedSampleIDs []string           `json:"trained_sample_ids"`
+	Evaluation       TemporalEvalDoc    `json:"evaluation"`
+	Artifacts        *TemporalArtifacts `json:"artifacts,omitempty"`
+	ONNXMaxDiff      json.RawMessage    `json:"onnx_max_diff,omitempty"`
+	Config           TemporalConfig     `json:"config"`
 }
 
 // CounterEvalCV mirrors cross_day_group_kfold in counter evaluation reports.

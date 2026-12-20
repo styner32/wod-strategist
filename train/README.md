@@ -73,7 +73,7 @@ python3 train/run.py predict
 | `status [--all]` | 기록별 준비·학습 상태(`학습완료`, `미학습(재학습필요)`, `판정변경(재학습필요)`, `일부학습(대기 N)`, `검수대기(대기 N)`, `재학습필요(이력미기록)` 등)와 제외 사유를 표시하고 CSV·매니페스트·검수 화면을 갱신한다. 기본은 `ready`/`failed`/`skipped` 전체와 `queued` 상위 5건만 요약하고, `--all`로 전체 `queued` 목록을 출력한다. |
 | `train` | 채택한 구간만으로 전체 재학습하고, `reviewed.json`에 `eval_holdout_day`, `trained_sample_ids`, `trained_sessions`를 기록한다. 유효 동작이 두 종류 미만이면 기존 모델을 유지한다. |
 | `train --preview` | 보류 및 미검수까지 포함한 예비 모델을 따로 만든다. 제외한 구간은 쓰지 않는다. |
-| `pose` | `train/.venv/bin/python train/run.py pose`로 실행. `tracking.json` 앵커와 Apache 2.0 `YOLOX`+`ByteTrack`+`RTMPose`(17관절)로 타인을 제거한 본인 관절 시계열(`poses/*.npz`)과 세션당 ~5%(최대 5개) QA 프리뷰(`qa_previews/*.mp4`)를 생성한다. (`--session`, `--limit`, `--include-bouts`, `--qa-per-session`, `--mode`, `--device`, `--mask-bystanders`, `--force`) |
+| `pose` | `train/.venv/bin/python train/run.py pose`로 실행. `tracking.json` 앵커와 Apache 2.0 `YOLOX`+`ByteTrack`+`RTMPose`(17관절)로 타인을 제거한 본인 관절 시계열(`poses/*.npz`)과 세션당 ~5%(최대 5개) QA 프리뷰(`qa_previews/*.mp4`)를 생성한다. (`--session`, `--limit`, `--include-bouts`, `--fast`, `--frame-stride`, `--det-stride`, `--qa-per-session`, `--mode`, `--device`, `--mask-bystanders`, `--force`) |
 | `train-temporal` | `poses/*.npz` + 50Hz `acc/*.json` (`Rest` 포함)으로 PyTorch MPS 듀얼 스트림 1D-TCN 모델을 학습하고, 날짜별 Holdout · 교차 날짜 GroupKFold 평가 및 ONNX(`temporal_reviewed.onnx`) 내보내기를 수행한다. (`--preview`, `--epochs`, `--batch-size`, `--lr`, `--device`, `--min-class-samples`, `--min-coverage`, `--no-onnx`) |
 | `predict-temporal [샘플 ID]` | 저장된 시계열 모델(`.pt` 또는 `--use-onnx`)로 한 구간의 Top-K 예측과 센서 사용 여부를 표시한다. |
 | `train-counter` | `pose --include-bouts`로 추출한 연속 구간(`poses/bouts/*.npz`) + 50Hz `bouts/*_acc.json`으로 동작/휴식 프레임 분할 및 자동 Rep 카운터(1D-TCN)를 학습·평가하고 가변 길이 ONNX(`counter_{mode}.onnx`)를 내보낸다. (`--preview`, `--epochs`, `--batch-size`, `--lr`, `--device`, `--min-class-samples`, `--min-coverage`, `--no-onnx`) |
@@ -102,7 +102,7 @@ python3 -B -m unittest discover -s train -v
 
 ## 자동저장 검수 스튜디오 (Go + TypeScript)
 
-정적 `review.html` 대신 브라우저에서 판정과 종목 교정을 `decisions.json` · `relabels.json`에 즉시 자동 저장하는 로컬 스튜디오도 사용할 수 있다. Go 백엔드(`train/server/`, 무의존 표준 라이브러리)가 `train/run.py`와 동일한 `train/data/<프로필>/.lock`을 공유하므로 동시 실행 충돌 없이 안전하다.
+정적 `review.html` 대신 브라우저에서 판정과 종목 교정을 `decisions.json` · `relabels.json`에 즉시 자동 저장하는 로컬 스튜디오도 사용할 수 있다. Go 백엔드(`train/server/`, 무의존 표준 라이브러리)가 `train/run.py`와 `decisions.json`·`relabels.json` 보호용 `.decisions.lock`만 공유하므로, `pose`/`sync`/`train-temporal`/`train-counter` 등 파이프라인(`.lock`)이 도는 동안에도 스튜디오에 접속해 계속 검수·자동 저장할 수 있다(`import` 순간에만 잠깐 `423 Locked`).
 
 ```bash
 # 1회 UI 빌드 (이후 변경 시에만 다시 실행)

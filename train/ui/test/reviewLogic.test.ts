@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildBulkAcceptMutation,
+  buildBulkUndoMutation,
   bulkAcceptTargets,
   computeContainedRect,
   effectiveMovement,
@@ -130,4 +132,20 @@ test('selectActiveAnchor and computeContainedRect match overlay geometry', () =>
   const rect = computeContainedRect(400, 200, 100, 100)
   assert.deepEqual(rect, { ox: 100, oy: 0, rw: 200, rh: 200 })
   assert.equal(computeContainedRect(0, 200, 100, 100), null)
+})
+
+test('buildBulkAcceptMutation and buildBulkUndoMutation build payloads synchronously and dedupe', () => {
+  const r1 = makeRow({ id: 'r1' })
+  const r2 = makeRow({ id: 'r2' })
+  const current = new Map<string, Decision>([['r1', 'pending'], ['r2', 'reject']])
+  const { payload, undoEntries } = buildBulkAcceptMutation([r1, r2, r1], current)
+  assert.deepEqual(payload, { r1: 'accept', r2: 'accept' })
+  assert.deepEqual(undoEntries, [['r1', 'pending'], ['r2', 'reject']])
+
+  const undoPayload = buildBulkUndoMutation(undoEntries)
+  assert.deepEqual(undoPayload, { r1: 'pending', r2: 'reject' })
+
+  const empty = buildBulkAcceptMutation([], current)
+  assert.deepEqual(empty.payload, {})
+  assert.deepEqual(empty.undoEntries, [])
 })

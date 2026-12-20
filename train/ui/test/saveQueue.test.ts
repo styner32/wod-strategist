@@ -58,3 +58,59 @@ test('saveQueue pauses on error and retries failed task without dropping queued 
   assert.equal(queue.getState().error, null)
   assert.equal(queue.getState().lastSavedAt, 9999)
 })
+
+test('saveQueue runExclusive blocks on unfinished work, serializes concurrent enqueue, and discardPending resets error', async () => {
+  const order: string[] = []
+  let releaseExcl!: () => void
+  const exclGate = new Promise<void>((resolve) => {
+    releaseExcl = resolve
+  })
+  const queue = createSaveQueue(() => {}, () => 5555)
+  assert.equal(queue.hasUnfinished(), false)
+
+  const exclPromise = queue.runExclusive(async () => {
+    order.push('excl-start')
+    await exclGate
+    order.push('excl-end')
+    return 'ok'
+  })
+  assert.equal(queue.hasUnfinished(), true)
+
+  // Enqueue arriving while exclusive task runs waits until exclusive completes.
+  const enqPromise = queue.enqueue(async () => {
+    order.push('enq-after-excl')
+  })
+  await Promise.resolve()
+  assert.deepEqual(order, ['excl-start'])
+
+  releaseExcl()
+  const res = await exclPromise
+  assert.equal(res, 'ok')
+  await enqPromise
+  // Give kicked-off drain a tick.
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(order, ['excl-start', 'excl-end', 'enq-after-excl'])
+  assert.equal(queue.hasUnfinished(), false)
+
+  // Failed task blocks runExclusive until retry() or discardPending().
+  await queue.enqueue(async () => {
+    throw new Error('locked')
+  })
+  assert.equal(queue.hasUnfinished(), true)
+  await assert.rejects(() => queue.runExclusive(async () => 'nope'), /미저장 변경 사항/)
+
+  queue.discardPending()
+  assert.equal(queue.hasUnfinished(), false)
+  assert.equal(queue.getState().pendingCount, 0)
+  assert.equal(queue.getState().error, null)
+
+  // Throwing inside runExclusive does not poison the queue.
+  await assert.rejects(
+    () =>
+      queue.runExclusive(async () => {
+        throw new Error('boom')
+      }),
+    /boom/,
+  )
+  assert.equal(queue.hasUnfinished(), false)
+})

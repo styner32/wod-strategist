@@ -497,3 +497,100 @@ class TemporalModelTests(unittest.TestCase):
         self.assertIsNotNone(t_bnd)
         np.testing.assert_allclose(t_bnd["x_pose"][0, -1], 0.25, atol=1e-6)
         np.testing.assert_allclose(t_bnd["x_pose"][51, -1], 0.0, atol=1e-6)
+
+    def test_d04_cross_day_cv_holds_when_only_rest_overlaps_and_reports_exercise_metrics(self):
+        # Rest-only overlap across days: Day 1 Squat x3 + Rest x3, Day 2 Wallball Shot x3 + Rest x3.
+        rows, pose_by_id = [], {}
+        seed = 100
+        for day, sid, ex in (
+            ("2026-12-16", "s_d1", "Squat"),
+            ("2026-12-17", "s_d2", "Wallball Shot"),
+        ):
+            for i in range(3):
+                r_ex, p_ex = _write_synthetic_sample(self.data, sid, day, f"{sid}_ex{i}", ex, with_acc=False, seed=seed)
+                seed += 1
+                r_rs, p_rs = _write_synthetic_sample(self.data, sid, day, f"{sid}_rs{i}", "Rest", with_acc=False, seed=seed)
+                seed += 1
+                rows.extend([r_ex, r_rs])
+                pose_by_id[r_ex["id"]] = p_ex
+                pose_by_id[r_rs["id"]] = p_rs
+
+        out_dir = self.data / "models_d04_hold"
+        with redirect_stdout(io.StringIO()):
+            summary = temporal.train_temporal(
+                rows, self.data, pose_by_id, out_dir,
+                epochs=2, batch_size=4, device="cpu", min_class_samples=3, export_onnx=False,
+            )
+        hold = summary["evaluation"]["latest_day_holdout"]
+        cv = summary["evaluation"]["cross_day_group_kfold"]
+        self.assertFalse(hold["evaluated"])
+        self.assertFalse(cv["evaluated"])
+        self.assertEqual(cv["exercise_scored"], 0)
+        self.assertEqual(cv["rest_scored"], 6)
+        self.assertEqual(set(cv["per_day"].keys()), {"2026-12-16", "2026-12-17"})
+        self.assertEqual(cv["per_day"]["2026-12-16"]["excluded_unsupported"], {"Squat": 3})
+        self.assertEqual(cv["per_day"]["2026-12-17"]["excluded_unsupported"], {"Wallball Shot": 3})
+
+        # Control: overlapping Squat + Rest on both days -> evaluated=True with exercise_macro_f1.
+        rows_ok, poses_ok = [], {}
+        for day, sid in (("2026-12-16", "c_d1"), ("2026-12-17", "c_d2")):
+            for i in range(3):
+                r_ex, p_ex = _write_synthetic_sample(self.data, sid, day, f"{sid}_sq{i}", "Squat", with_acc=False, seed=seed)
+                seed += 1
+                r_rs, p_rs = _write_synthetic_sample(self.data, sid, day, f"{sid}_rs{i}", "Rest", with_acc=False, seed=seed)
+                seed += 1
+                rows_ok.extend([r_ex, r_rs])
+                poses_ok[r_ex["id"]] = p_ex
+                poses_ok[r_rs["id"]] = p_rs
+        out_ok = self.data / "models_d04_ok"
+        with redirect_stdout(io.StringIO()):
+            res_ok = temporal.train_temporal(
+                rows_ok, self.data, poses_ok, out_ok,
+                epochs=2, batch_size=4, device="cpu", min_class_samples=3, export_onnx=False,
+            )
+        cv_ok = res_ok["evaluation"]["cross_day_group_kfold"]
+        self.assertTrue(cv_ok["evaluated"])
+        self.assertEqual(cv_ok["exercise_scored"], 6)
+        self.assertEqual(cv_ok["rest_scored"], 6)
+        self.assertIsNotNone(cv_ok["exercise_macro_f1"])
+        self.assertEqual(set(cv_ok["per_day"].keys()), {"2026-12-16", "2026-12-17"})
+
+    def test_n04_truncated_clip_with_explicit_core_is_rejected_while_legacy_still_loads(self):
+        sess = self.data / "sessions/s_n04_trunc"
+        (sess / "poses").mkdir(parents=True)
+
+        # Truncated at 1.0s (30 frames) while explicit core is [1.5, 3.5) -> rejected.
+        ft = np.arange(0, 30, dtype=np.float32) / 30.0
+        kp = np.full((30, 17, 3), 0.5, dtype=np.float32)
+        np.savez_compressed(
+            sess / "poses/trunc.npz",
+            keypoints_rel=kp,
+            target_present=np.ones((30,), dtype=bool),
+            frame_times=ft,
+            core_offset_start=np.float32(1.5),
+            core_offset_end=np.float32(3.5),
+            target_coverage=np.float32(1.0),
+        )
+        self.assertIsNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_trunc/poses/trunc.npz"))
+
+        # Only 1 frame inside explicit core [0.95, 3.5) -> rejected (< 2 core frames).
+        np.savez_compressed(
+            sess / "poses/one_frame.npz",
+            keypoints_rel=kp,
+            target_present=np.ones((30,), dtype=bool),
+            frame_times=ft,
+            core_offset_start=np.float32(0.95),
+            core_offset_end=np.float32(3.5),
+            target_coverage=np.float32(1.0),
+        )
+        self.assertIsNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_trunc/poses/one_frame.npz"))
+
+        # Legacy npz without core_offset fields and row without core bounds -> still loads.
+        np.savez_compressed(
+            sess / "poses/legacy.npz",
+            keypoints_rel=kp,
+            target_present=np.ones((30,), dtype=bool),
+            frame_times=ft,
+            target_coverage=np.float32(1.0),
+        )
+        self.assertIsNotNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_trunc/poses/legacy.npz"))

@@ -138,6 +138,32 @@ export function bulkAcceptTargets(
   )
 }
 
+export function buildBulkAcceptMutation(
+  targets: readonly RowView[],
+  currentDecisions: ReadonlyMap<string, Decision>,
+): { payload: Record<string, Decision>; undoEntries: Array<[string, Decision]> } {
+  const payload: Record<string, Decision> = {}
+  const undoEntries: Array<[string, Decision]> = []
+  const seen = new Set<string>()
+  for (const r of targets) {
+    if (seen.has(r.id)) continue
+    seen.add(r.id)
+    payload[r.id] = 'accept'
+    undoEntries.push([r.id, currentDecisions.get(r.id) ?? 'pending'])
+  }
+  return { payload, undoEntries }
+}
+
+export function buildBulkUndoMutation(
+  undoEntries: ReadonlyArray<[string, Decision]>,
+): Record<string, Decision> {
+  const payload: Record<string, Decision> = {}
+  for (const [id, prevDec] of undoEntries) {
+    payload[id] = prevDec
+  }
+  return payload
+}
+
 export function sessionMatchesFilter(
   s: SessionView,
   filter: SessionFilter,

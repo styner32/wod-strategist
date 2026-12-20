@@ -251,3 +251,403 @@ class PoseExtractionTests(unittest.TestCase):
         qa_links_zero = [v["qa_preview"] for v in idx_zero["clips"].values() if v.get("qa_preview")]
         self.assertEqual(len(qa_links_zero), 0)
         self.assertTrue(all(p.is_file() for p in old_files))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_bout_first_slicing_reuses_bout_pose_and_falls_back_cleanly(self):
+        sid = "WOD-20261216-01TESTSLICE0000000000000000"
+        data = self.dir / "data"
+        sess_dir = data / "sessions" / sid
+        (sess_dir / "clips").mkdir(parents=True)
+        (sess_dir / "bouts").mkdir(parents=True)
+
+        # Build a 45-frame (1.5s @ 30fps) bout video with solid gray level = 10 + frame_idx * 5
+        # so re-cut clips preserve exact frame identity even after H.264 yuv420p encoding.
+        bout_path = sess_dir / "bouts/b00001.mp4"
+        raw_frames = bytearray()
+        for i in range(45):
+            val = 10 + i * 5
+            raw_frames.extend(bytes([val]) * (160 * 120 * 3))
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "160x120", "-r", "30", "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-y", str(bout_path),
+        ], input=bytes(raw_frames), check=True)
+
+        def cut_frames(out_path: Path, start_f: int, end_f: int):
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-nostdin", "-i", str(bout_path),
+                "-vf", f"trim=start_frame={start_f}:end_frame={end_f},setpts=PTS-STARTPTS",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-y", str(out_path),
+            ], check=True)
+
+        # r1: bout frames 3..17 (10.1..10.6), r2: bout frames 24..38 (10.8..11.3), r3: uncovered (20.0..20.5).
+        r1_path = sess_dir / "clips/r00001.mp4"
+        r2_path = sess_dir / "clips/r00002.mp4"
+        r3_path = sess_dir / "clips/r00003.mp4"
+        cut_frames(r1_path, 3, 18)
+        cut_frames(r2_path, 24, 39)
+        cut_frames(r3_path, 0, 15)
+
+        (sess_dir / "rows.json").write_text(json.dumps([
+            dict(
+                id="r1", session_id=sid, day="2026-12-16", movement="Squat",
+                start_sec=10.2, end_sec=10.5, seconds=0.3, clip=f"sessions/{sid}/clips/r00001.mp4",
+                clip_start_sec=10.1, clip_end_sec=10.6, core_offset_start=0.1, core_offset_end=0.4,
+                bout_id="b00001",
+            ),
+            dict(
+                id="r2", session_id=sid, day="2026-12-16", movement="Squat",
+                start_sec=10.9, end_sec=11.2, seconds=0.3, clip=f"sessions/{sid}/clips/r00002.mp4",
+                clip_start_sec=10.8, clip_end_sec=11.3, core_offset_start=0.1, core_offset_end=0.4,
+                bout_id="b00001",
+            ),
+            dict(
+                id="r3", session_id=sid, day="2026-12-16", movement="Rest",
+                start_sec=20.1, end_sec=20.4, seconds=0.3, clip=f"sessions/{sid}/clips/r00003.mp4",
+                clip_start_sec=20.0, clip_end_sec=20.5, core_offset_start=0.1, core_offset_end=0.4,
+                bout_id="",
+            ),
+        ]))
+        (sess_dir / "tracking.json").write_text(json.dumps({
+            "version": 1,
+            "anchors": [
+                dict(t=10.5, box_2d=[100, 100, 900, 500], confidence=0.95),
+                dict(t=20.2, box_2d=[100, 100, 900, 500], confidence=0.95),
+            ],
+        }))
+        (sess_dir / "bouts.json").write_text(json.dumps({
+            "version": 1,
+            "bouts": [dict(
+                id="b00001", clip=f"sessions/{sid}/bouts/b00001.mp4",
+                start_sec=10.0, end_sec=11.5, clip_start_sec=10.0, clip_end_sec=11.5,
+                core_offset_start=0.0, core_offset_end=1.5,
+            )],
+        }))
+        catalog = {sid: dict(session_id=sid, day="2026-12-16", status="ready", sort=1)}
+
+        counts = {"detect": 0}
+
+        def fake_detect(_frame):
+            counts["detect"] += 1
+            return (
+                np.array([[16, 12, 80, 108], [100, 12, 150, 108]], dtype=np.float32),
+                np.array([0.92, 0.88], dtype=np.float32),
+            )
+
+        def fake_pose(frame, bbox):
+            frame_num = int(round((float(frame.mean()) - 10.0) / 5.0))
+            cx = 0.5 * (bbox[0] + bbox[2])
+            kpts = np.array([[cx + frame_num * 0.25, 20 + i * 4] for i in range(17)], dtype=np.float32)
+            # Make shoulders (5,6) and hips (11,12) span clearly different horizontal/vertical coords.
+            kpts[5] = [cx - 10 + frame_num * 0.25, 35]
+            kpts[6] = [cx + 10 + frame_num * 0.25, 35]
+            kpts[11] = [cx - 10 + frame_num * 0.25, 65]
+            kpts[12] = [cx + 10 + frame_num * 0.25, 65]
+            scores = np.full((17,), 0.85, dtype=np.float32)
+            return kpts, scores
+
+        summary = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=True, qa_per_session=0,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual(summary, {"sessions": 1, "clips_processed": 3, "bouts_processed": 1, "qa_created": 0})
+        # Bout (45 frames) + uncovered Rest clip r3 (15 frames); ZERO detector calls for r1 & r2.
+        self.assertEqual(counts["detect"], 60)
+
+        idx = json.loads((sess_dir / "pose_index.json").read_text())
+        self.assertEqual(idx["clips"]["r1"].get("sliced_from_bout"), "b00001")
+        self.assertEqual(idx["clips"]["r2"].get("sliced_from_bout"), "b00001")
+        self.assertNotIn("sliced_from_bout", idx["clips"]["r3"])
+
+        # Compare sliced r1.npz against direct extract_clip_pose on r1.mp4.
+        direct_npz = self.dir / "direct_r1.npz"
+        anchors = json.loads((sess_dir / "tracking.json").read_text())["anchors"]
+        direct_meta = pose.extract_clip_pose(
+            r1_path, 10.1, 0.1, 0.4, anchors, direct_npz,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        expected_keys = {
+            "keypoints_img", "keypoints_rel", "target_bbox", "target_present",
+            "frame_times", "fps", "width", "height", "core_offset_start", "core_offset_end",
+            "core_frames", "mean_kpt_score", "target_coverage", "clip_target_coverage", "id_switches",
+        }
+        with np.load(data / idx["clips"]["r1"]["pose_file"]) as sliced, np.load(direct_npz) as direct:
+            self.assertEqual(set(sliced.files), expected_keys)
+            self.assertEqual(sliced["keypoints_img"].shape, direct["keypoints_img"].shape)
+            self.assertEqual(sliced["keypoints_img"].dtype, np.float32)
+            self.assertEqual(sliced["keypoints_rel"].dtype, np.float32)
+            np.testing.assert_allclose(sliced["keypoints_img"], direct["keypoints_img"], atol=1e-4)
+            np.testing.assert_allclose(sliced["keypoints_rel"], direct["keypoints_rel"], atol=1e-4)
+            np.testing.assert_array_equal(sliced["target_present"], direct["target_present"])
+            np.testing.assert_allclose(sliced["frame_times"], direct["frame_times"], atol=1e-4)
+            self.assertAlmostEqual(float(sliced["target_coverage"]), float(direct["target_coverage"]), places=4)
+            self.assertEqual(int(sliced["core_frames"]), direct_meta["core_frames"])
+        self.assertEqual(idx["clips"]["r1"]["core_frames"], direct_meta["core_frames"])
+
+        # Re-running without --force is a 0-work no-op.
+        counts["detect"] = 0
+        s_noop = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=True, qa_per_session=0,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual((s_noop["clips_processed"], s_noop["bouts_processed"], s_noop["qa_created"]), (0, 0, 0))
+        self.assertEqual(counts["detect"], 0)
+
+        # Running --force WITHOUT --include-bouts must NOT reuse old bout cache.
+        counts["detect"] = 0
+        s_force = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=False, qa_per_session=0, force=True,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual((s_force["clips_processed"], s_force["bouts_processed"], s_force["qa_created"]), (3, 0, 0))
+        self.assertEqual(counts["detect"], 45)
+        idx_force = json.loads((sess_dir / "pose_index.json").read_text())
+        for rid in ("r1", "r2", "r3"):
+            self.assertNotIn("sliced_from_bout", idx_force["clips"][rid])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_fast_stride_and_det_propagation_and_monotonic_cache(self):
+        sid = "WOD-20261216-01TESTFAST00000000000000000"
+        data = self.dir / "data"
+        sess_dir = data / "sessions" / sid
+        (sess_dir / "clips").mkdir(parents=True)
+        (sess_dir / "bouts").mkdir(parents=True)
+
+        bout_path = sess_dir / "bouts/b00001.mp4"
+        r1_path = sess_dir / "clips/r00001.mp4"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi",
+            "-i", "testsrc2=size=160x120:rate=30:duration=2.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", str(bout_path),
+        ], check=True)
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-nostdin", "-i", str(bout_path),
+            "-vf", "trim=start_frame=6:end_frame=36,setpts=PTS-STARTPTS",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", str(r1_path),
+        ], check=True)
+        (sess_dir / "rows.json").write_text(json.dumps([
+            dict(
+                id="r1", session_id=sid, day="2026-12-16", movement="Squat",
+                start_sec=0.3, end_sec=1.1, seconds=0.8, clip=f"sessions/{sid}/clips/r00001.mp4",
+                clip_start_sec=0.2, clip_end_sec=1.2, core_offset_start=0.1, core_offset_end=0.9,
+                bout_id="b00001",
+            ),
+        ]))
+        (sess_dir / "tracking.json").write_text(json.dumps({
+            "version": 1,
+            "anchors": [dict(t=0.0, box_2d=[100, 100, 900, 500], confidence=0.95)],
+        }))
+        (sess_dir / "bouts.json").write_text(json.dumps({
+            "version": 1,
+            "bouts": [dict(
+                id="b00001", clip=f"sessions/{sid}/bouts/b00001.mp4",
+                start_sec=0.0, end_sec=2.0, clip_start_sec=0.0, clip_end_sec=2.0,
+                core_offset_start=0.0, core_offset_end=2.0,
+            )],
+        }))
+        catalog = {sid: dict(session_id=sid, day="2026-12-16", status="ready", sort=1)}
+
+        calls = {"detect": 0, "pose": 0, "drop_on_step": None}
+
+        def fake_detect(_frame):
+            calls["detect"] += 1
+            return (
+                np.array([[16, 12, 80, 108], [100, 12, 150, 108]], dtype=np.float32),
+                np.array([0.92, 0.88], dtype=np.float32),
+            )
+
+        def fake_pose(_frame, bbox):
+            calls["pose"] += 1
+            step = calls["pose"]
+            cx = 0.5 * (bbox[0] + bbox[2])
+            kpts = np.array([[cx, 20 + i * 4] for i in range(17)], dtype=np.float32)
+            kpts[5] = [cx - 12, 35]
+            kpts[6] = [cx + 12, 35]
+            kpts[11] = [cx - 12, 65]
+            kpts[12] = [cx + 12, 65]
+            sc_val = 0.1 if (calls["drop_on_step"] is not None and step == calls["drop_on_step"]) else 0.85
+            return kpts, np.full((17,), sc_val, dtype=np.float32)
+
+        # 1. Fast mode (frame_stride=2, det_stride=3) -> 30 frames @ 15fps, far fewer detects.
+        s_fast = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=True, qa_per_session=0, frame_stride=2, det_stride=3,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual((s_fast["clips_processed"], s_fast["bouts_processed"]), (1, 1))
+        self.assertLessEqual(calls["detect"], 15)
+        self.assertEqual(calls["pose"], 30)
+        idx_fast = json.loads((sess_dir / "pose_index.json").read_text())
+        self.assertEqual(idx_fast["bouts"]["b00001"]["pose_sig"].get("frame_stride"), 2)
+        self.assertEqual(idx_fast["bouts"]["b00001"]["pose_sig"].get("det_stride"), 3)
+        self.assertEqual(idx_fast["clips"]["r1"].get("sliced_from_bout"), "b00001")
+        with np.load(data / idx_fast["bouts"]["b00001"]["pose_file"]) as npz:
+            self.assertEqual(len(npz["frame_times"]), 30)
+            self.assertAlmostEqual(float(npz["fps"]), 15.0, places=2)
+            np.testing.assert_allclose(np.diff(npz["frame_times"]), 2.0 / 30.0, atol=1e-4)
+
+        # 2. Re-run same fast settings -> 0-work cache hit.
+        calls["detect"] = calls["pose"] = 0
+        s_hit = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=True, qa_per_session=0, frame_stride=2, det_stride=3,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual((s_hit["clips_processed"], s_hit["bouts_processed"]), (0, 0))
+        self.assertEqual(calls["detect"], 0)
+
+        # 3. Higher precision (1, 1) without --force upgrades automatically.
+        calls["detect"] = calls["pose"] = 0
+        s_full = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=True, qa_per_session=0, frame_stride=1, det_stride=1,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual((s_full["clips_processed"], s_full["bouts_processed"]), (1, 1))
+        self.assertEqual(calls["detect"], 60)
+        idx_full = json.loads((sess_dir / "pose_index.json").read_text())
+        self.assertNotIn("frame_stride", idx_full["bouts"]["b00001"]["pose_sig"])
+        self.assertNotIn("det_stride", idx_full["bouts"]["b00001"]["pose_sig"])
+
+        # 4. Re-running fast (2, 3) after (1, 1) keeps existing 30fps cache (0-work no-op).
+        calls["detect"] = calls["pose"] = 0
+        s_keep = pose.run_pose_extraction(
+            data, catalog,
+            include_bouts=True, qa_per_session=0, frame_stride=2, det_stride=3,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual((s_keep["clips_processed"], s_keep["bouts_processed"]), (0, 0))
+        self.assertEqual(calls["detect"], 0)
+
+        # 5. Low confidence during a propagated frame (step=4, t=0.267s, past 0.15s anchor window) triggers immediate detector fallback.
+        calls["detect"] = calls["pose"] = 0
+        calls["drop_on_step"] = 5
+        anchors = json.loads((sess_dir / "tracking.json").read_text())["anchors"]
+        pose.extract_clip_pose(
+            bout_path, 0.0, 0.0, 2.0, anchors, None,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+            frame_stride=2, det_stride=3,
+        )
+        det_with_drop = calls["detect"]
+        calls["detect"] = calls["pose"] = 0
+        calls["drop_on_step"] = None
+        pose.extract_clip_pose(
+            bout_path, 0.0, 0.0, 2.0, anchors, None,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+            frame_stride=2, det_stride=3,
+        )
+        det_no_drop = calls["detect"]
+        self.assertEqual(det_with_drop, det_no_drop + 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_d06_reconciles_legacy_core_stats_and_detects_custom_onnx_replacement(self):
+        sid = "WOD-20261216-01TESTD060000000000000000000"
+        data = self.dir / "data"
+        sess_dir = data / "sessions" / sid
+        (sess_dir / "clips").mkdir(parents=True)
+        (sess_dir / "poses").mkdir(parents=True)
+
+        clip_path = sess_dir / "clips/r00001.mp4"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi",
+            "-i", "testsrc2=size=160x120:rate=30:duration=0.4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", str(clip_path),
+        ], check=True)
+        (sess_dir / "rows.json").write_text(json.dumps([dict(
+            id="r1", session_id=sid, day="2026-12-16", movement="Squat",
+            start_sec=1.5, end_sec=3.5, seconds=2.0, clip=f"sessions/{sid}/clips/r00001.mp4",
+            clip_start_sec=0.0, clip_end_sec=5.0, core_offset_start=1.5, core_offset_end=3.5,
+        )]))
+        (sess_dir / "tracking.json").write_text(json.dumps({"version": 1, "anchors": []}))
+
+        # Build legacy .npz where padding [0,1.5) & [3.5,5.0) is 100% present (clip_cov=0.60) and core [1.5,3.5) is 0%.
+        ft = np.arange(0, 150, dtype=np.float32) / 30.0
+        pres = (ft < 1.5 - 1e-6) | (ft >= 3.5 - 1e-6)
+        kp_img = np.zeros((150, 17, 3), dtype=np.float32)
+        kp_img[pres, :, 2] = 0.8
+        pose_rel = f"sessions/{sid}/poses/r00001.npz"
+        np.savez_compressed(
+            data / pose_rel,
+            keypoints_img=kp_img,
+            keypoints_rel=kp_img,
+            target_bbox=np.zeros((150, 4), dtype=np.float32),
+            target_present=pres,
+            frame_times=ft,
+            fps=np.float32(30.0),
+            width=np.int32(160),
+            height=np.int32(120),
+            core_offset_start=np.float32(1.5),
+            core_offset_end=np.float32(3.5),
+            target_coverage=np.float32(0.6),
+        )
+
+        spec = pose.DEFAULT_MODELS["balanced"]
+        (sess_dir / "pose_index.json").write_text(json.dumps({
+            "version": 1, "mode": "balanced", "device": "mock",
+            "clips": {
+                "r1": {
+                    "pose_file": pose_rel,
+                    "frames": 150,
+                    "target_coverage": 0.6,
+                    "pose_sig": {
+                        "pose_version": pose.POSE_SCHEMA_VERSION,
+                        "mode": "balanced",
+                        "det_model": spec["det"],
+                        "pose_model": spec["pose"],
+                    },
+                },
+            },
+            "bouts": {},
+        }))
+        catalog = {sid: dict(session_id=sid, day="2026-12-16", status="ready", sort=1)}
+
+        def fake_detect(_frame):
+            return (
+                np.array([[16, 12, 80, 108]], dtype=np.float32),
+                np.array([0.92], dtype=np.float32),
+            )
+
+        def fake_pose(_frame, bbox):
+            cx = 0.5 * (bbox[0] + bbox[2])
+            return np.array([[cx, 20 + i * 4] for i in range(17)], dtype=np.float32), np.full((17,), 0.85, dtype=np.float32)
+
+        # 1. Cache hit must backfill core_frames, target_coverage=0.0, clip_target_coverage=0.6 without re-extracting.
+        s_bf = pose.run_pose_extraction(
+            data, catalog, qa_per_session=0,
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual(s_bf["clips_processed"], 0)
+        idx_bf = json.loads((sess_dir / "pose_index.json").read_text())
+        self.assertEqual(idx_bf["clips"]["r1"]["target_coverage"], 0.0)
+        self.assertEqual(idx_bf["clips"]["r1"]["clip_target_coverage"], 0.6)
+        self.assertEqual(idx_bf["clips"]["r1"]["core_frames"], 60)
+
+        # 2. Replacing a custom local --det-model ONNX file at the same path invalidates cache via sha256.
+        custom_det = self.dir / "custom_yolox.onnx"
+        custom_det.write_bytes(b"model-v1")
+        s_v1 = pose.run_pose_extraction(
+            data, catalog, qa_per_session=0, det_model=str(custom_det),
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual(s_v1["clips_processed"], 1)
+        idx_v1 = json.loads((sess_dir / "pose_index.json").read_text())
+        sha_v1 = idx_v1["clips"]["r1"]["pose_sig"].get("det_model_sha256")
+        self.assertTrue(sha_v1)
+
+        s_v1_hit = pose.run_pose_extraction(
+            data, catalog, qa_per_session=0, det_model=str(custom_det),
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual(s_v1_hit["clips_processed"], 0)
+
+        custom_det.write_bytes(b"model-v2-different-bytes")
+        s_v2 = pose.run_pose_extraction(
+            data, catalog, qa_per_session=0, det_model=str(custom_det),
+            detect_persons=fake_detect, estimate_pose=fake_pose,
+        )
+        self.assertEqual(s_v2["clips_processed"], 1)
+        idx_v2 = json.loads((sess_dir / "pose_index.json").read_text())
+        self.assertNotEqual(idx_v2["clips"]["r1"]["pose_sig"].get("det_model_sha256"), sha_v1)

@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -1214,6 +1215,113 @@ console.log(JSON.stringify({ restBefore, restAfter, titleAfter, cueAfter, afterW
         self.assertEqual(res["afterWarnAdvance"], 2)
         self.assertEqual(res["aProgressAfterBulk"], "5 / 5 검토")
         self.assertEqual(res["aProgressAfterUndo"], "1 / 5 검토")
+
+    def test_decisions_lock_coordinates_with_import_and_allows_pipeline_lock(self):
+        sess_dir = self.data / "sessions" / self.active
+        sess_dir.mkdir(parents=True)
+        row = dict(
+            id="r1", session_id=self.active, day="2026-12-16", movement="Squat",
+            start_sec=0.0, end_sec=1.0, seconds=1.0, clip=f"sessions/{self.active}/clips/r1.mp4",
+            black_frames_10fps=0, **{f"video_{i}": 0.125 for i in range(8)}, **dict.fromkeys(features.ACC),
+        )
+        run.write(sess_dir / "rows.json", [row])
+        cat = {self.active: dict(session_id=self.active, day="2026-12-16", status="ready", sort=1, count=1, note="ok")}
+        dec_file = self.data / "motion-decisions.json"
+        run.write(dec_file, {"version": 2, "decisions": {"r1": "accept"}})
+
+        # Holding pipeline .lock must NOT block _decisions_lock or commit_decisions.
+        with (self.data / ".lock").open("a") as p_lock:
+            fcntl.flock(p_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                run.commit_decisions(self.data, cat, dec_file, replace=False)
+                self.assertEqual(run.read(self.data / "decisions.json").get("r1"), "accept")
+            finally:
+                fcntl.flock(p_lock, fcntl.LOCK_UN)
+
+        # Holding .decisions.lock must cause _decisions_lock to time out with SourceError.
+        with (self.data / ".decisions.lock").open("a") as d_lock:
+            fcntl.flock(d_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with self.assertRaises(sources.SourceError):
+                    with run._decisions_lock(self.data, timeout=0.05):
+                        pass
+            finally:
+                fcntl.flock(d_lock, fcntl.LOCK_UN)
+
+        # Once .decisions.lock is released, commit_decisions succeeds again.
+        run.write(dec_file, {"version": 2, "decisions": {"r1": "reject"}})
+        run.commit_decisions(self.data, cat, dec_file, replace=True)
+        self.assertEqual(run.read(self.data / "decisions.json").get("r1"), "reject")
+
+    def test_n02_repair_v2_bouts_and_n04_truncated_npz_core_stats(self):
+        # N02: repair_v2_bouts via sync --upgrade-v2 --offline restores omitted overlapping rep_events
+        # without touching rows.json IDs, decisions.json, or relabels.json.
+        sess_dir = self.data / "sessions" / self.active
+        sess_dir.mkdir(parents=True)
+        rows = [
+            dict(id="r1", session_id=self.active, day="2026-12-16", movement="Squat", sample_kind="rep",
+                 start_sec=90.0, end_sec=92.0, seconds=2.0, clip="r1.mp4", black_frames_10fps=0,
+                 **{f"video_{i}": 0.125 for i in range(8)}, **dict.fromkeys(features.ACC)),
+            dict(id="r2", session_id=self.active, day="2026-12-16", movement="Squat", sample_kind="rep",
+                 start_sec=95.0, end_sec=103.0, seconds=8.0, clip="r2.mp4", black_frames_10fps=0,
+                 **{f"video_{i}": 0.125 for i in range(8)}, **dict.fromkeys(features.ACC)),
+            dict(id="r3", session_id=self.active, day="2026-12-16", movement="Deadlift", sample_kind="rep",
+                 start_sec=99.0, end_sec=101.0, seconds=2.0, clip="r3.mp4", black_frames_10fps=0,
+                 **{f"video_{i}": 0.125 for i in range(8)}, **dict.fromkeys(features.ACC)),
+            dict(id="rest1", session_id=self.active, day="2026-12-16", movement="Rest", sample_kind="rest",
+                 rest_source="observed_rest", start_sec=80.0, end_sec=85.0, seconds=5.0, clip="rest1.mp4", black_frames_10fps=0,
+                 **{f"video_{i}": 0.125 for i in range(8)}, **dict.fromkeys(features.ACC)),
+        ]
+        run.write(sess_dir / "rows.json", rows)
+        run.write(sess_dir / "source.json", {"schema_version": 2, "session_id": self.active})
+        run.write(sess_dir / "bouts.json", {
+            "version": 1,
+            "bouts": [{
+                "id": "b00001", "start_sec": 0.0, "end_sec": 102.5, "clip_start_sec": 0.0, "clip_end_sec": 104.5,
+                "owner_start_sec": 0.0, "owner_end_sec": 100.0, "movements": ["Squat"],
+                "rep_events": [dict(movement="Squat", start_sec=90.0, end_sec=92.0, local_start_sec=90.0, local_end_sec=92.0)],
+            }],
+        })
+        dec_bytes = json.dumps({"r1": "accept", "r2": "accept", "r3": "reject"})
+        rel_bytes = json.dumps({"r2": "Front Squat"})
+        (self.data / "decisions.json").write_text(dec_bytes, encoding="utf-8")
+        (self.data / "relabels.json").write_text(rel_bytes, encoding="utf-8")
+        rows_bytes_before = (sess_dir / "rows.json").read_bytes()
+        cat = {self.active: dict(session_id=self.active, day="2026-12-16", status="ready", sort=1, count=4, note="ok", source="history")}
+        args = argparse.Namespace(offline=True, limit=None, retry=False, profile=1, no_bouts=False, upgrade_v2=True)
+        with patch.object(sources, "replays", return_value={}), contextlib.redirect_stdout(io.StringIO()):
+            run.sync(self.data, cat, args)
+        repaired_bout = run.read(sess_dir / "bouts.json")["bouts"][0]
+        self.assertEqual([(e["start_sec"], e["end_sec"]) for e in repaired_bout["rep_events"]], [(90.0, 92.0), (95.0, 103.0), (99.0, 101.0)])
+        self.assertEqual(repaired_bout["movements"], ["Squat", "Deadlift"])
+        self.assertEqual((sess_dir / "rows.json").read_bytes(), rows_bytes_before)
+        self.assertEqual((self.data / "decisions.json").read_text(encoding="utf-8"), dec_bytes)
+        self.assertEqual((self.data / "relabels.json").read_text(encoding="utf-8"), rel_bytes)
+
+        # N04: truncated .npz with explicit core [1.5, 3.5) returns (0, 0.0); legacy core 0..0 falls back to full clip.
+        import struct, zipfile
+        def _npy_1d(vals, descr, fmt):
+            body = b"".join(struct.pack(fmt, v) for v in vals)
+            hdr = ("{'descr': '" + descr + "', 'fortran_order': False, 'shape': (" + str(len(vals)) + ",), }").encode("latin1")
+            pad = (16 - ((10 + len(hdr) + 1) % 16)) % 16
+            hdr = hdr + b" " * pad + b"\n"
+            return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + body
+
+        trunc_npz = self.data / "trunc.npz"
+        ft = [i / 30.0 for i in range(30)]
+        pres = [True] * 30
+        with zipfile.ZipFile(trunc_npz, "w") as zf:
+            zf.writestr("frame_times.npy", _npy_1d(ft, "<f4", "<f"))
+            zf.writestr("target_present.npy", _npy_1d(pres, "|b1", "?"))
+            zf.writestr("core_offset_start.npy", _npy_1d([1.5], "<f4", "<f"))
+            zf.writestr("core_offset_end.npy", _npy_1d([3.5], "<f4", "<f"))
+        self.assertEqual(run._npz_core_stats(trunc_npz, {}), (0, 0.0))
+
+        legacy_npz = self.data / "legacy.npz"
+        with zipfile.ZipFile(legacy_npz, "w") as zf:
+            zf.writestr("frame_times.npy", _npy_1d(ft, "<f4", "<f"))
+            zf.writestr("target_present.npy", _npy_1d(pres, "|b1", "?"))
+        self.assertEqual(run._npz_core_stats(legacy_npz, {}), (30, 1.0))
 
 
 ORIGINAL_REPLAYS = sources.replays

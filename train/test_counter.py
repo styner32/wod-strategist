@@ -373,7 +373,7 @@ class CounterModelTests(unittest.TestCase):
             "tensors": counter.load_bout_tensors(b_tr, self.data, pm_tr["pose_file"]),
             "owner_local_start": 0.0, "owner_local_end": 8.0, "end_inclusive": True,
         }]
-        _, c1, m1, _, _ = counter._prepare_counter_train(raw_tr, {"accept"}, 3)
+        _, c1, m1, _, _, _ = counter._prepare_counter_train(raw_tr, {"accept"}, 3)
         self.assertEqual(c1, ["Rest", "Squat"])
         self.assertAlmostEqual(m1["Squat"], 1.0, places=3)
         # Held-out bout containing unseen class 'Long' is excluded cleanly.
@@ -499,3 +499,123 @@ class CounterModelTests(unittest.TestCase):
         )
         agg = counter._aggregate_bout_metrics([ev_a, ev_b], [])
         self.assertAlmostEqual(agg["frame_macro_f1"], 0.6000, places=4)
+
+    def test_d03_occluded_reps_excluded_from_eligibility_and_medians(self):
+        # Exact D03 scenario: 12s clip, owner [2, 10], visible only [2, 4] (25% > 20%).
+        # Three accepted Squat reps at 4.5-5.5, 6.5-7.5, 8.5-9.5 are 100% occluded.
+        sid = "WOD-20261218-01D03TEST00000000000000000"
+        sdir = self.data / "sessions" / sid
+        (sdir / "poses/bouts").mkdir(parents=True)
+        ft = np.arange(0.0, 12.0, 1.0 / 30.0, dtype=np.float32)
+        pres = (ft >= 2.0) & (ft <= 4.0)
+        kp = np.zeros((len(ft), 17, 3), dtype=np.float32)
+        kp[pres, :, 2] = 0.9
+        pose_rel = f"sessions/{sid}/poses/bouts/b00001.npz"
+        np.savez_compressed(
+            self.data / pose_rel,
+            keypoints_rel=kp,
+            target_present=pres,
+            frame_times=ft,
+            target_coverage=np.float32(0.25),
+        )
+        rep_events = [
+            dict(movement="Squat", start_sec=s, end_sec=e, local_start_sec=s, local_end_sec=e)
+            for s, e in ((4.5, 5.5), (6.5, 7.5), (8.5, 9.5))
+        ]
+        (sdir / "bouts.json").write_text(json.dumps({
+            "version": 1,
+            "bouts": [dict(
+                id="b00001", start_sec=2.0, end_sec=10.0, clip_start_sec=0.0, clip_end_sec=12.0,
+                owner_start_sec=2.0, owner_end_sec=10.0, rep_events=rep_events, acc_file="",
+            )],
+        }))
+        rows = [
+            dict(id=f"r{i}", session_id=sid, day="2026-12-18", movement="Squat",
+                 decision="accept", start_sec=s, end_sec=e, bout_id="b00001")
+            for i, (s, e) in enumerate(((4.5, 5.5), (6.5, 7.5), (8.5, 9.5)))
+        ]
+        cat = {sid: dict(session_id=sid, day="2026-12-18", status="ready")}
+        pose_bouts = {sid: {"b00001": {"pose_file": pose_rel}}}
+        with redirect_stdout(io.StringIO()):
+            summary = counter.train_counter(
+                rows, self.data, cat, pose_bouts, self.models,
+                epochs=1, batch_size=2, device="cpu", min_class_samples=3, export_onnx=False,
+            )
+        self.assertEqual(summary["selected_bouts"], 0)
+        self.assertEqual(summary["classes"], [])
+        self.assertEqual(summary["skipped_occluded_reps"], {"Squat": 3})
+
+        # Partial occlusion: 2 visible reps (dur=1.0s each) + 1 occluded rep (dur=10.0s) -> median must be 1.0s.
+        t_grid = np.arange(0.0, 12.0, 1.0 / counter.TARGET_FPS, dtype=np.float32)
+        pres_grid = (t_grid >= 0.0) & (t_grid <= 4.0)
+        raw_item = {
+            "owner_local_start": 0.0,
+            "owner_local_end": 12.0,
+            "end_inclusive": True,
+            "tensors": {"frame_times": t_grid, "target_present": pres_grid.astype(np.float32)},
+            "reps": [
+                dict(movement="Squat", decision="accept", local_start_sec=0.5, local_end_sec=1.5),
+                dict(movement="Squat", decision="accept", local_start_sec=2.0, local_end_sec=3.0),
+                dict(movement="Squat", decision="accept", local_start_sec=5.0, local_end_sec=11.0),
+            ],
+        }
+        prep, cls, med, _, _, occ = counter._prepare_counter_train([raw_item], {"accept"}, min_class_samples=2)
+        self.assertEqual(len(prep), 1)
+        self.assertEqual(cls, ["Rest", "Squat"])
+        self.assertAlmostEqual(med["Squat"], 1.0, places=3)
+        self.assertEqual(occ, {"Squat": 1})
+
+    def test_d08_separates_supported_only_metrics_and_masked_false_positives(self):
+        true_reps = [
+            dict(movement="Squat", decision="accept", local_start_sec=1.0, local_end_sec=2.0),
+            dict(movement="Deadlift", decision="accept", local_start_sec=4.0, local_end_sec=5.0),
+            dict(movement="Squat", decision="reject", local_start_sec=6.0, local_end_sec=7.0),
+        ]
+        decoded = {
+            "segments": [dict(movement="Squat", rep_times=[1.5, 4.5, 6.5])],
+            "total_reps": 3,
+        }
+        ev = counter.evaluate_bout_prediction(
+            decoded, true_reps, np.array([0, 1]), np.array([0, 1]), np.array([1.0, 1.0]),
+            ["Rest", "Squat"], {"Squat": 1.0},
+        )
+        agg = counter._aggregate_bout_metrics([ev], ["Rest", "Squat"])
+        self.assertAlmostEqual(agg["rep_mae"], 2.0, places=4)
+        self.assertAlmostEqual(agg["supported_only"]["rep_mae"], 0.0, places=4)
+        self.assertAlmostEqual(agg["supported_only"]["timing_f1"], 1.0, places=4)
+        self.assertEqual(agg["masked_false_positives"], {
+            "total": 2,
+            "on_unsupported": 1,
+            "on_rejected": 1,
+            "by_predicted_movement": {"Squat": 2},
+        })
+
+    def test_n02_resolve_bout_reps_recovers_missing_overlapping_reps_from_rows(self):
+        # Older v2 bout exported only 1 rep (90-92s) and omitted 95-103s and straddling 99-101s.
+        bout = {
+            "id": "b00001",
+            "start_sec": 0.0,
+            "end_sec": 102.5,
+            "clip_start_sec": 0.0,
+            "clip_end_sec": 104.5,
+            "rep_events": [
+                dict(movement="Squat", start_sec=90.0, end_sec=92.0, local_start_sec=90.0, local_end_sec=92.0),
+            ],
+        }
+        rows = [
+            dict(id="r1", movement="Squat", original_movement="Squat", decision="accept", start_sec=90.0, end_sec=92.0, bout_id="b00001"),
+            dict(id="r2", movement="Squat", original_movement="Squat", decision="accept", start_sec=95.0, end_sec=103.0, bout_id="b00001"),
+            dict(id="r3", movement="Squat", original_movement="Squat", decision="accept", start_sec=99.0, end_sec=101.0, bout_id="b00002"),
+            dict(id="rest1", movement="Rest", original_movement="Rest", decision="accept", start_sec=80.0, end_sec=85.0, rest_source="observed_rest"),
+        ]
+        resolved = counter.resolve_bout_reps(bout, rows)
+        self.assertEqual([(r["start_sec"], r["end_sec"]) for r in resolved], [(90.0, 92.0), (95.0, 103.0), (99.0, 101.0)])
+        t_grid = np.arange(0.0, 104.5, 1.0 / counter.TARGET_FPS, dtype=np.float32)
+        tg = counter.build_bout_targets(
+            t_grid, np.ones_like(t_grid), resolved, {"Rest": 0, "Squat": 1},
+            owner_local_start=0.0, owner_local_end=100.0, end_inclusive=False,
+        )
+        straddle = (t_grid >= 99.0) & (t_grid < 100.0) & (tg["cls_mask"] > 0.5)
+        self.assertTrue(np.any(straddle))
+        self.assertTrue(np.all(tg["cls_target"][straddle] == 1))
+        self.assertTrue(np.all(tg["count_mask"][straddle] == 0.0))
