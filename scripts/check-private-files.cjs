@@ -3,6 +3,11 @@
 const { execFileSync } = require('node:child_process');
 
 const privatePaths = [
+  // Training inputs, review decisions and models must stay local, even with git add -f.
+  /^train\/data(?:\/|$)/i,
+  /^api\/tmp\/(?:formbuddy-motion(?:-v1)?|live-replay)(?:\/|$)/i,
+  /(^|\/)motion-decisions(?:\s*\(\d+\)|-\d+)?\.json$/i,
+
   // MCP clients and copied desktop/CLI configuration; templates have different names.
   /(^|\/)(?:\.mcp|mcp|mcp_config|mcp-config|mcp_settings|cline_mcp_settings)\.json$/i,
   /(^|\/)claude_desktop_config\.json$/i,
@@ -46,7 +51,7 @@ try {
   }).toString('utf8').split('\0').filter(Boolean);
   const blocked = [...new Set(paths)].filter((name) => privatePaths.some((rule) => rule.test(name)));
   if (blocked.length > 0) {
-    console.error('Commit blocked: private settings, credentials, or agent history are in the Git index:');
+    console.error('Commit blocked: private settings, credentials, training data or agent history found in the Git index.');
     for (const name of blocked) console.error(`  ${JSON.stringify(name)}`);
     console.error('Keep these files local and remove them from the index. Share an example/template instead.');
     process.exitCode = 1;

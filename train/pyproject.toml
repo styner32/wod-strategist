@@ -1,0 +1,32 @@
+[project]
+name = "wod-strategist-train"
+version = "0.2.0"
+description = "Local motion review, pose extraction, and temporal model training for FormBuddy"
+requires-python = ">=3.11,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+# All optional stacks use permissive licenses (BSD / MIT / Apache 2.0). Never add AGPL packages such as ultralytics.
+ml = [
+    "torch",
+    "numpy",
+    "scipy",
+    "scikit-learn",
+    "onnx",
+    "onnxscript",
+]
+pose = [
+    "rtmlib",
+    "onnxruntime",
+    "supervision",
+    "trackers",
+]
+mediapipe = [
+    "mediapipe",
+]
+detr = [
+    "rfdetr",
+]
+
+[tool.uv]
+package = false

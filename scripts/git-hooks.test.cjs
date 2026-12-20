@@ -76,9 +76,13 @@ test('real commits reject known private paths, including forced and nested addit
     '.mcp.json', '.vscode/mcp.json', '.agents/plugins/stitch/mcp_config.json',
     'api/.cursor/mcp.json', 'api/.env', 'api/.env.docker', '.env.local', '.env.live.local',
     'api/gcp-key.json', '.antigravitycli/state.json',
+    'train/data/1/features.csv', 'train/data/1/decisions.json', 'train/data/1/models/reviewed.json',
+    'train/data/1/sessions/sample/clips/r00001.mp4', 'train/data/1/review.html',
+    'api/tmp/formbuddy-motion-v1/samples/features.csv', 'api/tmp/live-replay/runs/sample/sensor.ndjson',
+    'motion-decisions.json', 'motion-decisions (1).json', 'nested/motion-decisions-2.json',
     'space tab\tline\nfolder/.CLAUDE/SETTINGS.LOCAL.JSON',
   ];
-  f.write('.gitignore', '.claude/\n.env*\n');
+  f.write('.gitignore', '.claude/\n.env*\n/train/data/\n');
   for (const name of names) f.write(name);
   f.ok(f.git('add', '-f', '--', '.gitignore', ...names));
   const before = f.ok(f.git('ls-files', '--stage', '-z')).stdout;
@@ -96,6 +100,7 @@ test('shared editor settings, instructions, skills, and templates can be committ
     '.copilot/config.json.example',
     '.agents/plugins/stitch/mcp_config.example.json', 'opencode.example.json',
     'api/.env.example', 'api/.env.test', 'web/.env.production', 'src/settings.json', 'src/auth.json',
+    'train/run.py', 'train/test_run.py', 'train/review.html', 'train/README.md',
   ];
   for (const name of names) f.write(name, 'shared fixture\n');
   f.ok(f.git('add', '--', ...names));
@@ -259,4 +264,14 @@ test('pre-commit recovers Node.js from NVM_DIR when node is absent from PATH', (
       HOME: path.join(f.root, 'no-home'),
     },
   }));
+});
+
+test('repository .gitignore ignores motion-decisions exports and hook blocks forced staging', (t) => {
+  const f = fixture(t);
+  fs.copyFileSync(path.join(sourceRoot, '.gitignore'), path.join(f.root, '.gitignore'));
+  const names = ['motion-decisions.json', 'motion-decisions (1).json', 'motion-decisions-2.json'];
+  for (const name of names) f.write(name);
+  assert.notEqual(f.git('add', '--', ...names).status, 0);
+  f.ok(f.git('add', '-f', '--', ...names));
+  f.blocked(f.git('commit', '-m', 'must block forced motion-decisions'), names);
 });

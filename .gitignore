@@ -55,6 +55,14 @@ infra/.terraform.tfstate.lock.info
 # gcp key
 api/gcp-key.json
 
+# Local FormBuddy recordings, annotations and fitted models
+/train/data/
+/train/__pycache__/
+/train/.venv/
+motion-decisions.json
+motion-decisions (*).json
+motion-decisions-*.json
+
 # antigravity
 .antigravitycli
 .agents/plugins/stitch/mcp_config.json

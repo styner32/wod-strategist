@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+:root {
+  --ink: #132b40;
+  --sub: #516578;
+  --line: #d8e2ec;
+  --blue: #1a53be;
+  --ok: #076851;
+  --no: #a13722;
+  --wash: #eff3f8;
+  --amber: #8a5300;
+}
+
+@layer base {
+  body {
+    background: #f4f7fb;
+    color: var(--ink);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    letter-spacing: -0.02em;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  a:focus-visible {
+    outline: 3px solid #668ef8;
+    outline-offset: 2px;
+  }
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(13, 28, 43, 0.45);
+}
