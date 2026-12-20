@@ -17,7 +17,7 @@ import (
 const (
 	preferredTestOpenAIBase = "https://api.openai.com/v1"
 	preferredTestGeminiBase = testGeminiBaseURL
-	preferredTestGeminiPath = "/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent"
+	preferredTestGeminiPath = "/v1beta/models/" + gemini.ModelHelium + ":generateContent"
 	preferredTestOpenAIKey  = "sk-test"
 	preferredTestGeminiKey  = testGeminiAPIKey
 )
@@ -54,7 +54,7 @@ func mockOpenAISuccess(transport *testhelpers.MockTransport, model, text string)
 }
 
 func mockGeminiTextSuccess(transport *testhelpers.MockTransport, text string) {
-	mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, text)
+	mockGeminiGenerateContent(transport, gemini.ModelHelium, text)
 }
 
 var _ = Describe("Validate", func() {
@@ -122,7 +122,7 @@ var _ = Describe("callTextClient", func() {
 		out, usage, err := w.parseText(context.Background(), "fallback-prompt")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("gemini-fallback"))
-		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(usage.Model).To(Equal(gemini.ModelHelium))
 		Expect(oaTransport.Verify()).To(Succeed())
 		Expect(gemTransport.Verify()).To(Succeed())
 		oaBeforeCancel := len(oaTransport.Requests())
@@ -165,7 +165,7 @@ var _ = Describe("callTextClient", func() {
 		out, usage, err := w.parseText(context.Background(), "prompt")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("gemini-primary"))
-		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(usage.Model).To(Equal(gemini.ModelHelium))
 		Expect(oaTransport.Requests()).To(BeEmpty())
 
 		out, usage, err = w.parseTextReasoning(context.Background(), "heavy-fallback")
@@ -189,7 +189,7 @@ var _ = Describe("callTextClient", func() {
 		out, usage, err := w.parseTextReasoning(context.Background(), "prompt")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("gemini-only"))
-		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(usage.Model).To(Equal(gemini.ModelHelium))
 		Expect(gemTransport.Verify()).To(Succeed())
 	})
 
@@ -240,7 +240,7 @@ var _ = Describe("callTextClient", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(Equal("gemini-fallback"))
-		Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(usage.Model).To(Equal(gemini.ModelHelium))
 		Expect(recorded).To(HaveLen(1))
 		Expect(recorded[0].Model).To(Equal(openai.ModelGPT63Astra))
 		Expect(recorded[0].TotalTokens).To(Equal(int32(900)))
@@ -268,7 +268,7 @@ var _ = Describe("callTextClient", func() {
 		Expect(out).To(Equal("astra-fallback"))
 		Expect(usage.Model).To(Equal(openai.ModelGPT63Astra))
 		Expect(recorded).To(HaveLen(1))
-		Expect(recorded[0].Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(recorded[0].Model).To(Equal(gemini.ModelHelium))
 		Expect(recorded[0].TotalTokens).To(Equal(int32(333)))
 		Expect(oaTransport.Verify()).To(Succeed())
 		Expect(gemTransport.Verify()).To(Succeed())

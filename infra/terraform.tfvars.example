@@ -35,6 +35,7 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate" for all five.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk" for all six.
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
+# Add media:prepare_chunk after migration 000068, queue provisioning and the API and both worker rollouts.
 cloud_tasks_enabled_types = ""

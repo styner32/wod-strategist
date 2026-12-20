@@ -61,6 +61,12 @@ make live-test WOD=diane
 make live-test FIXTURE=diane
 make live-test WOD=grace ARGS='--analysis-timeout=45m'
 
+# 같은 세션에서 일반 영상 분석과 Agentic 하이라이트의 Helium 사용을 검증
+LIVE_TEST_LIGHT_MODEL=gemini-helium make test-live WOD=grace
+
+# 모든 원본 청크와 병합용 변환 작업의 Cloud Tasks 처리 확인
+LIVE_TEST_PREPARE_CHUNK_BACKEND=cloud_tasks make test-live WOD=grace
+
 # 요약을 처리한 워커가 Cloud Tasks HTTP 워커인지 함께 검증
 LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
 
@@ -77,7 +83,11 @@ make live-test ARGS='-h'
 
 - 입력 재생은 선택한 fixture의 capture 길이를 그대로 따른다(`grace` 약 5분, `diane` 약 7분 5초). 각 조각의 capture 종료 시각까지 기다린 뒤 영상과 quality-filtered peak BPM을 전송한다. 마지막 조각 뒤 `calculation_version:3` 센서를 업로드하고, 완료된 timeline을 확인한 다음 merge를 요청한다. 이 순서는 센서 처리가 끝나기 전에 `activity:review`가 실행되는 경합을 막는다.
 - 기본 polling 간격은 5초, 센서 완료 대기는 5분이다. merge 이후 본 분석과 후속 요약, 선택한 자막 생성 대기가 30분을 공유한다. `--poll-interval`, `--sensor-timeout`, `--analysis-timeout`, `--output-dir`로 조절한다.
+- `LIVE_TEST_PREPARE_CHUNK_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 본 분석 완료 후 `GET /sessions/:id/analysis`를 한 번 호출해 `chunk_preparation` 집계를 검증한다. 원본 준비 완료 수(`native_ready`)는 업로드 영수증 수와 일치해야 하며 병합용 변환을 포함한 전체 작업(`total`)이 지정한 백엔드에서 완료되어야 한다. 보고서에는 두 수치와 `cloud_tasks_ready`, `redis_ready`를 기록한다. 옵션을 생략하면 이 단계와 추가 조회를 건너뛴다.
 - `analysis_summary` 단계는 `GET /sessions/:id/agentic-highlights`에서 완료된 요약의 `run_id`와 `result.overview`를 확인한다. Agentic 추가 분석이 진행 중이면 후속 요약까지 기다리고 `report.json`의 `analysis.analysis_summary`를 최신 결과로 갱신한다. `failed`와 `interrupted`는 즉시 실패한다.
+- `LIVE_TEST_LIGHT_MODEL=gemini-helium`은 이미 배포된 모델을 검증한다. 워커의 선택을 바꾸지 않는다. 로컬 빌드의 `gemini.DefaultLightModel`과 다른 값을 주면 유료 작업을 시작하기 전에 중단한다. API, worker, worker_http를 같은 코드로 배포한 뒤 실행한다. 큐 검증 옵션과 조합할 수 있다.
+- 이 옵션은 Agentic 실행과 후속 요약의 연결, 전체 하이라이트 완료와 정리, 모델·MEDIUM·LOW, 항목별 AGENTIC 모드, 한 항목 이상에서 실제 영상 도구 호출과 응답을 요구한다. 하이라이트가 없거나 도구를 쓰지 않으면 검증에 실패한다.
+- `model_usage` 단계에서 `GET /sessions/:id/cost?profile_id=10`의 `by_task_type[].model_tokens`를 읽어 `report.json`의 `model_tokens`에 기록한다. 일반 영상 작업(청크·리뷰·Pass 2·인덱싱·분류·시작점·검증) 중 하나 이상과 `highlight:agentic`에서 각각 기대 모델의 양수 토큰이 필요하다. OpenAI 그리드와 Carbon 세그먼트는 함께 허용한다. 이 재생으로 실제 WARMUP 경로나 모든 분기의 동작을 보장할 수 없다.
 - `LIVE_TEST_SUMMARY_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 워커가 처리 시작 시 기록한 `execution_backend`가 누락되거나 다를 때 실패한다. 생략하면 요약 결과만 필수다. 센서와 Activity Review의 큐 경로는 HTTP 워커 로그에서 별도로 확인한다.
 - `LIVE_TEST_ENRICHMENT_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 같은 제한 시간 안에 Agentic 실행의 `execution_backend`, 하이라이트 1개 이상과 전 항목 `completed`, 정리 완료(`cleanup_pending`과 `cleanup_failed` 모두 false), 해당 실행과 `agentic_run_id`가 일치하는 `stage=agentic` 요약까지 확인한다. 기능이 꺼져 있거나 유효한 하이라이트가 없으면 검증에 실패한다. 보고서의 `enrichment`에 실행 ID, 상태, 백엔드, 정리 및 항목별 상태를 기록한다. 요약 백엔드는 `LIVE_TEST_SUMMARY_BACKEND`로 독립 지정한다.
 - `LIVE_TEST_HARDSUB_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `GET /sessions/:id/hardsub-status?profile_id=10`으로 자동 생성된 자막 작업을 기다린다. 같은 `run_id`로 `completed`, 지정한 `execution_backend`, `available=true`, TTS 꺼짐을 확인한다. `failed`, `skipped`, 대기 중 실행 교체는 즉시 실패한다. 요약·하이라이트 검증 옵션과 함께 사용할 수 있다.

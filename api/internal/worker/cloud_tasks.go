@@ -47,33 +47,35 @@ type CloudTasksTaskEnvelope struct {
 
 // CloudTasksConfig configures selective routing of asynq tasks to Google Cloud Tasks.
 type CloudTasksConfig struct {
-	EnabledTypes        []string
-	QueuePath           string
-	SensorQueuePath     string
-	SummaryQueuePath    string
-	EnrichmentQueuePath string
-	HardSubQueuePath    string
-	TargetURL           string
-	ServiceAccount      string
-	Logger              *zap.Logger
-	EnqueueTimeout      time.Duration
+	EnabledTypes          []string
+	QueuePath             string
+	SensorQueuePath       string
+	SummaryQueuePath      string
+	EnrichmentQueuePath   string
+	HardSubQueuePath      string
+	PrepareChunkQueuePath string
+	TargetURL             string
+	ServiceAccount        string
+	Logger                *zap.Logger
+	EnqueueTimeout        time.Duration
 }
 
 // RoutingQueueClient selectively dispatches configured task types to Google Cloud Tasks
 // and delegates non-enabled task types to the underlying Redis Asynq QueueClient.
 // Cloud Tasks-enabled task types never fall back to Redis Asynq.
 type RoutingQueueClient struct {
-	fallback            QueueClient
-	tasksService        *cloudtasks.Service
-	enabledTypes        map[string]bool
-	queuePath           string
-	sensorQueuePath     string
-	summaryQueuePath    string
-	enrichmentQueuePath string
-	hardSubQueuePath    string
-	serviceAccount      string
-	enqueueTimeout      time.Duration
-	logger              *zap.Logger
+	fallback              QueueClient
+	tasksService          *cloudtasks.Service
+	enabledTypes          map[string]bool
+	queuePath             string
+	sensorQueuePath       string
+	summaryQueuePath      string
+	enrichmentQueuePath   string
+	hardSubQueuePath      string
+	prepareChunkQueuePath string
+	serviceAccount        string
+	enqueueTimeout        time.Duration
+	logger                *zap.Logger
 
 	mu        sync.RWMutex
 	targetURL string
@@ -100,18 +102,19 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 	}
 
 	return &RoutingQueueClient{
-		fallback:            fallback,
-		tasksService:        tasksService,
-		enabledTypes:        enabled,
-		queuePath:           strings.TrimSpace(cfg.QueuePath),
-		sensorQueuePath:     strings.TrimSpace(cfg.SensorQueuePath),
-		summaryQueuePath:    strings.TrimSpace(cfg.SummaryQueuePath),
-		enrichmentQueuePath: strings.TrimSpace(cfg.EnrichmentQueuePath),
-		hardSubQueuePath:    strings.TrimSpace(cfg.HardSubQueuePath),
-		targetURL:           strings.TrimSpace(cfg.TargetURL),
-		serviceAccount:      strings.TrimSpace(cfg.ServiceAccount),
-		enqueueTimeout:      enqueueTimeout,
-		logger:              logger,
+		fallback:              fallback,
+		tasksService:          tasksService,
+		enabledTypes:          enabled,
+		queuePath:             strings.TrimSpace(cfg.QueuePath),
+		sensorQueuePath:       strings.TrimSpace(cfg.SensorQueuePath),
+		summaryQueuePath:      strings.TrimSpace(cfg.SummaryQueuePath),
+		enrichmentQueuePath:   strings.TrimSpace(cfg.EnrichmentQueuePath),
+		hardSubQueuePath:      strings.TrimSpace(cfg.HardSubQueuePath),
+		prepareChunkQueuePath: strings.TrimSpace(cfg.PrepareChunkQueuePath),
+		targetURL:             strings.TrimSpace(cfg.TargetURL),
+		serviceAccount:        strings.TrimSpace(cfg.ServiceAccount),
+		enqueueTimeout:        enqueueTimeout,
+		logger:                logger,
 	}
 }
 
@@ -135,6 +138,8 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.enrichmentQueuePath
 	case TypeGenerateHardSub:
 		return r.hardSubQueuePath
+	case TypePrepareRecordingChunk:
+		return r.prepareChunkQueuePath
 	default:
 		return ""
 	}
@@ -214,6 +219,10 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 // An outbox can pin a run to Cloud Tasks before its producer flag is disabled.
 // Follow-up phases must use that same backend while the queue drains.
 func (r *RoutingQueueClient) enqueueCloudTask(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
+	return r.enqueueCloudTaskContext(context.Background(), task, opts...)
+}
+
+func (r *RoutingQueueClient) enqueueCloudTaskContext(ctx context.Context, task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	if r == nil {
 		return nil, ErrCloudTasksConfigIncomplete
 	}
@@ -288,7 +297,7 @@ func (r *RoutingQueueClient) enqueueCloudTask(task *asynq.Task, opts ...asynq.Op
 		ctTask.Name = queuePath + "/tasks/" + sanitizedID
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), r.enqueueTimeout)
+	ctx, cancel := context.WithTimeout(ctx, r.enqueueTimeout)
 	defer cancel()
 
 	created, err := r.tasksService.Projects.Locations.Queues.Tasks.Create(

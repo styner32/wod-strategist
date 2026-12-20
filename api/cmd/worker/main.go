@@ -83,21 +83,22 @@ func main() {
 	// Recovery and in-flight enrichment runs outlive their producer flags.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" ||
 		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
-		cfg.CloudTasksHardSubQueuePath != "" {
+		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
-			EnabledTypes:        cfg.CloudTasksEnabledTypes,
-			QueuePath:           cfg.CloudTasksQueuePath,
-			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
-			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
-			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
-			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
-			TargetURL:           cfg.CloudTasksTargetURL,
-			ServiceAccount:      cfg.CloudTasksServiceAccount,
-			Logger:              logger.Log,
+			EnabledTypes:          cfg.CloudTasksEnabledTypes,
+			QueuePath:             cfg.CloudTasksQueuePath,
+			SensorQueuePath:       cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath:      cfg.CloudTasksSummaryQueuePath,
+			EnrichmentQueuePath:   cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:      cfg.CloudTasksHardSubQueuePath,
+			PrepareChunkQueuePath: cfg.CloudTasksPrepareChunkQueuePath,
+			TargetURL:             cfg.CloudTasksTargetURL,
+			ServiceAccount:        cfg.CloudTasksServiceAccount,
+			Logger:                logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
@@ -106,6 +107,7 @@ func main() {
 			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
 			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
+			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

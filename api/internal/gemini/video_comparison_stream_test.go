@@ -181,17 +181,26 @@ var _ = Describe("Streaming video comparison", func() {
 		Expect(u.ThoughtSummary).To(Equal("private thought"))
 	})
 
-	It("AnalyzeHighlightAgentic forces MEDIUM thinking, LOW media resolution, and MaxOutputTokens cap", func() {
-		transport.New(base).Post(path).
+	DescribeTable("AnalyzeHighlightAgentic uses the run model with bounded AGENTIC settings", func(model string) {
+		transport.New(base).Post("/v1beta/models/"+model+":streamGenerateContent?alt=sse").
 			MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
 			MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).
 			MatchBodyContains(`"mediaProcessing":"AGENTIC"`).
 			MatchBodyContains(`"maxOutputTokens":12288`).
-			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(last))
-		r := newClient(transport).AnalyzeHighlightAgentic(context.Background(), base+"/files/f", "video/mp4", "observe highlight")
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte(first + last))
+		client := newClient(transport)
+		r := client.AnalyzeHighlightAgentic(context.Background(), base+"/files/f", "video/mp4", "observe highlight", model)
 		Expect(r.Outcome).To(Equal("completed"))
 		Expect(r.HTTPAttempts).To(Equal(1))
-	})
+		Expect(r.AgenticObserved).To(BeTrue())
+		Expect(string(r.Request)).NotTo(ContainSubstring("videoMetadata"))
+		Expect(string(r.Request)).NotTo(ContainSubstring("thinkingBudget"))
+		Expect(client.Model()).To(Equal(ModelHydrogen4))
+		Expect(client.thinkingLevel).To(Equal("HIGH"))
+	},
+		Entry("Helium", ModelHelium),
+		Entry("in-flight Hydrogen", ModelHydrogen4),
+	)
 
 	It("falls back to WithMaxOutputTokens in compareVideoModeStream and lets explicit opts override it", func() {
 		transport.New(base).Post(path).

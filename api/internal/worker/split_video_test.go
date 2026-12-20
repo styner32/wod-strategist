@@ -180,7 +180,7 @@ var _ = Describe("analyzeChunkInline", func() {
 				"state": "ACTIVE",
 			})
 		transport.New(baseURL).
-			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			Post("/v1beta/models/"+gemini.ModelHelium+":generateContent").
 			MatchHeader("X-Goog-Api-Key", apiKey).
 			Reply(http.StatusOK).
 			JSON(map[string]any{

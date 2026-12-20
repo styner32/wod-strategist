@@ -104,17 +104,20 @@ var _ = Describe("Carbon and Gemini 4 generation", func() {
 		Expect(transport.Requests()).To(HaveLen(1))
 	})
 
-	It("routes indexing and text parsing to Hydrogen without thinkingBudget", func() {
-		for range 2 {
-			transport.New(baseURL).Post("/v1beta/models/" + ModelHydrogen4 + ":generateContent").Reply(200).
+	It("routes indexing, text and image parsing to Helium without thinkingBudget", func() {
+		for range 3 {
+			transport.New(baseURL).Post("/v1beta/models/" + ModelHelium + ":generateContent").Reply(200).
 				BodyString(`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}]}`)
 		}
 		_, usage, err := client.IndexVideo(context.Background(), baseURL+"/files/video", "video/mp4", "index")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(usage.Model).To(Equal(ModelHydrogen4))
+		Expect(usage.Model).To(Equal(ModelHelium))
 		_, usage, err = client.ParseText(context.Background(), "summarize")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(usage.Model).To(Equal(ModelHydrogen4))
+		Expect(usage.Model).To(Equal(ModelHelium))
+		_, usage, err = client.ParseImage(context.Background(), []byte{0xff, 0xd8, 0xff, 0xd9}, "image/jpeg", "read WOD")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(usage.Model).To(Equal(ModelHelium))
 		for _, request := range transport.Requests() {
 			Expect(string(request.Body)).NotTo(ContainSubstring("thinkingBudget"))
 			var body map[string]any
@@ -151,27 +154,25 @@ var _ = Describe("Carbon and Gemini 4 generation", func() {
 		Expect(body).To(ContainSubstring(`"mediaResolution":"MEDIA_RESOLUTION_MEDIUM"`))
 	})
 
-	It("honors an explicit thinking level while stripping the unsupported budget on Carbon and Hydrogen", func() {
-		config := &genai.GenerateContentConfig{ThinkingConfig: &genai.ThinkingConfig{
-			ThinkingLevel: genai.ThinkingLevelMedium, ThinkingBudget: genai.Ptr(int32(4096)),
-		}}
-		transport.New(baseURL).Post("/v1beta/models/" + ModelCarbon4 + ":generateContent").Reply(200).
+	DescribeTable("keeps the supplied thinking level and strips the unsupported budget", func(model string) {
+		config := &genai.GenerateContentConfig{
+			ThinkingConfig: &genai.ThinkingConfig{
+				ThinkingLevel:  genai.ThinkingLevelMedium,
+				ThinkingBudget: genai.Ptr(int32(4096)),
+			},
+		}
+		transport.New(baseURL).Post("/v1beta/models/" + model + ":generateContent").Reply(200).
 			BodyString(`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}]}`)
-		_, _, err := client.generateContent(context.Background(), ModelCarbon4, genai.Text("analyze"), config)
+		_, _, err := client.generateContent(context.Background(), model, genai.Text("analyze"), config)
 		Expect(err).NotTo(HaveOccurred())
 		body := string(transport.Requests()[0].Body)
 		Expect(body).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
 		Expect(body).NotTo(ContainSubstring("thinkingBudget"))
 		Expect(config.ThinkingConfig.ThinkingBudget).NotTo(BeNil(), "do not mutate caller configuration")
 		Expect(config.MaxOutputTokens).To(BeZero())
-
-		transport.New(baseURL).Post("/v1beta/models/" + ModelHydrogen4 + ":generateContent").Reply(200).
-			BodyString(`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}]}`)
-		_, _, err = client.generateContent(context.Background(), ModelHydrogen4, genai.Text("analyze"), config)
-		Expect(err).NotTo(HaveOccurred())
-		hBody := string(transport.Requests()[1].Body)
-		Expect(hBody).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
-		Expect(hBody).NotTo(ContainSubstring("thinkingBudget"))
-		Expect(config.ThinkingConfig.ThinkingBudget).NotTo(BeNil(), "do not mutate caller configuration")
-	})
+	},
+		Entry("Carbon", ModelCarbon4),
+		Entry("Hydrogen", ModelHydrogen4),
+		Entry("Helium", ModelHelium),
+	)
 })

@@ -102,6 +102,8 @@ func resolveReanalysisModelWithDefault(raw string, defaultModel string) string {
 		return gemini.ModelNeon4
 	case "hydrogen", "hydrogen4", "gemini-4-hydrogen":
 		return gemini.ModelHydrogen4
+	case "helium", gemini.ModelHelium:
+		return gemini.ModelHelium
 	default:
 		return fallback
 	}

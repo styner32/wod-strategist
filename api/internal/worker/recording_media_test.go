@@ -113,7 +113,8 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 	It("schedules incompatible audio preparation from the original generation", func() {
 		run := newRun("WAITING_PREPARATION")
 		profile := chunkStreamProfile{Width: 64, Height: 64, DisplayWidth: 64, DisplayHeight: 64, VideoCodec: "h264", PixFmt: "yuv420p", VideoTimeBase: "1/30000", VideoTimescale: 30000}
-		first, _ := newChunk(run, 1, profile, recordingConcatProfile{64, 64, false})
+		first, native := newChunk(run, 1, profile, recordingConcatProfile{64, 64, false})
+		Expect(database.Model(&native).Update("use_cloud_tasks", true).Error).To(Succeed())
 		profile.HasAudio = true
 		profile.AudioCodec = "aac"
 		profile.SampleRate = 44100
@@ -125,6 +126,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		Expect(database.Where("run_id = ? AND state = ?", run.ID, "PENDING").Find(&pending).Error).To(Succeed())
 		Expect(pending).To(HaveLen(1))
 		Expect(pending[0].ChunkID).To(Equal(first.ID))
+		Expect(pending[0].UseCloudTasks).To(BeTrue())
 		Expect(pending[0].SourceGeneration).To(Equal(first.SourceGeneration))
 		Expect(pending[0].OutputObject).To(BeEmpty())
 		var output recordingConcatProfile

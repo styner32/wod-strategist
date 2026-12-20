@@ -44,7 +44,7 @@ var _ = Describe("Gemini client", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			for _, model := range []string{ModelHydrogen4, ModelCarbon4, ModelNeon4} {
+			for _, model := range []string{ModelHydrogen4, ModelHelium, ModelCarbon4, ModelNeon4} {
 				tc := client.thinkingConfigForModel(model)
 				Expect(tc).NotTo(BeNil())
 				Expect(string(tc.ThinkingLevel)).To(Equal("HIGH"))
@@ -431,6 +431,7 @@ var _ = Describe("Gemini client", func() {
 			mockUploadAndGenerate("fps-chunk", "[EXERCISE: Box Step-up]")
 			_, _, _, err = chunkClient.AnalyzeChunkVideo(context.Background(), videoPath, "chunk prompt", ModelHydrogen4, nil)
 			Expect(err).NotTo(HaveOccurred())
+			Expect(string(transport.Requests()[3].Body)).To(ContainSubstring(`"mediaProcessing":"STATIC"`))
 			Expect(string(transport.Requests()[3].Body)).To(ContainSubstring(`"videoMetadata":{"fps":2}`))
 
 			mockUploadAndGenerate("fps-chunk-img", "[EXERCISE: Power Snatch]")
@@ -827,12 +828,13 @@ var _ = Describe("Gemini client", func() {
 			apiKey  = "test-api-key"
 		)
 
-		It("returns the raw model output from Flash", func() {
+		It("returns the raw model output from Helium", func() {
 			transport := testhelpers.NewMockTransport()
 
 			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				Post("/v1beta/models/"+ModelHelium+":generateContent").
 				MatchHeader("X-Goog-Api-Key", apiKey).
+				MatchBodyContains(`"mediaProcessing":"STATIC"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"candidates": []map[string]any{{
@@ -859,7 +861,7 @@ var _ = Describe("Gemini client", func() {
 			transport := testhelpers.NewMockTransport()
 
 			transport.New(baseURL).
-				Post("/v1beta/models/" + ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + ModelHelium + ":generateContent").
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{
 					"error": map[string]any{"message": "indexing failed"},
@@ -892,6 +894,7 @@ var _ = Describe("Gemini client", func() {
 			transport.New(baseURL).
 				Post("/v1beta/models/"+ModelCarbon4+":generateContent").
 				MatchHeader("X-Goog-Api-Key", apiKey).
+				MatchBodyContains(`"mediaProcessing":"STATIC"`).
 				MatchBodyContains(`"fileUri":"https://example.test/files/mock-file"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1115,10 +1118,10 @@ var _ = Describe("Gemini client", func() {
 			Expect(err.Error()).To(ContainSubstring("frame grid image at index 0 is empty"))
 		})
 
-		It("honors per-call WithThinkingLevel override on AnalyzeFrameGridsWithModel", func() {
+		DescribeTable("honors per-call WithThinkingLevel override on AnalyzeFrameGridsWithModel", func(model string) {
 			transport := testhelpers.NewMockTransport()
 			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				Post("/v1beta/models/"+model+":generateContent").
 				MatchHeader("X-Goog-Api-Key", apiKey).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1132,29 +1135,37 @@ var _ = Describe("Gemini client", func() {
 				})
 
 			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
-				APIKey:        apiKey,
-				BaseURL:       baseURL,
-				Model:         ModelCarbon4,
-				ThinkingLevel: "HIGH",
-				HTTPClient:    &http.Client{Transport: transport},
+				APIKey:          apiKey,
+				BaseURL:         baseURL,
+				Model:           ModelCarbon4,
+				ThinkingLevel:   "HIGH",
+				IncludeThoughts: true,
+				HTTPClient:      &http.Client{Transport: transport},
 			})
 			Expect(err).NotTo(HaveOccurred())
 
 			sheet := encodeJPEG(makeTestImage(64, 32))
 			ctx := WithThinkingLevel(context.Background(), "MEDIUM")
-			result, _, err := client.AnalyzeFrameGridsWithModel(ctx, [][]byte{sheet}, "image/jpeg", "prompt", ModelHydrogen4)
+			result, usage, err := client.AnalyzeFrameGridsWithModel(ctx, [][]byte{sheet}, "image/jpeg", "prompt", model)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("ok"))
 			Expect(transport.Verify()).To(Succeed())
 
 			body := string(transport.Requests()[0].Body)
 			Expect(body).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
-		})
+			Expect(usage.Model).To(Equal(model))
+			Expect(body).To(ContainSubstring(`"includeThoughts":true`))
+			Expect(body).NotTo(ContainSubstring("maxOutputTokens"))
+			Expect(body).NotTo(ContainSubstring("mediaProcessing"))
+		},
+			Entry("Hydrogen", ModelHydrogen4),
+			Entry("Helium", ModelHelium),
+		)
 
-		It("honors per-call WithThinkingLevel override on AnalyzeSegmentWithModelAndImages", func() {
+		DescribeTable("honors per-call WithThinkingLevel override on AnalyzeSegmentWithModelAndImages", func(model string) {
 			transport := testhelpers.NewMockTransport()
 			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				Post("/v1beta/models/"+model+":generateContent").
 				MatchHeader("X-Goog-Api-Key", apiKey).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1168,18 +1179,19 @@ var _ = Describe("Gemini client", func() {
 				})
 
 			client, err := NewClientWithOptions(context.Background(), zap.NewNop(), Options{
-				APIKey:        apiKey,
-				BaseURL:       baseURL,
-				Model:         ModelCarbon4,
-				ThinkingLevel: "HIGH",
-				HTTPClient:    &http.Client{Transport: transport},
+				APIKey:          apiKey,
+				BaseURL:         baseURL,
+				Model:           ModelCarbon4,
+				ThinkingLevel:   "HIGH",
+				IncludeThoughts: true,
+				HTTPClient:      &http.Client{Transport: transport},
 			})
 			Expect(err).NotTo(HaveOccurred())
 
 			ref := encodeJPEG(makeTestImage(32, 32))
 			ctx := WithThinkingLevel(context.Background(), "MEDIUM")
-			result, _, err := client.AnalyzeSegmentWithModelAndImages(
-				ctx, "https://example.test/files/vid1", "video/mp4", 10*time.Second, 20*time.Second, "prompt", ModelHydrogen4, [][]byte{ref},
+			result, usage, err := client.AnalyzeSegmentWithModelAndImages(
+				ctx, "https://example.test/files/vid1", "video/mp4", 10*time.Second, 20*time.Second, "prompt", model, [][]byte{ref},
 			)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal("segment ok"))
@@ -1187,13 +1199,20 @@ var _ = Describe("Gemini client", func() {
 
 			body := string(transport.Requests()[0].Body)
 			Expect(body).To(ContainSubstring(`"thinkingLevel":"MEDIUM"`))
+			Expect(usage.Model).To(Equal(model))
+			Expect(body).To(ContainSubstring(`"includeThoughts":true`))
+			Expect(body).NotTo(ContainSubstring("maxOutputTokens"))
+			Expect(strings.Count(body, `"mediaProcessing":"STATIC"`)).To(Equal(1))
 			videoIdx := strings.Index(body, `"fileUri":"https://example.test/files/vid1"`)
 			imgIdx := strings.Index(body, `"mimeType":"image/jpeg"`)
 			promptIdx := strings.Index(body, `"text":"prompt"`)
 			Expect(videoIdx).To(BeNumerically(">", 0))
 			Expect(imgIdx).To(BeNumerically(">", videoIdx), "reference image must follow video segment")
 			Expect(promptIdx).To(BeNumerically(">", imgIdx), "prompt text must follow reference image")
-		})
+		},
+			Entry("Hydrogen", ModelHydrogen4),
+			Entry("Helium", ModelHelium),
+		)
 	})
 
 	Describe("WithSegmentFPS", func() {
@@ -1305,8 +1324,9 @@ var _ = Describe("Gemini client", func() {
 		It("applies WithVideoInterval, WithMediaResolution, WithSegmentFPS, and WithThinkingLevel to the wire payload", func() {
 			transport := testhelpers.NewMockTransport()
 			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				Post("/v1beta/models/"+ModelHelium+":generateContent").
 				MatchHeader("X-Goog-Api-Key", apiKey).
+				MatchBodyContains(`"mediaProcessing":"STATIC"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"candidates": []map[string]any{{
@@ -1372,8 +1392,9 @@ var _ = Describe("Gemini client", func() {
 		It("preserves default HIGH media resolution and omits videoMetadata when context options are unset", func() {
 			transport := testhelpers.NewMockTransport()
 			transport.New(baseURL).
-				Post("/v1beta/models/"+ModelHydrogen4+":generateContent").
+				Post("/v1beta/models/"+ModelHelium+":generateContent").
 				MatchHeader("X-Goog-Api-Key", apiKey).
+				MatchBodyContains(`"mediaProcessing":"STATIC"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"candidates": []map[string]any{{
@@ -1822,6 +1843,8 @@ var _ = Describe("Gemini client", func() {
 			Expect(IsGemini4FrontierModel(ModelCarbon4)).To(BeTrue())
 			Expect(IsGemini4FrontierModel(ModelNeon4)).To(BeTrue())
 			Expect(IsGemini4FrontierModel(ModelHydrogen4)).To(BeFalse())
+			Expect(IsGemini4FrontierModel(ModelHelium)).To(BeFalse())
+			Expect(IsGemini4FrontierModel(ModelHelium)).To(BeFalse())
 		})
 
 		DescribeTable("rejects MAX_TOKENS responses when ResponseSchema or MaxOutputTokens is configured on ModelHydrogen4",

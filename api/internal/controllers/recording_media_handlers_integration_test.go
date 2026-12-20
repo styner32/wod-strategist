@@ -18,6 +18,8 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
+	"google.golang.org/api/cloudtasks/v2"
+	"google.golang.org/api/option"
 )
 
 type recordingMediaFixture struct {
@@ -26,6 +28,40 @@ type recordingMediaFixture struct {
 	owner     db.User
 	sessionID string
 	transport *testhelpers.MockTransport
+}
+
+const chunkQueuePath = "projects/test/locations/as/queues/media-prepare-chunk"
+const chunkTaskEndpoint = "/v2/" + chunkQueuePath + "/tasks"
+
+func (f recordingMediaFixture) admitWithCloudDelivery(order, status int) controllers.RecordingMediaChunkReceipt {
+	GinkgoHelper()
+	f.transport.New("https://cloudtasks.googleapis.com").Post(chunkTaskEndpoint).Reply(status).BodyString("{}")
+	return f.admit(order, fmt.Sprint(100+order), order == 1)
+}
+
+func (f *recordingMediaFixture) useChunkQueue(enabled ...string) {
+	GinkgoHelper()
+	storage, err := testhelpers.NewStorageClient("test-bucket", f.transport)
+	Expect(err).NotTo(HaveOccurred())
+	service, err := cloudtasks.NewService(GinkgoT().Context(), option.WithHTTPClient(&http.Client{Transport: f.transport}))
+	Expect(err).NotTo(HaveOccurred())
+	redis := testhelpers.NewQueueClient()
+	DeferCleanup(redis.Close)
+	queue := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
+		EnabledTypes: enabled, PrepareChunkQueuePath: chunkQueuePath, TargetURL: "https://worker.run.app/tasks",
+	})
+	f.router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, BucketName: "test-bucket", QueueClient: queue})
+}
+
+func (f recordingMediaFixture) analysis() controllers.SessionAnalysisResponse {
+	GinkgoHelper()
+	response := httptest.NewRecorder()
+	req := newAuthorizedJSONRequest(http.MethodGet, "/api/v1/sessions/"+f.sessionID+"/analysis", "", &f.owner)
+	f.router.ServeHTTP(response, req)
+	Expect(response.Code).To(Equal(http.StatusOK), response.Body.String())
+	var body controllers.SessionAnalysisResponse
+	Expect(json.Unmarshal(response.Body.Bytes(), &body)).To(Succeed())
+	return body
 }
 
 func newRecordingMediaFixture() recordingMediaFixture {
@@ -127,6 +163,25 @@ var _ = Describe("ChunkComplete", func() {
 	Context("admission and idempotency", func() {
 		BeforeEach(func() {
 			f.seedFreshSession()
+		})
+
+		It("pins only media preparation to Cloud Tasks on admission and accepts more chunks after a rejection", func() {
+			f.useChunkQueue(worker.TypePrepareRecordingChunk)
+			first := f.admitWithCloudDelivery(1, http.StatusForbidden)
+			second := f.admitWithCloudDelivery(2, http.StatusOK)
+			Expect(second.MediaRunID).To(Equal(first.MediaRunID))
+			var preps []db.ChunkMediaPreparation
+			Expect(dbConn.Where("run_id = ?", first.MediaRunID).Order("id").Find(&preps).Error).To(Succeed())
+			Expect(preps).To(HaveLen(2))
+			Expect(preps[0].UseCloudTasks).To(BeTrue())
+			Expect(preps[0].State).To(Equal("FAILED"))
+			Expect(preps[1].CloudTaskCheckAt).NotTo(BeNil())
+			ai, err := inspector.ListPendingTasks("default")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ai).To(HaveLen(2))
+			Expect(ai).To(HaveEach(HaveField("Type", worker.TypeChunkAnalysisWithSession)))
+			Expect(f.analysis().ChunkPreparation.CanRetry).To(BeFalse())
+			Expect(f.transport.Verify()).To(Succeed())
 		})
 
 		It("returns a precise immutable receipt and dispatches preparation and AI once", func() {
@@ -674,6 +729,49 @@ var _ = Describe("RetryAnalysis", func() {
 	})
 
 	Context("recording media checkpoints", func() {
+		It("rearms a sealed failed Cloud chunk once after rollback, preserving ready outputs and fencing pending siblings", func() {
+			f.seedFreshSession()
+			f.useChunkQueue(worker.TypePrepareRecordingChunk)
+			first := f.admitWithCloudDelivery(1, http.StatusOK)
+			second := f.admitWithCloudDelivery(2, http.StatusOK)
+			third := f.admitWithCloudDelivery(3, http.StatusOK)
+			body := f.mergeBody(first, second, third)
+			Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+			Expect(dbConn.Model(&db.RecordingMediaRun{}).Where("id = ?", first.MediaRunID).
+				Updates(map[string]any{"state": "FAILED", "failed_stage": "chunk_preparation"}).Error).To(Succeed())
+			Expect(dbConn.Model(&db.ChunkMediaPreparation{}).Where("chunk_id = ?", first.ChunkID).
+				Updates(map[string]any{"state": "FAILED", "cloud_task_check_at": nil}).Error).To(Succeed())
+			Expect(dbConn.Model(&db.ChunkMediaPreparation{}).Where("chunk_id = ?", second.ChunkID).
+				Updates(map[string]any{"state": "READY", "execution_backend": "cloud_tasks", "cloud_task_check_at": nil, "output_generation": 101}).Error).To(Succeed())
+			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{ProfileID: f.profile.ID, SessionID: f.sessionID, Status: "FAILED"})
+
+			f.useChunkQueue()
+			Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+			Expect(f.analysis().ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
+				Total: 3, NativeReady: 1, CloudTasksReady: 1, CanRetry: true,
+			}))
+			for range 2 {
+				f.transport.New("https://cloudtasks.googleapis.com").Post(chunkTaskEndpoint).Reply(http.StatusOK).BodyString("{}")
+			}
+			for range 2 {
+				resp := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
+				Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
+			}
+			status := f.analysis()
+			Expect(status.Analysis.Status).To(Equal("PENDING"))
+			Expect(status.ChunkPreparation.CanRetry).To(BeFalse())
+			var preps []db.ChunkMediaPreparation
+			Expect(dbConn.Where("run_id = ?", first.MediaRunID).Order("id").Find(&preps).Error).To(Succeed())
+			Expect(preps).To(HaveLen(3))
+			Expect(preps[1].OutputGeneration).To(Equal(int64(101)))
+			for _, i := range []int{0, 2} {
+				Expect(preps[i].State).To(Equal("PENDING"))
+				Expect(preps[i].DispatchVersion).To(Equal(int64(1)))
+				Expect(preps[i].CloudTaskCheckAt).NotTo(BeNil())
+			}
+			Expect(f.transport.Verify()).To(Succeed())
+		})
+
 		It("retries failed analysis from its ready pinned artifact with a new dispatch epoch", func() {
 			run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
 				ProfileID:          f.profile.ID,

@@ -158,17 +158,13 @@ func (c *Client) AnalyzeSegmentsBatch(ctx context.Context, model string, request
 			fps = 5.0
 		}
 		parts := make([]*genai.Part, 0, len(req.Images)+2)
-		parts = append(parts, &genai.Part{
-			FileData: &genai.FileData{
-				FileURI:  req.FileURI,
-				MIMEType: req.MIMEType,
-			},
-			VideoMetadata: &genai.VideoMetadata{
-				StartOffset: req.Start,
-				EndOffset:   req.End,
-				FPS:         &fps,
-			},
-		})
+		videoPart := staticVideoPart(req.FileURI, req.MIMEType)
+		videoPart.VideoMetadata = &genai.VideoMetadata{
+			StartOffset: req.Start,
+			EndOffset:   req.End,
+			FPS:         &fps,
+		}
+		parts = append(parts, videoPart)
 		for _, img := range req.Images {
 			if len(img) == 0 {
 				continue
@@ -344,7 +340,7 @@ func (c *Client) batchGenerateConfig(model, thinkingLevel string, resolution gen
 			thinking.ThinkingBudget = nil
 			genConfig.ThinkingConfig = &thinking
 		}
-	} else if isGemini4Model(model) && genConfig.ThinkingConfig != nil && genConfig.ThinkingConfig.ThinkingBudget != nil {
+	} else if supportsThinkingLevel(model) && genConfig.ThinkingConfig != nil && genConfig.ThinkingConfig.ThinkingBudget != nil {
 		thinking := *genConfig.ThinkingConfig
 		thinking.ThinkingBudget = nil
 		genConfig.ThinkingConfig = &thinking

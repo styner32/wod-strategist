@@ -17,12 +17,16 @@ import (
 	"github.com/google/uuid"
 	"github.com/oklog/ulid/v2"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/sensor"
 )
 
 type RunOptions struct {
 	APIBase, Token, Username, Password, WebURL   string
+	ExpectedLightModel                           string
+	ExpectedPrepareChunkBackend                  string
 	ExpectedSummaryBackend                       string
 	ExpectedEnrichmentBackend                    string
 	ExpectedHardSubBackend                       string
@@ -52,6 +56,13 @@ type ChunkProgress struct {
 	HeartRateBPM      int        `json:"heart_rate_bpm"`
 }
 
+type ChunkPreparationProgress struct {
+	Total           int `json:"total"`
+	NativeReady     int `json:"native_ready"`
+	CloudTasksReady int `json:"cloud_tasks_ready"`
+	RedisReady      int `json:"redis_ready"`
+}
+
 type SensorUploadIdentity struct {
 	RequestID string `json:"request_id"`
 	Version   string `json:"version"`
@@ -61,13 +72,20 @@ type SensorUploadIdentity struct {
 
 // Limit the replay report to routing and completion evidence from the public endpoint.
 type EnrichmentProgress struct {
+	Model            string `json:"model,omitempty"`
+	Thinking         string `json:"thinking,omitempty"`
+	Resolution       string `json:"resolution,omitempty"`
 	Status           string `json:"status"`
 	RunID            string `json:"run_id"`
 	ExecutionBackend string `json:"execution_backend"`
 	CleanupPending   bool   `json:"cleanup_pending"`
 	CleanupFailed    bool   `json:"cleanup_failed"`
 	Items            []struct {
-		Status string `json:"status"`
+		Status  string `json:"status"`
+		Metrics *struct {
+			Mode            string `json:"mode"`
+			AgenticObserved bool   `json:"agentic_observed"`
+		} `json:"metrics,omitempty"`
 	} `json:"items"`
 }
 
@@ -95,6 +113,7 @@ type RunReport struct {
 	Fixture             FixtureManifest             `json:"fixture"`
 	Stages              []StageResult               `json:"stages"`
 	Chunks              []ChunkProgress             `json:"chunks"`
+	ChunkPreparation    *ChunkPreparationProgress   `json:"chunk_preparation,omitempty"`
 	ProfileBefore       json.RawMessage             `json:"profile_before,omitempty"`
 	ProfileAfter        json.RawMessage             `json:"profile_after,omitempty"`
 	SensorUpload        SensorUploadIdentity        `json:"sensor_upload"`
@@ -102,6 +121,7 @@ type RunReport struct {
 	SensorTimeline      *sensor.SensorTimelineData  `json:"sensor_timeline,omitempty"`
 	Activity            *activity.Summary           `json:"activity,omitempty"`
 	Analysis            *db.AnalysisResult          `json:"analysis,omitempty"`
+	ModelTokens         map[string]map[string]int64 `json:"model_tokens,omitempty"`
 	Enrichment          *EnrichmentProgress         `json:"enrichment,omitempty"`
 	HardSub             *HardSubProgress            `json:"hardsub,omitempty"`
 	ChunkResults        []db.ChunkAnalysisResult    `json:"chunk_results,omitempty"`
@@ -156,6 +176,12 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if opts.PollInterval <= 0 || opts.SensorTimeout <= 0 || opts.AnalysisTimeout <= 0 {
 		return fmt.Errorf("poll and processing timeouts must be positive")
+	}
+	if want := opts.ExpectedLightModel; want != "" && want != gemini.DefaultLightModel {
+		return fmt.Errorf("LIVE_TEST_LIGHT_MODEL must match the compiled lightweight model %s when set", gemini.DefaultLightModel)
+	}
+	if want := opts.ExpectedPrepareChunkBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_PREPARE_CHUNK_BACKEND must be cloud_tasks or redis when set")
 	}
 	if opts.ExpectedSummaryBackend != "" && opts.ExpectedSummaryBackend != "cloud_tasks" && opts.ExpectedSummaryBackend != "redis" {
 		return fmt.Errorf("LIVE_TEST_SUMMARY_BACKEND must be cloud_tasks or redis when set")
@@ -322,6 +348,15 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	if err = r.stage("analysis", func() error { return r.waitAnalysis(ctx, raw) }); err != nil {
 		return err
 	}
+	if opts.ExpectedPrepareChunkBackend != "" {
+		if err = r.stage("chunk_preparation", func() error {
+			checkCtx, cancel := context.WithTimeout(ctx, analysisDeadline.Sub(opts.Now()))
+			defer cancel()
+			return r.checkChunkPreparation(checkCtx)
+		}); err != nil {
+			return err
+		}
+	}
 	if err = r.stage("analysis_summary", func() error {
 		return r.waitAnalysisSummary(ctx, analysisDeadline.Sub(opts.Now()))
 	}); err != nil {
@@ -337,6 +372,11 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 			return err
 		}
 		if err = r.stage("hardsub_video", func() error { return r.checkVideo(ctx, "hardsubbed") }); err != nil {
+			return err
+		}
+	}
+	if opts.ExpectedLightModel != "" {
+		if err = r.stage("model_usage", func() error { return r.checkModelUsage(ctx) }); err != nil {
 			return err
 		}
 	}
@@ -639,6 +679,39 @@ func (r *replayRun) waitAnalysis(ctx context.Context, raw []byte) error {
 	})
 }
 
+func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
+	var response struct {
+		SessionID        string                    `json:"session_id"`
+		ChunkPreparation *ChunkPreparationProgress `json:"chunk_preparation"`
+	}
+	if err := r.client.json(ctx, http.MethodGet, "/sessions/"+r.report.SessionID+"/analysis", nil, &response); err != nil {
+		return err
+	}
+	if response.SessionID != r.report.SessionID {
+		return fmt.Errorf("chunk preparation returned a different session")
+	}
+	progress := response.ChunkPreparation
+	if progress == nil {
+		return fmt.Errorf("session analysis is missing chunk_preparation")
+	}
+	r.report.ChunkPreparation = progress
+	// Every receipt requires one native output. Merge can also require normalized copies.
+	if progress.NativeReady <= 0 || progress.NativeReady != len(r.receipts) || progress.Total < progress.NativeReady {
+		return fmt.Errorf("chunk preparation has %d native ready for %d receipts, %d total", progress.NativeReady, len(r.receipts), progress.Total)
+	}
+	want := r.opts.ExpectedPrepareChunkBackend
+	ready, other := progress.CloudTasksReady, progress.RedisReady
+	if want == "redis" {
+		ready, other = progress.RedisReady, progress.CloudTasksReady
+	}
+	if ready != progress.Total || other != 0 {
+		return fmt.Errorf("expected all %d chunk preparations ready on %q, got cloud_tasks=%d redis=%d",
+			progress.Total, want, progress.CloudTasksReady, progress.RedisReady)
+	}
+	fmt.Fprintf(r.out, "[chunk_preparation] native_ready=%d total=%d execution_backend=%q\n", progress.NativeReady, progress.Total, want)
+	return nil
+}
+
 func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Duration) error {
 	if remaining <= 0 {
 		return fmt.Errorf("analysis deadline expired before summary verification")
@@ -655,7 +728,7 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 		}
 		// The original /analysis snapshot can still contain the running base summary.
 		r.report.Analysis.AnalysisSummary = response.Summary
-		if r.opts.ExpectedEnrichmentBackend != "" {
+		if r.opts.ExpectedEnrichmentBackend != "" || r.opts.ExpectedLightModel != "" {
 			r.report.Enrichment = &response.Analysis
 		}
 		var summary struct {
@@ -671,7 +744,7 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 		if err := json.Unmarshal(response.Summary, &summary); err != nil {
 			return false, fmt.Errorf("decode analysis summary: %w", err)
 		}
-		ready, err := validateEnrichmentProgress(response.Enabled, response.Analysis, summary.AgenticRunID, r.opts.ExpectedEnrichmentBackend)
+		ready, err := validateEnrichmentProgress(response.Enabled, response.Analysis, summary.AgenticRunID, r.opts.ExpectedEnrichmentBackend, r.opts.ExpectedLightModel)
 		if err != nil {
 			return false, err
 		}
@@ -691,7 +764,7 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 		if !ready {
 			return false, nil
 		}
-		if r.opts.ExpectedEnrichmentBackend != "" {
+		if r.opts.ExpectedEnrichmentBackend != "" || r.opts.ExpectedLightModel != "" {
 			if summary.Stage != "agentic" {
 				return false, fmt.Errorf("analysis summary %s did not include agentic observations", summary.RunID)
 			}
@@ -702,6 +775,25 @@ func (r *replayRun) waitAnalysisSummary(ctx context.Context, remaining time.Dura
 			summary.Status, summary.RunID, summary.Stage, summary.ExecutionBackend)
 		return true, nil
 	})
+}
+
+// Use the ledger for both stages. An Agentic call alone must not count as
+// evidence that an ordinary lightweight call reached the selected model.
+func (r *replayRun) checkModelUsage(ctx context.Context) error {
+	var usage cost.SessionCostResponse
+	path := "/sessions/" + r.report.SessionID + "/cost?profile_id=10"
+	if err := r.client.json(ctx, http.MethodGet, path, nil, &usage); err != nil {
+		return err
+	}
+	if usage.SessionID != r.report.SessionID {
+		return fmt.Errorf("model usage session_id mismatch")
+	}
+	r.report.ModelTokens = make(map[string]map[string]int64)
+	for _, task := range usage.ByTaskType {
+		r.report.ModelTokens[task.Key] = task.ModelTokens
+		fmt.Fprintf(r.out, "[model_usage] task=%s tokens=%v\n", task.Key, task.ModelTokens)
+	}
+	return validateModelUsage(r.report.ModelTokens, r.opts.ExpectedLightModel)
 }
 
 func (r *replayRun) waitHardSub(ctx context.Context, remaining time.Duration) error {

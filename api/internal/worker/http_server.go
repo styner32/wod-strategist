@@ -23,11 +23,12 @@ const (
 // Keep handlers available so queued tasks can finish during a producer rollback.
 func (w *Worker) NewHTTPTaskHandler() http.Handler {
 	return w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
-		TypeActivityReview:     w.HandleActivityReviewTask,
-		TypeSensorTelemetry:    w.HandleSensorTelemetryTask,
-		TypeAnalysisSummary:    w.HandleAnalysisEnrichmentTask,
-		TypeAnalysisEnrichment: w.handleCloudEnrichmentTask,
-		TypeGenerateHardSub:    w.handleCloudHardSubTask,
+		TypeActivityReview:        w.HandleActivityReviewTask,
+		TypeSensorTelemetry:       w.HandleSensorTelemetryTask,
+		TypeAnalysisSummary:       w.HandleAnalysisEnrichmentTask,
+		TypeAnalysisEnrichment:    w.handleCloudEnrichmentTask,
+		TypeGenerateHardSub:       w.handleCloudHardSubTask,
+		TypePrepareRecordingChunk: w.handleCloudPrepareChunk,
 	})
 }
 

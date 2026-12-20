@@ -33,6 +33,7 @@ const (
 	recordingMediaLeaseDuration     = 2 * time.Minute
 	recordingMediaHeartbeatInterval = 30 * time.Second
 	recordingMediaMaxAttempts       = 3
+	prepareChunkTimeout             = 5 * time.Minute
 )
 
 var errRecordingMediaStale = errors.New("recording media delivery is no longer current")
@@ -82,7 +83,7 @@ func enqueueRecordingMedia(queue QueueClient, kind string, payload recordingMedi
 	opts := []asynq.Option{asynq.MaxRetry(0)}
 	switch kind {
 	case TypePrepareRecordingChunk:
-		opts = append(opts, asynq.Queue(RecordingChunkQueueName), asynq.Timeout(5*time.Minute))
+		opts = append(opts, asynq.Queue(RecordingChunkQueueName), asynq.Timeout(prepareChunkTimeout))
 	case TypeCoordinateRecordingMedia:
 		opts = append(opts, asynq.Timeout(time.Minute), asynq.Unique(time.Minute))
 	case TypeMergeRecordingMedia:
@@ -95,7 +96,14 @@ func enqueueRecordingMedia(queue QueueClient, kind string, payload recordingMedi
 	if kind != TypeCoordinateRecordingMedia {
 		opts = append(opts, asynq.TaskID(recordingMediaTaskID(kind, payload)), asynq.Retention(24*time.Hour))
 	}
-	_, err = queue.Enqueue(asynq.NewTask(kind, data, opts...))
+	task := asynq.NewTask(kind, data, opts...)
+	// Only Redis-owned preparations reach this path, including rows from
+	// before the producer flag changed.
+	if router, ok := queue.(*RoutingQueueClient); ok && kind == TypePrepareRecordingChunk {
+		_, err = router.enqueueFallback(task)
+	} else {
+		_, err = queue.Enqueue(task)
+	}
 	if errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, asynq.ErrDuplicateTask) {
 		return nil
 	}
@@ -120,7 +128,7 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 			SELECT EXISTS (
 				SELECT 1 FROM recording_chunks WHERE run_id = ? AND ai_dispatched = false
 			) OR EXISTS (
-				SELECT 1 FROM chunk_media_preparations WHERE run_id = ? AND state = 'PENDING' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+				SELECT 1 FROM chunk_media_preparations WHERE run_id = ? AND state = 'PENDING' AND cloud_task_check_at IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
 			)
 		`, run.ID, run.ID, now).Scan(&hasPending).Error; err != nil {
 			return err
@@ -129,7 +137,8 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 			return nil
 		}
 	}
-	return db.WithSessionAutomaticWork(ctx, database, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+	var cloudChunks []recordingMediaTask
+	err := db.WithSessionAutomaticWork(ctx, database, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		if run.State != "FAILED" {
 			var chunks []db.RecordingChunk
 			if err := tx.Where("run_id = ? AND ai_dispatched = ?", run.ID, false).Order("capture_order ASC").Find(&chunks).Error; err != nil {
@@ -154,11 +163,16 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 				}
 			}
 			var chunksToPrepare []db.ChunkMediaPreparation
-			if err := tx.Where("run_id = ? AND state = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", run.ID, "PENDING", time.Now().UTC()).Find(&chunksToPrepare).Error; err != nil {
+			if err := tx.Where("run_id = ? AND state = 'PENDING' AND cloud_task_check_at IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", run.ID, time.Now().UTC()).Order("id").Find(&chunksToPrepare).Error; err != nil {
 				return err
 			}
 			for _, preparation := range chunksToPrepare {
-				if err := enqueueRecordingMedia(queue, TypePrepareRecordingChunk, recordingMediaTask{run.ID, preparation.ID, preparation.DispatchVersion}); err != nil {
+				payload := recordingMediaTask{run.ID, preparation.ID, preparation.DispatchVersion}
+				if preparation.UseCloudTasks {
+					cloudChunks = append(cloudChunks, payload)
+					continue
+				}
+				if err := enqueueRecordingMedia(queue, TypePrepareRecordingChunk, payload); err != nil {
 					return err
 				}
 			}
@@ -182,6 +196,17 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// Never hold the profile lock during a Cloud Tasks request. Reserve each
+	// delivery just before sending, so a cancelled kick leaves the rest due.
+	for _, payload := range cloudChunks {
+		if err := dispatchCloudChunk(ctx, database, queue, payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *Worker) loadRecordingMediaTask(ctx context.Context, task *asynq.Task) (recordingMediaTask, db.RecordingMediaRun, error) {
@@ -213,8 +238,15 @@ func (w *Worker) claimRecordingMedia(ctx context.Context, run db.RecordingMediaR
 		if current.State == "CANCELLED" || current.State == "FAILED" || current.State == "COMPLETED" {
 			return errRecordingMediaStale
 		}
+		updates := map[string]any{"state": "RUNNING", "lease_token": token, "lease_expires_at": now.Add(recordingMediaLeaseDuration), "attempts": gorm.Expr("attempts + 1"), "updated_at": now}
+		switch table {
+		case "recording_media_runs":
+			updates["state"] = "MERGING"
+		case "chunk_media_preparations":
+			updates["cloud_task_check_at"] = nil
+		}
 		result := tx.Table(table).Where("id = ? AND dispatch_version = ? AND state = ? AND lease_token = '' AND attempts < ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", id, version, expectedState, recordingMediaMaxAttempts, now).
-			Updates(map[string]any{"state": map[bool]string{true: "MERGING", false: "RUNNING"}[table == "recording_media_runs"], "lease_token": token, "lease_expires_at": now.Add(recordingMediaLeaseDuration), "attempts": gorm.Expr("attempts + 1"), "updated_at": now})
+			Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -275,12 +307,20 @@ func recordingMediaIgnored(err error) bool {
 	return errors.Is(err, errRecordingMediaStale) || errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(err, gorm.ErrRecordNotFound)
 }
 
-// Media attempts are owned by the durable row rather than Asynq retries.
+// The durable row owns media attempts. A failed Cloud Tasks preparation waits
+// for the owner to resume processing from the sealed recording.
 func (w *Worker) failRecordingMedia(ctx context.Context, run db.RecordingMediaRun, table string, id uint, token, stage string, cause error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	var row struct{ Attempts int }
-	if err := w.DB.WithContext(cleanup).Table(table).Select("attempts").Where("id = ? AND lease_token = ?", id, token).First(&row).Error; err != nil {
+	var row struct {
+		Attempts      int
+		UseCloudTasks bool
+	}
+	columns := []string{"attempts"}
+	if table == "chunk_media_preparations" {
+		columns = append(columns, "use_cloud_tasks")
+	}
+	if err := w.DB.WithContext(cleanup).Table(table).Select(columns).Where("id = ? AND lease_token = ?", id, token).First(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -291,7 +331,7 @@ func (w *Worker) failRecordingMedia(ctx context.Context, run db.RecordingMediaRu
 		state = "MERGING"
 	}
 	var next *time.Time
-	if row.Attempts >= recordingMediaMaxAttempts || errors.Is(cause, asynq.SkipRetry) {
+	if row.UseCloudTasks || row.Attempts >= recordingMediaMaxAttempts || errors.Is(cause, asynq.SkipRetry) {
 		state = "FAILED"
 	} else {
 		delay := 30 * time.Second
@@ -334,6 +374,14 @@ func (w *Worker) failRecordingMedia(ctx context.Context, run db.RecordingMediaRu
 }
 
 func (w *Worker) HandlePrepareRecordingChunkTask(ctx context.Context, task *asynq.Task) error {
+	return w.executePrepareRecordingChunk(ctx, task, "redis")
+}
+
+func (w *Worker) handleCloudPrepareChunk(ctx context.Context, task *asynq.Task) error {
+	return w.executePrepareRecordingChunk(ctx, task, "cloud_tasks")
+}
+
+func (w *Worker) executePrepareRecordingChunk(ctx context.Context, task *asynq.Task, backend string) error {
 	p, run, err := w.loadRecordingMediaTask(ctx, task)
 	if err != nil {
 		if recordingMediaIgnored(err) {
@@ -344,6 +392,9 @@ func (w *Worker) HandlePrepareRecordingChunkTask(ctx context.Context, task *asyn
 	var prep db.ChunkMediaPreparation
 	if err := w.DB.WithContext(ctx).Where("id = ? AND run_id = ?", p.PreparationID, run.ID).First(&prep).Error; err != nil {
 		return err
+	}
+	if prep.UseCloudTasks != (backend == "cloud_tasks") || (prep.UseCloudTasks && prep.CloudTaskCheckAt == nil) {
+		return nil
 	}
 	token, err := w.claimRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, p.DispatchVersion, "PENDING")
 	if err != nil {
@@ -360,6 +411,7 @@ func (w *Worker) HandlePrepareRecordingChunkTask(ctx context.Context, task *asyn
 	workCtx, slotWait := media.WithWaitTracker(workCtx)
 	started := time.Now()
 	scoped := w.scopedSessionWorker(workCtx)
+	prep.ExecutionBackend = backend
 	if err = scoped.prepareRecordingChunk(workCtx, run, prep, token); err != nil {
 		return w.failRecordingMedia(workCtx, run, "chunk_media_preparations", prep.ID, token, "chunk_preparation", err)
 	}
@@ -367,7 +419,10 @@ func (w *Worker) HandlePrepareRecordingChunkTask(ctx context.Context, task *asyn
 	if w.DB.WithContext(ctx).First(&completed, prep.ID).Error == nil {
 		w.recordStageMetrics(run.SessionID, run.ProfileID, "media:prepare_chunk", prep.RecipeVersion, 0, 0, completed.OutputBytes, time.Since(started))
 	}
-	w.logger.Info("Recording chunk preparation completed", zap.Uint("run_id", run.ID), zap.Uint("preparation_id", prep.ID), zap.String("profile_key", prep.ProfileKey), zap.Int64("media_cpu_slot_wait_ms", slotWait.WaitDuration().Milliseconds()), zap.Duration("elapsed", time.Since(started)))
+	w.logger.Info("Recording chunk preparation completed",
+		zap.String("session_id", run.SessionID), zap.String("execution_backend", backend),
+		zap.Uint("run_id", run.ID), zap.Uint("preparation_id", prep.ID), zap.String("profile_key", prep.ProfileKey),
+		zap.Int64("media_cpu_slot_wait_ms", slotWait.WaitDuration().Milliseconds()), zap.Duration("elapsed", time.Since(started)))
 	return DispatchRecordingMedia(workCtx, w.DB, w.QueueClient, run.ID)
 }
 
@@ -441,7 +496,17 @@ func (w *Worker) prepareRecordingChunk(ctx context.Context, run db.RecordingMedi
 		return errors.New("prepared chunk metadata unavailable")
 	}
 	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-		result := tx.Model(&db.ChunkMediaPreparation{}).Where("id = ? AND state = 'RUNNING' AND lease_token = ?", prep.ID, token).Updates(map[string]any{"state": "READY", "resolved_profile": recordingJSON(target), "timeline": recordingJSON(videoTimeline{Start: prepared.signature.Start, End: prepared.signature.End, Tick: 1.0 / 30000, FrameCount: prepared.signature.FrameCount}), "signature": signature, "output_object": object, "output_generation": attrs.Generation, "output_bytes": attrs.Size, "lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "safe_error": ""})
+		result := tx.Model(&db.ChunkMediaPreparation{}).
+			Where("id = ? AND state = 'RUNNING' AND lease_token = ?", prep.ID, token).
+			Updates(map[string]any{
+				"state": "READY", "execution_backend": prep.ExecutionBackend, "resolved_profile": recordingJSON(target),
+				"timeline": recordingJSON(videoTimeline{
+					Start: prepared.signature.Start, End: prepared.signature.End,
+					Tick: 1.0 / 30000, FrameCount: prepared.signature.FrameCount,
+				}),
+				"signature": signature, "output_object": object, "output_generation": attrs.Generation, "output_bytes": attrs.Size,
+				"lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "safe_error": "",
+			})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -548,7 +613,11 @@ func (w *Worker) coordinateRecordingPreparation(ctx context.Context, run db.Reco
 			err := tx.Where("run_id = ? AND chunk_id = ? AND source_generation = ? AND recipe_version = ? AND profile_key = ?", run.ID, entry.ChunkID, entry.SourceGeneration, recordingConcatRecipe, key).First(&prep).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				now := time.Now().UTC()
-				prep = db.ChunkMediaPreparation{RunID: run.ID, ChunkID: entry.ChunkID, SourceGeneration: entry.SourceGeneration, RecipeVersion: recordingConcatRecipe, ProfileKey: key, ResolvedProfile: recordingJSON(target), State: "PENDING", NextAttemptAt: &now}
+				prep = db.ChunkMediaPreparation{
+					RunID: run.ID, ChunkID: entry.ChunkID, SourceGeneration: entry.SourceGeneration,
+					RecipeVersion: recordingConcatRecipe, ProfileKey: key, ResolvedProfile: recordingJSON(target),
+					State: "PENDING", NextAttemptAt: &now, UseCloudTasks: native.UseCloudTasks,
+				}
 				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&prep).Error; err != nil {
 					return err
 				}
@@ -1005,6 +1074,9 @@ func (w *Worker) RunRecordingMediaRecovery(ctx context.Context) {
 }
 
 func (w *Worker) recoverRecordingMedia(ctx context.Context) {
+	if err := w.recoverCloudChunks(ctx); err != nil {
+		w.logger.Warn("Recording chunk delivery check failed", zap.Error(err))
+	}
 	var runs []db.RecordingMediaRun
 	if err := w.DB.WithContext(ctx).Where(`version = ? AND (
 		state NOT IN ?
@@ -1088,6 +1160,9 @@ func (w *Worker) recoverRecordingPendingDeliveries(ctx context.Context, run db.R
 			DispatchVersion int64
 		}
 		query := w.DB.WithContext(ctx).Table(spec.table).Select("id, dispatch_version").Where("lease_token = ''")
+		if spec.table == "chunk_media_preparations" {
+			query = query.Where("NOT use_cloud_tasks")
+		}
 		if spec.table == "recording_media_runs" {
 			query = query.Where("id = ? AND state = ?", run.ID, "MERGING")
 		} else {

@@ -116,7 +116,14 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 		correctionsUpdatedAt = &updatedAt
 	}
 
+	preparation, err := chunkPreparationStatus(ctl.db.WithContext(ctx), profileID, sessionID, &analysis)
+	if err != nil {
+		logger.Log.Error("load chunk preparation failed", zap.String("session_id", sessionID), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		return
+	}
 	c.JSON(http.StatusOK, SessionAnalysisResponse{
+		ChunkPreparation:            preparation,
 		SessionID:                   sessionID,
 		WODDescription:              wodDescription,
 		Analysis:                    analysisResponse,
@@ -126,6 +133,28 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 		AdditionalObservedMovements: additionalObservedMovements(chunks, movementHints),
 		CorrectionsUpdatedAt:        correctionsUpdatedAt,
 	})
+}
+
+// Count published artifacts by the worker that produced them. Old workers
+// did not record a backend, so they cannot satisfy a live routing check.
+func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, analysis *db.AnalysisResult) (*ChunkPreparationStatus, error) {
+	var status ChunkPreparationStatus
+	err := conn.Raw(`
+		SELECT COUNT(*) AS total,
+		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.profile_key = 'native') AS native_ready,
+		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'cloud_tasks') AS cloud_tasks_ready,
+		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'redis') AS redis_ready,
+		       r.state = 'FAILED' AND r.failed_stage = 'chunk_preparation' AND r.manifest_hash <> ''
+		           AND BOOL_OR(p.use_cloud_tasks AND p.state = 'FAILED') AS can_retry
+		  FROM recording_media_runs r JOIN chunk_media_preparations p ON p.run_id = r.id
+		 WHERE r.profile_id = ? AND r.session_id = ? AND r.version = ?
+		 GROUP BY r.id`, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
+	if err != nil || status.Total == 0 {
+		return nil, err
+	}
+	status.CanRetry = status.CanRetry && analysis.Status == "FAILED" &&
+		analysis.ArchivedAt == nil && analysis.AutomaticProcessingCancelledAt == nil
+	return &status, nil
 }
 
 func additionalObservedMovements(chunks []db.ChunkAnalysisResult, movementHints []string) []string {

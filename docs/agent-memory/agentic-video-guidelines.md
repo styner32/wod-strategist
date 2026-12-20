@@ -2,13 +2,13 @@
 
 ## 1. Overview & Architecture
 
-Gemini API (`google.golang.org/genai v1.70.0+`) provides two distinct video processing modes:
+Our video requests explicitly select `STATIC` or `AGENTIC` to avoid automatic routing on Helium. Use `STATIC` with any explicit clip offsets or FPS.
 
 | Feature | Static Mode (`MediaProcessingStatic`) | Agentic Mode (`MediaProcessingAgentic`) |
 |---|---|---|
 | **Mechanism** | Extracts frames at fixed rate (default 1 FPS) and loads all frames into context in a single pass. | Dynamically navigates timeline via internal backend `MEDIA_PROCESSING` tool calls. |
 | **Inference Flow** | Single-turn standard completion. | Multi-turn internal agent loop (Model $\leftrightarrow$ Video Decode Tool). |
-| **Supported Models** | Gemini 4 family (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`) | `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen` |
+| **Project models** | Helium, Carbon, Neon and explicit Hydrogen | New highlights use Helium. Existing runs keep the stored model. |
 | **Token Efficiency** | Linear ($\approx 260$ tokens/sec of video). Full context consumed. | Up to 88% token reduction on long videos for targeted queries. |
 | **Latency Profile** | Predictable, bounded single-turn latency. | Highly variable; scales with the number of internal tool navigation hops. |
 | **Best For** | Short clips (< 5m) or **exhaustive full-timeline indexing** (00:00 to end). | Long videos (> 5m) with **targeted queries**, specific event search, or QA. |
@@ -107,7 +107,8 @@ func (c *Client) AnalyzeVideoAgentic(ctx context.Context, fileURI, mimeType, pro
 
 	// 3. Configure Thinking and Single Attempt (prevent hidden duplicate retries)
 	config := &genai.GenerateContentConfig{
-		MediaResolution: genai.MediaResolutionHigh,
+		MediaResolution: genai.MediaResolutionLow,
+		MaxOutputTokens: HighlightAgenticMaxOutputTokens,
 		// Recommendation: Use MEDIUM or LOW thinking level for agentic video to minimize latency
 		ThinkingConfig: &genai.ThinkingConfig{
 			ThinkingLevel: genai.ThinkingLevelMedium,
@@ -122,7 +123,7 @@ func (c *Client) AnalyzeVideoAgentic(ctx context.Context, fileURI, mimeType, pro
 	var thoughtText strings.Builder
 
 	// 4. STREAMING CONSUMPTION: keeps connection active and prevents idle timeout
-	for resp, err := range c.client.Models.GenerateContentStream(ctx, ModelHydrogen4, contents, config) {
+	for resp, err := range c.client.Models.GenerateContentStream(ctx, c.model, contents, config) {
 		if err != nil {
 			return nil, fmt.Errorf("agentic stream error: %w", err)
 		}

@@ -899,6 +899,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			}
 
 			pollCtx, cancelPoll := context.WithTimeout(ctx, activityReviewBatchPollTimeout)
+			// Submitted jobs keep their original model for usage accounting across deployments.
 			pollRes, pollErr := poller.PollBatchJob(pollCtx, job.Model, job.JobName, len(job.WindowKeys))
 			cancelPoll()
 			if pollErr != nil && (ctx.Err() != nil || errors.Is(pollErr, db.ErrSessionWorkCancelled)) {
@@ -1242,7 +1243,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			failureMessage := "activity review batch failed; falling back to synchronous window execution"
 			if useAsyncBatch {
 				submitCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
-				submitStatus, submitErr := batchClient.SubmitFrameGridsBatch(submitCtx, gemini.ModelHydrogen4, reqs)
+				submitStatus, submitErr := batchClient.SubmitFrameGridsBatch(submitCtx, gemini.DefaultLightModel, reqs)
 				cancel()
 				if submitErr != nil && (ctx.Err() != nil || errors.Is(submitErr, db.ErrSessionWorkCancelled)) {
 					return submitErr
@@ -1259,7 +1260,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 					nextPollAt := earlierActivityReviewPoll(poll.at, submittedAt.Add(w.nextActivityReviewBatchPollDelay(0, submittedAt)))
 					subErr := w.recordActivityReviewBatchSubmitted(ctx, p, workerToken, activityReviewBatchJob{
 						JobName:     submitStatus.JobName,
-						Model:       gemini.ModelHydrogen4,
+						Model:       gemini.DefaultLightModel,
 						WindowKeys:  winKeys,
 						AttemptNums: attemptNums,
 						SubmittedAt: submittedAt,
@@ -1285,7 +1286,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				}
 			} else {
 				batchCtx, cancel := context.WithTimeout(ctx, w.geminiBatchTimeout())
-				batchResults, batchErr = batchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.ModelHydrogen4, reqs)
+				batchResults, batchErr = batchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.DefaultLightModel, reqs)
 				cancel()
 				if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
 					return batchErr
@@ -1552,13 +1553,13 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 				fellBackFromOpenAI = true
 				w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey+":fallback-primary", u)
 			}
-			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, callOpts)
+			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.DefaultLightModel, callOpts)
 		} else if up, upErr := ensureUploaded(callCtx); upErr != nil {
 			attemptErr = upErr
 		} else {
 			segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
 			raw, usage, attemptErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-				segCtx, up.FileURI, up.MIMEType, wi.start, wi.end, wi.prompt, gemini.ModelHydrogen4, wi.gridOpts.ReferenceImages,
+				segCtx, up.FileURI, up.MIMEType, wi.start, wi.end, wi.prompt, gemini.DefaultLightModel, wi.gridOpts.ReferenceImages,
 			)
 		}
 		cancel()

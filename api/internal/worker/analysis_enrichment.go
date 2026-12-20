@@ -234,8 +234,11 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 					RunID: uuid.NewString(), Fingerprint: afp, Status: "pending",
 					StartedAt: now, UpdatedAt: now, Person: staged.buildTargetPersonContext(a.ProfileID, a.SessionID),
 					SessionMovements: extractAgenticSessionMovements(tx, a),
-					Items:            []AgenticHighlight{}, Model: gemini.ModelHydrogen4,
-					Thinking: "HIGH", Resolution: "LOW", PromptVersion: enrichmentPromptVersion,
+					Items:            []AgenticHighlight{},
+					Model:            gemini.DefaultLightModel,
+					Thinking:         gemini.HighlightAgenticThinkingLevel,
+					Resolution:       "LOW",
+					PromptVersion:    enrichmentPromptVersion,
 				}
 				router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 				if router.RoutesToCloudTasks(TypeAnalysisEnrichment) {
@@ -694,6 +697,12 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		default:
 			return nil
 		}
+		// Only claimed work is upgraded. Older runs used Hydrogen and
+		// recorded HIGH even though their requests used MEDIUM.
+		if b.Model == "" {
+			b.Model = gemini.ModelHydrogen4
+		}
+		b.Thinking = gemini.HighlightAgenticThinkingLevel
 		b.UpdatedAt = now
 		claimed = true
 		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
@@ -976,8 +985,9 @@ func validateAgenticObservation(raw string, b AgenticHighlights, it AgenticHighl
 }
 func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, index int) {
 	it := &b.Items[index]
-	response := w.GeminiClient.AnalyzeHighlightAgentic(ctx, b.FileURI, b.MIMEType, agenticHighlightPrompt(b, *it))
-	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "highlight:agentic", fmt.Sprintf("agentic:%s:%d:%s", b.RunID, index, it.Key), gemini.UsageFromComparisonWithThoughts(response.Usage, gemini.ModelHydrogen4, response.ThoughtSummary))
+	response := w.GeminiClient.AnalyzeHighlightAgentic(ctx, b.FileURI, b.MIMEType, agenticHighlightPrompt(b, *it), b.Model)
+	usage := gemini.UsageFromComparisonWithThoughts(response.Usage, b.Model, response.ThoughtSummary)
+	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "highlight:agentic", fmt.Sprintf("agentic:%s:%d:%s", b.RunID, index, it.Key), usage)
 	// The public metrics contain neither raw SSE nor thought/request text.
 	metrics := response.VideoModeResult
 	metrics.Text = ""

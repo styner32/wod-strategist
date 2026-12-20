@@ -168,6 +168,53 @@ func runTestRequestIndex(requests []testhelpers.CapturedRequest, method, path st
 	return -1
 }
 
+var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
+	const path = "/api/v1/sessions/" + runTestSessionID + "/analysis"
+	var transport *testhelpers.MockTransport
+	var run *replayRun
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+	})
+	BeforeEach(func() {
+		transport.Reset()
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedPrepareChunkBackend = "cloud_tasks"
+		client, err := newReplayClient(opts.APIBase, opts.Token, &http.Client{Transport: transport})
+		Expect(err).NotTo(HaveOccurred())
+		run = &replayRun{
+			opts: opts, client: client, out: io.Discard,
+			report:   &RunReport{SessionID: runTestSessionID},
+			receipts: []chunkReceipt{{ChunkID: "1"}, {ChunkID: "2"}},
+		}
+	})
+
+	DescribeTable("rejects incomplete or inconsistent preparation counts",
+		func(progress *ChunkPreparationProgress, message string) {
+			transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
+				"session_id": runTestSessionID, "chunk_preparation": progress,
+			})
+			Expect(run.checkChunkPreparation(context.Background())).To(MatchError(ContainSubstring(message)))
+			Expect(run.report.ChunkPreparation).To(Equal(progress))
+		},
+		Entry("missing aggregate", nil, "missing chunk_preparation"),
+		Entry("missing native output", &ChunkPreparationProgress{Total: 2, NativeReady: 1, CloudTasksReady: 2}, "native ready"),
+		Entry("fewer preparations than native outputs", &ChunkPreparationProgress{Total: 1, NativeReady: 2, CloudTasksReady: 1}, "native ready"),
+		Entry("pending normalized copy", &ChunkPreparationProgress{Total: 3, NativeReady: 2, CloudTasksReady: 2}, "expected all 3"),
+		Entry("mixed backends", &ChunkPreparationProgress{Total: 3, NativeReady: 2, CloudTasksReady: 2, RedisReady: 1}, "expected all 3"),
+		Entry("extra Redis count", &ChunkPreparationProgress{Total: 2, NativeReady: 2, CloudTasksReady: 2, RedisReady: 1}, "expected all 2"),
+	)
+
+	It("accepts Redis preparations when explicitly selected", func() {
+		run.opts.ExpectedPrepareChunkBackend = "redis"
+		transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
+			"session_id":        runTestSessionID,
+			"chunk_preparation": map[string]int{"total": 2, "native_ready": 2, "redis_ready": 2},
+		})
+		Expect(run.checkChunkPreparation(context.Background())).To(Succeed())
+	})
+})
+
 var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 	const path = "/api/v1/sessions/" + runTestSessionID + "/agentic-highlights?profile_id=10"
 	var transport *testhelpers.MockTransport
@@ -267,6 +314,27 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 				"status":"completed","run_id":"a","execution_backend":"cloud_tasks",
 				"items":[{"status":"completed"}],"cleanup_failed":true
 			}`, "cleanup failed"),
+		)
+
+		DescribeTable("checks actual Agentic use when a light model is requested", func(model, mode string, observed bool, wantErr string) {
+			run.opts.ExpectedEnrichmentBackend = ""
+			run.opts.ExpectedLightModel = "gemini-helium"
+			reply(true, fmt.Sprintf(`{
+				"run_id":"a","status":"completed","model":%q,"thinking":"MEDIUM","resolution":"LOW",
+				"items":[{"status":"completed","metrics":{"mode":%q,"agentic_observed":%t}}]
+			}`, model, mode, observed), "agentic", "a")
+			err := run.waitAnalysisSummary(context.Background(), time.Second)
+			if wantErr != "" {
+				Expect(err).To(MatchError(ContainSubstring(wantErr)))
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(run.report.Enrichment.Model).To(Equal(model))
+		},
+			Entry("observed without requiring a particular queue", "gemini-helium", "AGENTIC", true, ""),
+			Entry("wrong model", "gemini-4-hydrogen", "AGENTIC", true, "agentic settings"),
+			Entry("wrong mode", "gemini-helium", "STATIC", false, "AGENTIC mode"),
+			Entry("completed without tool use", "gemini-helium", "AGENTIC", false, "media tool"),
 		)
 
 		It("waits for the matching summary and cleanup without retaining upload details", func() {
@@ -419,11 +487,24 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		transport.Reset()
 	})
 
+	It("rejects invalid chunk preparation routing expectations before starting a session", func() {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedPrepareChunkBackend = "cloud"
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PREPARE_CHUNK_BACKEND")))
+	})
 	It("rejects invalid summary routing expectations before starting a session", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedSummaryBackend = "cloud"
 		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_SUMMARY_BACKEND")))
 	})
+	DescribeTable("rejects a different light model before any paid work", func(model string) {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedLightModel = model
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_LIGHT_MODEL")))
+	},
+		Entry("misspelled model", "gemini-4-helium"),
+		Entry("former default", "gemini-4-hydrogen"),
+	)
 	It("rejects invalid enrichment routing expectations before starting a session", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedEnrichmentBackend = "cloud"
@@ -445,12 +526,14 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		})
 		Expect(err).To(MatchError(ContainSubstring("sensor processing timed out")))
 	})
-	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(hardSubBackend string) {
+	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(hardSubBackend, lightModel, prepareChunkBackend string) {
 		dir, manifest, merged := runTestFixture(true)
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
 		opts.ExpectedSummaryBackend = "cloud_tasks"
 		opts.ExpectedHardSubBackend = hardSubBackend
+		opts.ExpectedLightModel = lightModel
+		opts.ExpectedPrepareChunkBackend = prepareChunkBackend
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
@@ -477,25 +560,37 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		afterMerge := beforeMerge
 		afterMerge.VideoMapping.Segments = []MappingSegment{{MediaStartMs: 0, MediaEndMs: 1000, CaptureStartMs: 0, CaptureEndMs: 1000}, {MediaStartMs: 1000, MediaEndMs: 2000, CaptureStartMs: 1000, CaptureEndMs: 2000}}
 		transport.New(runTestAPI).Get(prefix + "/sensor-timeline?profile_id=10").Reply(200).JSON(afterMerge)
+		if prepareChunkBackend != "" {
+			transport.New(runTestAPI).Get(prefix+"/analysis").
+				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).JSON(map[string]any{
+				"session_id":        runTestSessionID,
+				"chunk_preparation": map[string]int{"total": 3, "native_ready": 2, "cloud_tasks_ready": 3, "redis_ready": 0},
+			})
+		}
 		summaryPath := prefix + "/agentic-highlights?profile_id=10"
 		transport.New(runTestAPI).Get(summaryPath).Reply(200).BodyString(`{
 			"enabled":true,"analysis":{"status":"running","run_id":"highlights"},
 			"summary":{"status":"completed","run_id":"base","stage":"base","execution_backend":"cloud_tasks","result":{"overview":"base"}}
 		}`)
-		transport.New(runTestAPI).Get(summaryPath).Reply(200).BodyString(`{
-			"enabled":true,"analysis":{"status":"completed","run_id":"highlights"},
-			"summary":{"status":"completed","run_id":"base","stage":"base","execution_backend":"cloud_tasks","result":{"overview":"base"}}
+		completed := json.RawMessage(`{
+			"status":"completed","run_id":"highlights","model":"gemini-helium","thinking":"MEDIUM","resolution":"LOW",
+			"items":[{"status":"completed","metrics":{"mode":"AGENTIC","agentic_observed":true}}]
 		}`)
-		transport.New(runTestAPI).Get(summaryPath).Reply(200).BodyString(`{
-			"enabled":true,"analysis":{"status":"completed","run_id":"highlights"},
-			"summary":{"status":"running","run_id":"final","stage":"agentic","result":{"overview":"base"}}
-		}`)
+		for _, state := range []string{"completed", "running"} {
+			transport.New(runTestAPI).Get(summaryPath).Reply(200).JSON(map[string]any{
+				"enabled": true, "analysis": completed,
+				"summary": map[string]any{
+					"status": state, "run_id": "base", "stage": "base", "execution_backend": "cloud_tasks",
+					"result": map[string]string{"overview": "base"},
+				},
+			})
+		}
 		finalSummary := json.RawMessage(`{
 			"status":"completed","run_id":"final","agentic_run_id":"highlights","stage":"agentic",
 			"execution_backend":"cloud_tasks","result":{"overview":"final"}
 		}`)
 		transport.New(runTestAPI).Get(summaryPath).Reply(200).JSON(map[string]any{
-			"enabled": true, "analysis": map[string]string{"status": "completed", "run_id": "highlights"},
+			"enabled": true, "analysis": completed,
 			"summary": finalSummary,
 		})
 		transport.New(runTestAPI).Get("/api/v1/video-download/" + runTestSessionID + "?profile_id=10&kind=merged").Reply(200).JSON(map[string]string{"session_id": runTestSessionID, "kind": "merged", "download_url": runTestStorage + "/merged?signature=private-signature"})
@@ -512,6 +607,17 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 			})
 			transport.New(runTestStorage).Get("/hardsubbed").Reply(200).Body(merged)
 		}
+		if lightModel != "" {
+			transport.New(runTestAPI).Get(prefix+"/cost?profile_id=10").
+				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).JSON(map[string]any{
+				"session_id": runTestSessionID,
+				"by_task_type": []map[string]any{
+					{"key": "video:wod-start", "model_tokens": map[string]int{"gemini-helium": 42}},
+					{"key": "chunk:analysis", "model_tokens": map[string]int{"gpt-6.2-sol": 20}},
+					{"key": "highlight:agentic", "model_tokens": map[string]int{"gemini-helium": 90}},
+				},
+			})
+		}
 		transport.New(runTestAPI).Get("/api/v1/profiles/10").Reply(200).JSON(map[string]any{"id": 10, "name": "Live test"})
 		var output bytes.Buffer
 		Expect(runReplay(context.Background(), opts, &http.Client{Transport: transport}, &output)).To(Succeed())
@@ -520,8 +626,21 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		report, data := runTestReport(opts)
 		Expect(report.Status).To(Equal("passed"))
 		Expect(report.APICommit).To(Equal("release-under-test"))
+		if lightModel != "" {
+			Expect(report.ModelTokens["video:wod-start"][lightModel]).To(Equal(int64(42)))
+			Expect(report.ModelTokens["highlight:agentic"][lightModel]).To(Equal(int64(90)))
+		} else {
+			Expect(report.ModelTokens).To(BeNil())
+		}
 		Expect(string(report.Analysis.AnalysisSummary)).To(MatchJSON(string(finalSummary)))
 		Expect(report.MergedDurationSecs).To(BeNumerically("~", 2, 0.001))
+		if prepareChunkBackend == "" {
+			Expect(string(data)).NotTo(ContainSubstring("chunk_preparation"))
+		} else {
+			Expect(report.ChunkPreparation).To(HaveValue(Equal(ChunkPreparationProgress{
+				Total: 3, NativeReady: 2, CloudTasksReady: 3,
+			})))
+		}
 		if hardSubBackend == "" {
 			Expect(report.HardSub).To(BeNil())
 			Expect(string(data)).NotTo(ContainSubstring("hardsub"))
@@ -590,8 +709,11 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 			map[string]any{"chunk_id": "2", "source_generation": "101"},
 		}))
 	},
-		Entry("default merge only", ""),
-		Entry("including Cloud Tasks hardsub", "cloud_tasks"),
+		Entry("default merge only", "", "", ""),
+		Entry("including Cloud Tasks hardsub", "cloud_tasks", "", ""),
+		Entry("checking ordinary and Agentic Helium usage together", "", "gemini-helium", ""),
+		Entry("including Cloud Tasks native and normalized chunks", "", "", "cloud_tasks"),
+		Entry("checking Helium usage with Cloud Tasks chunk preparation and hardsub", "cloud_tasks", "gemini-helium", "cloud_tasks"),
 	)
 
 	DescribeTable("stops before uploading when profile access is rejected",

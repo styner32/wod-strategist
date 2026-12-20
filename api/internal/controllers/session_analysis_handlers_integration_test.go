@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	. "github.com/onsi/ginkgo/v2"
@@ -137,6 +138,31 @@ var _ = Describe("GET /api/v1/sessions/:session_id/analysis", func() {
 			chunkIDs = append(chunkIDs, chunk.ID)
 		}
 		Expect(chunkIDs).To(Equal([]uint{ropeClimb.ID, unknown.ID, walking.ID, pullUp.ID, failed.ID}))
+	})
+
+	It("reports actual ready workers and excludes cancelled recordings from manual resume", func() {
+		now := time.Now().UTC()
+		testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+			SessionID: session.SessionID, ProfileID: profile.ID, Status: "FAILED", AutomaticProcessingCancelledAt: &now,
+		})
+		run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
+			SessionID: session.SessionID, ProfileID: profile.ID, Version: 1,
+			State: "FAILED", FailedStage: "chunk_preparation", ManifestHash: "sealed",
+		})
+		testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{RunID: run.ID, UseCloudTasks: true, State: "FAILED"})
+		testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{RunID: run.ID, State: "READY", ExecutionBackend: "redis"})
+		// A worker from before rollout did not report which queue delivered the task.
+		testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{RunID: run.ID, UseCloudTasks: true, State: "READY"})
+
+		req := newAuthorizedJSONRequest(http.MethodGet, "/api/v1/sessions/"+session.SessionID+"/analysis", "", &user)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		Expect(w.Code).To(Equal(http.StatusOK), w.Body.String())
+		var response controllers.SessionAnalysisResponse
+		Expect(json.Unmarshal(w.Body.Bytes(), &response)).To(Succeed())
+		Expect(response.ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
+			Total: 3, NativeReady: 2, RedisReady: 1, CloudTasksReady: 0, CanRetry: false,
+		}))
 	})
 
 	It("rejects a user who does not own the session", func() {

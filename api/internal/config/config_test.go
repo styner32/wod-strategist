@@ -275,6 +275,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -322,13 +323,27 @@ var _ = Describe("InitServer", func() {
 			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal(path))
 		})
 
+		It("enables only recording chunk preparation with its dedicated queue", func() {
+			const path = "projects/p/locations/l/queues/prepare-chunk"
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "media:prepare_chunk")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", " "+path+" ")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskPrepareChunk}))
+			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(Equal(path))
+		})
+
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/p/locations/l/queues/hardsub")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/p/locations/l/queues/prepare-chunk")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 			setEnv(missing, "")
@@ -339,6 +354,7 @@ var _ = Describe("InitServer", func() {
 			Entry("summary queue", "CLOUD_TASKS_SUMMARY_QUEUE_PATH"),
 			Entry("enrichment queue", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"),
 			Entry("hard-sub queue", "CLOUD_TASKS_HARDSUB_QUEUE_PATH"),
+			Entry("chunk preparation queue", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"),
 			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
 		)
@@ -416,6 +432,32 @@ var _ = Describe("InitServer", func() {
 		},
 			Entry("malformed", "projects/p/queues/q"),
 			Entry("same as enrichment", "projects/p/locations/l/queues/enrichment"),
+		)
+
+		DescribeTable("requires a separate valid chunk preparation queue while draining", func(path string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/p/locations/l/queues/hardsub")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", path)
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")))
+		},
+			Entry("malformed", "projects/p/queues/q"),
+			Entry("same as hard-sub", "projects/p/locations/l/queues/hardsub"),
+		)
+
+		DescribeTable("requires producer settings to drain reserved chunk preparations after rollback", func(missing string) {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/p/locations/l/queues/prepare-chunk")
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+			setEnv(missing, "")
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring(missing)))
+		},
+			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -596,7 +638,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("GEMINI_THINKING_CHUNK", "MINIMAL")
 			_, err := config.InitWorker()
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("not supported by Gemini 4 Hydrogen"))
+			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
 		})
 
 		It("rejects invalid thinking level strings", func() {
@@ -625,7 +667,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "MINIMAL")
 			_, err = config.InitWorker()
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("not supported by Gemini 4 Hydrogen"))
+			Expect(err.Error()).To(ContainSubstring("must be one of HIGH, MEDIUM, LOW"))
 
 			setEnv("GEMINI_THINKING_ACTIVITY_REVIEW", "ULTRA")
 			_, err = config.InitWorker()
@@ -838,6 +880,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -850,6 +893,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksSummaryQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksEnrichmentQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksHardSubQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
 		})
@@ -868,11 +912,12 @@ var _ = Describe("InitWorker", func() {
 		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE ")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE , MEDIA:PREPARE_CHUNK ")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/hardsub")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/prepare-chunk")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -884,12 +929,13 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{
 				config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry,
 				config.CloudTasksTaskAnalysisSummary, config.CloudTasksTaskAnalysisEnrichment,
-				config.CloudTasksTaskGenerateHardSub,
+				config.CloudTasksTaskGenerateHardSub, config.CloudTasksTaskPrepareChunk,
 			}))
 			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
 			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
 			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/enrichment"))
 			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/hardsub"))
+			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/prepare-chunk"))
 			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -901,6 +947,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfgNone.CloudTasksSummaryQueuePath).To(Equal(cfg.CloudTasksSummaryQueuePath))
 			Expect(cfgNone.CloudTasksEnrichmentQueuePath).To(Equal(cfg.CloudTasksEnrichmentQueuePath))
 			Expect(cfgNone.CloudTasksHardSubQueuePath).To(Equal(cfg.CloudTasksHardSubQueuePath))
+			Expect(cfgNone.CloudTasksPrepareChunkQueuePath).To(Equal(cfg.CloudTasksPrepareChunkQueuePath))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",

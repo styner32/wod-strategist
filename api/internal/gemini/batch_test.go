@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -182,6 +183,7 @@ var _ = Describe("Gemini Batch API", func() {
 		Expect(createBodies).To(HaveLen(1))
 		body := createBodies[0]
 		mu.Unlock()
+		Expect(strings.Count(body, `"mediaProcessing":"STATIC"`)).To(Equal(2))
 		Expect(body).To(ContainSubstring(`"startOffset":"0s"`))
 		Expect(body).To(ContainSubstring(`"endOffset":"47.500s"`))
 		Expect(body).To(ContainSubstring(`"startOffset":"47.500s"`))
@@ -233,6 +235,32 @@ var _ = Describe("Gemini Batch API", func() {
 		}})
 		Expect(err).To(MatchError(context.Canceled))
 		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("sends Helium frame-grid batches with LOW thinking and no video processing", func() {
+		transport.New(baseURL).
+			Post("/v1beta/models/gemini-helium:batchGenerateContent").
+			Reply(http.StatusOK).
+			BodyString(`{
+				"name": "batches/helium-grid",
+				"metadata": {"state": "JOB_STATE_RUNNING"}
+			}`)
+
+		_, err := client.SubmitFrameGridsBatch(context.Background(), ModelHelium, []BatchFrameGridRequest{{
+			Images:          [][]byte{encodeJPEG(makeTestImage(64, 32))},
+			MIMEType:        "image/jpeg",
+			Prompt:          "Count reps",
+			ThinkingLevel:   "LOW",
+			MaxOutputTokens: 8192,
+		}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(transport.Verify()).To(Succeed())
+		body := string(transport.Requests()[0].Body)
+		Expect(body).To(ContainSubstring(`"thinkingLevel":"LOW"`))
+		Expect(body).To(ContainSubstring(`"includeThoughts":true`))
+		Expect(body).To(ContainSubstring(`"maxOutputTokens":8192`))
+		Expect(body).NotTo(ContainSubstring("thinkingBudget"))
+		Expect(body).NotTo(ContainSubstring("mediaProcessing"))
 	})
 
 	It("submits AnalyzeFrameGridsBatch with high media resolution, per-item thinking levels, and inline images", func() {

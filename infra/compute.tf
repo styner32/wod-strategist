@@ -184,6 +184,10 @@ resource "google_cloud_run_v2_service" "api" {
         value = google_cloud_tasks_queue.hardsub_generate.id
       }
       env {
+        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
+        value = google_cloud_tasks_queue.media_prepare_chunk.id
+      }
+      env {
         name  = "CLOUD_TASKS_TARGET_URL"
         value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
       }
@@ -358,6 +362,10 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       env {
         name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
         value = google_cloud_tasks_queue.hardsub_generate.id
+      }
+      env {
+        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
+        value = google_cloud_tasks_queue.media_prepare_chunk.id
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"

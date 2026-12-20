@@ -41,6 +41,7 @@ const (
 	CloudTasksTaskAnalysisSummary    = "analysis:summary"
 	CloudTasksTaskAnalysisEnrichment = "analysis:enrichment"
 	CloudTasksTaskGenerateHardSub    = "hardsub:generate"
+	CloudTasksTaskPrepareChunk       = "media:prepare_chunk"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -63,14 +64,15 @@ type Common struct {
 	GCSBucketName            string
 	AppEnv                   string
 
-	CloudTasksEnabledTypes        []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
-	CloudTasksQueuePath           string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
-	CloudTasksSensorQueuePath     string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
-	CloudTasksSummaryQueuePath    string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
-	CloudTasksEnrichmentQueuePath string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
-	CloudTasksHardSubQueuePath    string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
-	CloudTasksTargetURL           string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
-	CloudTasksServiceAccount      string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
+	CloudTasksEnabledTypes          []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePath             string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
+	CloudTasksSensorQueuePath       string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
+	CloudTasksSummaryQueuePath      string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
+	CloudTasksEnrichmentQueuePath   string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
+	CloudTasksHardSubQueuePath      string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
+	CloudTasksPrepareChunkQueuePath string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
+	CloudTasksTargetURL             string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount        string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -136,14 +138,15 @@ func InitServer() (Server, error) {
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
 
-			CloudTasksEnabledTypes:        cloudTasksEnabledTypes,
-			CloudTasksQueuePath:           cloudTasksQueuePath,
-			CloudTasksSensorQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
-			CloudTasksSummaryQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
-			CloudTasksEnrichmentQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
-			CloudTasksHardSubQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
-			CloudTasksTargetURL:           cloudTasksTargetURL,
-			CloudTasksServiceAccount:      cloudTasksServiceAccount,
+			CloudTasksEnabledTypes:          cloudTasksEnabledTypes,
+			CloudTasksQueuePath:             cloudTasksQueuePath,
+			CloudTasksSensorQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
+			CloudTasksSummaryQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
+			CloudTasksEnrichmentQueuePath:   strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
+			CloudTasksHardSubQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
+			CloudTasksPrepareChunkQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
+			CloudTasksTargetURL:             cloudTasksTargetURL,
+			CloudTasksServiceAccount:        cloudTasksServiceAccount,
 		},
 		JWTSigningSecret:         strings.TrimSpace(os.Getenv("JWT_SIGNING_SECRET")),
 		GeminiAPIKey:             strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -269,14 +272,15 @@ func InitWorker() (Worker, error) {
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
 
-			CloudTasksEnabledTypes:        cloudTasksEnabledTypes,
-			CloudTasksQueuePath:           cloudTasksQueuePath,
-			CloudTasksSensorQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
-			CloudTasksSummaryQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
-			CloudTasksEnrichmentQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
-			CloudTasksHardSubQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
-			CloudTasksTargetURL:           cloudTasksTargetURL,
-			CloudTasksServiceAccount:      cloudTasksServiceAccount,
+			CloudTasksEnabledTypes:          cloudTasksEnabledTypes,
+			CloudTasksQueuePath:             cloudTasksQueuePath,
+			CloudTasksSensorQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
+			CloudTasksSummaryQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
+			CloudTasksEnrichmentQueuePath:   strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
+			CloudTasksHardSubQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
+			CloudTasksPrepareChunkQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
+			CloudTasksTargetURL:             cloudTasksTargetURL,
+			CloudTasksServiceAccount:        cloudTasksServiceAccount,
 		},
 		Concurrency:                    concurrency,
 		GeminiAPIKey:                   strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -459,8 +463,6 @@ func validateThinkingLevel(name, level string) error {
 	switch level {
 	case "HIGH", "MEDIUM", "LOW":
 		return nil
-	case "MINIMAL":
-		return fmt.Errorf("%s %q is not supported by Gemini 4 Hydrogen (use LOW, MEDIUM, or HIGH)", name, level)
 	default:
 		return fmt.Errorf("invalid %s %q: must be one of HIGH, MEDIUM, LOW", name, level)
 	}
@@ -565,7 +567,7 @@ func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
 	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{
 		CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
 		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
-		CloudTasksTaskGenerateHardSub,
+		CloudTasksTaskGenerateHardSub, CloudTasksTaskPrepareChunk,
 	})
 }
 
@@ -634,6 +636,7 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		{CloudTasksTaskAnalysisSummary, "CLOUD_TASKS_SUMMARY_QUEUE_PATH", cfg.CloudTasksSummaryQueuePath},
 		{CloudTasksTaskAnalysisEnrichment, "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", cfg.CloudTasksEnrichmentQueuePath},
 		{CloudTasksTaskGenerateHardSub, "CLOUD_TASKS_HARDSUB_QUEUE_PATH", cfg.CloudTasksHardSubQueuePath},
+		{CloudTasksTaskPrepareChunk, "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", cfg.CloudTasksPrepareChunkQueuePath},
 	}
 	seen := make(map[string]string, len(queues))
 	for _, queue := range queues {
@@ -651,8 +654,9 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		}
 		seen[queue.path] = queue.envName
 	}
-	// Reserved summaries and in-flight Agentic runs can still publish after rollback.
-	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" {
+	// Reserved summaries, Agentic runs and chunk preparations can still publish after rollback.
+	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSummaryQueuePath != "" ||
+		cfg.CloudTasksEnrichmentQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" {
 		if cfg.CloudTasksServiceAccount == "" {
 			return fmt.Errorf("CLOUD_TASKS_SERVICE_ACCOUNT is required for OIDC dispatch")
 		}

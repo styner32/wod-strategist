@@ -110,6 +110,7 @@ var _ = Describe("RoutingQueueClient", func() {
 
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
 	const summaryQueue = "projects/p/locations/l/queues/summary"
+	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
 
 	DescribeTable("creates a named dispatch on its dedicated queue", func(taskType, queue, taskID string) {
 		fullName := queue + "/tasks/" + sanitizeCloudTaskID(taskID)
@@ -119,11 +120,12 @@ var _ = Describe("RoutingQueueClient", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:     []string{taskType},
-			QueuePath:        testQueuePath,
-			SensorQueuePath:  sensorQueue,
-			SummaryQueuePath: summaryQueue,
-			TargetURL:        "https://worker.run.app/tasks",
+			EnabledTypes:          []string{taskType},
+			QueuePath:             testQueuePath,
+			SensorQueuePath:       sensorQueue,
+			SummaryQueuePath:      summaryQueue,
+			PrepareChunkQueuePath: prepareChunkQueue,
+			TargetURL:             "https://worker.run.app/tasks",
 		})
 		task := asynq.NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
 		_, err = client.Enqueue(task, asynq.TaskID(taskID))
@@ -132,6 +134,7 @@ var _ = Describe("RoutingQueueClient", func() {
 	},
 		Entry("sensor telemetry", TypeSensorTelemetry, sensorQueue, "sensor:4:retry"),
 		Entry("analysis summary", TypeAnalysisSummary, summaryQueue, "summary:run-1"),
+		Entry("chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, "recording:4:media:prepare_chunk:8:1"),
 	)
 
 	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
@@ -336,6 +339,7 @@ var _ = Describe("IsUncertainEnqueueError", func() {
 var _ = Describe("CloudTaskExists", func() {
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
 	const summaryQueue = "projects/p/locations/l/queues/summary"
+	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
 
 	DescribeTable("checks the named task on its original queue after routing is disabled", func(taskType, queue string, code int, exists bool) {
 		const taskID = "task:4:retry"
@@ -345,8 +349,9 @@ var _ = Describe("CloudTaskExists", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SensorQueuePath:  sensorQueue,
-			SummaryQueuePath: summaryQueue,
+			SensorQueuePath:       sensorQueue,
+			SummaryQueuePath:      summaryQueue,
+			PrepareChunkQueuePath: prepareChunkQueue,
 		})
 		got, err := client.CloudTaskExists(context.Background(), taskType, taskID)
 		if code == http.StatusForbidden {
@@ -364,6 +369,8 @@ var _ = Describe("CloudTaskExists", func() {
 		Entry("unknown status due to IAM denial", TypeSensorTelemetry, sensorQueue, http.StatusForbidden, false),
 		Entry("active summary", TypeAnalysisSummary, summaryQueue, http.StatusOK, true),
 		Entry("deleted summary", TypeAnalysisSummary, summaryQueue, http.StatusNotFound, false),
+		Entry("active chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, http.StatusOK, true),
+		Entry("deleted chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, http.StatusNotFound, false),
 	)
 
 	It("bounds the lookup even when the caller has no deadline", func() {

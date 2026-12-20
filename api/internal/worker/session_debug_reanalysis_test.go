@@ -14,6 +14,7 @@ import (
 	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -42,7 +43,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 	)
 
 	expectAnalysis := func(fileURI string, finalCalls ...bool) {
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			MatchBodyContains(`"fileUri":"` + fileURI + `"`).
 			Reply(http.StatusOK).JSON(map[string]any{
@@ -70,9 +71,9 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		if len(finalCalls) > 0 && !finalCalls[0] {
 			return
 		}
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("weight_raw").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movements\n{\"movements\":[]}\n```"}}}}}})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Evaluate this WOD using ONLY the supplied validated observations").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"form":80,"intensity":80,"consistency":80,"movements":{"Pull-up":{"form":80,"intensity":80}},"summary":"good"}`}}}}}})
 	}
 
@@ -268,7 +269,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		testhelpers.MockGCSDownloadWithBody(storageTransport, sourceURI, videoBytes)
 		geminiTransport.New(baseURL).Get("/v1beta/files/truncated-cache").Reply(http.StatusOK).
 			JSON(map[string]any{"name": "files/truncated-cache", "state": "ACTIVE"})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
@@ -386,7 +387,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			Reply(http.StatusOK).JSON(map[string]any{"name": "files/wod-usage-cache", "state": "ACTIVE"})
 
 		// 1. video:wod-start (QueryVideoFlash)
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
@@ -411,7 +412,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 
 		// 3. session:normalize-workout (ParseText)
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("weight_raw").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
@@ -421,7 +422,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 
 		// 4. video:wod-synthesis (ParseText)
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Evaluate this WOD using ONLY the supplied validated observations").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
@@ -491,14 +492,14 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			"usageMetadata": map[string]any{"promptTokenCount": 14, "candidatesTokenCount": 6, "totalTokenCount": 20},
 		})
 		expectAnalysis(baseURL+"/files/segment-reuse-cache", false)
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("weight_raw").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
 				"content": map[string]any{"parts": []map[string]any{{"text": "```movements\n{\"movements\":[]}\n```"}}},
 			}},
 		})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Evaluate this WOD using ONLY the supplied validated observations").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
@@ -530,7 +531,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		geminiTransport.New(baseURL).Get("/v1beta/files/segment-reuse-cache").MatchHeader("X-Goog-Api-Key", apiKey).
 			Reply(http.StatusOK).JSON(map[string]any{"name": "files/segment-reuse-cache", "state": "ACTIVE"})
 
-		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelHelium+":generateContent").
 			MatchHeader("X-Goog-Api-Key", apiKey).
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			Reply(http.StatusOK).JSON(map[string]any{
@@ -550,14 +551,14 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			}},
 			"usageMetadata": map[string]any{"promptTokenCount": 14, "candidatesTokenCount": 6, "totalTokenCount": 20},
 		})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("weight_raw").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
 				"content": map[string]any{"parts": []map[string]any{{"text": "```movements\n{\"movements\":[]}\n```"}}},
 			}},
 		})
-		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelHelium+":generateContent").
 			MatchHeader("X-Goog-Api-Key", apiKey).
 			MatchBodyContains("Evaluate this WOD using ONLY the supplied validated observations").
 			Reply(http.StatusOK).JSON(map[string]any{
@@ -734,7 +735,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		Expect(other).To(BeEmpty(), "another source's intervals are never applied")
 	})
 
-	It("runs explicit gemini-4-carbon session reanalysis for WARMUP without downgrading to hydrogen or warmup FPS", func() {
+	DescribeTable("honors the explicit WARMUP reanalysis model with OpenAI frame grids enabled", func(model string) {
 		warmupSession := testhelpers.CreateSession(database, &db.Session{
 			SessionID: "WARMUP-20261201-01JWARMUPREANALYSIS00", ProfileID: profile.ID,
 			WorkoutType: WorkoutTypeWarmup, WODDescription: "Shoulder & hip mobility",
@@ -754,9 +755,12 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		})
 		run := testhelpers.CreateSessionReanalysisRun(database, &db.SessionReanalysisRun{
 			SessionID: warmupSession.SessionID, ProfileID: profile.ID, Status: db.SessionReanalysisStatusQueued,
-			Model: gemini.ModelCarbon4, SourceGCSURI: warmupSourceURI, OriginalAnalysisSnapshot: db.JSONDocument(`{}`),
+			Model: model, SourceGCSURI: warmupSourceURI, OriginalAnalysisSnapshot: db.JSONDocument(`{}`),
 		})
 		w.WarmupPass2FPS = 2.0
+		oaClient, oaTransport, _, _ := newPreferredTestClients()
+		w.OpenAIClient = oaClient
+		w.OpenAIFrameGridTasks = map[string]bool{config.OpenAIFrameGridTaskReanalysis: true}
 
 		testhelpers.MockGCSDownloadWithBody(storageTransport, warmupSourceURI, videoBytes)
 		geminiTransport.New(baseURL).Get("/v1beta/files/warmup-reanalysis-cache").MatchHeader("X-Goog-Api-Key", apiKey).
@@ -764,16 +768,22 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 
 		analysisText := "정밀 재분석 결과입니다.\n" +
 			"```workout_observations\n" + `{"intervals":[{"start_secs":0,"end_secs":1.0,"activity":"exercise","movement":"Pigeon Pose","target_confirmed":true,"form_observations":[{"start_secs":0.1,"end_secs":0.5,"evidence":"steady hold"}],"rom_observations":[],"pace_observations":[]}],"unassessed":[]}` + "\n```"
-		geminiTransport.New(baseURL).Post("/v1beta/models/"+gemini.ModelCarbon4+":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/"+model+":generateContent").
 			MatchHeader("X-Goog-Api-Key", apiKey).
 			MatchBodyContains(`"inlineData"`).
 			MatchBodyContains("[Frame Grid (Contact Sheet) Input]").
 			Reply(http.StatusOK).JSON(map[string]any{
+			"usageMetadata": map[string]any{
+				"promptTokenCount":     120,
+				"candidatesTokenCount": 20,
+				"thoughtsTokenCount":   10,
+				"totalTokenCount":      150,
+			},
 			"candidates": []map[string]any{{
 				"content": map[string]any{"parts": []map[string]any{{"text": analysisText}}},
 			}},
 		})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("workout_progress").
 			Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []map[string]any{{
@@ -787,19 +797,29 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
-		carbonCalls := 0
+		segmentCalls := 0
 		for _, req := range geminiTransport.Requests() {
-			if strings.Contains(req.URL, gemini.ModelCarbon4+":generateContent") {
-				carbonCalls++
+			if strings.Contains(req.URL, model+":generateContent") && strings.Contains(string(req.Body), `"inlineData"`) {
+				segmentCalls++
 			}
 		}
-		Expect(carbonCalls).To(Equal(1))
+		Expect(segmentCalls).To(Equal(1))
+		Expect(oaTransport.Requests()).To(BeEmpty())
+		var usage db.TokenUsage
+		Expect(database.Where("session_id = ? AND task_type = ?", warmupSession.SessionID, "session:reanalysis").
+			First(&usage).Error).To(Succeed())
+		Expect(usage.Model).To(Equal(model))
+		Expect(usage.TotalTokens).To(Equal(int64(150)))
 
 		var completed db.SessionReanalysisRun
 		Expect(database.First(&completed, run.ID).Error).To(Succeed())
 		Expect(completed.Status).To(Equal(db.SessionReanalysisStatusCompleted))
-		Expect(completed.Model).To(Equal(gemini.ModelCarbon4))
-	})
+		Expect(completed.Model).To(Equal(model))
+	},
+		Entry("Carbon", gemini.ModelCarbon4),
+		Entry("Hydrogen", gemini.ModelHydrogen4),
+		Entry("Helium", gemini.ModelHelium),
+	)
 })
 
 var _ = Describe("session debug re-analysis helpers", func() {
@@ -828,6 +848,42 @@ var _ = Describe("session debug re-analysis helpers", func() {
 		Expect(synthKey).To(Equal("session-reanalysis:7:video:wod-synthesis"))
 		Expect(startKey).NotTo(Equal(normKey))
 		Expect(normKey).NotTo(Equal(synthKey))
+	})
+
+	It("uses Helium for prepared grids when reanalysis overrides OpenAI routing", func() {
+		oaClient, oaTransport, gemClient, gemTransport := newPreferredTestClients()
+		w := &Worker{
+			GeminiClient:         gemClient,
+			OpenAIClient:         oaClient,
+			OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskReanalysis: true},
+			logger:               zap.NewNop(),
+		}
+		mockGeminiGenerateContent(gemTransport, gemini.ModelHelium, "Helium result")
+		model := resolveReanalysisModelWithDefault("helium", gemClient.Model())
+		sheets := []FrameGridSheet{{
+			ImageBytes: []byte{0xff, 0xd8, 0xff, 0xd9},
+			MIMEType:   "image/jpeg",
+			End:        time.Second,
+			FrameCount: 2,
+			Cols:       2,
+			Rows:       1,
+		}}
+		text, usage, err := w.AnalyzePreparedFrameGrids(context.Background(), sheets, "review", model, FrameGridOptions{
+			Task:         config.OpenAIFrameGridTaskReanalysis,
+			PreferOpenAI: ptr(false),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(text).To(Equal("Helium result"))
+		Expect(usage).NotTo(BeNil())
+		Expect(usage.Model).To(Equal(gemini.ModelHelium))
+		Expect(gemTransport.Verify()).To(Succeed())
+		Expect(oaTransport.Requests()).To(BeEmpty())
+	})
+
+	It("does not reuse Hydrogen results for the same segment on Helium", func() {
+		hydrogen := sessionDebugSegmentCacheKey(gemini.ModelHydrogen4, debugAnalysisModeFrameGrid, "0:00", "0:10", "prompt")
+		helium := sessionDebugSegmentCacheKey(gemini.ModelHelium, debugAnalysisModeFrameGrid, "0:00", "0:10", "prompt")
+		Expect(helium).NotTo(Equal(hydrogen))
 	})
 
 	It("keys reusable segments by analysis mode", func() {

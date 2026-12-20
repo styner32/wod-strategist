@@ -755,7 +755,7 @@ var _ = Describe("frame_grid", func() {
 			}
 		}`
 
-		registerGeminiChunkMocks := func(gemTransport *testhelpers.MockTransport, responseJSON string) {
+		newChunkGeminiClient := func(gemTransport *testhelpers.MockTransport, responseJSON string) *gemini.Client {
 			gemTransport.New(gemBase).
 				Post("/upload/v1beta/files").
 				Reply(http.StatusOK).
@@ -780,7 +780,12 @@ var _ = Describe("frame_grid", func() {
 					"state": "ACTIVE",
 				})
 			gemTransport.New(gemBase).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
+				MatchBodyContains(`"mediaProcessing":"STATIC"`).
+				MatchBodyContains(`"thinkingLevel":"LOW"`).
+				MatchBodyContains(`"videoMetadata":{"fps":2}`).
+				MatchBodyContains(`"maxOutputTokens":4096`).
+				MatchBodyContains(`"responseMimeType":"application/json"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"candidates": []map[string]any{{
@@ -798,6 +803,12 @@ var _ = Describe("frame_grid", func() {
 				Delete("/v1beta/files/mock-chunk").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
+			return newTestGeminiClient(gemTransport, func(opts *gemini.Options) {
+				opts.APIKey = gemKey
+				opts.BaseURL = gemBase
+				opts.ChunkFPS = 2
+				opts.ThinkingLevelChunk = "LOW"
+			})
 		}
 
 		It("routes warmup chunk to OpenAI with contact sheet + mid-chunk keyframe and passes ParseChunkResponseStrict", func() {
@@ -898,15 +909,7 @@ var _ = Describe("frame_grid", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			gemTransport := testhelpers.NewMockTransport()
-			registerGeminiChunkMocks(gemTransport, validChunkJSON)
-			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey:       gemKey,
-				BaseURL:      gemBase,
-				HTTPClient:   &http.Client{Transport: gemTransport},
-				PollInterval: time.Millisecond,
-				Sleep:        func(time.Duration) {},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			gemClient := newChunkGeminiClient(gemTransport, validChunkJSON)
 
 			w := &Worker{
 				GeminiClient:         gemClient,
@@ -926,7 +929,7 @@ var _ = Describe("frame_grid", func() {
 				nil,
 			)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(usage.Model).To(Equal(gemini.ModelHelium))
 			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
 			Expect(oaTransport.Requests()).To(BeEmpty())
 			Expect(gemTransport.Verify()).To(Succeed())
@@ -953,15 +956,7 @@ var _ = Describe("frame_grid", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			gemTransport := testhelpers.NewMockTransport()
-			registerGeminiChunkMocks(gemTransport, validChunkJSON)
-			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey:       gemKey,
-				BaseURL:      gemBase,
-				HTTPClient:   &http.Client{Transport: gemTransport},
-				PollInterval: time.Millisecond,
-				Sleep:        func(time.Duration) {},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			gemClient := newChunkGeminiClient(gemTransport, validChunkJSON)
 
 			w := &Worker{
 				GeminiClient:         gemClient,
@@ -982,7 +977,7 @@ var _ = Describe("frame_grid", func() {
 				nil,
 			)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(usage.Model).To(Equal(gemini.ModelHelium))
 			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
 			Expect(oaTransport.Verify()).To(Succeed())
 			Expect(gemTransport.Verify()).To(Succeed())

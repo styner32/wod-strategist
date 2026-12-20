@@ -69,6 +69,9 @@ type ChunkMediaPreparation struct {
 	ID               uint `gorm:"primaryKey"`
 	RunID            uint
 	ChunkID          uint
+	UseCloudTasks    bool
+	ExecutionBackend string
+	CloudTaskCheckAt *time.Time
 	SourceGeneration int64
 	RecipeVersion    string
 	ProfileKey       string

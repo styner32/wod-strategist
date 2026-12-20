@@ -34,8 +34,13 @@ const (
 	ModelCarbon4           = "gemini-4-carbon"
 	ModelNeon4             = "gemini-4-neon"
 	ModelHydrogen4         = "gemini-4-hydrogen"
+	ModelHelium            = "gemini-helium"
 	ModelFlashTTS31Preview = "gemini-3.1-flash-tts-preview"
 )
+
+// DefaultLightModel routes new lightweight calls. Explicit selections and
+// persisted batch jobs keep their own model IDs.
+const DefaultLightModel = ModelHelium
 
 const defaultModel = ModelCarbon4
 
@@ -67,7 +72,7 @@ type Options struct {
 	BaseURL            string
 	APIVersion         string
 	HTTPClient         *http.Client
-	Model              string  // e.g. "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"
+	Model              string  // e.g. "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"
 	ThinkingLevel      string  // e.g. "HIGH", "MEDIUM", "LOW", "MINIMAL" (default / full video analysis)
 	ThinkingLevelChunk string  // e.g. "LOW", "MEDIUM" (for short chunk analysis)
 	ChunkFPS           float64 // Optional explicit FPS for AnalyzeChunkVideo; 0 uses Gemini default
@@ -464,14 +469,10 @@ func isGemini4FrontierModel(model string) bool {
 	return m == ModelCarbon4 || m == ModelNeon4
 }
 
-func isGemini4Model(model string) bool {
+// Helium has no numbered prefix and shares Gemini 4's level-only thinking controls.
+func supportsThinkingLevel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
-	return isGemini4FrontierModel(m) || m == ModelHydrogen4 || strings.HasPrefix(m, "gemini-4-")
-}
-
-func supportsThinking(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	return isGemini4Model(m)
+	return strings.HasPrefix(m, "gemini-4-") || m == ModelHelium || strings.HasPrefix(m, ModelHelium+"-")
 }
 
 func (c *Client) thinkingConfigForModel(model string) *genai.ThinkingConfig {
@@ -482,7 +483,7 @@ func (c *Client) thinkingConfigForModel(model string) *genai.ThinkingConfig {
 }
 
 func (c *Client) thinkingConfigForModelAndLevel(model string, level string) *genai.ThinkingConfig {
-	if c == nil || !supportsThinking(model) {
+	if c == nil || !supportsThinkingLevel(model) {
 		return nil
 	}
 	if isGemini4FrontierModel(model) && strings.TrimSpace(level) == "" {
@@ -595,6 +596,15 @@ func (c *Client) AnalyzeChunkVideo(ctx context.Context, filePath string, prompt 
 	return c.analyzeVideoWithParts(ctx, filePath, prompt, model, level, images, fps)
 }
 
+// Keep ordinary video requests on STATIC. Automatic mode can select AGENTIC
+// on Helium, which is incompatible with our explicit offsets and FPS.
+func staticVideoPart(fileURI, mimeType string) *genai.Part {
+	return &genai.Part{
+		FileData:        &genai.FileData{FileURI: fileURI, MIMEType: mimeType},
+		MediaProcessing: genai.MediaProcessingStatic,
+	}
+}
+
 func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, prompt string, model string, thinkingLevel string, images [][]byte, fps float64) (string, string, *TokenUsage, error) {
 	// Upload file
 	f, err := os.Open(filePath)
@@ -641,7 +651,7 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 	}
 
 	parts := make([]*genai.Part, 0, len(images)+2)
-	videoPart := &genai.Part{FileData: &genai.FileData{FileURI: uploadResult.URI, MIMEType: mimeType}}
+	videoPart := staticVideoPart(uploadResult.URI, mimeType)
 	if fps > 0 {
 		chunkFPS := fps
 		videoPart.VideoMetadata = &genai.VideoMetadata{FPS: &chunkFPS}
@@ -867,8 +877,6 @@ func (c *Client) GenerateWorkoutMusic(ctx context.Context, model, prompt, output
 	return usage, nil
 }
 
-const flashModel = ModelHydrogen4
-
 // UploadResult holds info about an uploaded file for use across multiple passes.
 type UploadResult struct {
 	FileName      string        // files/xxx — for DeleteFile cleanup
@@ -963,24 +971,24 @@ func (c *Client) UploadVideoWithObserver(ctx context.Context, filePath string, o
 	}, nil
 }
 
-// IndexVideo uses the fast Flash model to scan the full video and identify
+// IndexVideo uses the lightweight model to scan the full video and identify
 // exercise segments. Returns the raw model output as text (caller parses the
 // JSON segment array).
 func (c *Client) IndexVideo(ctx context.Context, fileURI, mimeType, prompt string) (string, *TokenUsage, error) {
-	c.logger.Info("Indexing video with Flash",
+	c.logger.Info("Indexing video",
 		zap.String("file_uri", fileURI),
-		zap.String("model", flashModel))
+		zap.String("model", DefaultLightModel))
 
 	genConfig := &genai.GenerateContentConfig{
 		MediaResolution: genai.MediaResolutionHigh,
 	}
-	if tc := c.thinkingConfigForModel(flashModel); tc != nil {
+	if tc := c.thinkingConfigForModel(DefaultLightModel); tc != nil {
 		genConfig.ThinkingConfig = tc
 	}
-	resp, usage, err := c.generateContent(ctx, flashModel, []*genai.Content{{
+	resp, usage, err := c.generateContent(ctx, DefaultLightModel, []*genai.Content{{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
-			{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}},
+			staticVideoPart(fileURI, mimeType),
 			genai.NewPartFromText(prompt),
 		},
 	}}, genConfig)
@@ -1020,7 +1028,7 @@ func (c *Client) AnalyzeUploadedVideo(ctx context.Context, fileURI, mimeType, pr
 	resp, usage, err := c.generateContent(ctx, model, []*genai.Content{{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
-			{FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType}},
+			staticVideoPart(fileURI, mimeType),
 			genai.NewPartFromText(prompt),
 		},
 	}}, genConfig)
@@ -1066,16 +1074,11 @@ func (c *Client) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, 
 		zap.Duration("end", end),
 		zap.Float64("fps", fps))
 
-	videoPart := &genai.Part{
-		FileData: &genai.FileData{
-			FileURI:  fileURI,
-			MIMEType: mimeType,
-		},
-		VideoMetadata: &genai.VideoMetadata{
-			StartOffset: start,
-			EndOffset:   end,
-			FPS:         &fps,
-		},
+	videoPart := staticVideoPart(fileURI, mimeType)
+	videoPart.VideoMetadata = &genai.VideoMetadata{
+		StartOffset: start,
+		EndOffset:   end,
+		FPS:         &fps,
 	}
 
 	exactOffsetContext := context.WithValue(ctx, exactSegmentOffsetsContextKey{}, exactSegmentOffsets{start: start, end: end})
@@ -1198,13 +1201,11 @@ func (c *Client) AnalyzeFrameGridsWithModel(ctx context.Context, images [][]byte
 }
 
 // QueryVideoFlash sends a prompt against an already-uploaded video using the
-// lightweight Flash model. Ideal for simple verification tasks (e.g. confirming
+// lightweight model. Ideal for simple verification tasks (e.g. confirming
 // whether a movement is visible at a given timestamp) where Pro-level depth
 // is unnecessary.
 func (c *Client) QueryVideoFlash(ctx context.Context, fileURI, mimeType, prompt string) (string, *TokenUsage, error) {
-	videoPart := &genai.Part{
-		FileData: &genai.FileData{FileURI: fileURI, MIMEType: mimeType},
-	}
+	videoPart := staticVideoPart(fileURI, mimeType)
 	callCtx := ctx
 	interval, hasInterval := videoIntervalFromContext(ctx)
 	fps := segmentFPSFromContext(ctx, 0)
@@ -1226,19 +1227,19 @@ func (c *Client) QueryVideoFlash(ctx context.Context, fileURI, mimeType, prompt 
 		MediaResolution: mediaResolution,
 	}
 	if level := thinkingLevelFromContext(ctx, ""); level != "" {
-		if tc := c.thinkingConfigForModelAndLevel(flashModel, level); tc != nil {
+		if tc := c.thinkingConfigForModelAndLevel(DefaultLightModel, level); tc != nil {
 			genConfig.ThinkingConfig = tc
 		}
 	}
 
-	c.logger.Info("Querying video with Flash",
+	c.logger.Info("Querying video",
 		zap.String("file_uri", fileURI),
-		zap.String("model", flashModel),
+		zap.String("model", DefaultLightModel),
 		zap.String("media_resolution", string(mediaResolution)),
 		zap.Bool("has_interval", hasInterval),
 		zap.Float64("fps", fps))
 
-	resp, usage, err := c.generateContent(callCtx, flashModel, []*genai.Content{{
+	resp, usage, err := c.generateContent(callCtx, DefaultLightModel, []*genai.Content{{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
 			videoPart,
@@ -1255,7 +1256,7 @@ func (c *Client) QueryVideoFlash(ctx context.Context, fileURI, mimeType, prompt 
 
 	result := extractCandidateText(resp)
 
-	c.logger.Info("Flash query completed", zap.Int("response_length", len(result)))
+	c.logger.Info("Video query completed", zap.Int("response_length", len(result)))
 	return result, usage, nil
 }
 
@@ -1370,18 +1371,18 @@ func writeLE16(f *os.File, v uint16) {
 	f.Write(b)
 }
 
-// ParseImage sends an image inline (no file upload) to the Flash model and
+// ParseImage sends an image inline (no file upload) to the lightweight model and
 // returns the raw text response. Ideal for lightweight OCR tasks like reading
 // a gym whiteboard photo.
 //
 // imageBytes should already be normalized (resized/compressed) by NormalizeImage.
 func (c *Client) ParseImage(ctx context.Context, imageBytes []byte, mimeType string, prompt string) (string, *TokenUsage, error) {
-	c.logger.Info("Parsing image with Flash",
-		zap.String("model", flashModel),
+	c.logger.Info("Parsing image",
+		zap.String("model", DefaultLightModel),
 		zap.Int("image_bytes", len(imageBytes)),
 		zap.String("mime_type", mimeType))
 
-	resp, usage, err := c.generateContent(ctx, flashModel, []*genai.Content{{
+	resp, usage, err := c.generateContent(ctx, DefaultLightModel, []*genai.Content{{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
 			{InlineData: &genai.Blob{MIMEType: mimeType, Data: imageBytes}},
@@ -1402,13 +1403,13 @@ func (c *Client) ParseImage(ctx context.Context, imageBytes []byte, mimeType str
 	return result, usage, nil
 }
 
-// ParseText sends a text prompt to the Flash model and returns the raw text response.
+// ParseText sends a text prompt to the lightweight model and returns the raw text response.
 func (c *Client) ParseText(ctx context.Context, prompt string) (string, *TokenUsage, error) {
-	c.logger.Info("Parsing text with Flash",
-		zap.String("model", flashModel),
+	c.logger.Info("Parsing text",
+		zap.String("model", DefaultLightModel),
 		zap.Int("prompt_length", len(prompt)))
 
-	resp, usage, err := c.generateContent(ctx, flashModel, []*genai.Content{{
+	resp, usage, err := c.generateContent(ctx, DefaultLightModel, []*genai.Content{{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
 			genai.NewPartFromText(prompt),

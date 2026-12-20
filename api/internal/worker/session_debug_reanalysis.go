@@ -318,7 +318,7 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 
 		selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
 		if strings.TrimSpace(run.Model) == "" && isUnknownSegment(segment) {
-			selectedModel = gemini.ModelHydrogen4
+			selectedModel = gemini.DefaultLightModel
 		}
 		useOpenAI := plannedMode == debugAnalysisModeFrameGrid &&
 			strings.TrimSpace(run.Model) == "" &&

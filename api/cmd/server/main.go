@@ -77,21 +77,22 @@ func main() {
 	// Outstanding Cloud Tasks can still need reconciliation after rollback.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" ||
 		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
-		cfg.CloudTasksHardSubQueuePath != "" {
+		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
-			EnabledTypes:        cfg.CloudTasksEnabledTypes,
-			QueuePath:           cfg.CloudTasksQueuePath,
-			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
-			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
-			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
-			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
-			TargetURL:           cfg.CloudTasksTargetURL,
-			ServiceAccount:      cfg.CloudTasksServiceAccount,
-			Logger:              logger.Log,
+			EnabledTypes:          cfg.CloudTasksEnabledTypes,
+			QueuePath:             cfg.CloudTasksQueuePath,
+			SensorQueuePath:       cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath:      cfg.CloudTasksSummaryQueuePath,
+			EnrichmentQueuePath:   cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:      cfg.CloudTasksHardSubQueuePath,
+			PrepareChunkQueuePath: cfg.CloudTasksPrepareChunkQueuePath,
+			TargetURL:             cfg.CloudTasksTargetURL,
+			ServiceAccount:        cfg.CloudTasksServiceAccount,
+			Logger:                logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured for API",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
@@ -100,6 +101,7 @@ func main() {
 			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
 			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
+			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -116,7 +118,7 @@ func main() {
 	if cfg.GeminiAPIKey != "" {
 		geminiClient, geminiErr := gemini.NewClientWithOptions(context.Background(), logger.Log, gemini.Options{
 			APIKey:          cfg.GeminiAPIKey,
-			Model:           gemini.ModelHydrogen4,
+			Model:           gemini.DefaultLightModel,
 			IncludeThoughts: cfg.GeminiIncludeThoughts,
 		})
 		if geminiErr != nil {
@@ -124,7 +126,7 @@ func main() {
 		} else {
 			geminiImageFallback = geminiClient
 			geminiTextFallback = geminiClient
-			logger.Log.Info("Gemini image/text parser initialized (" + gemini.ModelHydrogen4 + ")")
+			logger.Log.Info("Gemini image/text parser initialized (" + gemini.DefaultLightModel + ")")
 		}
 	}
 

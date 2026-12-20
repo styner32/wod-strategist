@@ -150,6 +150,15 @@ var _ = Describe("Gemini 4 Carbon, Neon, and Hydrogen pricing", func() {
 
 var _ = Describe("Cost calculation", func() {
 	Describe("GetModelRate", func() {
+		DescribeTable("prices Helium and its snapshots at $1.50/$7.50 per million tokens", func(model string) {
+			rate := cost.GetModelRate(model)
+			Expect(rate.PromptPerMillion).To(Equal(1.50))
+			Expect(rate.CandidatePerMillion).To(Equal(7.50))
+		},
+			Entry("base model", "gemini-helium"),
+			Entry("snapshot", " GEMINI-HELIUM-001 "),
+		)
+
 		It("returns correct pricing for gemini-3.8-flash", func() {
 			rate := cost.GetModelRate("gemini-3.8-flash")
 			Expect(rate.PromptPerMillion).To(Equal(1.50))
@@ -200,6 +209,49 @@ var _ = Describe("Cost calculation", func() {
 	})
 
 	Describe("CalculateSessionCost", func() {
+		It("keeps prior Hydrogen costs separate from discounted Helium batch usage", func() {
+			rows := []db.TokenUsage{
+				{
+					Model:           "gemini-4-hydrogen",
+					TaskType:        "video:segment",
+					PromptTokens:    1_000_000,
+					CandidateTokens: 1_000_000,
+					TotalTokens:     2_000_000,
+				},
+				{
+					Model:           "gemini-helium",
+					TaskType:        "video:segment:batch",
+					PromptTokens:    1_000_000,
+					CandidateTokens: 500_000,
+					ThinkingTokens:  500_000,
+					TotalTokens:     2_000_000,
+				},
+			}
+			session := cost.CalculateSessionCost("mixed", rows)
+			Expect(session.ByModel).To(HaveLen(2))
+			Expect(session.ByModel[0].Key).To(Equal("gemini-4-hydrogen"))
+			Expect(session.ByModel[0].CostUSD).To(Equal(9.00))
+			Expect(session.ByModel[1].Key).To(Equal("gemini-helium"))
+			Expect(session.ByModel[1].CostUSD).To(Equal(4.50))
+			Expect(session.CostUSD).To(Equal(13.50))
+			Expect(cost.CalculateTotalCost(rows).CostUSD).To(Equal(session.CostUSD))
+		})
+
+		It("keeps measured tokens per model on mixed task routes", func() {
+			result := cost.CalculateSessionCost("mixed", []db.TokenUsage{
+				{TaskType: "video:segment", Model: "gemini-4-carbon", TotalTokens: 200},
+				{TaskType: "video:segment", Model: " GEMINI-HELIUM ", TotalTokens: 30},
+				{TaskType: "video:segment", Model: "gemini-helium", TotalTokens: 12},
+				{TaskType: "highlight:agentic", Model: "gemini-helium", TotalTokens: 99},
+			})
+			Expect(result.ByTaskType[0].ModelTokens).To(Equal(map[string]int64{
+				"gemini-4-carbon": 200,
+				"gemini-helium":   42,
+			}))
+			Expect(result.ByTaskType[1].ModelTokens).To(Equal(map[string]int64{"gemini-helium": 99}))
+			Expect(result.ByModel[0].ModelTokens).To(BeNil())
+		})
+
 		It("aggregates usage and provides breakdown by task and model", func() {
 			usages := []db.TokenUsage{
 				{

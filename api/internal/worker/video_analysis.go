@@ -925,7 +925,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 					zap.String("model", loggedModel),
 					zap.Float64("fps", effectiveFPS),
 					zap.Bool("score_prompt", false),
-					zap.Bool("flash_model", pw.model == gemini.ModelHydrogen4),
+					zap.Bool("flash_model", loggedModel == gemini.DefaultLightModel),
 					zap.Int("tracking_references", len(pw.images)))
 
 				segCtx := ctx
@@ -1072,7 +1072,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 							zap.String("model", u.model),
 							zap.Float64("fps", effFPS),
 							zap.Bool("score_prompt", false),
-							zap.Bool("flash_model", item.model == gemini.ModelHydrogen4),
+							zap.Bool("flash_model", u.model == gemini.DefaultLightModel),
 							zap.Bool("batch", true),
 							zap.Int("tracking_references", len(item.images)))
 						reqs = append(reqs, gemini.BatchSegmentRequest{
@@ -2129,10 +2129,10 @@ func adaptivePass2FPS(seg Segment) float64 {
 
 func (w *Worker) resolvePass2SegmentOptions(workoutType string, seg Segment) (model string, fps float64) {
 	if NormalizeWorkoutType(workoutType) == WorkoutTypeWarmup {
-		return gemini.ModelHydrogen4, w.warmupPass2FPS()
+		return gemini.DefaultLightModel, w.warmupPass2FPS()
 	}
 	if isUnknownSegment(seg) {
-		return gemini.ModelHydrogen4, 0
+		return gemini.DefaultLightModel, 0
 	}
 	return "", adaptivePass2FPS(seg)
 }

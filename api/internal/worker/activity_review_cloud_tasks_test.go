@@ -715,7 +715,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		transport.New(geminiBase).Get("/v1beta/files/resume-test").Reply(200).JSON(map[string]any{"name": "files/resume-test", "state": "ACTIVE", "videoMetadata": map[string]any{"videoDuration": "50s"}})
 
 		var generateCalls atomic.Int32
-		transport.New(geminiBase).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		transport.New(geminiBase).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			Reply(200).
 			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": func() string {
 				generateCalls.Add(1)

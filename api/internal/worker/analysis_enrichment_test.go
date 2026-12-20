@@ -27,9 +27,10 @@ import (
 	"gorm.io/gorm"
 )
 
-var _ = Describe("Analysis enrichment lifecycle", func() {
+var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, func() {
 	var conn *gorm.DB
 	var w *Worker
+	var client *gemini.Client
 	var transport *testhelpers.MockTransport
 	var queue *asynq.Client
 	var inspector *asynq.Inspector
@@ -46,40 +47,51 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(w.HandleAnalysisEnrichmentTask(context.Background(), asynq.NewTask(TypeAnalysisEnrichment, raw))).To(Succeed())
 	}
 	summary := func(text string) {
-		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").Reply(200).JSON(map[string]any{"usageMetadata": map[string]int{"promptTokenCount": 20, "candidatesTokenCount": 5, "thoughtsTokenCount": 10, "totalTokenCount": 35}, "candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": text}}}}}})
+		transport.New(base).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").Reply(200).JSON(map[string]any{"usageMetadata": map[string]int{"promptTokenCount": 20, "candidatesTokenCount": 5, "thoughtsTokenCount": 10, "totalTokenCount": 35}, "candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": text}}}}}})
 	}
-	stream := func(text string) {
+	stream := func(model, text string) {
 		body, _ := json.Marshal(map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]any{"toolCall": map[string]string{"toolType": "MEDIA_PROCESSING"}}, map[string]any{"toolResponse": map[string]string{"toolType": "MEDIA_PROCESSING"}}, map[string]string{"text": text}}}}}, "usageMetadata": map[string]int{"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 20, "toolUsePromptTokenCount": 65, "totalTokenCount": 100}})
-		transport.New(base).Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").MatchBodyContains(`"thinkingLevel":"MEDIUM"`).MatchBodyContains(`"maxOutputTokens":12288`).MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).MatchBodyContains(`"fileUri":"https://example.test/shared"`).Reply(200).Header("Content-Type", "text/event-stream").Body([]byte("data: " + string(body) + "\n\n"))
+		transport.New(base).Post("/v1beta/models/"+model+":streamGenerateContent?alt=sse").
+			MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
+			MatchBodyContains(`"maxOutputTokens":12288`).
+			MatchBodyContains(`"mediaResolution":"MEDIA_RESOLUTION_LOW"`).
+			MatchBodyContains(`"mediaProcessing":"AGENTIC"`).
+			MatchBodyContains(`"fileUri":"https://example.test/shared"`).
+			Reply(200).Header("Content-Type", "text/event-stream").Body([]byte("data: " + string(body) + "\n\n"))
 	}
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
-	})
-
-	AfterAll(func() { 
-		queue.Close()
-		inspector.Close()
+		DeferCleanup(queue.Close)
+		DeferCleanup(inspector.Close)
+		transport = testhelpers.NewMockTransport()
+		var err error
+		client, err = gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey:        "test",
+			HTTPClient:    &http.Client{Transport: transport},
+			ThinkingLevel: "LOW",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		w = NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
 		testhelpers.FlushRedis()
-		transport = testhelpers.NewMockTransport()
-		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{APIKey: "test", HTTPClient: &http.Client{Transport: transport}, ThinkingLevel: "LOW"})
-		Expect(err).NotTo(HaveOccurred())
-		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
-		w = NewWorker(conn, storage, "test-bucket", client, queue, zap.NewNop())
+		transport.Reset()
+		DeferCleanup(transport.Verify)
+		w.QueueClient = queue
+		w.GeminiClient = client
 		w.AgenticHighlightsEnabled = true
 		p := testhelpers.CreateProfile(conn, &db.Profile{})
 		testhelpers.CreateSession(conn, &db.Session{SessionID: sid, ProfileID: p.ID, WorkoutType: "wod"})
 		expiry := time.Now().Add(time.Hour)
 		a = testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{SessionID: sid, ProfileID: p.ID, Status: "COMPLETED", Output: "original evidence", HighlightSegments: `[{"start":"00:10","end":"00:15","type":"best_form","movement":"DoNotInject","reason":"DoNotInject","observations":[{"start":"00:11","end":"00:12","type":"positive_form","reason":"DoNotInject"}]},{"start":"00:20","end":"00:25","type":"worst_form"}]`, GeminiFileURI: "https://example.test/shared", GeminiFileName: "files/shared", GeminiMIMEType: "video/mp4", GeminiFileExpiresAt: &expiry})
 	})
-	AfterEach(func() { Expect(transport.Verify()).To(Succeed()) })
 	const cloudAPI = "https://cloudtasks.googleapis.com"
 	const summaryPath = "projects/test/locations/as/queues/summary"
 	const agenticPath = "projects/test/locations/as/queues/enrichment"
@@ -333,13 +345,13 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 			_, b = load()
 			Expect(b.ExecutionBackend).To(Equal("cloud_tasks"))
 			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-" + run + "-highlight-0"))
-			stream(`{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"catch","evidence":[{"start":11,"end":12,"observation":"stable"}],"continuity":"continuous"}`)
+			stream(gemini.ModelHelium, `{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"catch","evidence":[{"start":11,"end":12,"observation":"stable"}],"continuity":"continuous"}`)
 			create(http.StatusOK)
 			deliver(TypeAnalysisEnrichment, run, "highlight", 0)
 			deliver(TypeAnalysisEnrichment, run, "highlight", 0)
 			_, b = load()
 			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-" + run + "-highlight-1"))
-			stream(`{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"catch","evidence":[{"start":21,"end":22,"observation":"stable"}],"continuity":"continuous"}`)
+			stream(gemini.ModelHelium, `{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"catch","evidence":[{"start":21,"end":22,"observation":"stable"}],"continuity":"continuous"}`)
 			transport.New(cloudAPI).Post("/v2/" + summaryPath + "/tasks").Reply(http.StatusOK).BodyString("{}")
 			deliver(TypeAnalysisEnrichment, run, "highlight", 1)
 			s, b = load()
@@ -477,6 +489,33 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 			expectNoRedis()
 		})
 	})
+	DescribeTable("keeps in-flight Hydrogen highlights on Hydrogen across deployment", func(stored string) {
+		id, err := w.ScheduleAnalysisEnrichment(context.Background(), sid, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		_, b := load()
+		b.Model, b.Thinking, b.Status = stored, "HIGH", "running"
+		b.FileURI, b.MIMEType, b.Duration = "https://example.test/shared", "video/mp4", 60
+		Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
+
+		stream(gemini.ModelHydrogen4, `{
+			"target_status":"confirmed","activity":"exercise","movement":"Snatch",
+			"direct_observation":"catch","continuity":"continuous",
+			"evidence":[{"start":11,"end":12,"observation":"stable"}]
+		}`)
+		task(id, "highlight", 0)
+
+		_, b = load()
+		Expect(b.RunID).To(Equal(id))
+		Expect(b.Model).To(Equal(gemini.ModelHydrogen4))
+		Expect(b.Thinking).To(Equal("MEDIUM"))
+		Expect(b.Items[0].Status).To(Equal("completed"))
+		var usage db.TokenUsage
+		Expect(conn.Where("session_id = ? AND task_type = ?", sid, "highlight:agentic").First(&usage).Error).To(Succeed())
+		Expect(usage.Model).To(Equal(b.Model))
+	},
+		Entry("stored Hydrogen", gemini.ModelHydrogen4),
+		Entry("legacy missing model", ""),
+	)
 	It("shares one file, independently streams each highlight, preserves success through failure, and enriches the base summary once", func() {
 		id, err := w.ScheduleAnalysisEnrichment(context.Background(), sid, true, false)
 		Expect(err).NotTo(HaveOccurred())
@@ -484,16 +523,19 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(again).To(Equal(id))
 		s, b := load()
+		Expect(b.Model).To(Equal(gemini.ModelHelium))
+		Expect(b.Thinking).To(Equal("MEDIUM"))
+		Expect(b.Resolution).To(Equal("LOW"))
 		Expect(b.Items).To(HaveLen(2))
 		Expect(agenticHighlightPrompt(b, b.Items[0])).NotTo(ContainSubstring("DoNotInject"))
 		summary(`{"overview":"기존 요약","strengths":["강점"],"improvements":[],"limitations":[]}`)
 		task(s.RunID, "summary", 0)
 		transport.New(base).Get("/v1beta/files/shared").Reply(200).JSON(map[string]any{"name": "files/shared", "state": "ACTIVE", "videoMetadata": map[string]string{"videoDuration": "60s"}})
 		task(id, "prepare", 0)
-		stream(`{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"바벨 캐치","evidence":[{"start":11,"end":12,"observation":"안정적"}],"continuity":"continuous","noteworthy":["좋은 자세"],"limitations":[]}`)
+		stream(gemini.ModelHelium, `{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"바벨 캐치","evidence":[{"start":11,"end":12,"observation":"안정적"}],"continuity":"continuous","noteworthy":["좋은 자세"],"limitations":[]}`)
 		task(id, "highlight", 0)
 		task(id, "highlight", 0) // duplicate delivery must not generate
-		stream(`{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"wrong clock","evidence":[{"start":80,"end":90,"observation":"invalid"}],"continuity":"continuous"}`)
+		stream(gemini.ModelHelium, `{"target_status":"confirmed","activity":"exercise","movement":"Snatch","direct_observation":"wrong clock","evidence":[{"start":80,"end":90,"observation":"invalid"}],"continuity":"continuous"}`)
 		task(id, "highlight", 1)
 		s, b = load()
 		Expect(b.Status).To(Equal("partial"))
@@ -512,6 +554,8 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		var usages []db.TokenUsage
 		Expect(conn.Where("session_id = ?", sid).Order("id").Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(4)) // two summaries, success + invalid highlight, no duplicate
+		Expect(usages[1].Model).To(Equal(b.Model))
+		Expect(usages[2].Model).To(Equal(b.Model))
 		totals := cost.CalculateSessionCost(sid, usages)
 		Expect(totals.TotalTokens).To(Equal(int64(270)))
 		Expect(totals.ThinkingTokens).To(Equal(int64(60)))
@@ -529,7 +573,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		// A real rerun is a new billable request even with the same source/key.
 		b.FileURI = "https://example.test/shared"
 		b.MIMEType = "video/mp4"
-		stream(`{}`)
+		stream(gemini.ModelHelium, `{}`)
 		w.generateAgenticHighlight(context.Background(), a, b, 0)
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(5))
@@ -541,14 +585,14 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(conn.Model(&a).UpdateColumn("highlight_segments", `[]`).Error).To(Succeed())
 		b.FileURI = "https://example.test/shared"
 		b.MIMEType = "video/mp4"
-		stream(`{}`)
+		stream(gemini.ModelHelium, `{}`)
 		w.generateAgenticHighlight(context.Background(), a, b, 0)
 		var usages []db.TokenUsage
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(1))
 		Expect(usages[0].TotalTokens).To(Equal(int64(100)))
 		// Retrying the persistence step must not double-count a generated request.
-		w.saveTokenUsageForRequest(sid, a.ProfileID, "highlight:agentic", *usages[0].RequestKey, gemini.UsageFromComparisonWithThoughts(nil, gemini.ModelHydrogen4, ""))
+		w.saveTokenUsageForRequest(sid, a.ProfileID, "highlight:agentic", *usages[0].RequestKey, gemini.UsageFromComparisonWithThoughts(nil, b.Model, ""))
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(1))
 	})
@@ -791,7 +835,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(err).NotTo(HaveOccurred())
 		s, _ = load()
 		Expect(s.RunID).NotTo(Equal(oldRun))
-		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").MatchBodyContains("workout_progress").MatchBodyContains("warmup").MatchBodyContains("early catch").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overview":"current progress","strengths":[],"improvements":[],"limitations":[]}`}}}}}})
+		transport.New(base).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").MatchBodyContains("workout_progress").MatchBodyContains("warmup").MatchBodyContains("early catch").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": `{"overview":"current progress","strengths":[],"improvements":[],"limitations":[]}`}}}}}})
 		task(s.RunID, "summary", 0)
 		s, _ = load()
 		Expect(s.Status).To(Equal("completed"))
@@ -926,7 +970,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 			"usageMetadata": map[string]int{"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 42, "toolUsePromptTokenCount": 65, "totalTokenCount": 122},
 		})
 		transport.New(base).
-			Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").
+			Post("/v1beta/models/"+gemini.ModelHelium+":streamGenerateContent?alt=sse").
 			MatchBodyContains(`"includeThoughts":true`).
 			Reply(200).
 			Header("Content-Type", "text/event-stream").
@@ -949,6 +993,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(thoughts[0].TokenUsageID).NotTo(BeNil())
 		Expect(*thoughts[0].TokenUsageID).To(Equal(usages[0].ID))
 		Expect(thoughts[0].TaskType).To(Equal("highlight:agentic"))
+		Expect(thoughts[0].Model).To(Equal(gemini.ModelHelium))
 		Expect(thoughts[0].ThinkingTokens).To(Equal(int64(42)))
 		Expect(thoughts[0].ThoughtSummary).To(Equal("private agentic reasoning step"))
 	})
@@ -972,7 +1017,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 			"usageMetadata": map[string]int{"promptTokenCount": 10, "candidatesTokenCount": 200, "thoughtsTokenCount": 12088, "toolUsePromptTokenCount": 65, "totalTokenCount": 12363},
 		})
 		transport.New(base).
-			Post("/v1beta/models/"+gemini.ModelHydrogen4+":streamGenerateContent?alt=sse").
+			Post("/v1beta/models/"+gemini.ModelHelium+":streamGenerateContent?alt=sse").
 			MatchBodyContains(`"thinkingLevel":"MEDIUM"`).
 			MatchBodyContains(`"maxOutputTokens":12288`).
 			Reply(200).
@@ -988,6 +1033,7 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		var usages []db.TokenUsage
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
 		Expect(usages).To(HaveLen(1))
+		Expect(usages[0].Model).To(Equal(gemini.ModelHelium))
 		Expect(usages[0].TotalTokens).To(Equal(int64(12363)))
 	})
 	It("snapshots canonical session_movements from normalized_workout and movement_hints without Pass-2 labels or counts", func() {
@@ -1012,4 +1058,4 @@ var _ = Describe("Analysis enrichment lifecycle", func() {
 		Expect(promptText).NotTo(ContainSubstring("19 cal"))
 		Expect(promptText).NotTo(ContainSubstring("20lb"))
 	})
-}, Ordered)
+})
