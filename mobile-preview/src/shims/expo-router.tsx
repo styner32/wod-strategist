@@ -26,7 +26,8 @@ const TAB_NAMES = new Set(["index", "train", "history", "stretches", "profile"])
 
 const DISABLED_ROUTE_PREFIXES = [
   "/workout/setup",
-  "/workout/visionTestPage",
+  "/workout/record",
+  "/workout/pose-debug",
   "/upload",
   "/queue",
   "/profiles",
@@ -81,6 +82,10 @@ function matchDynamicRoute(pathname: string, params: RouteParams): PreviewRoute 
     const key = decodeURIComponent(pathname.slice("/stretch/".length));
     return { pathname: "/stretch/[key]", params: { ...params, key } };
   }
+  if (pathname.startsWith("/history/") && pathname !== "/history/[sessionId]") {
+    const sessionId = decodeURIComponent(pathname.slice("/history/".length));
+    return { pathname: "/history/[sessionId]", params: { ...params, sessionId } };
+  }
   return { pathname, params };
 }
 
@@ -91,6 +96,11 @@ function formatRouteHash(route: PreviewRoute): string {
     path = `/stretch/${encodeURIComponent(route.params.key)}`;
     for (const [k, v] of Object.entries(route.params)) {
       if (k !== "key") params.set(k, v);
+    }
+  } else if (path === "/history/[sessionId]" && route.params.sessionId) {
+    path = `/history/${encodeURIComponent(route.params.sessionId)}`;
+    for (const [k, v] of Object.entries(route.params)) {
+      if (k !== "sessionId") params.set(k, v);
     }
   } else {
     for (const [k, v] of Object.entries(route.params)) {
@@ -156,7 +166,8 @@ function handleDisabledNotice(pathname: string) {
     typeof navigator !== "undefined" &&
     (navigator.language || "").toLowerCase().startsWith("ko");
   const label = pathname.startsWith("/workout/setup") ||
-    pathname.startsWith("/workout/visionTestPage") ||
+    pathname.startsWith("/workout/record") ||
+    pathname.startsWith("/workout/pose-debug") ||
     pathname.startsWith("/upload") ||
     pathname.startsWith("/queue")
     ? isKo
@@ -211,6 +222,20 @@ export const router = {
   dismissAll: () => {
     stack = [{ pathname: "/(tabs)/index", params: {} }];
     syncHash(stack[0], true);
+    emitRoute();
+  },
+  setParams: (nextParams: Record<string, unknown>) => {
+    const current = stack[stack.length - 1];
+    const merged: RouteParams = { ...current.params };
+    for (const [k, v] of Object.entries(nextParams)) {
+      if (v === undefined || v === null) {
+        delete merged[k];
+      } else {
+        merged[k] = String(v);
+      }
+    }
+    stack = [...stack.slice(0, -1), { ...current, params: merged }];
+    syncHash(stack[stack.length - 1], true);
     emitRoute();
   },
 };
