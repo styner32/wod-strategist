@@ -131,6 +131,17 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
 - For each source chunk, include one neighboring chunk on either side only
   when both capture and verified media clocks are continuous (1 ms rounding
   tolerance). Actual pauses/camera cooldown are hard evidence boundaries.
+- `FilterIsolatedBlackFrames` is opt-in and enabled only in
+  `activityReviewFrameGridOptions()` so live 2 FPS chunk analysis and
+  `frame-grid-v1` reanalysis caches stay unchanged. `filterIsolatedBlackFrames`
+  drops only strictly interior isolated pure-black frames (`0 < i < n-1`, both
+  neighbors non-black, `>= 98%` sampled pixels with `R,G,B <= 16` and BT.601
+  `Y <= 13`), preserving exact media timestamps on kept tiles as well as
+  boundary black frames and consecutive dark frames (`>= 2`).
+- When `FrameGridSheet.DroppedFrames > 0`, `buildFrameGridPromptContext` uses
+  `nominal <N>ms step; <M> isolated black transition frame(s) omitted` and
+  instructs the model to rely on per-tile stamped timestamps rather than uniform
+  step spacing.
 - Own repetitions by completion in `(core_start, core_end]`; clip timed events
   to the core. Reviewed evidence replaces that core's provisional evidence. When aggregating totals in `activity.Build`, reviewed `clock == "media"` `reps` events are deduplicated across chunk boundaries if they overlap a previously counted same-movement (`CanonicalMovement`) rep by `>= 50%` of the shorter event duration (while preserving touching/minor-jitter reps, `seconds` events, and chunk-local `clock == "chunk"` provisional events).
 - Persist each window and resume successful windows on retry. Asynq has two

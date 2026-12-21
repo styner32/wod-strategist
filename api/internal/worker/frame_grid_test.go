@@ -143,6 +143,74 @@ var _ = Describe("frame_grid", func() {
 			Expect(sheets[0].FrameCount).To(Equal(16))
 			Expect(sheets[1].FrameCount).To(Equal(16))
 		})
+
+		It("keeps isolated black frames when FilterIsolatedBlackFrames is disabled by default", func() {
+			bright := makeSolidFrame(64, 40, color.RGBA{R: 180, G: 180, B: 180, A: 255})
+			black := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			sheets, err := composeFrameGridImages([]image.Image{bright, black, bright}, 0, 750*time.Millisecond, FrameGridOptions{FPS: 4.0})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sheets).To(HaveLen(1))
+			Expect(sheets[0].FrameCount).To(Equal(3))
+			Expect(sheets[0].DroppedFrames).To(Equal(0))
+		})
+
+		It("drops only strictly interior isolated pure-black frames and preserves boundary frames and true timestamps", func() {
+			bright := makeSolidFrame(64, 40, color.RGBA{R: 180, G: 180, B: 180, A: 255})
+			black := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			baseOffset := 10 * time.Second
+			// Indices: 0=black (kept: boundary), 1=bright (10.25s), 2=black (dropped: interior), 3=bright (10.75s), 4=black (kept: boundary)
+			sheets, err := composeFrameGridImages(
+				[]image.Image{black, bright, black, bright, black},
+				baseOffset,
+				1250*time.Millisecond,
+				FrameGridOptions{FPS: 4.0, FilterIsolatedBlackFrames: true},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sheets).To(HaveLen(1))
+			Expect(sheets[0].FrameCount).To(Equal(4))
+			Expect(sheets[0].DroppedFrames).To(Equal(1))
+			Expect(sheets[0].Start).To(Equal(baseOffset))
+			Expect(sheets[0].End).To(Equal(baseOffset + 1250*time.Millisecond))
+
+			interior, err := composeFrameGridImages(
+				[]image.Image{bright, black, bright},
+				baseOffset,
+				750*time.Millisecond,
+				FrameGridOptions{FPS: 4.0, FilterIsolatedBlackFrames: true},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(interior[0].FrameCount).To(Equal(2))
+			Expect(interior[0].DroppedFrames).To(Equal(1))
+			Expect(interior[0].Start).To(Equal(baseOffset))
+			Expect(interior[0].End).To(Equal(baseOffset + 750*time.Millisecond))
+		})
+
+		It("preserves consecutive black frames, short (<3) inputs, and dark non-black frames when filtering is enabled", func() {
+			bright := makeSolidFrame(64, 40, color.RGBA{R: 180, G: 180, B: 180, A: 255})
+			black := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			navy := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 128, A: 255})
+			opts := FrameGridOptions{FPS: 4.0, FilterIsolatedBlackFrames: true}
+
+			consecutive, err := composeFrameGridImages([]image.Image{bright, black, black, bright}, 0, time.Second, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(consecutive[0].FrameCount).To(Equal(4))
+			Expect(consecutive[0].DroppedFrames).To(Equal(0))
+
+			allBlack, err := composeFrameGridImages([]image.Image{black, black, black}, 0, 750*time.Millisecond, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allBlack[0].FrameCount).To(Equal(3))
+			Expect(allBlack[0].DroppedFrames).To(Equal(0))
+
+			twoFrames, err := composeFrameGridImages([]image.Image{black, bright}, 0, 500*time.Millisecond, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(twoFrames[0].FrameCount).To(Equal(2))
+			Expect(twoFrames[0].DroppedFrames).To(Equal(0))
+
+			darkNavy, err := composeFrameGridImages([]image.Image{bright, navy, bright}, 0, 750*time.Millisecond, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(darkNavy[0].FrameCount).To(Equal(3))
+			Expect(darkNavy[0].DroppedFrames).To(Equal(0))
+		})
 	})
 
 	Describe("GenerateFrameGrids and AnalyzeVideoIntervalWithFrameGrids", func() {
@@ -658,6 +726,23 @@ var _ = Describe("frame_grid", func() {
 			Expect(images).To(HaveLen(1))
 			Expect(emptyKeyframePrompt).To(ContainSubstring("set target_person.boxes to []"))
 			Expect(emptyKeyframePrompt).NotTo(ContainSubstring("standalone raw frame at t="))
+		})
+
+		It("notes omitted isolated black frames and warns against assuming uniform step spacing", func() {
+			unmodified := []FrameGridSheet{{Start: 0, End: 10 * time.Second, FrameCount: 40, Cols: 8, Rows: 4}}
+			unmodifiedText := buildFrameGridPromptContext(unmodified, FrameGridOptions{FPS: 4.0, FormatSecondsBadge: true})
+			Expect(unmodifiedText).To(ContainSubstring("250ms step"))
+			Expect(unmodifiedText).NotTo(ContainSubstring("omitted"))
+
+			filtered := []FrameGridSheet{
+				{Start: 0, End: 8 * time.Second, FrameCount: 31, DroppedFrames: 2, Cols: 8, Rows: 4},
+				{Start: 8 * time.Second, End: 10 * time.Second, FrameCount: 7, Cols: 8, Rows: 4},
+			}
+			for _, fmtSecs := range []bool{true, false} {
+				text := buildFrameGridPromptContext(filtered, FrameGridOptions{FPS: 4.0, FormatSecondsBadge: fmtSecs})
+				Expect(text).To(ContainSubstring("nominal 250ms step; 2 isolated black transition frame(s) omitted"))
+				Expect(text).To(ContainSubstring("Do not assume uniform step spacing between adjacent tiles"))
+			}
 		})
 	})
 

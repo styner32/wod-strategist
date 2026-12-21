@@ -470,10 +470,11 @@ const (
 
 func (w *Worker) activityReviewFrameGridOptions() FrameGridOptions {
 	return FrameGridOptions{
-		FormatSecondsBadge: true,
-		ThinkingLevel:      w.activityReviewThinkingLevel(),
-		Task:               config.OpenAIFrameGridTaskActivityReview,
-		SchemaName:         "activity_review_observations",
+		FormatSecondsBadge:        true,
+		FilterIsolatedBlackFrames: true,
+		ThinkingLevel:             w.activityReviewThinkingLevel(),
+		Task:                      config.OpenAIFrameGridTaskActivityReview,
+		SchemaName:                "activity_review_observations",
 	}
 }
 
