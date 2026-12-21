@@ -68,8 +68,11 @@ automatic correction, or model training. It never updates observations,
 - Clip-local timestamps are validated and mapped back to original media; overlap
   context must not create duplicate owned findings. Total-only confirmations do
   not identify which individual repetition was missed.
-- Resume completed batches without another model call. Partial failures remain
-  explicit. Delete only this run's newly created Files objects and local media.
+- Under the run advisory lock, resume by the stored positive, unique batch ID.
+  `executeRecognitionBatch` processes one pending clip at a time and persists its
+  outcome. Share one pinned download across pending clips in an Asynq delivery.
+  Clean journaled uploads even for completed batches and skip their model calls.
+  Keep partial failures explicit. Delete only this run's Files objects and local media.
 - Record actual usage under task `recognition:review` and stage
   `recognition_review`. Never append `:batch` for ordinary split clips: the cost
   ledger reserves that suffix for the discounted Gemini Batch API.
