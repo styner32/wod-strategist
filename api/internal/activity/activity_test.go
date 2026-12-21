@@ -21,6 +21,120 @@ func source(id uint, start, end float64) db.ChunkAnalysisResult {
 	return db.ChunkAnalysisResult{ID: id, ProfileID: 1, SessionID: "s", FilePath: string(rune('a' + id)), Status: "COMPLETED", StartSecs: &start, EndSecs: &end, MediaStartSecs: &start, MediaEndSecs: &end, MovementObservations: observationJSON(cycle(1, 3))}
 }
 
+var _ = Describe("Decode", func() {
+	It("ignores zero-duration in-window unassessed point timestamps while preserving valid events", func() {
+		raw, err := json.Marshal(Observations{
+			Version: Version, TargetState: "identified", ActivityState: "exercise",
+			Events: []Observation{cycle(40, 42)},
+			Unassessed: []Interval{
+				{Start: 39.5, End: 39.5, Reason: "unreadable_frame"},
+				{Start: 50, End: 52, Reason: "occlusion"},
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		doc, err := Decode(raw, 29.5, 79.5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Events).To(Equal([]Observation{cycle(40, 42)}))
+		Expect(doc.Unassessed).To(Equal([]Interval{{Start: 50, End: 52, Reason: "occlusion"}}))
+
+		startPointRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "rest",
+			"events": [],
+			"unassessed": [{"start_secs": 574.53, "end_secs": 574.53, "reason": "unreadable_frame"}]
+		}`)
+		startDoc, err := Decode(startPointRaw, 574.533333, 624.066667)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(startDoc.Unassessed).To(BeEmpty())
+
+		endPointRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "rest",
+			"events": [],
+			"unassessed": [{"start_secs": 826.60, "end_secs": 826.60, "reason": "unreadable_frame"}]
+		}`)
+		endDoc, err := Decode(endPointRaw, 812.233333, 826.599999)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(endDoc.Unassessed).To(BeEmpty())
+
+		exerciseOnlyPointRaw := []byte(`{
+			"version": 1,
+			"target_state": "identified",
+			"activity_state": "exercise",
+			"events": [],
+			"unassessed": [{"start_secs": 39.5, "end_secs": 39.5, "reason": "unreadable_frame"}]
+		}`)
+		exerciseDoc, err := Decode(exerciseOnlyPointRaw, 29.5, 79.5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(exerciseDoc.Events).To(BeEmpty())
+		Expect(exerciseDoc.Unassessed).To(Equal([]Interval{{Start: 29.5, End: 79.5, Reason: "no_countable_evidence"}}))
+	})
+
+	It("rejects unassessed entries with missing start_secs or end_secs so omitted bounds never pass as rest", func() {
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "missing both bounds with occlusion",
+				raw:  `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"reason":"occlusion"}]}`,
+			},
+			{
+				name: "missing both bounds with unreadable_frame",
+				raw:  `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"reason":"unreadable_frame"}]}`,
+			},
+			{
+				name: "missing start_secs",
+				raw:  `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"end_secs":5,"reason":"occlusion"}]}`,
+			},
+			{
+				name: "missing end_secs",
+				raw:  `{"target_state":"identified","activity_state":"rest","events":[],"unassessed":[{"start_secs":1,"reason":"occlusion"}]}`,
+			},
+		} {
+			doc, err := Decode([]byte(tc.raw), 0, 10)
+			Expect(err).To(MatchError(ContainSubstring("missing_bounds=true")), tc.name)
+			Expect(doc.Unassessed).To(Equal([]Interval{{Start: 0, End: 10, Reason: "invalid_gap"}}), tc.name)
+		}
+	})
+
+	DescribeTable("reports the offending unassessed interval without accepting its evidence",
+		func(start, end float64, reason, expected string) {
+			raw, err := json.Marshal(Observations{
+				Version: Version, TargetState: "identified", ActivityState: "exercise",
+				Events: []Observation{cycle(40, 42)},
+				Unassessed: []Interval{
+					{Start: 29.5, End: 29.75, Reason: "unreadable_frame"},
+					{Start: start, End: end, Reason: reason},
+				},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			doc, err := Decode(raw, 29.5, 79.5)
+			Expect(err).To(MatchError(ContainSubstring("invalid unassessed interval")))
+			Expect(err.Error()).To(ContainSubstring("unassessed[1]"))
+			Expect(err.Error()).To(ContainSubstring("window=[29.5,79.5]"))
+			Expect(err.Error()).To(ContainSubstring(expected))
+			Expect(err.Error()).NotTo(ContainSubstring("private text"))
+			Expect(doc.Events).To(BeEmpty())
+			Expect(doc.Unassessed).To(Equal([]Interval{{Start: 29.5, End: 79.5, Reason: "invalid_gap"}}))
+		},
+		Entry("reversed", 39.75, 39.5, "private text", "start_secs=39.75 end_secs=39.5"),
+		Entry("before context", 29.4, 29.75, "private text", "start_secs=29.4"),
+		Entry("past context", 79.25, 79.6, "private text", "end_secs=79.6"),
+		Entry("no reason", 39.5, 39.75, "", "missing_reason=true"),
+		Entry("single timestamp target_not_visible", 41.0, 41.0, "target_not_visible", "start_secs=41 end_secs=41"),
+		Entry("single timestamp occlusion", 41.0, 41.0, "occlusion", "start_secs=41 end_secs=41"),
+		Entry("single timestamp incomplete_cycle", 41.0, 41.0, "incomplete_cycle", "start_secs=41 end_secs=41"),
+		Entry("single timestamp outside context", 10.0, 10.0, "unreadable_frame", "start_secs=10 end_secs=10"),
+		Entry("single timestamp with no reason", 39.5, 39.5, "", "missing_reason=true"),
+		Entry("whitespace reason", 39.5, 39.75, "   ", "missing_reason=true"),
+	)
+})
+
 var _ = Describe("Movement evidence and accumulation", func() {
 	It("assigns a boundary completion once and clips timed activity", func() {
 		doc, err := Decode(observationJSON(cycle(8, 10), cycle(11, 13)), 0, 20)

@@ -35,6 +35,24 @@ type Interval struct {
 	Movement string  `json:"movement,omitempty"`
 }
 
+// InvalidUnassessedIntervalError contains only timing diagnostics, never model text.
+type InvalidUnassessedIntervalError struct {
+	Index                  int
+	Start, End             float64
+	WindowStart, WindowEnd float64
+	MissingReason          bool
+	MissingBounds          bool
+}
+
+func (e *InvalidUnassessedIntervalError) Error() string {
+	msg := fmt.Sprintf("invalid unassessed interval: unassessed[%d] start_secs=%g end_secs=%g window=[%g,%g] missing_reason=%t",
+		e.Index, e.Start, e.End, e.WindowStart, e.WindowEnd, e.MissingReason)
+	if e.MissingBounds {
+		msg += " missing_bounds=true"
+	}
+	return msg
+}
+
 type Observation struct {
 	Movement string  `json:"movement"`
 	Unit     string  `json:"unit"` // reps or seconds
@@ -157,8 +175,12 @@ func UnitForMovement(name string) string {
 // Times are chunk-local during capture and absolute media seconds during review.
 func Decode(raw []byte, start, end float64) (Observations, error) {
 	var doc Observations
-	var versionField struct {
-		Version *int `json:"version"`
+	var rawFields struct {
+		Version    *int `json:"version"`
+		Unassessed []struct {
+			Start *float64 `json:"start_secs"`
+			End   *float64 `json:"end_secs"`
+		} `json:"unassessed"`
 	}
 	if !ValidInterval(start, end) {
 		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: invalid interval [%.3f, %.3f]", start, end)
@@ -166,16 +188,16 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: malformed json: %w", err)
 	}
-	if err := json.Unmarshal(raw, &versionField); err != nil {
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
 		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: invalid version field: %w", err)
 	}
 	if doc.Events == nil || doc.Unassessed == nil {
 		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: missing required arrays (events_nil=%t, unassessed_nil=%t)", doc.Events == nil, doc.Unassessed == nil)
 	}
-	if versionField.Version == nil {
+	if rawFields.Version == nil {
 		doc.Version = Version
-	} else if *versionField.Version != Version {
-		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: unsupported version %d", *versionField.Version)
+	} else if *rawFields.Version != Version {
+		return Unknown(start, end, "invalid_observations"), fmt.Errorf("invalid movement observations: unsupported version %d", *rawFields.Version)
 	}
 
 	doc.DurationSecs = end - start
@@ -247,17 +269,31 @@ func Decode(raw []byte, start, end float64) (Observations, error) {
 	}
 
 	remainingGaps := make([]Interval, 0, len(doc.Unassessed))
-	for i := range doc.Unassessed {
-		doc.Unassessed[i].Start, doc.Unassessed[i].End = alignToWindow(
-			doc.Unassessed[i].Start,
-			doc.Unassessed[i].End,
-			start,
-			end,
-		)
-		gap := doc.Unassessed[i]
-
+	for i, rawGap := range doc.Unassessed {
+		reason := strings.TrimSpace(rawGap.Reason)
+		if i < len(rawFields.Unassessed) && (rawFields.Unassessed[i].Start == nil || rawFields.Unassessed[i].End == nil) {
+			return Unknown(start, end, "invalid_gap"), &InvalidUnassessedIntervalError{
+				Index: i, Start: rawGap.Start, End: rawGap.End,
+				WindowStart: start, WindowEnd: end, MissingReason: reason == "",
+				MissingBounds: true,
+			}
+		}
+		if isFinite(rawGap.Start) && isFinite(rawGap.End) &&
+			rawGap.Start == rawGap.End &&
+			rawGap.Start >= 0 &&
+			rawGap.Start >= start-boundaryRoundingTolerance &&
+			rawGap.End <= end+boundaryRoundingTolerance &&
+			reason == "unreadable_frame" {
+			continue
+		}
+		gap := rawGap
+		gap.Reason = reason
+		gap.Start, gap.End = alignToWindow(gap.Start, gap.End, start, end)
 		if !ValidInterval(gap.Start, gap.End) || gap.Start < start || gap.End > end || gap.Reason == "" {
-			return Unknown(start, end, "invalid_gap"), errors.New("invalid unassessed interval")
+			return Unknown(start, end, "invalid_gap"), &InvalidUnassessedIntervalError{
+				Index: i, Start: rawGap.Start, End: rawGap.End,
+				WindowStart: start, WindowEnd: end, MissingReason: gap.Reason == "",
+			}
 		}
 
 		if gap.Reason == "unsupported_movement_or_unit" && gap.Movement != "" {
@@ -342,6 +378,10 @@ func Own(doc Observations, start, end float64) Observations {
 		}
 	}
 	return result
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func alignToWindow(start, end, winStart, winEnd float64) (float64, float64) {
