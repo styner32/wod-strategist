@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -51,6 +52,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 
 	BeforeAll(func() {
 		redis = testhelpers.NewQueueClient()
+		transport = testhelpers.NewMockTransport()
 		w = &Worker{
 			DB:             ensureWorkerTestDB(),
 			QueueInspector: testhelpers.NewQueueInspector(),
@@ -63,7 +65,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 	BeforeEach(func() {
 		testhelpers.CleanupDB(w.DB)
 		testhelpers.FlushRedis()
-		transport = testhelpers.NewMockTransport()
+		transport.Reset()
 		route(transport, TypePrepareRecordingChunk)
 		run = testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{Version: db.RecordingMediaVersion})
 		chunk = testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
@@ -112,10 +114,16 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		Expect([]byte(envelope.Payload)).To(MatchJSON([]byte(recordingJSON(payload))))
 		return body
 	}
+	post := func(requestCtx context.Context, body []byte, retryCount string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/tasks", bytes.NewReader(body))
+		req.Header.Set(cloudTasksRetryHeader, retryCount)
+		rec := httptest.NewRecorder()
+		w.NewHTTPTaskHandler().ServeHTTP(rec, req)
+		return rec
+	}
 	deliver := func(body []byte) {
 		GinkgoHelper()
-		rec := httptest.NewRecorder()
-		w.NewHTTPTaskHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body)))
+		rec := post(ctx, body, "0")
 		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 	}
 
@@ -154,6 +162,29 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		Expect(transport.Requests()).To(BeEmpty())
 	})
 
+	mockChunkVideo := func() {
+		GinkgoHelper()
+		path := integrityTestVideo(ctx, GinkgoT().TempDir(), "source", "color=c=red:size=96x64:rate=30:duration=1")
+		source, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/%s?generation=%d", chunk.SourceObject, chunk.SourceGeneration)).
+			Reply(http.StatusOK).Body(source)
+		// The upload name includes the lease token allocated by the HTTP claim.
+		w.StorageClient, err = testhelpers.NewStorageClient(w.BucketName, roundTripInspector{base: transport, onRequest: func(req *http.Request) {
+			if req.URL.Path != "/test-bucket/"+chunk.SourceObject {
+				return
+			}
+			var current db.ChunkMediaPreparation
+			Expect(w.DB.WithContext(req.Context()).First(&current, prep.ID).Error).To(Succeed())
+			object := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, current.LeaseToken)
+			attrs := map[string]any{"name": object, "bucket": w.BucketName, "generation": "42", "size": "1024"}
+			transport.New(testhelpers.GCSBaseURL).Post("/upload/storage/v1/b/test-bucket/o").
+				MatchBodyContains(object).Reply(http.StatusOK).JSON(attrs)
+			transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + object).Reply(http.StatusOK).JSON(attrs)
+		}})
+		Expect(err).NotTo(HaveOccurred())
+	}
+
 	It("pins Cloud ownership through rollback and publishes the prepared video only once", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg required for the recording fixture")
@@ -165,23 +196,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		Expect(w.HandlePrepareRecordingChunkTask(ctx, asynq.NewTask(TypePrepareRecordingChunk, recordingJSON(payload)))).To(Succeed())
 		Expect(load().Attempts).To(BeZero())
 
-		path := integrityTestVideo(ctx, GinkgoT().TempDir(), "source", "color=c=red:size=96x64:rate=30:duration=1")
-		source, err := os.ReadFile(path)
-		Expect(err).NotTo(HaveOccurred())
-		transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/%s?generation=%d", chunk.SourceObject, chunk.SourceGeneration)).
-			Reply(http.StatusOK).Body(source)
-		// The upload name includes the lease token allocated by the HTTP claim.
-		w.StorageClient, err = testhelpers.NewStorageClient(w.BucketName, roundTripInspector{base: transport, onRequest: func(req *http.Request) {
-			if req.URL.Path != "/test-bucket/"+chunk.SourceObject {
-				return
-			}
-			object := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, load().LeaseToken)
-			attrs := map[string]any{"name": object, "bucket": w.BucketName, "generation": "42", "size": "1024"}
-			transport.New(testhelpers.GCSBaseURL).Post("/upload/storage/v1/b/test-bucket/o").
-				MatchBodyContains(object).Reply(http.StatusOK).JSON(attrs)
-			transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + object).Reply(http.StatusOK).JSON(attrs)
-		}})
-		Expect(err).NotTo(HaveOccurred())
+		mockChunkVideo()
 		deliver(body)
 		deliver(body)
 		current := load()
@@ -191,6 +206,93 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		Expect(current.OutputGeneration).To(Equal(int64(42)))
 		Expect(recordingPipelineUploadedMedia(transport, current.OutputObject)).NotTo(BeEmpty())
 		Expect(transport.Requests()).To(HaveLen(4))
+	})
+
+	Context("when both HTTP worker DB connections are in use", func() {
+		var body []byte
+		var reserved db.ChunkMediaPreparation
+
+		BeforeEach(func() {
+			create(http.StatusOK)
+			Expect(kick()).To(Succeed())
+			body = delivery()
+			reserved = load()
+			pool, err := w.DB.DB()
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(pool.SetMaxOpenConns, pool.Stats().MaxOpenConnections)
+			pool.SetMaxOpenConns(2)
+			requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			held, err := pool.Conn(requestCtx)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(held.Close)
+			second, err := pool.Conn(requestCtx)
+			Expect(err).NotTo(HaveOccurred())
+			defer second.Close()
+			rec := post(requestCtx, body, "0")
+			Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
+			Expect(rec.Header().Get("Retry-After")).To(Equal("30"))
+			Expect(rec.Body.String()).To(MatchJSON(`{"status":"db_busy"}`))
+		})
+
+		It("preserves the original reservation without claiming or enqueueing another task", func() {
+			Expect(kick()).To(Succeed())
+			pending := load()
+			Expect(pending.State).To(Equal("PENDING"))
+			Expect(pending.Attempts).To(BeZero())
+			Expect(pending.LeaseToken).To(BeEmpty())
+			Expect(pending.CloudTaskCheckAt).To(Equal(reserved.CloudTaskCheckAt))
+			Expect(pending.DispatchVersion).To(Equal(reserved.DispatchVersion))
+			Expect(transport.Requests()).To(HaveLen(1))
+		})
+
+		It("publishes once on redelivery with one free connection", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg required for the recording fixture")
+			}
+			mockChunkVideo()
+			retryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			Expect(post(retryCtx, body, "1").Code).To(Equal(http.StatusOK))
+			Expect(post(retryCtx, body, "2").Code).To(Equal(http.StatusOK))
+			current := load()
+			Expect(current.State).To(Equal("READY"))
+			Expect(current.Attempts).To(Equal(1))
+			Expect(transport.Requests()).To(HaveLen(4))
+		})
+	})
+
+	DescribeTable("classifies PostgreSQL errors during checkout", func(code string, expectedStatus int, retryAfter string) {
+		create(http.StatusOK)
+		Expect(kick()).To(Succeed())
+		scoped := *w
+		scoped.DB = w.DB.WithContext(ctx)
+		scoped.DB.AddError(fmt.Errorf("connect: %w", &pgconn.PgError{Code: code}))
+		rec := httptest.NewRecorder()
+		scoped.NewHTTPTaskHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(delivery())))
+		Expect(rec.Code).To(Equal(expectedStatus))
+		Expect(rec.Header().Get("Retry-After")).To(Equal(retryAfter))
+		Expect(load().Attempts).To(BeZero())
+	},
+		Entry("connection limit", "53300", http.StatusServiceUnavailable, "30"),
+		Entry("invalid credentials", "28P01", http.StatusInternalServerError, ""),
+	)
+
+	It("keeps errors from inside the claim separate from checkout failures", func() {
+		cause := &pgconn.PgError{Code: "53300"}
+		err := w.withCloudTaskClaim(ctx, func(*Worker) error { return cause })
+		Expect(err).To(BeIdenticalTo(cause))
+	})
+
+	It("does not classify a cancelled request as DB pressure", func() {
+		create(http.StatusOK)
+		Expect(kick()).To(Succeed())
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		rec := post(cancelled, delivery(), "0")
+		Expect(rec.Code).To(Equal(http.StatusInternalServerError))
+		Expect(rec.Header().Get("Retry-After")).To(BeEmpty())
+		Expect(load().Attempts).To(BeZero())
 	})
 
 	It("fails only the rejected preparation while recording can still accept chunks", func() {

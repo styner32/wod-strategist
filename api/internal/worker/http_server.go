@@ -97,9 +97,13 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 		started := time.Now()
 		err = taskHandler(taskCtx, task)
 		status, outcome := http.StatusOK, "ok"
-		if errors.Is(err, asynq.SkipRetry) {
+		switch {
+		case errors.Is(err, asynq.SkipRetry):
 			outcome = "skipped"
-		} else if err != nil {
+		case errors.Is(err, errCloudTaskDBBusy):
+			rw.Header().Set("Retry-After", "30")
+			status, outcome = http.StatusServiceUnavailable, "db_busy"
+		case err != nil:
 			status, outcome = http.StatusInternalServerError, "failed"
 		}
 		if w.logger != nil {
@@ -112,9 +116,12 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 				zap.Duration("duration", time.Since(started)),
 				zap.Int("retry_count", retryCount),
 			}
-			if status == http.StatusInternalServerError {
+			switch status {
+			case http.StatusInternalServerError:
 				w.logger.Error("Cloud Tasks dispatch completed", fields...)
-			} else {
+			case http.StatusServiceUnavailable:
+				w.logger.Warn("Cloud Tasks dispatch completed", fields...)
+			default:
 				w.logger.Info("Cloud Tasks dispatch completed", fields...)
 			}
 		}

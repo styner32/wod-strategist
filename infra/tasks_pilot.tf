@@ -95,7 +95,11 @@ resource "google_cloud_tasks_queue" "media_prepare_chunk" {
   }
 
   retry_config {
-    max_attempts = 1
+    # Delivery retries include the initial request. The DB lease fences media execution.
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
   }
 
   depends_on = [google_project_service.apis]

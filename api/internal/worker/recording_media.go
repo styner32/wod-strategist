@@ -209,22 +209,35 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 	return nil
 }
 
-func (w *Worker) loadRecordingMediaTask(ctx context.Context, task *asynq.Task) (recordingMediaTask, db.RecordingMediaRun, error) {
+func parseRecordingMediaTask(task *asynq.Task) (recordingMediaTask, error) {
 	var payload recordingMediaTask
 	if task == nil || json.Unmarshal(task.Payload(), &payload) != nil || payload.RunID == 0 {
-		return payload, db.RecordingMediaRun{}, asynq.SkipRetry
+		return payload, asynq.SkipRetry
 	}
+	return payload, nil
+}
+
+func (w *Worker) loadRecordingMediaTask(ctx context.Context, task *asynq.Task) (recordingMediaTask, db.RecordingMediaRun, error) {
+	payload, err := parseRecordingMediaTask(task)
+	if err != nil {
+		return payload, db.RecordingMediaRun{}, err
+	}
+	run, err := w.loadRecordingMediaRun(ctx, payload.RunID)
+	return payload, run, err
+}
+
+func (w *Worker) loadRecordingMediaRun(ctx context.Context, runID uint) (db.RecordingMediaRun, error) {
 	var run db.RecordingMediaRun
-	if err := w.DB.WithContext(ctx).Where("id = ? AND version = ?", payload.RunID, db.RecordingMediaVersion).First(&run).Error; err != nil {
-		return payload, run, err
+	if err := w.DB.WithContext(ctx).Where("id = ? AND version = ?", runID, db.RecordingMediaVersion).First(&run).Error; err != nil {
+		return run, err
 	}
 	if err := db.SessionAutomaticWorkAllowed(ctx, w.DB, run.ProfileID, run.SessionID); err != nil {
-		return payload, run, err
+		return run, err
 	}
 	if run.State == "CANCELLED" || run.State == "COMPLETED" {
-		return payload, run, errRecordingMediaStale
+		return run, errRecordingMediaStale
 	}
-	return payload, run, nil
+	return run, nil
 }
 
 func (w *Worker) claimRecordingMedia(ctx context.Context, run db.RecordingMediaRun, table string, id uint, version int64, expectedState string) (string, error) {
@@ -382,25 +395,41 @@ func (w *Worker) handleCloudPrepareChunk(ctx context.Context, task *asynq.Task) 
 }
 
 func (w *Worker) executePrepareRecordingChunk(ctx context.Context, task *asynq.Task, backend string) error {
-	p, run, err := w.loadRecordingMediaTask(ctx, task)
+	p, err := parseRecordingMediaTask(task)
 	if err != nil {
-		if recordingMediaIgnored(err) {
-			return nil
-		}
 		return err
 	}
+	var run db.RecordingMediaRun
 	var prep db.ChunkMediaPreparation
-	if err := w.DB.WithContext(ctx).Where("id = ? AND run_id = ?", p.PreparationID, run.ID).First(&prep).Error; err != nil {
-		return err
-	}
-	if prep.UseCloudTasks != (backend == "cloud_tasks") || (prep.UseCloudTasks && prep.CloudTaskCheckAt == nil) {
-		return nil
-	}
-	token, err := w.claimRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, p.DispatchVersion, "PENDING")
-	if err != nil {
+	var token string
+	claim := func(owner *Worker) error {
+		var err error
+		run, err = owner.loadRecordingMediaRun(ctx, p.RunID)
 		if recordingMediaIgnored(err) {
 			return nil
 		}
+		if err != nil {
+			return err
+		}
+		if err := owner.DB.WithContext(ctx).Where("id = ? AND run_id = ?", p.PreparationID, run.ID).First(&prep).Error; err != nil {
+			return err
+		}
+		if prep.UseCloudTasks != (backend == "cloud_tasks") || (prep.UseCloudTasks && prep.CloudTaskCheckAt == nil) {
+			return nil
+		}
+		lease, err := owner.claimRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, p.DispatchVersion, "PENDING")
+		if recordingMediaIgnored(err) {
+			return nil
+		}
+		token = lease
+		return err
+	}
+	if backend == "cloud_tasks" {
+		err = w.withCloudTaskClaim(ctx, claim)
+	} else {
+		err = claim(w)
+	}
+	if err != nil || token == "" {
 		return err
 	}
 	workCtx, done, err := w.recordingMediaContext(withMediaExecutionLane(ctx, media.LaneLiveChunk), run, "chunk_media_preparations", prep.ID, token)
