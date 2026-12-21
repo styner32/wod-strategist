@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -114,7 +116,9 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	}
 
 	now := time.Now().UTC()
-	claim := w.DB.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).
+	// A duplicate delivery may have loaded the run before the previous attempt
+	// checkpointed and requeued it. Resume from the row we actually claimed.
+	claim := w.DB.WithContext(ctx).Model(&run).Clauses(clause.Returning{}).
 		Where("id = ? AND status = ?", run.ID, db.SessionReanalysisStatusQueued).
 		Updates(map[string]any{"status": db.SessionReanalysisStatusRunning, "started_at": now, "safe_error": ""})
 	if claim.Error != nil {
@@ -235,35 +239,49 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		evalVersion = wodeval.Version
 	}
 
-	reusableSegments := w.loadReusableSessionDebugSegments(ctx, &run)
-	buildContextSnapshot := func(completed map[string]cachedSessionDebugSegment) []byte {
-		snapshot := map[string]any{
-			"session_id": run.SessionID, "profile_id": run.ProfileID,
-			"profile_context": w.lookupProfileString(run.ProfileID),
-			"appearance":      w.buildTargetPersonContext(run.ProfileID, run.SessionID),
-			"wod_description": target.WODDescription, "workout_type": target.WorkoutType,
-			"movement_hints": movementHintsFromDocument(target.MovementHints),
-			"injuries":       target.Injuries, "confirmed_corrections": target.Corrections,
-			"prompt_corrections":        promptCorrections,
-			"unmapped_correction_count": len(target.Corrections) - len(promptCorrections),
-			"wod_start":                 wodStart, "wod_evaluation_version": evalVersion,
-			"segments": segments, "source_gcs_uri": run.SourceGCSURI,
-			"prompt_version": sessionDebugPromptVersion, "schema_version": sessionDebugSchemaVersion,
-		}
-		if len(completed) > 0 {
-			snapshot["completed_segments"] = completed
-		}
-		if target.TimelineRebuildFailed != "" {
-			snapshot["timeline_rebuild_failed"] = target.TimelineRebuildFailed
-		}
-		raw, _ := json.Marshal(snapshot)
-		return raw
+	// Keep checkpoints for later windows during a retry. Only windows selected
+	// by this attempt are included in the final candidate.
+	checkpoint := sessionDebugCompletedSegments(run.SourceContextSnapshot)
+	reusableSegments := w.loadReusableSessionDebugSegments(ctx, &run, checkpoint)
+	snapshot := map[string]any{
+		"session_id": run.SessionID, "profile_id": run.ProfileID,
+		"profile_context": w.lookupProfileString(run.ProfileID),
+		"appearance":      w.buildTargetPersonContext(run.ProfileID, run.SessionID),
+		"wod_description": target.WODDescription, "workout_type": target.WorkoutType,
+		"movement_hints": movementHintsFromDocument(target.MovementHints),
+		"injuries":       target.Injuries, "confirmed_corrections": target.Corrections,
+		"prompt_corrections":        promptCorrections,
+		"unmapped_correction_count": len(target.Corrections) - len(promptCorrections),
+		"wod_start":                 wodStart, "wod_evaluation_version": evalVersion,
+		"segments": segments, "source_gcs_uri": run.SourceGCSURI,
+		"prompt_version": sessionDebugPromptVersion, "schema_version": sessionDebugSchemaVersion,
 	}
-	contextSnapshot := buildContextSnapshot(nil)
-	if err := w.DB.WithContext(ctx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
-		"source_context_snapshot": string(contextSnapshot), "prompt_version": sessionDebugPromptVersion,
-		"schema_version": sessionDebugSchemaVersion, "workout_type": target.WorkoutType,
-	}).Error; err != nil {
+	if target.TimelineRebuildFailed != "" {
+		snapshot["timeline_rebuild_failed"] = target.TimelineRebuildFailed
+	}
+	snapshot["completed_segments"] = checkpoint
+	saveCheckpoint := func() error {
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		persistCtx, cancel := sessionDebugPersistContext(ctx)
+		defer cancel()
+		update := w.DB.WithContext(persistCtx).Model(&db.SessionReanalysisRun{}).
+			Where("id = ? AND status = ?", run.ID, db.SessionReanalysisStatusRunning).
+			Updates(map[string]any{
+				"source_context_snapshot": string(raw), "prompt_version": sessionDebugPromptVersion,
+				"schema_version": sessionDebugSchemaVersion, "workout_type": target.WorkoutType,
+			})
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected == 0 {
+			return db.ErrSessionWorkCancelled
+		}
+		return nil
+	}
+	if err := saveCheckpoint(); err != nil {
 		return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The re-analysis state could not be saved.", err)
 	}
 
@@ -272,16 +290,6 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	pass2.gaps = skippedNonExerciseGaps(skippedSegments, segments)
 	defaultClientModel := w.GeminiClient.Model()
 
-	type sessionDebugSegmentOutcome struct {
-		valid         bool
-		reused        bool
-		cacheKey      string
-		model         string
-		analysis      string
-		usage         *gemini.TokenUsage
-		fallbackUsage *gemini.TokenUsage
-		err           error
-	}
 	minClipStart := 0.0
 	if wodStart.Status == "confirmed" && wodStart.Seconds != nil {
 		minClipStart = *wodStart.Seconds
@@ -294,187 +302,107 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 		target.TimelineChunks,
 	)
 	trackingRefs := w.loadTrackingReferences(ctx, run.SessionID, run.ProfileID)
-	segOutcomes := make([]sessionDebugSegmentOutcome, len(windows))
-	sem := make(chan struct{}, maxConcurrentSegmentAnalyses)
-	var wg sync.WaitGroup
-
-	for i, win := range windows {
-		segment := win.Seg
-		start, end := win.ClipStart, win.ClipEnd
-		if end <= start {
-			continue
-		}
-		segCorrections := correctionsForSegment(promptCorrections, start.Seconds(), end.Seconds())
-		prompt := w.buildSegmentAnalysisPrompt(p, segment, wodContext)
-		trackingPrompt, trackingImages := w.pass2TrackingInputs(ctx, trackingRefs, start.Seconds(), end.Seconds())
-		prompt += trackingPrompt
-		if newWOD {
-			prompt += wodSegmentEvidencePrompt
-		}
-		prompt += buildSessionDebugCorrectionContext(segCorrections)
-		prompt += promptpkg.ObservationOnlyOutputCheckPrompt
-		plannedMode := chunkDebugAnalysisMode(file.LocalPath != "", end-start)
-		promptRecord.WriteString(prompt + "\n#analysis-mode:" + plannedMode)
-
-		selectedModel := resolveReanalysisModelWithDefault(run.Model, defaultClientModel)
-		if strings.TrimSpace(run.Model) == "" && isUnknownSegment(segment) {
-			selectedModel = gemini.DefaultLightModel
-		}
-		useOpenAI := plannedMode == debugAnalysisModeFrameGrid &&
-			strings.TrimSpace(run.Model) == "" &&
-			w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskReanalysis)
-		cacheModel := selectedModel
-		if useOpenAI {
-			cacheModel = w.openAIFrameGridModel()
-		}
-		cacheKey := sessionDebugSegmentCacheKey(cacheModel, plannedMode, segment.Start, segment.End, prompt)
-		if cached, ok := reusableSegments[cacheKey]; ok && strings.TrimSpace(cached.Analysis) != "" {
-			cachedModel := cached.Model
-			if cachedModel == "" {
-				cachedModel = cacheModel
-			}
-			segOutcomes[i] = sessionDebugSegmentOutcome{
-				valid:    true,
-				reused:   true,
-				cacheKey: cacheKey,
-				model:    cachedModel,
-				analysis: cached.Analysis,
-			}
-			continue
-		}
-
-		wg.Add(1)
-		go func(idx int, seg Segment, segStart, segEnd time.Duration, segPrompt, segModel, segCacheModel string, segUseOpenAI bool, mode string, images [][]byte) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			var (
-				analysis      string
-				sheets        []FrameGridSheet
-				usage         *gemini.TokenUsage
-				fallbackUsage *gemini.TokenUsage
-				callErr       error
-			)
-			if mode == debugAnalysisModeFrameGrid {
-				preferOA := segUseOpenAI
-				analysis, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
-					ctx,
-					file.LocalPath,
-					segStart,
-					segEnd,
-					segPrompt,
-					segModel,
-					FrameGridOptions{
-						ReferenceImages: images,
-						Task:            config.OpenAIFrameGridTaskReanalysis,
-						PromptCacheKey:  openai.BuildPromptCacheKey("reanalysis", run.SessionID),
-						PreferOpenAI:    &preferOA,
-						OnFallbackUsage: func(u *gemini.TokenUsage) {
-							fallbackUsage = u
-						},
-					},
-				)
-			}
-			if mode == debugAnalysisModeVideo || (callErr != nil && len(sheets) == 0) {
-				mode = debugAnalysisModeVideo
-				if callErr != nil {
-					w.logger.Warn("frame grid extraction failed for session debug segment; falling back to video segment analysis",
-						zap.Uint("run_id", run.ID),
-						zap.Duration("start", segStart),
-						zap.Duration("end", segEnd),
-						zap.Error(callErr))
-				}
-				if len(images) > 0 {
-					analysis, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-						ctx, file.URI, chunkDebugMIMEType(file.MIMEType), segStart, segEnd, segPrompt, segModel, images,
-					)
-				} else {
-					analysis, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModel(
-						ctx, file.URI, chunkDebugMIMEType(file.MIMEType), segStart, segEnd, segPrompt, segModel,
-					)
-				}
-			}
-			resolvedModel := segModel
-			effectiveCacheModel := segModel
-			if segUseOpenAI && mode == debugAnalysisModeFrameGrid && fallbackUsage == nil {
-				resolvedModel = segCacheModel
-				effectiveCacheModel = segCacheModel
-			}
-			if usage != nil && usage.Model != "" {
-				resolvedModel = usage.Model
-			}
-			segOutcomes[idx] = sessionDebugSegmentOutcome{
-				valid:         true,
-				reused:        false,
-				cacheKey:      sessionDebugSegmentCacheKey(effectiveCacheModel, mode, seg.Start, seg.End, segPrompt),
-				model:         resolvedModel,
-				analysis:      analysis,
-				usage:         usage,
-				fallbackUsage: fallbackUsage,
-				err:           callErr,
-			}
-		}(i, segment, start, end, prompt, selectedModel, cacheModel, useOpenAI, plannedMode, trackingImages)
-	}
-	wg.Wait()
-
 	completedSegments := make(map[string]cachedSessionDebugSegment, len(windows))
 	skippedCalls := 0
 	var firstErr error
 	failedSegment := 0
 
-	for i, win := range windows {
-		segment := win.Seg
-		res := segOutcomes[i]
-		if !res.valid {
-			continue
+	// Bound both retained tracking images and work at risk on process loss.
+	// Join in timeline order before writing a checkpoint or starting more work.
+	for first := 0; first < len(windows); first += maxConcurrentSegmentAnalyses {
+		if err := checkSessionWork(ctx); err != nil {
+			return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The re-analysis was interrupted.", err)
 		}
-		if !res.reused {
-			if res.fallbackUsage != nil {
-				apiCalls++
-				w.saveTokenUsage(run.SessionID, run.ProfileID, "session:reanalysis", res.fallbackUsage)
-				addSessionDebugUsage(&aggregate, res.fallbackUsage)
+		wave := windows[first:min(first+maxConcurrentSegmentAnalyses, len(windows))]
+		segOutcomes := make([]sessionDebugSegmentOutcome, len(wave))
+		var wg sync.WaitGroup
+		for i, win := range wave {
+			if ctx.Err() != nil {
+				break
 			}
-			apiCalls++
-			w.saveTokenUsage(run.SessionID, run.ProfileID, "session:reanalysis", res.usage)
-			addSessionDebugUsage(&aggregate, res.usage)
-		} else {
-			skippedCalls++
+			segment := win.Seg
+			start, end := win.ClipStart, win.ClipEnd
+			if end <= start {
+				continue
+			}
+			segCorrections := correctionsForSegment(promptCorrections, start.Seconds(), end.Seconds())
+			prompt := w.buildSegmentAnalysisPrompt(p, segment, wodContext)
+			trackingPrompt, trackingImages := w.pass2TrackingInputs(ctx, trackingRefs, start.Seconds(), end.Seconds())
+			prompt += trackingPrompt
+			if newWOD {
+				prompt += wodSegmentEvidencePrompt
+			}
+			prompt += buildSessionDebugCorrectionContext(segCorrections)
+			prompt += promptpkg.ObservationOnlyOutputCheckPrompt
+			plannedMode := chunkDebugAnalysisMode(file.LocalPath != "", end-start)
+			promptRecord.WriteString(prompt + "\n#analysis-mode:" + plannedMode)
+
+			input := sessionDebugWindowInput{
+				window: win, prompt: prompt, mode: plannedMode, images: trackingImages,
+			}
+			wg.Go(func() {
+				segOutcomes[i] = w.analyzeSessionDebugWindow(ctx, &run, file, input, reusableSegments)
+			})
 		}
-		if res.err != nil || strings.TrimSpace(res.analysis) == "" {
-			if firstErr == nil {
-				firstErr = res.err
-				if firstErr == nil {
-					firstErr = errors.New("empty session debug segment result")
+		wg.Wait()
+
+		needsCheckpoint := false
+		for i, win := range wave {
+			segment := win.Seg
+			res := segOutcomes[i]
+			if !res.valid {
+				continue
+			}
+			if !res.reused {
+				if res.fallbackUsage != nil {
+					apiCalls++
+					w.saveTokenUsage(run.SessionID, run.ProfileID, "session:reanalysis", res.fallbackUsage)
+					addSessionDebugUsage(&aggregate, res.fallbackUsage)
 				}
-				failedSegment = i + 1
+				apiCalls++
+				w.saveTokenUsage(run.SessionID, run.ProfileID, "session:reanalysis", res.usage)
+				addSessionDebugUsage(&aggregate, res.usage)
+			} else {
+				skippedCalls++
 			}
-			continue
+			if res.err != nil || strings.TrimSpace(res.analysis) == "" {
+				if firstErr == nil {
+					firstErr = res.err
+					if firstErr == nil {
+						firstErr = errors.New("empty session debug segment result")
+					}
+					failedSegment = first + i + 1
+				}
+				continue
+			}
+			completedSegments[res.cacheKey] = cachedSessionDebugSegment{
+				Start:    segment.Start,
+				End:      segment.End,
+				Type:     segment.Type,
+				Model:    res.model,
+				Analysis: res.analysis,
+			}
+			if checkpoint[res.cacheKey] != completedSegments[res.cacheKey] {
+				checkpoint[res.cacheKey] = completedSegments[res.cacheKey]
+				needsCheckpoint = true
+			}
+			if res.model != "" {
+				model = res.model
+			}
+			pass2.addWindow(first+i, win, res.analysis, newWOD)
 		}
-		completedSegments[res.cacheKey] = cachedSessionDebugSegment{
-			Start:    segment.Start,
-			End:      segment.End,
-			Type:     segment.Type,
-			Model:    res.model,
-			Analysis: res.analysis,
+		if needsCheckpoint {
+			if err := saveCheckpoint(); err != nil {
+				return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The re-analysis state could not be saved.", err)
+			}
 		}
-		if res.model != "" {
-			model = res.model
-		}
-		pass2.addWindow(i, win, res.analysis, newWOD)
+	}
+	if err := checkSessionWork(ctx); err != nil {
+		return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The re-analysis was interrupted.", err)
 	}
 	sortWODEvidence(pass2.wodEvidence)
 
 	if firstErr != nil {
-		if len(completedSegments) > 0 {
-			// Checkpoint completed segments even after the task deadline cancelled
-			// ctx, so a retry resumes instead of paying for every segment again.
-			persistCtx, cancel := sessionDebugPersistContext(ctx)
-			_ = w.DB.WithContext(persistCtx).Model(&db.SessionReanalysisRun{}).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Where("id = ?", run.ID).Updates(map[string]any{
-				"source_context_snapshot": string(buildContextSnapshot(completedSegments)),
-			}).Error
-			cancel()
-		}
 		w.logger.Warn("session debug segment failed", zap.Uint("run_id", run.ID), zap.Int("segment", failedSegment), zap.Error(firstErr))
 		return w.failSessionDebugRun(ctx, run.ID, retryCount, started,
 			"The analyzer could not complete every workout segment.", firstErr)
@@ -504,10 +432,15 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	}
 	analysis += "\n\n```score\n" + sessionScore + "\n```"
 	highlightSegments, _ := pass2.highlightSegments(file.Duration.Seconds())
+	snapshot["completed_segments"] = completedSegments
+	contextSnapshot, err := json.Marshal(snapshot)
+	if err != nil {
+		return w.failSessionDebugRun(ctx, run.ID, retryCount, started, "The re-analysis state could not be saved.", err)
+	}
 	hash := sha256.Sum256([]byte(promptRecord.String()))
 	w.recordStageMetrics(run.SessionID, run.ProfileID, "session_reanalysis", "current", apiCalls, skippedCalls, uploadBytes, time.Since(started))
 	return w.completeSessionDebugRun(ctx, run.ID, db.SessionReanalysisStatusCompleted, started, map[string]any{
-		"source_context_snapshot": string(buildContextSnapshot(completedSegments)),
+		"source_context_snapshot": string(contextSnapshot),
 		"output":                  analysis, "highlight_segments": highlightSegments,
 		"session_score": sessionScore, "workout_type": target.WorkoutType,
 		"workout_progress": db.NullableJSONDocument(progressJSON),
@@ -517,31 +450,151 @@ func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asy
 	})
 }
 
-// The analysis mode is part of the key: frame-grid and video observations of
-// the same prompt are not interchangeable.
-func sessionDebugSegmentCacheKey(model, mode, start, end, prompt string) string {
-	sum := sha256.Sum256([]byte(model + "|" + mode + "|" + start + "|" + end + "|" + prompt))
-	return hex.EncodeToString(sum[:])
+type sessionDebugWindowInput struct {
+	window pass2Window
+	prompt string
+	mode   string
+	images [][]byte
 }
 
-func (w *Worker) loadReusableSessionDebugSegments(ctx context.Context, run *db.SessionReanalysisRun) map[string]cachedSessionDebugSegment {
-	result := make(map[string]cachedSessionDebugSegment)
-	mergeFromSnapshot := func(raw []byte) {
-		if len(raw) == 0 {
-			return
+type sessionDebugSegmentOutcome struct {
+	valid         bool
+	reused        bool
+	cacheKey      string
+	model         string
+	analysis      string
+	usage         *gemini.TokenUsage
+	fallbackUsage *gemini.TokenUsage
+	err           error
+}
+
+func (w *Worker) analyzeSessionDebugWindow(
+	ctx context.Context, run *db.SessionReanalysisRun, file reusableGeminiFile,
+	input sessionDebugWindowInput, reusableSegments map[string]cachedSessionDebugSegment,
+) sessionDebugSegmentOutcome {
+	segment := input.window.Seg
+	start, end := input.window.ClipStart, input.window.ClipEnd
+	prompt, mode, images := input.prompt, input.mode, input.images
+	selectedModel := resolveReanalysisModelWithDefault(run.Model, w.GeminiClient.Model())
+	if strings.TrimSpace(run.Model) == "" && isUnknownSegment(segment) {
+		selectedModel = gemini.DefaultLightModel
+	}
+	useOpenAI := mode == debugAnalysisModeFrameGrid &&
+		strings.TrimSpace(run.Model) == "" &&
+		w.useOpenAIFrameGridForTask(config.OpenAIFrameGridTaskReanalysis)
+	cacheModel := selectedModel
+	if useOpenAI {
+		cacheModel = w.openAIFrameGridModel()
+	}
+	cacheKey := sessionDebugSegmentCacheKey(cacheModel, mode, segment.Start, segment.End, prompt, images...)
+	if cached, ok := reusableSegments[cacheKey]; ok && strings.TrimSpace(cached.Analysis) != "" {
+		cachedModel := cached.Model
+		if cachedModel == "" {
+			cachedModel = cacheModel
 		}
-		var parsed struct {
-			Completed map[string]cachedSessionDebugSegment `json:"completed_segments"`
-		}
-		if json.Unmarshal(raw, &parsed) != nil {
-			return
-		}
-		for k, v := range parsed.Completed {
-			if strings.TrimSpace(v.Analysis) != "" {
-				result[k] = v
-			}
+		return sessionDebugSegmentOutcome{
+			valid:    true,
+			reused:   true,
+			cacheKey: cacheKey,
+			model:    cachedModel,
+			analysis: cached.Analysis,
 		}
 	}
+
+	var (
+		analysis      string
+		sheets        []FrameGridSheet
+		usage         *gemini.TokenUsage
+		fallbackUsage *gemini.TokenUsage
+		callErr       error
+	)
+	if mode == debugAnalysisModeFrameGrid {
+		analysis, sheets, usage, callErr = w.AnalyzeVideoIntervalWithFrameGrids(
+			ctx,
+			file.LocalPath,
+			start,
+			end,
+			prompt,
+			selectedModel,
+			FrameGridOptions{
+				ReferenceImages: images,
+				Task:            config.OpenAIFrameGridTaskReanalysis,
+				PromptCacheKey:  openai.BuildPromptCacheKey("reanalysis", run.SessionID),
+				PreferOpenAI:    &useOpenAI,
+				OnFallbackUsage: func(u *gemini.TokenUsage) {
+					fallbackUsage = u
+				},
+			},
+		)
+	}
+	if mode == debugAnalysisModeVideo || (callErr != nil && len(sheets) == 0 && ctx.Err() == nil) {
+		mode = debugAnalysisModeVideo
+		if callErr != nil {
+			w.logger.Warn("frame grid extraction failed for session debug segment; falling back to video segment analysis",
+				zap.Uint("run_id", run.ID),
+				zap.Duration("start", start),
+				zap.Duration("end", end),
+				zap.Error(callErr))
+		}
+		if len(images) > 0 {
+			analysis, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
+				ctx, file.URI, chunkDebugMIMEType(file.MIMEType), start, end, prompt, selectedModel, images,
+			)
+		} else {
+			analysis, usage, callErr = w.GeminiClient.AnalyzeSegmentWithModel(
+				ctx, file.URI, chunkDebugMIMEType(file.MIMEType), start, end, prompt, selectedModel,
+			)
+		}
+	}
+	resolvedModel := selectedModel
+	effectiveCacheModel := selectedModel
+	if useOpenAI && mode == debugAnalysisModeFrameGrid && fallbackUsage == nil {
+		resolvedModel = cacheModel
+		effectiveCacheModel = cacheModel
+	}
+	if usage != nil && usage.Model != "" {
+		resolvedModel = usage.Model
+	}
+	return sessionDebugSegmentOutcome{
+		valid:         true,
+		cacheKey:      sessionDebugSegmentCacheKey(effectiveCacheModel, mode, segment.Start, segment.End, prompt, images...),
+		model:         resolvedModel,
+		analysis:      analysis,
+		usage:         usage,
+		fallbackUsage: fallbackUsage,
+		err:           callErr,
+	}
+}
+
+// Preserve existing keys for observations without tracking images. The same
+// prompt can refer to different subjects when a reference changes.
+func sessionDebugSegmentCacheKey(model, mode, start, end, prompt string, images ...[]byte) string {
+	hash := sha256.New()
+	hash.Write([]byte(model + "|" + mode + "|" + start + "|" + end + "|" + prompt))
+	for _, image := range images {
+		digest := sha256.Sum256(image)
+		hash.Write(digest[:])
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func sessionDebugCompletedSegments(raw []byte) map[string]cachedSessionDebugSegment {
+	var snapshot struct {
+		Completed map[string]cachedSessionDebugSegment `json:"completed_segments"`
+	}
+	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Completed == nil {
+		return make(map[string]cachedSessionDebugSegment)
+	}
+	for key, segment := range snapshot.Completed {
+		if strings.TrimSpace(segment.Analysis) == "" {
+			delete(snapshot.Completed, key)
+		}
+	}
+	return snapshot.Completed
+}
+
+func (w *Worker) loadReusableSessionDebugSegments(ctx context.Context, run *db.SessionReanalysisRun, checkpoint map[string]cachedSessionDebugSegment) map[string]cachedSessionDebugSegment {
+	result := make(map[string]cachedSessionDebugSegment)
 	if w.DB != nil {
 		var priorRuns []db.SessionReanalysisRun
 		if err := w.DB.WithContext(ctx).
@@ -550,11 +603,11 @@ func (w *Worker) loadReusableSessionDebugSegments(ctx context.Context, run *db.S
 			Order("completed_at ASC, id ASC").
 			Find(&priorRuns).Error; err == nil {
 			for _, prior := range priorRuns {
-				mergeFromSnapshot(prior.SourceContextSnapshot)
+				maps.Copy(result, sessionDebugCompletedSegments(prior.SourceContextSnapshot))
 			}
 		}
 	}
-	mergeFromSnapshot(run.SourceContextSnapshot)
+	maps.Copy(result, checkpoint)
 	return result
 }
 

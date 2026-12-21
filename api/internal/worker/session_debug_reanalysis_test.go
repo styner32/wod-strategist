@@ -19,6 +19,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/workfence"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -42,7 +43,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		videoBytes       []byte
 	)
 
-	expectAnalysis := func(fileURI string, finalCalls ...bool) {
+	expectWODStart := func(fileURI string) {
 		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("Locate the earliest actual WOD exercise onset").
 			MatchBodyContains(`"fileUri":"` + fileURI + `"`).
@@ -51,6 +52,17 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 				"content": map[string]any{"parts": []map[string]any{{"text": immediateWODStartReply}}},
 			}},
 		})
+	}
+
+	expectSummary := func() {
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
+			MatchBodyContains("weight_raw").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movements\n{\"movements\":[]}\n```"}}}}}})
+		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
+			MatchBodyContains("Evaluate this WOD using ONLY the supplied validated observations").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"form":80,"intensity":80,"consistency":80,"movements":{"Pull-up":{"form":80,"intensity":80}},"summary":"good"}`}}}}}})
+	}
+
+	expectAnalysis := func(fileURI string, finalCalls ...bool) {
+		expectWODStart(fileURI)
 		analysisText := `교정 라벨을 영상에서 다시 확인했습니다.
 ` + "```highlights\n" + `[{"start":"0:00","end":"0:00.5","type":"key_moment","movement":"Pull-up","reason":"visible movement"}]` + "\n```\n" +
 			"```wod_evidence\n" + `{"target_confirmed":true,"movement":"Pull-up","start_secs":0,"end_secs":0.75,"form_observations":["visible aligned pull"],"pace_observations":["steady"]}` + "\n```\n" +
@@ -68,13 +80,9 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 				}},
 				"usageMetadata": map[string]any{"promptTokenCount": 17, "candidatesTokenCount": 9, "totalTokenCount": 26},
 			})
-		if len(finalCalls) > 0 && !finalCalls[0] {
-			return
+		if len(finalCalls) == 0 || finalCalls[0] {
+			expectSummary()
 		}
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
-			MatchBodyContains("weight_raw").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movements\n{\"movements\":[]}\n```"}}}}}})
-		geminiTransport.New(baseURL).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
-			MatchBodyContains("Evaluate this WOD using ONLY the supplied validated observations").Reply(200).JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{"form":80,"intensity":80,"consistency":80,"movements":{"Pull-up":{"form":80,"intensity":80}},"summary":"good"}`}}}}}})
 	}
 
 	seedChunkAndRun := func() (db.ChunkAnalysisResult, db.SessionReanalysisRun) {
@@ -329,6 +337,60 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		Expect(persisted.Status).To(Equal(db.SessionReanalysisStatusQueued))
 		Expect(persisted.Output).To(BeEmpty())
 		Expect(persisted.CompletedAt).To(BeNil())
+	})
+
+	It("resumes a checkpointed window in the same run after interruption before synthesis", func() {
+		_, run := seedChunkAndRun()
+		task, err := NewSessionDebugReanalysisTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		const fileURI = baseURL + "/files/resume-cache"
+		expires := time.Now().UTC().Add(time.Hour)
+		testhelpers.CreateSessionReanalysisRun(database, &db.SessionReanalysisRun{
+			SessionID: session.SessionID, ProfileID: profile.ID, Status: db.SessionReanalysisStatusCompleted,
+			SourceGCSURI: sourceURI, GeminiFileURI: fileURI,
+			GeminiFileName: "files/resume-cache", GeminiMIMEType: "video/mp4", GeminiFileExpiresAt: &expires,
+		})
+		expectSource := func() {
+			testhelpers.MockGCSDownloadWithBody(storageTransport, sourceURI, videoBytes)
+			geminiTransport.New(baseURL).Get("/v1beta/files/resume-cache").
+				Reply(http.StatusOK).JSON(map[string]any{"name": "files/resume-cache", "state": "ACTIVE"})
+		}
+		expectSource()
+		expectAnalysis(fileURI, false)
+
+		// Stop while RUNNING, as soon as a window has become durable.
+		ctx := workfence.WithGuard(context.Background(), func(ctx context.Context) error {
+			var current db.SessionReanalysisRun
+			if err := database.WithContext(ctx).First(&current, run.ID).Error; err != nil {
+				return err
+			}
+			if current.Status == db.SessionReanalysisStatusRunning && len(sessionDebugCompletedSegments(current.SourceContextSnapshot)) == 1 {
+				return context.Canceled
+			}
+			return nil
+		})
+		Expect(w.handleSessionDebugReanalysisTask(ctx, task)).To(MatchError(context.Canceled))
+		Expect(geminiTransport.Verify()).To(Succeed())
+		var interrupted db.SessionReanalysisRun
+		Expect(database.First(&interrupted, run.ID).Error).To(Succeed())
+		Expect(interrupted.Status).To(Equal(db.SessionReanalysisStatusQueued))
+		Expect(interrupted.Output).To(BeEmpty())
+		Expect(sessionDebugCompletedSegments(interrupted.SourceContextSnapshot)).To(HaveLen(1))
+
+		geminiTransport.Reset()
+		expectSource()
+		expectWODStart(fileURI)
+		expectSummary()
+		Expect(w.HandleSessionDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(geminiTransport.Verify()).To(Succeed())
+		Expect(storageTransport.Verify()).To(Succeed())
+		for _, req := range geminiTransport.Requests() {
+			Expect(req.URL).NotTo(ContainSubstring(gemini.ModelCarbon4 + ":generateContent"))
+		}
+		var completed db.SessionReanalysisRun
+		Expect(database.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.Status).To(Equal(db.SessionReanalysisStatusCompleted))
+		Expect(completed.Output).To(ContainSubstring("교정 라벨을 영상에서 다시 확인했습니다."))
 	})
 
 	It("records terminal source failures and resets transient failures for retry", func() {
@@ -880,6 +942,24 @@ var _ = Describe("session debug re-analysis helpers", func() {
 		Expect(oaTransport.Requests()).To(BeEmpty())
 	})
 
+	It("checkpoints state even after the task context is cancelled", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		persistCtx, done := sessionDebugPersistContext(ctx)
+		defer done()
+		Expect(persistCtx.Err()).NotTo(HaveOccurred())
+	})
+})
+
+var _ = Describe("sessionDebugSegmentCacheKey", func() {
+	It("does not reuse an observation when tracking references change or disappear", func() {
+		key := func(images ...[]byte) string {
+			return sessionDebugSegmentCacheKey(gemini.ModelHelium, debugAnalysisModeVideo, "0:00", "0:10", "prompt", images...)
+		}
+		Expect(key([]byte("first"))).NotTo(Equal(key([]byte("second"))))
+		Expect(key([]byte("first"))).NotTo(Equal(key()))
+	})
+
 	It("does not reuse Hydrogen results for the same segment on Helium", func() {
 		hydrogen := sessionDebugSegmentCacheKey(gemini.ModelHydrogen4, debugAnalysisModeFrameGrid, "0:00", "0:10", "prompt")
 		helium := sessionDebugSegmentCacheKey(gemini.ModelHelium, debugAnalysisModeFrameGrid, "0:00", "0:10", "prompt")
@@ -896,11 +976,4 @@ var _ = Describe("session debug re-analysis helpers", func() {
 		Expect(chunkDebugPromptHash("prompt", debugAnalysisModeFrameGrid)).NotTo(Equal(chunkDebugPromptHash("prompt", debugAnalysisModeVideo)))
 	})
 
-	It("checkpoints state even after the task context is cancelled", func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		persistCtx, done := sessionDebugPersistContext(ctx)
-		defer done()
-		Expect(persistCtx.Err()).NotTo(HaveOccurred())
-	})
 })
