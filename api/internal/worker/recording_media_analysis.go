@@ -13,7 +13,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asynq.Task, p VideoAnalysisPayload) error {
+func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAnalysisPayload) error {
 	if p.AnalysisPreparationID == 0 || p.SourceGeneration <= 0 {
 		return fmt.Errorf("recording analysis input is not prepared: %w", asynq.SkipRetry)
 	}
@@ -69,7 +69,7 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asy
 		return err
 	}
 	defer done()
-	err = w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, task)
+	err = w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, p, prep.Pass2Checkpoint)
 	state := "COMPLETED"
 	failedStage := ""
 	if err != nil {

@@ -254,6 +254,16 @@ func thinkingLevelFromContext(ctx context.Context, fallback string) string {
 	return fallback
 }
 
+// SegmentThinkingLevel is shared by synchronous requests, batches and the
+// recorded-video checkpoint key. A change of thinking level requires new work.
+func (c *Client) SegmentThinkingLevel(ctx context.Context) string {
+	level := thinkingLevelFromContext(ctx, c.thinkingLevel)
+	if strings.TrimSpace(level) == "" {
+		return "HIGH"
+	}
+	return level
+}
+
 // exactSegmentOffsetsTransport compensates for google.golang.org/genai's
 // VideoMetadata marshaler rounding offsets to whole seconds. Gemini accepts
 // protobuf Duration JSON with fractional seconds, so restore the exact
@@ -1086,12 +1096,7 @@ func (c *Client) AnalyzeSegmentWithModelAndImages(ctx context.Context, fileURI, 
 		MediaResolution: genai.MediaResolution(genai.MediaResolutionMedium),
 	}
 
-	thinkingLevel := thinkingLevelFromContext(ctx, c.thinkingLevel)
-	if strings.TrimSpace(thinkingLevel) == "" {
-		thinkingLevel = "HIGH"
-	}
-
-	if tc := c.thinkingConfigForModelAndLevel(model, thinkingLevel); tc != nil {
+	if tc := c.thinkingConfigForModelAndLevel(model, c.SegmentThinkingLevel(ctx)); tc != nil {
 		genConfig.ThinkingConfig = tc
 	}
 

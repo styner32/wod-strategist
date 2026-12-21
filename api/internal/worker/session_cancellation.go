@@ -139,7 +139,7 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return asynq.SkipRetry
 	}
 	if p.MediaRunID > 0 {
-		return w.handleRecordingVideoAnalysisTask(ctx, t, p)
+		return w.handleRecordingVideoAnalysisTask(ctx, p)
 	}
 
 	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
@@ -147,7 +147,7 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, t))
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, p, nil))
 }
 
 func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {

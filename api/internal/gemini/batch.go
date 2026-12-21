@@ -135,13 +135,9 @@ func (c *Client) AnalyzeSegmentsBatch(ctx context.Context, model string, request
 		model = c.model
 	}
 
-	thinkingLevel := thinkingLevelFromContext(ctx, c.thinkingLevel)
-	if strings.TrimSpace(thinkingLevel) == "" {
-		thinkingLevel = "HIGH"
-	}
 	baseConfig := c.batchGenerateConfig(
 		model,
-		thinkingLevel,
+		c.SegmentThinkingLevel(ctx),
 		genai.MediaResolutionMedium,
 		ResponseSchemaFromContext(ctx),
 		MaxOutputTokensFromContext(ctx),

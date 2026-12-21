@@ -102,6 +102,7 @@ type AnalysisVideoPreparation struct {
 	OutputObject     string
 	OutputGeneration int64
 	OutputBytes      int64
+	Pass2Checkpoint  JSONDocument `gorm:"column:pass2_checkpoint" json:"-"`
 	Attempts         int
 	DispatchVersion  int64
 	NextAttemptAt    *time.Time
