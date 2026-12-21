@@ -1,4 +1,5 @@
 import { IconSymbol } from "@/components/ui/icon-symbol";
+import { TacticalSkeletonList } from "@/components/ui/TacticalSkeleton";
 import {
   animateTacticalLayout,
   triggerLightHaptic,
@@ -88,6 +89,7 @@ export function HomeReadinessCard({
           <ActivityIndicator color={T.electricBlue} size="small" />
           <Text style={styles.loadingText}>{t("home.readinessLoading")}</Text>
         </View>
+        <TacticalSkeletonList variant="readiness" />
       </View>
     );
   }
@@ -428,8 +430,8 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   subtitle: {
-    color: T.inkMuted,
-    fontSize: 11,
+    color: T.inkSecondary,
+    fontSize: 12,
     fontWeight: "500",
     marginTop: 2,
     flexShrink: 1,
@@ -478,11 +480,11 @@ const styles = StyleSheet.create({
   },
   strainGaugeLabel: {
     fontFamily: Fonts?.mono,
-    color: T.inkMuted,
-    fontSize: 10,
+    color: T.inkSecondary,
+    fontSize: 11,
     fontWeight: "700",
     textTransform: "uppercase",
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
     flexShrink: 1,
   },
   strainGaugeState: {
@@ -530,11 +532,11 @@ const styles = StyleSheet.create({
   },
   highlightEyebrow: {
     fontFamily: Fonts?.mono,
-    color: T.inkMuted,
-    fontSize: 10,
+    color: T.inkSecondary,
+    fontSize: 11,
     fontWeight: "700",
     textTransform: "uppercase",
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
     marginBottom: 6,
   },
   watchChipsRow: {
@@ -614,7 +616,9 @@ const styles = StyleSheet.create({
   },
   historyLinkBtn: {
     marginTop: 4,
-    paddingVertical: 9,
+    minHeight: 44,
+    justifyContent: "center",
+    paddingVertical: 10,
     alignItems: "center",
     borderRadius: 10,
     backgroundColor: T.electricBlueBg,
@@ -637,11 +641,11 @@ const styles = StyleSheet.create({
   },
   footerHint: {
     fontFamily: Fonts?.mono,
-    color: T.inkMuted,
-    fontSize: 11,
+    color: T.inkSecondary,
+    fontSize: 12,
     fontWeight: "700",
     textTransform: "uppercase",
-    letterSpacing: 0.4,
+    letterSpacing: 0.3,
     flexShrink: 1,
   },
 });

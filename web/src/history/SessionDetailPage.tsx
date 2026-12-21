@@ -55,6 +55,7 @@ import { formatDurationMs, SessionCostCard } from "./components/SessionCostCard"
 import { SessionReanalysisPanel } from "./components/SessionReanalysisPanel";
 import { VideoTransportBar } from "./components/VideoTransportBar";
 import { GuidedVideoStatus } from "./components/GuidedVideoStatus";
+import { VideoFeedbackList } from "./components/VideoFeedbackList";
 import { TrackingBoxOverlay } from "./components/TrackingBoxOverlay";
 import { WorkoutFatiguePanel } from "./components/WorkoutFatiguePanel";
 import { getHighlightSeekTime, parseHighlightSegments } from "./highlights";
@@ -64,7 +65,11 @@ import {
   highlightTypeLabel,
   selectRepresentativeHighlights,
 } from "./sessionPresentation";
-import { newWODScore } from "../../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  formatUnobservedSeconds,
+  newWODScore,
+} from "../../../shared/wodTraining";
 import { sensorTimelinePollInterval, sensorTimelineQueryKey } from "./timelineUtils";
 import { useSignedVideoUrl } from "./useSignedVideoUrl";
 
@@ -79,24 +84,27 @@ function formatDate(dateStr: string) {
 }
 
 const VIDEO_KIND_LABELS: Record<
-  VideoKind,
+  "merged" | "hardsubbed",
   { label: string; icon: string; desc: string }
 > = {
   merged: { label: "Original", icon: "📹", desc: "Raw workout video" },
   hardsubbed: { label: "Guided", icon: "📝", desc: "With AI coaching overlay" },
-  encoded: { label: "Encoded", icon: "🎬", desc: "Compressed version" },
 };
 
-const VIDEO_KINDS: VideoKind[] = ["merged", "hardsubbed", "encoded"];
+const VIDEO_KINDS: ("merged" | "hardsubbed")[] = ["merged", "hardsubbed"];
+
+function getVideoKindMeta(kind: VideoKind) {
+  return kind === "hardsubbed"
+    ? VIDEO_KIND_LABELS.hardsubbed
+    : VIDEO_KIND_LABELS.merged;
+}
 
 async function loadTargetVideo(
   sessionId: string,
   profileId: number,
   selectedKind?: VideoKind,
 ) {
-  const kinds: VideoKind[] = selectedKind
-    ? [selectedKind]
-    : ["merged", "encoded"];
+  const kinds: VideoKind[] = selectedKind ? [selectedKind] : ["merged"];
   let unavailableError: ApiError | undefined;
 
   for (const kind of kinds) {
@@ -228,6 +236,10 @@ export function SessionDetailPage() {
     }
   }, [sessionId, requestedTab]);
   const [selectedKind, setSelectedKind] = useState<VideoKind>();
+  const [hardsubState, setHardsubState] = useState<{
+    sessionKey: string;
+    available: boolean;
+  }>();
 
 
   const [selectedChunkId, setSelectedChunkId] = useState<number>();
@@ -256,7 +268,13 @@ export function SessionDetailPage() {
     enabled: !!sessionId,
   });
 
-  const { data: sessionAnalysis, isLoading: sessionAnalysisLoading } = useQuery(
+  const {
+    data: sessionAnalysis,
+    dataUpdatedAt: sessionAnalysisUpdatedAt,
+    isLoading: sessionAnalysisLoading,
+    isError: sessionAnalysisError,
+    refetch: refreshSessionAnalysis,
+  } = useQuery(
     {
       queryKey: ["session-analysis", sessionId],
       queryFn: () => historyApi.getSessionAnalysis(sessionId!),
@@ -264,6 +282,12 @@ export function SessionDetailPage() {
       retry: false,
       refetchInterval: (query) => {
         const current = query.state.data?.analysis ?? analyses?.[0];
+        if (
+          query.state.data?.chunk_preparation?.retry_pending &&
+          current?.status === "FAILED" && !current.archived_at && !current.automatic_processing_cancelled_at
+        ) {
+          return historyPollInterval(query, "analysis-retry", true);
+        }
         return historyPollInterval(query, analysisInProgress(current) ? current?.status : undefined, true);
       },
     },
@@ -584,6 +608,32 @@ export function SessionDetailPage() {
       );
     },
   });
+
+  const retryPreparation = useMutation({
+    mutationFn: (target: { sessionId: string; profileId: number }) =>
+      historyApi.retryChunkPreparation(target.sessionId, target.profileId),
+    onSettled: async (_result, _error, { sessionId, profileId }) => {
+      const sessionKey = ["session-analysis", sessionId];
+      resetHistoryPolling(queryClient, sessionKey);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: sessionKey }),
+        queryClient.invalidateQueries({ queryKey: ["analysis", sessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["history-infinite", profileId] }),
+      ]);
+    },
+  });
+  const retryingThisSession = retryPreparation.variables?.sessionId === sessionId &&
+    retryPreparation.variables?.profileId === profileId;
+  const preparation = sessionAnalysis?.chunk_preparation;
+  const retryLabel = {
+    chunk_preparation: "영상 준비",
+    merge: "영상 병합",
+    analysis: "영상 분석",
+  }[preparation?.retry_stage ?? "chunk_preparation"];
+  const failedSession = sessionId && sessionId === analysis?.session_id && profileId === analysis.profile_id &&
+    analysis.status === "FAILED" && !isArchived && !analysis.automatic_processing_cancelled_at;
+  const retryPollingStopped = preparation?.retry_pending &&
+    (sessionAnalysisError || historyPollingStopped(queryClient, ["session-analysis", sessionId], sessionAnalysisUpdatedAt));
 
   const reprocessSensorMutation = useMutation({
     mutationFn: (target: { sessionId: string; profileId: number }) =>
@@ -1087,6 +1137,14 @@ export function SessionDetailPage() {
     [handleSeek],
   );
 
+  const hardsubSessionKey = `${sessionId ?? ""}:${profileId ?? ""}`;
+  const handleHardsubAvailabilityChange = useCallback(
+    (available: boolean) => {
+      setHardsubState({ sessionKey: hardsubSessionKey, available });
+    },
+    [hardsubSessionKey],
+  );
+
   if (analysisLoading) {
     return (
       <div className="max-w-7xl mx-auto space-y-6">
@@ -1139,12 +1197,24 @@ export function SessionDetailPage() {
   });
   const isCompleted = analysis?.status?.toUpperCase() === "COMPLETED";
   const wodScore = isCompleted ? newWODScore(analysis?.session_score) : undefined;
+  const observationConfidencePct = formatObservationCoveragePercent(
+    wodScore?.observation_coverage,
+  );
+  const unobservedSecondsLabel = formatUnobservedSeconds(
+    wodScore?.unobserved_seconds,
+  );
   const leadCoaching = extractLeadCoaching(analysis);
   const representativeHighlights = isCompleted
     ? selectRepresentativeHighlights(highlights, 2)
     : [];
   const hasVideo = !!videoUrl?.download_url;
   const isOriginalVideo = effectiveVideoKind === "merged";
+  const hasGuidedVideo =
+    (hardsubState?.sessionKey === hardsubSessionKey && hardsubState.available) ||
+    Boolean(analysis?.available_videos?.includes("hardsubbed"));
+  const visibleVideoKinds = VIDEO_KINDS.filter(
+    (kind) => kind === "merged" || hasGuidedVideo || effectiveVideoKind === "hardsubbed",
+  );
 
   return (
     <div className="max-w-7xl mx-auto">
@@ -1188,6 +1258,41 @@ export function SessionDetailPage() {
 
       {isArchived && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">보관한 기록입니다. 피로도·훈련 부하·운동 비교에서 제외되며, 분석과 수정은 복원 후 사용할 수 있습니다. 영상과 저장된 결과, 스트레칭은 보존됩니다.</p>}
       {!isArchived && analysis?.automatic_processing_cancelled_at && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">자동 분석이 중단된 기록입니다. 복원으로 분석이 자동 재개되지는 않습니다. 필요한 경우 새 재분석을 직접 실행할 수 있습니다.</p>}
+
+      {failedSession && preparation?.retry_pending && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">
+          <p role="status">이전 분석 작업을 정리하고 있습니다. 완료되면 영상 분석을 다시 시도할 수 있습니다.</p>
+          {retryPollingStopped && (
+            <button
+              type="button"
+              onClick={() => {
+                resetHistoryPolling(queryClient, ["session-analysis", sessionId]);
+                void refreshSessionAnalysis();
+              }}
+              className="min-h-10 rounded-lg border border-current px-3 py-2 font-medium hover:bg-bg-tertiary disabled:opacity-50"
+            >
+              상태 다시 확인
+            </button>
+          )}
+        </div>
+      )}
+      {failedSession && preparation?.can_retry && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/30 bg-warning/5 p-4 text-sm text-warning">
+          <p role="alert">
+            {retryingThisSession && retryPreparation.isError
+              ? `${retryLabel} 재시도를 요청하지 못했습니다.`
+              : `${retryLabel} 중에 오류가 발생했습니다.`}
+          </p>
+          <button
+            type="button"
+            disabled={retryingThisSession && retryPreparation.isPending}
+            onClick={() => retryPreparation.mutate({ sessionId, profileId })}
+            className="min-h-10 rounded-lg border border-current px-3 py-2 font-medium hover:bg-bg-tertiary disabled:opacity-50"
+          >
+            {retryingThisSession && retryPreparation.isPending ? "요청 중…" : `${retryLabel} 재시도`}
+          </button>
+        </div>
+      )}
 
       <SessionReviewWorkspace
         key={sessionId}
@@ -1267,7 +1372,7 @@ export function SessionDetailPage() {
                       : videoError instanceof ApiError &&
                           videoError.status === 404
                         ? selectedKind
-                          ? `${VIDEO_KIND_LABELS[selectedKind].label} video not available`
+                          ? `${getVideoKindMeta(selectedKind).label} video not available`
                           : "Video not available"
                         : videoError
                           ? "Unable to load video"
@@ -1276,9 +1381,15 @@ export function SessionDetailPage() {
                 </div>
               </div>
             )}
-            {isCompleted && analysis && (analysis.analysis_type ?? "wod") === "wod" &&
+            {!isDocked && isCompleted && analysis && (analysis.analysis_type ?? "wod") === "wod" &&
               analysis.session_id === sessionId && analysis.profile_id === profileId && (
-                <GuidedVideoStatus key={`${sessionId}:${profileId}`} analysis={analysis} />
+                <GuidedVideoStatus
+                  key={`${sessionId}:${profileId}`}
+                  analysis={analysis}
+                  effectiveVideoKind={effectiveVideoKind}
+                  onSelectKind={setSelectedKind}
+                  onAvailabilityChange={handleHardsubAvailabilityChange}
+                />
               )}
           </div>
 
@@ -1291,11 +1402,11 @@ export function SessionDetailPage() {
             chunks={timelineOrderedChunks}
             highlights={highlights}
             docked={isDocked ? (isMinimized ? "minimized" : "expanded") : undefined}
-            optionsSummary={`${playbackRate}x · ${VIDEO_KIND_LABELS[effectiveVideoKind].label}`}
+            optionsSummary={`${playbackRate}x · ${getVideoKindMeta(effectiveVideoKind).label}`}
             optionsSlot={
               !!sessionId && !!profileId ? (
                 <div className="flex flex-wrap gap-2">
-                  {VIDEO_KINDS.map((kind) => {
+                  {visibleVideoKinds.map((kind) => {
                     const cfg = VIDEO_KIND_LABELS[kind];
                     const isSelected = kind === effectiveVideoKind;
                     return (
@@ -1323,6 +1434,17 @@ export function SessionDetailPage() {
             onTogglePlay={handleTogglePlay}
             onRateChange={handleRateChange}
           />
+          {!isDocked && (chunks.length > 0 || highlights.length > 0) && (
+            <VideoFeedbackList
+              chunks={chunks}
+              highlights={highlights}
+              currentTime={currentTime}
+              isOriginal={isOriginalVideo}
+              canSeek={hasVideo}
+              onSeek={handleTimelineSeek}
+              onSwitchToOriginal={() => setSelectedKind("merged")}
+            />
+          )}
         </>}
         panels={isArchived && analysis ? [{ id: "archived", label: "보관 기록", content: <ArchivedSessionContent analysis={analysis} chunks={chunks} seek={handleAnalysisSeek} seekHighlight={handleHighlightSeek} canSeek={!!videoUrl?.download_url} /> }] : [
           { id: "summary", label: "요약", group: "primary", content: <>
@@ -1339,6 +1461,17 @@ export function SessionDetailPage() {
                 <span className="rounded-md border border-dashed border-accent/50 bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
                   AI 평가
                 </span>
+                {observationConfidencePct && (
+                  <span className="rounded-md border border-border bg-bg-secondary px-2 py-0.5 text-xs font-medium text-text-secondary">
+                    관찰 확신도 {observationConfidencePct}
+                    {unobservedSecondsLabel ? ` · 미관찰 ${unobservedSecondsLabel}초` : ""}
+                  </span>
+                )}
+                {wodScore?.wod_start?.status === "unresolved" && (
+                  <span className="rounded-md border border-warning/40 bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning">
+                    시작 시점 미확정
+                  </span>
+                )}
               </div>
 
               {wodScore && (

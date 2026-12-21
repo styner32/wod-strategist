@@ -212,8 +212,12 @@ export interface ChunkAnalysisResult {
   status: string;
   output: string;
   exercise_type?: string;
+  heart_rate_bpm?: number | null;
   start_secs?: number;
   end_secs?: number;
+  media_start_secs?: number | null;
+  media_end_secs?: number | null;
+  skip_reason?: string | null;
   created_at: string;
   updated_at: string;
 }

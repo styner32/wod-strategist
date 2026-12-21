@@ -39,21 +39,25 @@ func progressMediaSource(path string) (string, error) {
 }
 
 func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayload, videoPath string, intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, duration float64, normalizedWorkout string) workoutprogress.Progress {
-	source, err := progressMediaSource(videoPath)
-	if err != nil {
+	source, _ := progressMediaSource(videoPath)
+	if w.DB != nil && strings.HasPrefix(videoPath, "https://") {
+		var prior db.AnalysisResult
+		if w.DB.WithContext(ctx).Select("workout_progress").Where("session_id = ? AND profile_id = ? AND gemini_file_uri = ?", p.SessionID, p.ProfileID, videoPath).First(&prior).Error == nil {
+			if progress, decodeErr := workoutprogress.Decode(prior.WorkoutProgress); decodeErr == nil && progress.MediaSourceID != "" {
+				source = progress.MediaSourceID
+			}
+		}
+	}
+	return w.buildWorkoutProgressFromSource(ctx, p, source, intervals, gaps, duration, normalizedWorkout)
+}
+
+func (w *Worker) buildWorkoutProgressFromSource(ctx context.Context, p VideoAnalysisPayload, source string, intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, duration float64, normalizedWorkout string) workoutprogress.Progress {
+	if source == "" {
 		return workoutprogress.Build(nil, []workoutprogress.Gap{{Start: 0, End: duration, Clock: "media", Reason: "video_source_unverified"}}, "unverified:"+enrichmentHash([]string{p.SessionID, p.FilePath}))
 	}
 	gaps = subtractSkippedNonExerciseByIntervals(intervals, gaps)
 	var hardBoundaries []float64
 	if w.DB != nil {
-		if strings.HasPrefix(videoPath, "https://") {
-			var prior db.AnalysisResult
-			if w.DB.WithContext(ctx).Select("workout_progress").Where("session_id = ? AND profile_id = ? AND gemini_file_uri = ?", p.SessionID, p.ProfileID, videoPath).First(&prior).Error == nil {
-				if progress, decodeErr := workoutprogress.Decode(prior.WorkoutProgress); decodeErr == nil && progress.MediaSourceID != "" {
-					source = progress.MediaSourceID
-				}
-			}
-		}
 		var chunks []db.ChunkAnalysisResult
 		if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error == nil {
 			intervals, gaps = mergeChunkFallbackObservations(intervals, gaps, chunks, p.WorkoutType)
@@ -388,11 +392,36 @@ func gapCoveredByObservedExercise(gap workoutprogress.Gap, intervals []workoutpr
 	return false
 }
 
-// Media outside [from, to] (pre-onset waiting, post-workout footage) and media
-// explicitly classified as non-exercise do not invalidate workout coverage.
-// Interior not_analyzed media (never classified or observed), budget-omitted
-// and failed windows remain incomplete.
-func progressCoverageComplete(progress workoutprogress.Progress, from, to float64) bool {
+type progressCoverageSummary struct {
+	Complete          bool
+	Coverage          float64
+	ObservedSeconds   float64
+	UnobservedSeconds float64
+	TotalSeconds      float64
+}
+
+func roundCoverageRatio(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	clamped := math.Max(0, math.Min(1, v))
+	return math.Round(clamped*10000) / 10000
+}
+
+func roundTenths(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Round(v*10) / 10
+}
+
+// computeProgressCoverage preserves the exact completeness classification while
+// also measuring the union of unobserved media gaps inside [from, to].
+func computeProgressCoverage(progress workoutprogress.Progress, from, to float64) progressCoverageSummary {
+	type span struct{ start, end float64 }
+	validSpan := activity.ValidInterval(from, to)
+	complete := true
+	var unobservedSpans []span
 	for _, gap := range progress.Unassessed {
 		switch {
 		case gap.Reason == "no_countable_evidence" || gap.Reason == "incomplete_cycle":
@@ -403,9 +432,56 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 		case gap.Clock == "media" && gap.Reason == skippedNonExerciseReason:
 		case gap.Clock == "media" && (gap.End <= from || gap.Start >= to):
 		default:
-			return false
+			complete = false
+			if gap.Clock == "media" && validSpan {
+				start := math.Max(gap.Start, from)
+				end := math.Min(gap.End, to)
+				if end > start {
+					unobservedSpans = append(unobservedSpans, span{start: start, end: end})
+				}
+			}
 		}
 	}
+	if !validSpan {
+		return progressCoverageSummary{Complete: complete}
+	}
+	var unobserved float64
+	if len(unobservedSpans) > 0 {
+		sort.Slice(unobservedSpans, func(i, j int) bool {
+			if unobservedSpans[i].start == unobservedSpans[j].start {
+				return unobservedSpans[i].end < unobservedSpans[j].end
+			}
+			return unobservedSpans[i].start < unobservedSpans[j].start
+		})
+		curStart, curEnd := unobservedSpans[0].start, unobservedSpans[0].end
+		for _, item := range unobservedSpans[1:] {
+			if item.start <= curEnd {
+				if item.end > curEnd {
+					curEnd = item.end
+				}
+				continue
+			}
+			unobserved += curEnd - curStart
+			curStart, curEnd = item.start, item.end
+		}
+		unobserved += curEnd - curStart
+	}
+	total := to - from
+	unobserved = math.Max(0, math.Min(total, unobserved))
+	observed := math.Max(0, total-unobserved)
+	return progressCoverageSummary{
+		Complete:          complete,
+		Coverage:          observed / total,
+		ObservedSeconds:   observed,
+		UnobservedSeconds: unobserved,
+		TotalSeconds:      total,
+	}
+}
 
-	return true
+// Media outside [from, to] (pre-onset waiting, post-workout footage) and media
+// explicitly classified as non-exercise do not invalidate workout coverage.
+// Interior not_analyzed media (never classified or observed), budget-omitted
+// and failed windows remain incomplete.
+func progressCoverageComplete(progress workoutprogress.Progress, from, to float64) bool {
+	return computeProgressCoverage(progress, from, to).Complete
 }

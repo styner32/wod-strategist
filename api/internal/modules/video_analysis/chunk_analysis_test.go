@@ -80,7 +80,7 @@ func mockChunkGeminiFlow(transport *testhelpers.MockTransport, fileID, text stri
 	}
 
 	transport.New(chunkTestGeminiBaseURL).
-		Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+		Post("/v1beta/models/"+gemini.ModelHelium+":generateContent").
 		MatchHeader("X-Goog-Api-Key", chunkTestGeminiAPIKey).
 		Reply(http.StatusOK).
 		JSON(respPayload)
@@ -209,6 +209,7 @@ var _ = Describe("AnalyzeChunkVideo", func() {
 		Expect(analysis).To(ContainSubstring("Air Squat"))
 		Expect(motionScore).To(BeNil())
 		Expect(usage).NotTo(BeNil())
+		Expect(usage.Model).To(Equal(gemini.ModelHelium))
 		Expect(usage.TotalTokens).To(Equal(int32(120)))
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())

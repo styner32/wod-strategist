@@ -11,23 +11,59 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 const (
 	maxCloudTasksBodyBytes = 4 << 20 // 4 MiB
 	cloudTasksRetryHeader  = "X-CloudTasks-TaskRetryCount"
+	cloudTasksNameHeader   = "X-CloudTasks-TaskName"
 )
+
+type cloudTaskNameKey struct{}
+
+var errCloudTaskDBBusy = errors.New("cloud task could not acquire a database connection")
+
+// Limit connection checkout for HTTP deliveries. Keep reads and the claim on
+// this connection, then use the original worker for external I/O and publication.
+func (w *Worker) withTaskClaim(ctx context.Context, cloud bool, claim func(*Worker) error) error {
+	if !cloud {
+		return claim(w)
+	}
+	checkoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	acquired := false
+	err := w.DB.WithContext(checkoutCtx).Connection(func(conn *gorm.DB) error {
+		if err := checkoutCtx.Err(); err != nil {
+			return err
+		}
+		acquired = true
+		scoped := *w
+		scoped.DB = conn.WithContext(ctx)
+		return claim(&scoped)
+	})
+	if acquired || ctx.Err() != nil {
+		return err
+	}
+	var pgErr *pgconn.PgError
+	if errors.Is(checkoutCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &pgErr) && pgErr.Code == "53300") {
+		return errCloudTaskDBBusy
+	}
+	return err
+}
 
 // NewHTTPTaskHandler returns an HTTP handler for WORKER_MODE=http (Cloud Run Service).
 // Keep handlers available so queued tasks can finish during a producer rollback.
 func (w *Worker) NewHTTPTaskHandler() http.Handler {
 	return w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
-		TypeActivityReview:     w.HandleActivityReviewTask,
-		TypeSensorTelemetry:    w.HandleSensorTelemetryTask,
-		TypeAnalysisSummary:    w.HandleAnalysisEnrichmentTask,
-		TypeAnalysisEnrichment: w.handleCloudEnrichmentTask,
-		TypeGenerateHardSub:    w.handleCloudHardSubTask,
+		TypeActivityReview:        w.handleCloudActivityReviewTask,
+		TypeSensorTelemetry:       w.handleCloudSensorTelemetryTask,
+		TypeAnalysisSummary:       w.HandleAnalysisEnrichmentTask,
+		TypeAnalysisEnrichment:    w.handleCloudEnrichmentTask,
+		TypeGenerateHardSub:       w.handleCloudHardSubTask,
+		TypePrepareRecordingChunk: w.handleCloudPrepareChunk,
 	})
 }
 
@@ -86,8 +122,10 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 			timeout = defaultCloudTasksTimeout
 		}
 
+		taskName := r.Header.Get(cloudTasksNameHeader)
+		deliveryCtx := context.WithValue(r.Context(), cloudTaskNameKey{}, taskName)
 		taskCtx, cancel := context.WithTimeout(
-			WithMaxRetry(WithRetryCount(r.Context(), retryCount), maxRetry),
+			WithMaxRetry(WithRetryCount(deliveryCtx, retryCount), maxRetry),
 			timeout,
 		)
 		defer cancel()
@@ -96,24 +134,31 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 		started := time.Now()
 		err = taskHandler(taskCtx, task)
 		status, outcome := http.StatusOK, "ok"
-		if errors.Is(err, asynq.SkipRetry) {
+		switch {
+		case errors.Is(err, asynq.SkipRetry):
 			outcome = "skipped"
-		} else if err != nil {
+		case errors.Is(err, errCloudTaskDBBusy):
+			rw.Header().Set("Retry-After", "30")
+			status, outcome = http.StatusServiceUnavailable, "db_busy"
+		case err != nil:
 			status, outcome = http.StatusInternalServerError, "failed"
 		}
 		if w.logger != nil {
 			fields := []zap.Field{
 				zap.String("task_type", taskType),
 				zap.String("queue", r.Header.Get("X-CloudTasks-QueueName")),
-				zap.String("task_id", r.Header.Get("X-CloudTasks-TaskName")),
+				zap.String("task_id", taskName),
 				zap.String("status", outcome),
 				zap.Int("http_status", status),
 				zap.Duration("duration", time.Since(started)),
 				zap.Int("retry_count", retryCount),
 			}
-			if status == http.StatusInternalServerError {
+			switch status {
+			case http.StatusInternalServerError:
 				w.logger.Error("Cloud Tasks dispatch completed", fields...)
-			} else {
+			case http.StatusServiceUnavailable:
+				w.logger.Warn("Cloud Tasks dispatch completed", fields...)
+			default:
 				w.logger.Info("Cloud Tasks dispatch completed", fields...)
 			}
 		}

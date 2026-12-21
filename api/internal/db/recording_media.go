@@ -2,7 +2,11 @@ package db
 
 import "time"
 
-const RecordingMediaVersion = 1
+const (
+	RecordingMediaVersion    = 1
+	MergeBackendRedis        = "redis"
+	MergeBackendCloudRunJobs = "cloud_run_jobs"
+)
 
 // RecordingMediaManifestEntry identifies immutable, server-admitted source bytes.
 // HTTP receipts encode these integers as strings to preserve JavaScript precision.
@@ -22,6 +26,9 @@ type RecordingMediaRun struct {
 	Payload                 JSONDocument
 	OutputProfile           JSONDocument
 	Intervals               JSONDocument
+	MergeBackend            string
+	MergeExecutionBackend   string
+	MergeJobSlot            int
 	MergedObject            string
 	MergedGeneration        int64
 	MergedBytes             int64
@@ -69,6 +76,9 @@ type ChunkMediaPreparation struct {
 	ID               uint `gorm:"primaryKey"`
 	RunID            uint
 	ChunkID          uint
+	UseCloudTasks    bool
+	ExecutionBackend string
+	CloudTaskCheckAt *time.Time
 	SourceGeneration int64
 	RecipeVersion    string
 	ProfileKey       string
@@ -99,6 +109,9 @@ type AnalysisVideoPreparation struct {
 	OutputObject     string
 	OutputGeneration int64
 	OutputBytes      int64
+	Pass2Checkpoint  JSONDocument         `gorm:"column:pass2_checkpoint" json:"-"`
+	Pass2Batch       NullableJSONDocument `gorm:"column:pass2_batch" json:"-"`
+	Pass2Cleanup     NullableJSONDocument `gorm:"column:pass2_cleanup" json:"-"`
 	Attempts         int
 	DispatchVersion  int64
 	NextAttemptAt    *time.Time

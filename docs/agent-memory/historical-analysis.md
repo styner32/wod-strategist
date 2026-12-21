@@ -53,14 +53,14 @@ make migrate-test-up
 Mobile captures whiteboard photo
   → POST /api/v1/parse-workout-image (multipart: image)
   → Server: DetectImageMIME → NormalizeImage (max 1024px, JPEG q85)
-  → Gemini 4 Hydrogen (gemini-4-hydrogen) with inline InlineData part
+  → Gemini Helium (gemini-helium) with inline InlineData part
   → Parse ```workout { ... } ``` block
   → Response: { wod_description, movements[], raw_text }
 ```
 
 ### Key Design Decisions
 - **Inline, not file upload**: Images are small (<10MB). Uses `genai.Blob{InlineData}` — no upload/poll/delete cycle needed.
-- **Flash model**: Image OCR doesn't need Pro. Uses the `flashModel` const already in `client.go`.
+- Gemini OCR uses `DefaultLightModel` in `client.go`.
 - **Server-side resize**: `NormalizeImage()` in `gemini/image.go` resizes to max 1024px longest side, re-encodes as JPEG quality 85. Reduces token cost and latency.
 - **Bilingual prompt**: Korean + English support since gym whiteboards may use either language.
 - **Typo correction**: Prompt includes a comprehensive abbreviation/typo table (DL→Deadlift, PU→Pull-up, etc.)

@@ -8,7 +8,7 @@ For detailed patterns see:
 
 ## Android Recording Performance
 * Android OOM crashes are prevented via configurable flags, NOT by checking the OS level.
-* **Configurable Flags:** Read `showSkeleton`, `lowFps`, `force720p`, and `skipCompression` from route params in `visionTestPage.tsx`.
+* **Configurable Flags:** Read `showSkeleton`, `lowFps`, `force720p`, and `skipCompression` from route params in `record.tsx`.
 * The `usePoseDetection.ts` throttle uses `runAtTargetFps()`. This is essential for preventing crashes.
 
 ## BLE Heart Rate Monitor
@@ -27,7 +27,7 @@ For detailed patterns see:
 * When adding a user-facing string, add keys to **both** `en.json` and `ko.json` — do not hardcode English in components.
 
 ## 🚫 CRITICAL CONSTRAINTS (Never do these)
-* **NEVER hardcode `Platform.OS === 'android'`** (or `IS_ANDROID`) to gate performance optimizations in `visionTestPage.tsx`. Always use the configurable param pattern.
+* **NEVER hardcode `Platform.OS === 'android'`** (or `IS_ANDROID`) to gate performance optimizations in `record.tsx`. Always use the configurable param pattern.
 * **NEVER remove the `"Polar mobile"` exclusion** from the BLE scan filter.
 * **NEVER** move the `BleManager` instantiation inside a hook or component render cycle.
 * **NEVER** embed `profile_id` in the session ID string.

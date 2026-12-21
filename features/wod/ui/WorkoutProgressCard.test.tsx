@@ -1,4 +1,5 @@
 import React from "react";
+import { Alert } from "react-native";
 import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
 import { WorkoutProgressCard } from "./WorkoutProgressCard";
 import { confirmPerformanceRecords, getPerformanceBenchmarks, getWorkoutProgress } from "../api";
@@ -171,4 +172,203 @@ it("supports incomplete, rest, and optional-count walking lunge confirmations wi
       ],
     }),
   );
+});
+
+it("shows progress header, hides rest rows, advances with saveAndNext, auto-opens video when toggled, and supports batch confirm", async () => {
+  const alertSpy = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+  const multiResponse: WorkoutProgressResponse = {
+    progress: {
+      version: 1,
+      clock: "media",
+      source_version: "source-multi",
+      intervals: [
+        {
+          id: "ex-1",
+          start_secs: 10,
+          end_secs: 25,
+          activity: "exercise",
+          movement: "Burpee",
+          load: null,
+          observation_refs: [],
+          rep_events: [
+            { movement: "Burpee", unit: "reps", start_secs: 12, end_secs: 15, complete: true, evidence: "rep" },
+          ],
+        },
+        {
+          id: "rest-1",
+          start_secs: 25,
+          end_secs: 35,
+          activity: "rest",
+          movement: null,
+          load: null,
+          observation_refs: [],
+        },
+        {
+          id: "ex-2",
+          start_secs: 35,
+          end_secs: 50,
+          activity: "exercise",
+          movement: "Burpee",
+          load: null,
+          observation_refs: [],
+          rep_events: [
+            { movement: "Burpee", unit: "reps", start_secs: 36, end_secs: 38, complete: true, evidence: "rep" },
+            { movement: "Burpee", unit: "reps", start_secs: 40, end_secs: 42, complete: true, evidence: "rep" },
+          ],
+        },
+      ],
+      unassessed: [],
+    },
+    records: [],
+  };
+  (getWorkoutProgress as jest.Mock).mockResolvedValue(multiResponse);
+  (confirmPerformanceRecords as jest.Mock).mockImplementation(async (_session, req) => {
+    const confirmedRows = req.records.map((rec: any, idx: number) => ({
+      id: idx + 1,
+      session_id: "new",
+      interval_id: rec.interval_id,
+      source_version: req.source_version,
+      status: "confirmed",
+      movement: "Burpee",
+      start_secs: rec.start_secs,
+      end_secs: rec.end_secs,
+      reps: rec.reps,
+      load: rec.load,
+      load_kg: null,
+      measurement: rec.measurement,
+      technique: rec.technique,
+      workout_prescription: "",
+      reps_per_minute: null,
+      rate_basis: null,
+      median_cycle_seconds: null,
+      performed_at: null,
+      confirmed_at: "2026-12-20T00:00:00Z",
+    }));
+    return { ...multiResponse, records: confirmedRows };
+  });
+
+  const play = jest.fn();
+  const onConfirmed = jest.fn();
+  const view = render(
+    <WorkoutProgressCard
+      sessionId="new"
+      profileId={1}
+      onReviewVideo={play}
+      onConfirmed={onConfirmed}
+      inputStatus={{
+        effort_eligible: true,
+        effort: null,
+        effort_missing: false,
+        exercise_interval_count: 2,
+        confirmed_interval_count: 0,
+        needs_confirmation_count: 0,
+        performance_missing: true,
+      }}
+    />,
+  );
+
+  // Collapsed header displays inputStatus chip
+  expect(view.getByText('workoutProgress.collapsedUnconfirmed{"confirmed":0,"total":2}')).toBeTruthy();
+
+  fireEvent.press(view.getByText(/workoutProgress.title/));
+  await waitFor(() => expect(view.getByTestId("mobile-confirmation-progress-bar")).toBeTruthy());
+  expect(view.getByText('workoutProgress.progressCount{"confirmed":0,"total":2}')).toBeTruthy();
+  expect(view.getByTestId("rest-interval-rest-1")).toBeTruthy();
+
+  // Hide rest toggle
+  fireEvent.press(view.getByText('workoutProgress.hideRest{"count":1}'));
+  expect(view.queryByTestId("rest-interval-rest-1")).toBeNull();
+
+  // Jump next opens ex-1 editor without pushing video player by default
+  fireEvent.press(view.getByText("workoutProgress.jumpNextUnconfirmed"));
+  expect(view.getByLabelText("workoutProgress.start").props.value).toBe("10");
+  expect(play).not.toHaveBeenCalled();
+
+  // Enable autoReviewVideo and saveAndNext advances to ex-2 AND calls onReviewVideo(35, 50)
+  fireEvent.press(view.getByText("workoutProgress.autoReviewVideoOff"));
+  await act(async () => {
+    fireEvent.press(view.getByText("workoutProgress.saveAndNext"));
+  });
+  await waitFor(() => expect(view.getByLabelText("workoutProgress.start").props.value).toBe("35"));
+  expect(play).toHaveBeenCalledWith(35, 50);
+  expect(onConfirmed).toHaveBeenCalledTimes(1);
+
+  // Batch confirm triggers Alert confirmation dialog
+  fireEvent.press(view.getByText('workoutProgress.batchConfirm{"count":1}'));
+  expect(alertSpy).toHaveBeenCalledWith(
+    "workoutProgress.batchConfirmTitle",
+    'workoutProgress.batchConfirmBody{"count":1}',
+    expect.any(Array),
+  );
+  const buttons = alertSpy.mock.calls[0][2] as { text?: string; onPress?: () => void }[];
+  const confirmBtn = buttons.find((b) => b.text === "workoutProgress.batchConfirmAction");
+  await act(async () => {
+    confirmBtn?.onPress?.();
+  });
+  await waitFor(() =>
+    expect(view.getByText('workoutProgress.batchConfirmedNotice{"count":1}')).toBeTruthy(),
+  );
+  expect(onConfirmed).toHaveBeenCalledTimes(2);
+  alertSpy.mockRestore();
+});
+
+it("supports standalone defaultExpanded mode, status legend, rep stepper, and use AI count shortcut", async () => {
+  const standaloneResponse: WorkoutProgressResponse = {
+    progress: {
+      version: 1,
+      clock: "media",
+      source_version: "source-step",
+      intervals: [
+        {
+          id: "ex-step",
+          start_secs: 5,
+          end_secs: 20,
+          activity: "exercise",
+          movement: "Wallball Shot",
+          load: null,
+          observation_refs: [],
+          rep_events: [
+            { movement: "Wallball Shot", unit: "reps", start_secs: 6, end_secs: 8, complete: true, evidence: "r1" },
+            { movement: "Wallball Shot", unit: "reps", start_secs: 9, end_secs: 11, complete: true, evidence: "r2" },
+            { movement: "Wallball Shot", unit: "reps", start_secs: 12, end_secs: 14, complete: true, evidence: "r3" },
+          ],
+        },
+      ],
+      unassessed: [],
+    },
+    records: [],
+  };
+  (getWorkoutProgress as jest.Mock).mockResolvedValueOnce(standaloneResponse);
+
+  const view = render(
+    <WorkoutProgressCard
+      sessionId="step"
+      profileId={1}
+      defaultExpanded
+      standalone
+    />,
+  );
+
+  await waitFor(() => expect(view.getByTestId("confirmation-status-legend")).toBeTruthy());
+  expect(view.queryByText(/workoutProgress.title/)).toBeNull();
+
+  await act(async () => {
+    fireEvent.press(view.getByText("workoutProgress.edit"));
+  });
+  const repsInput = view.getByLabelText("workoutProgress.reps");
+  expect(repsInput.props.value).toBe("3");
+
+  fireEvent.press(view.getByTestId("reps-stepper-plus"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("4");
+  expect(view.getByTestId("use-ai-reps-btn")).toBeTruthy();
+
+  fireEvent.press(view.getByTestId("reps-stepper-minus"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("3");
+
+  fireEvent.press(view.getByTestId("reps-stepper-plus"));
+  fireEvent.press(view.getByTestId("reps-stepper-plus"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("5");
+
+  fireEvent.press(view.getByTestId("use-ai-reps-btn"));
+  expect(view.getByLabelText("workoutProgress.reps").props.value).toBe("3");
 });

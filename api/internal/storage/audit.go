@@ -206,7 +206,10 @@ func AuditObjectInfosAgainstDB(ctx context.Context, bucket, prefix string, objec
 		}
 
 		var runs []db.RecordingMediaRun
-		if err := conn.WithContext(ctx).Select("profile_id", "session_id", "state", "merged_object", "merged_staging_object").Find(&runs).Error; err != nil {
+		if err := conn.WithContext(ctx).Select(
+			"profile_id", "session_id", "state", "failed_stage", "merged_object", "merged_generation",
+			"merged_staging_object", "merged_staging_generation",
+		).Find(&runs).Error; err != nil {
 			return report, err
 		}
 		for _, r := range runs {
@@ -220,7 +223,10 @@ func AuditObjectInfosAgainstDB(ctx context.Context, bucket, prefix string, objec
 			if r.MergedObject != "" {
 				addRef(r.MergedObject)
 			}
-			if r.MergedStagingObject != "" && !isTerminalRun {
+			// A manual merge retry resumes from the verified staging object until publication succeeds.
+			retryableMerge := upperState == "FAILED" && r.FailedStage == "merge" &&
+				r.MergedStagingGeneration > 0 && r.MergedGeneration == 0
+			if r.MergedStagingObject != "" && (!isTerminalRun || retryableMerge) {
 				addRef(r.MergedStagingObject)
 			}
 			if !isTerminalRun && upperState != "" {

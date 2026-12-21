@@ -135,7 +135,7 @@ var _ = Describe("normalize workout", func() {
 		})
 
 		transport.New("https://normalize-workout.test").
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("weight_raw").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -162,6 +162,7 @@ var _ = Describe("normalize workout", func() {
 		Expect(out).To(ContainSubstring("Pull-up"))
 		Expect(observedTask).To(Equal("session:normalize-workout"))
 		Expect(observedUsage).NotTo(BeNil())
+		Expect(observedUsage.Model).To(Equal(gemini.ModelHelium))
 		Expect(observedUsage.PromptTokens).To(Equal(int32(31)))
 		Expect(observedUsage.CandidateTokens).To(Equal(int32(14)))
 		Expect(observedUsage.TotalTokens).To(Equal(int32(45)))

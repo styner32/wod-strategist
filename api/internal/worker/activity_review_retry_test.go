@@ -68,6 +68,129 @@ func createTinyTestJPEGBytes() []byte {
 	return buf.Bytes()
 }
 
+var _ = Describe("activityReviewRetryPrompt", func() {
+	It("identifies the invalid span without copying model text into the fallback request", func() {
+		slot := activityReviewWindowSlot{WinStart: 0, WinEnd: 49.5, CoreStart: 9.833333, CoreEnd: 39.5}
+		prefix, suffix := buildActivityReviewWindowPromptSplit(db.Session{}, nil, slot, "", "")
+		_, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise", "events":[],
+			"unassessed":[{"start_secs":29.75, "end_secs":29.5, "reason":"private model text"}]
+		}`, slot, nil)
+		Expect(err).To(HaveOccurred())
+		retry := activityReviewRetryPrompt(prefix+suffix, err)
+		_, _, _, geminiPrompt := splitPreparedFrameGridPrompts(
+			[]FrameGridSheet{{FrameCount: 1, End: 250 * time.Millisecond}}, retry,
+			FrameGridOptions{DeveloperPrompt: prefix, FormatSecondsBadge: true},
+		)
+		Expect(geminiPrompt).To(HavePrefix(prefix + suffix))
+		Expect(geminiPrompt).To(ContainSubstring("unassessed[0] start_secs=29.75 end_secs=29.5"))
+		Expect(geminiPrompt).NotTo(ContainSubstring("private model text"))
+	})
+
+	It("leaves unrelated retries unchanged", func() {
+		Expect(activityReviewRetryPrompt("review", io.ErrUnexpectedEOF)).To(Equal("review"))
+	})
+})
+
+var _ = Describe("parseAndOwnActivityReviewWindow", func() {
+	It("ignores zero-duration single black frame markers without dropping window repetitions", func() {
+		start, boundary, end := 19.5, 29.5, 39.5
+		rows := []db.ChunkAnalysisResult{
+			{ID: 1, MediaStartSecs: &start, MediaEndSecs: &boundary},
+			{ID: 2, MediaStartSecs: &boundary, MediaEndSecs: &end},
+		}
+		slot := activityReviewWindowSlot{WinEnd: 49.5, CoreStart: start, CoreEnd: end, Indices: []int{0, 1}}
+		reviews, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise",
+			"events":[
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":20.25,"end_secs":22,"complete":true,"evidence":"floor pull to overhead lockout"},
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":29.75,"end_secs":31.25,"complete":true,"evidence":"floor pull to overhead lockout"}
+			],
+			"unassessed":[{"start_secs":29.5,"end_secs":29.5,"reason":"unreadable_frame"}]
+		}`, slot, rows)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reviews).To(HaveLen(2))
+		Expect(reviews[0].Observations.Events).To(HaveLen(1))
+		Expect(reviews[0].Observations.Events[0].End).To(Equal(22.0))
+		Expect(reviews[0].Observations.Unassessed).To(BeEmpty())
+		Expect(reviews[1].Observations.Events).To(HaveLen(1))
+		Expect(reviews[1].Observations.Events[0].End).To(Equal(31.25))
+		Expect(reviews[1].Observations.Unassessed).To(BeEmpty())
+	})
+
+	It("keeps a multi-frame unreadable span with its owner and excludes only overlapping reps", func() {
+		start, boundary, end := 19.5, 29.5, 39.5
+		rows := []db.ChunkAnalysisResult{
+			{ID: 1, MediaStartSecs: &start, MediaEndSecs: &boundary},
+			{ID: 2, MediaStartSecs: &boundary, MediaEndSecs: &end},
+		}
+		slot := activityReviewWindowSlot{WinEnd: 49.5, CoreStart: start, CoreEnd: end, Indices: []int{0, 1}}
+		reviews, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise",
+			"events":[
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":20.25,"end_secs":22,"complete":true,"evidence":"floor pull to overhead lockout"},
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":28,"end_secs":30,"complete":true,"evidence":"claimed cycle across occluded frames"}
+			],
+			"unassessed":[{"start_secs":29.5,"end_secs":31.0,"reason":"occlusion"}]
+		}`, slot, rows)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reviews).To(HaveLen(2))
+		Expect(reviews[0].Observations.Events).To(HaveLen(1))
+		Expect(reviews[0].Observations.Events[0].End).To(Equal(22.0))
+		Expect(reviews[0].Observations.Unassessed).To(BeEmpty())
+		Expect(reviews[1].Observations.Events).To(BeEmpty())
+		Expect(reviews[1].Observations.Unassessed).To(Equal([]activity.Interval{
+			{Start: 29.5, End: 31.0, Reason: "occlusion"},
+		}))
+	})
+
+	It("rejects non-unreadable_frame zero-duration points and missing unassessed bounds", func() {
+		start, end := 19.5, 39.5
+		rows := []db.ChunkAnalysisResult{
+			{ID: 1, MediaStartSecs: &start, MediaEndSecs: &end},
+		}
+		slot := activityReviewWindowSlot{WinEnd: 49.5, CoreStart: start, CoreEnd: end, Indices: []int{0}}
+		_, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise",
+			"events":[{"movement":"Clean & Jerk","unit":"reps","start_secs":20.25,"end_secs":22,"complete":true,"evidence":"floor pull to overhead lockout"}],
+			"unassessed":[{"start_secs":21.0,"end_secs":21.0,"reason":"target_not_visible"}]
+		}`, slot, rows)
+		Expect(err).To(MatchError(ContainSubstring("invalid unassessed interval")))
+
+		_, err = parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"rest",
+			"events":[],
+			"unassessed":[{"reason":"occlusion"}]
+		}`, slot, rows)
+		Expect(err).To(MatchError(ContainSubstring("missing_bounds=true")))
+	})
+
+	It("enables isolated black-frame filtering only in activity review options", func() {
+		w := &Worker{}
+		Expect(w.activityReviewFrameGridOptions().FilterIsolatedBlackFrames).To(BeTrue())
+		Expect((FrameGridOptions{}).FilterIsolatedBlackFrames).To(BeFalse())
+	})
+})
+
+var _ = Describe("isPass1ExplicitRest", func() {
+	It("returns false when an unassessed entry omits start_secs and end_secs", func() {
+		start, end := 0.0, 10.0
+		rows := []db.ChunkAnalysisResult{
+			{
+				ID:                   1,
+				Status:               "COMPLETED",
+				ObservedSignals:      "{}",
+				StartSecs:            &start,
+				EndSecs:              &end,
+				MediaStartSecs:       &start,
+				MediaEndSecs:         &end,
+				MovementObservations: db.NullableJSONDocument(`{"activity_state":"rest","target_state":"identified","events":[],"unassessed":[{"reason":"occlusion"}]}`),
+			},
+		}
+		Expect(isPass1ExplicitRest(rows, 0)).To(BeFalse())
+	})
+})
+
 var _ = Describe("Activity review per-window retry and media CPU slots", Ordered, ContinueOnFailure, func() {
 	var (
 		conn             *gorm.DB
@@ -238,28 +361,33 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		if !hasFfmpeg() {
 			Skip("ffmpeg not found in PATH")
 		}
-		var retrySlotHeldDuringAI atomic.Int32
+		var calls, retrySlotHeldDuringAI atomic.Int32
+		bothWindowsStarted := make(chan struct{})
 		w = newTestWorker(roundTripInspector{
 			base: transport,
 			onRequest: func(req *http.Request) {
-				backoffMu.Lock()
-				inRetryPhase := len(observedBackoffs) > 0
-				backoffMu.Unlock()
-				if strings.Contains(req.URL.Path, ":generateContent") && inRetryPhase {
-					if w.MediaRunner.SlotInUse(media.LaneShared) > 0 {
-						retrySlotHeldDuringAI.Add(1)
-					}
+				if !strings.Contains(req.URL.Path, ":generateContent") {
+					return
+				}
+				n := calls.Add(1)
+				if n == 2 {
+					close(bothWindowsStarted)
+				}
+				if n >= 2 && w.MediaRunner.SlotInUse(media.LaneShared) > 0 {
+					retrySlotHeldDuringAI.Add(1)
 				}
 			},
 		})
-		w.activityReviewSleep = func(_ context.Context, d time.Duration) error {
-			// Wait briefly for the sibling window's initial FFmpeg extraction to finish so we can
-			// assert that no window holds sharedMediaSlot across its Gemini HTTP calls or retries.
-			Eventually(func() int { return w.MediaRunner.SlotInUse(media.LaneShared) }, 2*time.Second, 5*time.Millisecond).Should(Equal(0))
-			backoffMu.Lock()
-			observedBackoffs = append(observedBackoffs, d)
-			backoffMu.Unlock()
-			return nil
+		recordBackoff := w.activityReviewSleep
+		w.activityReviewSleep = func(ctx context.Context, d time.Duration) error {
+			// Wait for both initial extractions to reach the AI transport before
+			// retrying. A sibling can legitimately hold the slot until then.
+			select {
+			case <-bothWindowsStarted:
+				return recordBackoff(ctx, d)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		rows, mergedObject, refURI := seedTwoWindowSession()
 
@@ -299,7 +427,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 
 		// Window 1 succeeds on attempt 1 (never re-called).
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(10.000000, 40.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -310,20 +438,20 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 
 		// Window 2 fails with 429 (Retry-After: 7) then 503 (default 15s), then succeeds on attempt 3.
 		transport.New(base).
-			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			Post("/v1beta/models/"+gemini.ModelHelium+":generateContent").
 			MatchBodyContains("(40.000000, 50.000000]").
 			Reply(http.StatusTooManyRequests).
 			Header("Retry-After", "7").
 			JSON(map[string]any{"error": map[string]any{"code": 429, "message": "quota burst"}})
 
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(40.000000, 50.000000]").
 			Reply(http.StatusServiceUnavailable).
 			JSON(map[string]any{"error": map[string]any{"code": 503, "message": "backend overloaded"}})
 
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(40.000000, 50.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -341,7 +469,9 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		Expect(w.HandleActivityReviewTask(ctx, asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(retrySlotHeldDuringAI.Load()).To(BeZero(), "media CPU slot must be released before Gemini generateContent HTTP round-trip")
@@ -448,7 +578,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 			"name": "files/retry-active", "uri": base + "/files/retry-active", "state": "ACTIVE",
 			"videoMetadata": map[string]any{"videoDuration": "10s"},
 		})
-		transport.New(base).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		transport.New(base).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains(base + "/files/retry-active").Reply(http.StatusOK).JSON(map[string]any{
 			"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
 				map[string]any{"text": "```movement_observations\n" + string(obs) + "\n```"},
@@ -506,7 +636,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
 		testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(10.000000, 40.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -515,7 +645,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 				}}}},
 			})
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(40.000000, 50.000000]").
 			Reply(http.StatusServiceUnavailable).
 			JSON(map[string]any{"error": map[string]any{"code": 503, "message": "transient outage 1"}})
@@ -548,7 +678,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		testhelpers.MockGCSDownloadWithBody(storageTransport, refURI, refBytes)
 		for attempt := 2; attempt <= 3; attempt++ {
 			transport.New(base).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(40.000000, 50.000000]").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": fmt.Sprintf("transient outage %d", attempt)}})
@@ -769,7 +899,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 
 		// Attempt 1 returns invalid shape without events/unassessed; Attempt 2 returns plain schema JSON (no fence, no version).
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(0.000000, 15.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -778,7 +908,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 				}}}},
 			})
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(0.000000, 15.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -887,7 +1017,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		longUTF8Reply := strings.Repeat("가", 210)
 		// Register only 2 responses: attempt 2 failure must finalize without triggering attempt 3.
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(0.000000, 15.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -896,7 +1026,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 				}}}},
 			})
 		transport.New(base).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			MatchBodyContains("(0.000000, 15.000000]").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -924,6 +1054,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		Expect(warnEntries[0].ContextMap()["attempt"]).To(Equal(int64(1)))
 		Expect(warnEntries[0].ContextMap()["retryable"]).To(Equal(true))
 		Expect(warnEntries[0].ContextMap()["raw_snippet"]).To(Equal("not json at all"))
+		Expect(warnEntries[0].ContextMap()).NotTo(HaveKey("raw_tail"))
 		Expect(warnEntries[0].ContextMap()["error"]).To(ContainSubstring("malformed json"))
 
 		secondCtx := warnEntries[1].ContextMap()
@@ -933,6 +1064,10 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		Expect(utf8.ValidString(snippet)).To(BeTrue())
 		Expect(strings.HasSuffix(snippet, "...")).To(BeTrue())
 		Expect(utf8.RuneCountInString(snippet)).To(Equal(activityReviewRawSnippetMaxRunes + 3))
+		tail, _ := secondCtx["raw_tail"].(string)
+		Expect(utf8.ValidString(tail)).To(BeTrue())
+		Expect(strings.HasPrefix(tail, "...")).To(BeTrue())
+		Expect(utf8.RuneCountInString(tail)).To(Equal(activityReviewRawSnippetMaxRunes + 3))
 
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary

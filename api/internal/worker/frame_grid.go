@@ -85,19 +85,25 @@ type FrameGridOptions struct {
 	DeveloperPrompt string
 	// PreferOpenAI overrides task-based OpenAI routing when non-nil.
 	PreferOpenAI *bool
+	// FilterIsolatedBlackFrames omits strictly interior isolated pure-black
+	// frames (bounded on both sides by non-black frames) when composing contact
+	// sheets. Keep disabled outside Activity Review so live 2 FPS chunk analysis
+	// and reanalysis caches (frame-grid-v1) remain unchanged.
+	FilterIsolatedBlackFrames bool
 	// OnFallbackUsage records primary-provider usage when falling back after an error.
 	OnFallbackUsage func(*gemini.TokenUsage)
 }
 
 // FrameGridSheet holds one generated contact-sheet image and its covered media interval.
 type FrameGridSheet struct {
-	ImageBytes []byte
-	MIMEType   string
-	Start      time.Duration
-	End        time.Duration
-	FrameCount int
-	Cols       int
-	Rows       int
+	ImageBytes    []byte
+	MIMEType      string
+	Start         time.Duration
+	End           time.Duration
+	FrameCount    int
+	DroppedFrames int
+	Cols          int
+	Rows          int
 }
 
 func normalizeFrameGridOptions(opts FrameGridOptions) FrameGridOptions {
@@ -286,6 +292,66 @@ func GenerateFrameGrids(ctx context.Context, videoPath string, start, end time.D
 	return composeFrameGridImages(frames, baseOffset, duration, opts)
 }
 
+type frameGridTile struct {
+	img image.Image
+	ts  time.Duration
+}
+
+const (
+	isolatedBlackPixelChannelMax = 16
+	isolatedBlackPixelLumaMax    = 13
+	isolatedBlackMinPixelRatio   = 98 // matches ffmpeg blackdetect pic_th=0.98
+)
+
+func isPureBlackFrame(img image.Image) bool {
+	if img == nil {
+		return false
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	stepX := max(1, w/32)
+	stepY := max(1, h/32)
+	var total, black int
+	for y := bounds.Min.Y; y < bounds.Max.Y; y += stepY {
+		for x := bounds.Min.X; x < bounds.Max.X; x += stepX {
+			r16, g16, b16, _ := img.At(x, y).RGBA()
+			r, g, b := uint8(r16>>8), uint8(g16>>8), uint8(b16>>8)
+			luma, _, _ := color.RGBToYCbCr(r, g, b)
+			total++
+			if r <= isolatedBlackPixelChannelMax &&
+				g <= isolatedBlackPixelChannelMax &&
+				b <= isolatedBlackPixelChannelMax &&
+				luma <= isolatedBlackPixelLumaMax {
+				black++
+			}
+		}
+	}
+	return total > 0 && black*100 >= total*isolatedBlackMinPixelRatio
+}
+
+func filterIsolatedBlackFrames(tiles []frameGridTile) ([]frameGridTile, int) {
+	if len(tiles) < 3 {
+		return tiles, 0
+	}
+	isBlack := make([]bool, len(tiles))
+	for i, tile := range tiles {
+		isBlack[i] = isPureBlackFrame(tile.img)
+	}
+	kept := make([]frameGridTile, 0, len(tiles))
+	dropped := 0
+	for i, tile := range tiles {
+		if i > 0 && i+1 < len(tiles) && isBlack[i] && !isBlack[i-1] && !isBlack[i+1] {
+			dropped++
+			continue
+		}
+		kept = append(kept, tile)
+	}
+	return kept, dropped
+}
+
 // composeFrameGridImages stamps HH:MM:SS.mmm onto each frame and tiles them into
 // one or more Cols x Rows contact sheets.
 func composeFrameGridImages(frames []image.Image, baseOffset, totalDuration time.Duration, opts FrameGridOptions) ([]FrameGridSheet, error) {
@@ -315,7 +381,20 @@ func composeFrameGridImages(frames []image.Image, baseOffset, totalDuration time
 		}
 	}
 
-	numSheets := (len(frames) + framesPerSheet - 1) / framesPerSheet
+	tiles := make([]frameGridTile, len(frames))
+	for i, frame := range frames {
+		frameOffset := time.Duration(math.Round(float64(i) * float64(time.Second) / opts.FPS))
+		tiles[i] = frameGridTile{
+			img: frame,
+			ts:  baseOffset + frameOffset,
+		}
+	}
+	droppedFrames := 0
+	if opts.FilterIsolatedBlackFrames {
+		tiles, droppedFrames = filterIsolatedBlackFrames(tiles)
+	}
+
+	numSheets := (len(tiles) + framesPerSheet - 1) / framesPerSheet
 	sheets := make([]FrameGridSheet, 0, numSheets)
 	frameStep := time.Duration(math.Round(float64(time.Second) / opts.FPS))
 	maxEnd := baseOffset + totalDuration
@@ -323,10 +402,10 @@ func composeFrameGridImages(frames []image.Image, baseOffset, totalDuration time
 	for sheetIdx := 0; sheetIdx < numSheets; sheetIdx++ {
 		batchStart := sheetIdx * framesPerSheet
 		batchEnd := batchStart + framesPerSheet
-		if batchEnd > len(frames) {
-			batchEnd = len(frames)
+		if batchEnd > len(tiles) {
+			batchEnd = len(tiles)
 		}
-		batch := frames[batchStart:batchEnd]
+		batch := tiles[batchStart:batchEnd]
 		activeRows := (len(batch) + opts.Cols - 1) / opts.Cols
 
 		canvasW := opts.Cols*tileW + (opts.Cols-1)*defaultFrameGridBorderPx
@@ -334,27 +413,20 @@ func composeFrameGridImages(frames []image.Image, baseOffset, totalDuration time
 		canvas := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
 		draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.RGBA{R: 0, G: 0, B: 0, A: 255}}, image.Point{}, draw.Src)
 
-		var sheetStart, sheetEnd time.Duration
-		for i, frame := range batch {
-			globalIdx := batchStart + i
-			frameOffset := time.Duration(math.Round(float64(globalIdx) * float64(time.Second) / opts.FPS))
-			frameTS := baseOffset + frameOffset
-			if i == 0 {
-				sheetStart = frameTS
-			}
-			sheetEnd = frameTS + frameStep
-			if totalDuration > 0 && sheetEnd > maxEnd {
-				sheetEnd = maxEnd
-			}
-
+		sheetStart := batch[0].ts
+		sheetEnd := batch[len(batch)-1].ts + frameStep
+		if totalDuration > 0 && sheetEnd > maxEnd {
+			sheetEnd = maxEnd
+		}
+		for i, tile := range batch {
 			col := i % opts.Cols
 			row := i / opts.Cols
 			x0 := col * (tileW + defaultFrameGridBorderPx)
 			y0 := row * (tileH + defaultFrameGridBorderPx)
 			cellRect := image.Rect(x0, y0, x0+tileW, y0+tileH)
 
-			draw.Draw(canvas, cellRect, frame, frame.Bounds().Min, draw.Src)
-			drawFrameTimestampBadge(canvas, cellRect, formatFrameBadgeTimestamp(frameTS, opts))
+			draw.Draw(canvas, cellRect, tile.img, tile.img.Bounds().Min, draw.Src)
+			drawFrameTimestampBadge(canvas, cellRect, formatFrameBadgeTimestamp(tile.ts, opts))
 		}
 
 		var buf bytes.Buffer
@@ -362,14 +434,19 @@ func composeFrameGridImages(frames []image.Image, baseOffset, totalDuration time
 			return nil, fmt.Errorf("encode frame grid sheet %d: %w", sheetIdx, err)
 		}
 
+		sheetDropped := 0
+		if sheetIdx == 0 {
+			sheetDropped = droppedFrames
+		}
 		sheets = append(sheets, FrameGridSheet{
-			ImageBytes: buf.Bytes(),
-			MIMEType:   "image/jpeg",
-			Start:      sheetStart,
-			End:        sheetEnd,
-			FrameCount: len(batch),
-			Cols:       opts.Cols,
-			Rows:       activeRows,
+			ImageBytes:    buf.Bytes(),
+			MIMEType:      "image/jpeg",
+			Start:         sheetStart,
+			End:           sheetEnd,
+			FrameCount:    len(batch),
+			DroppedFrames: sheetDropped,
+			Cols:          opts.Cols,
+			Rows:          activeRows,
 		})
 	}
 
@@ -420,8 +497,16 @@ func buildFrameGridPromptContext(sheets []FrameGridSheet, opts FrameGridOptions)
 		return ""
 	}
 	totalFrames := 0
+	totalDropped := 0
 	for _, s := range sheets {
 		totalFrames += s.FrameCount
+		totalDropped += s.DroppedFrames
+	}
+	stepDesc := fmt.Sprintf("%.0fms step", 1000.0/opts.FPS)
+	spacingNote := ""
+	if totalDropped > 0 {
+		stepDesc = fmt.Sprintf("nominal %.0fms step; %d isolated black transition frame(s) omitted", 1000.0/opts.FPS, totalDropped)
+		spacingNote = " Do not assume uniform step spacing between adjacent tiles—use each tile's stamped timestamp directly."
 	}
 	if opts.FormatSecondsBadge {
 		startLabel := formatFrameSecondsTimestamp(sheets[0].Start)
@@ -432,18 +517,18 @@ func buildFrameGridPromptContext(sheets []FrameGridSheet, opts FrameGridOptions)
 		}
 		return fmt.Sprintf(
 			"\n\n[Frame Grid (Contact Sheet) Input]\n"+
-				"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%.0fms step), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
-				"- Read the top-left %s stamp on each tile directly for start_secs, end_secs, and rep counts.",
-			len(sheets), totalFrames, startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, opts.Cols, opts.Rows, timeBasis,
+				"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%s), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
+				"- Read the top-left %s stamp on each tile directly for start_secs, end_secs, and rep counts.%s",
+			len(sheets), totalFrames, startLabel, endLabel, opts.FPS, stepDesc, opts.Cols, opts.Rows, timeBasis, spacingNote,
 		)
 	}
 	startLabel := formatFrameTimestamp(sheets[0].Start)
 	endLabel := formatFrameTimestamp(sheets[len(sheets)-1].End)
 	return fmt.Sprintf(
 		"\n\n[Frame Grid (Contact Sheet) Input]\n"+
-			"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%.0fms step), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
-			"- Read the top-left HH:MM:SS.mmm timestamp stamp on each tile directly for event timestamps and rep counts.",
-		len(sheets), totalFrames, startLabel, endLabel, opts.FPS, 1000.0/opts.FPS, opts.Cols, opts.Rows,
+			"- %d attached image(s) tile %d frames sampled over %s ~ %s at %.2g FPS (%s), arranged %d cols x up to %d rows (left-to-right, top-to-bottom).\n"+
+			"- Read the top-left HH:MM:SS.mmm timestamp stamp on each tile directly for event timestamps and rep counts.%s",
+		len(sheets), totalFrames, startLabel, endLabel, opts.FPS, stepDesc, opts.Cols, opts.Rows, spacingNote,
 	)
 }
 

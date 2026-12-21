@@ -280,7 +280,12 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 		return nil, nil, err
 	}
 	now := time.Now().UTC()
-	prep := db.ChunkMediaPreparation{RunID: run.ID, ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration, RecipeVersion: "concat-v1", ProfileKey: "native", State: "PENDING", NextAttemptAt: &now}
+	router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
+	prep := db.ChunkMediaPreparation{
+		RunID: run.ID, ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration,
+		RecipeVersion: "concat-v1", ProfileKey: "native", State: "PENDING", NextAttemptAt: &now,
+		UseCloudTasks: router.RoutesToCloudTasks(worker.TypePrepareRecordingChunk),
+	}
 	if err := tx.Create(&prep).Error; err != nil {
 		return nil, nil, err
 	}
@@ -507,7 +512,7 @@ func parseRecordingMediaManifest(receipts []RecordingMediaReceiptInput) ([]db.Re
 	return manifest, nil
 }
 
-func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunksRequest) {
+func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunksRequest, manualRetry bool) {
 	var existing db.RecordingMediaRun
 	err := ctl.db.WithContext(c.Request.Context()).Where("profile_id = ? AND session_id = ?", req.ProfileID, req.SessionID).First(&existing).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -556,6 +561,27 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 				if hex.EncodeToString(digest[:]) != run.ManifestHash {
 					return fmt.Errorf("%w: recording manifest cannot change after sealing", errRecordingMediaConflict)
 				}
+				// Duplicate merge receipts must preserve a manual Cloud retry decision.
+				if run.State == "FAILED" && run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs {
+					return nil
+				}
+				if run.State == "FAILED" && run.FailedStage == "chunk_preparation" {
+					var failedCloudChunk bool
+					if err := tx.Raw(`SELECT EXISTS (
+						SELECT 1 FROM chunk_media_preparations
+						WHERE run_id = ? AND use_cloud_tasks AND state = 'FAILED'
+					)`, run.ID).Scan(&failedCloudChunk).Error; err != nil {
+						return err
+					}
+					if failedCloudChunk {
+						return nil
+					}
+				}
+			}
+			// The previous analysis may have reached Gemini even if its Create
+			// response was lost. Only retry-analysis can authorize a new attempt.
+			if !manualRetry && run.State == "FAILED" && run.FailedStage == "analysis" {
+				return nil
 			}
 			return rearmRecordingMediaRunTx(tx, &run)
 		}
@@ -610,7 +636,7 @@ func (ctl *Controller) handleRecordingMediaRetry(c *gin.Context, sessionID strin
 		ctl.recordingMediaError(c, err)
 		return true
 	}
-	ctl.handleRecordingMediaMerge(c, MergeChunksRequest{SessionID: sessionID, ProfileID: profileID})
+	ctl.handleRecordingMediaMerge(c, MergeChunksRequest{SessionID: sessionID, ProfileID: profileID}, true)
 	return true
 }
 
@@ -618,16 +644,54 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 	if run.State != "FAILED" {
 		return nil
 	}
+	if run.FailedStage == "analysis" {
+		// Recheck eligibility under the same run lock as rearm. A stale page or
+		// a direct API request must not bypass a still-running paid batch.
+		var ready bool
+		if err := tx.Raw(`SELECT EXISTS (
+			SELECT 1 FROM recording_media_runs r
+			JOIN analysis_video_preparations av ON `+readyRecordingAnalysisSQL+`
+			JOIN analysis_results a ON a.session_id = r.session_id AND a.profile_id = r.profile_id
+			WHERE r.id = ? AND r.manifest_hash <> ''
+			  AND av.pass2_batch IS NULL AND av.pass2_cleanup IS NULL
+			  AND a.status = 'FAILED' AND a.archived_at IS NULL AND a.automatic_processing_cancelled_at IS NULL
+		)`, worker.RecordingAnalysisPreset, run.ID).Scan(&ready).Error; err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("%w: analysis input is unavailable or a previous batch is still being cleaned up", errRecordingMediaConflict)
+		}
+	}
 	now := time.Now().UTC()
 	// Immutable source/artifact identities survive retries. The coordinator
 	// resumes from those checkpoints rather than rebuilding an earlier stage.
-	for _, model := range []any{&db.ChunkMediaPreparation{}, &db.AnalysisVideoPreparation{}} {
-		if err := tx.Model(model).Where("run_id = ? AND state = 'FAILED'", run.ID).Updates(map[string]any{"state": "PENDING", "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"), "safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now}).Error; err != nil {
+	reset := map[string]any{
+		"state": "PENDING", "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"),
+		"safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now,
+	}
+	if err := tx.Model(&db.AnalysisVideoPreparation{}).Where("run_id = ? AND state = 'FAILED'", run.ID).Updates(reset).Error; err != nil {
+		return err
+	}
+	// A reserved sibling may have been delivered while its parent was FAILED.
+	// Fence it off with a new version without touching running or ready work.
+	reset["cloud_task_check_at"] = nil
+	if err := tx.Model(&db.ChunkMediaPreparation{}).Where("run_id = ?", run.ID).
+		Where("state = 'FAILED' OR (state = 'PENDING' AND use_cloud_tasks AND cloud_task_check_at IS NOT NULL)").
+		Updates(reset).Error; err != nil {
+		return err
+	}
+	cloudMerge := run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs
+	if run.FailedStage == "chunk_preparation" || run.FailedStage == "analysis" || cloudMerge {
+		if err := tx.Model(&db.AnalysisResult{}).
+			Where("session_id = ? AND profile_id = ? AND status = 'FAILED'", run.SessionID, run.ProfileID).
+			Updates(map[string]any{"status": "PENDING", "output": ""}).Error; err != nil {
 			return err
 		}
 	}
 	run.State = "WAITING_PREPARATION"
-	if run.MergedGeneration == 0 && run.MergedStagingGeneration > 0 {
+	// A merge Job was reserved only after all inputs were ready. Resume that
+	// same backend even if it failed to start and produced no staging object.
+	if run.MergedGeneration == 0 && (run.MergedStagingGeneration > 0 || cloudMerge) {
 		run.State = "MERGING"
 	}
 	if run.MergedGeneration > 0 {
@@ -642,6 +706,15 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 	}
 	run.Attempts, run.NextAttemptAt = 0, &now
 	updates := map[string]any{"state": run.State, "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"), "safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now}
+	if run.FailedStage == "merge" {
+		if run.MergeBackend == "" {
+			// Failed before merge routing was introduced.
+			updates["merge_backend"] = db.MergeBackendRedis
+		}
+		updates["merge_job_slot"] = 0
+		updates["merge_execution_backend"] = ""
+		updates["failed_stage"] = ""
+	}
 	if run.FailedStage == "analysis" {
 		run.AnalysisDispatched = false
 		updates["analysis_dispatched"] = false

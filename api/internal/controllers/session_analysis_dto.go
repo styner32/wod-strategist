@@ -11,7 +11,19 @@ type SessionAnalysisResultResponse struct {
 	WorkoutType string `json:"workout_type"`
 }
 
+type ChunkPreparationStatus struct {
+	Total                 int    `json:"total"`
+	NativeReady           int    `json:"native_ready"`
+	CloudTasksReady       int    `json:"cloud_tasks_ready"`
+	RedisReady            int    `json:"redis_ready"`
+	MergeExecutionBackend string `json:"merge_execution_backend,omitempty"`
+	CanRetry              bool   `json:"can_retry"`
+	RetryPending          bool   `json:"retry_pending,omitempty"`
+	RetryStage            string `json:"retry_stage,omitempty"`
+}
+
 type SessionAnalysisResponse struct {
+	ChunkPreparation            *ChunkPreparationStatus        `json:"chunk_preparation,omitempty"`
 	SessionID                   string                         `json:"session_id"`
 	WODDescription              string                         `json:"wod_description,omitempty"`
 	Analysis                    *SessionAnalysisResultResponse `json:"analysis"`

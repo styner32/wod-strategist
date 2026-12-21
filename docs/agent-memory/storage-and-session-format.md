@@ -70,9 +70,7 @@ Path construction:
   the handler search legacy session-directory and flat-layout prefixes.
 - Prefix-list results must be filtered to exact supported filenames or legacy
   kind markers; objects such as `merged.mp4.tmp` are not playable matches.
-- Web session playback defaults to `merged` and tries `encoded` only after a
-  `404` for backward compatibility. Explicit user selection requests only that
-  selected kind.
+- Web session playback defaults to `merged` (without `encoded` UI fallback). Explicit user selection requests only that selected kind (`Guided`/`hardsubbed` is manual on-demand and shown once available). Mobile history playback also defaults to `merged` over `hardsubbed` and hides `encoded` buttons; the backend `GET /video-download/:session_id` endpoint and mobile cache manager retain `"encoded"` compatibility.
 
 ## Backward compatibility
 - Old sessions use a flat layout: `videos/{sessionId}_{filename}` (e.g. `videos/P1-WOD-2026-04-01-14-30_chunk_001.mp4`). These files are **not migrated** — both formats are supported.

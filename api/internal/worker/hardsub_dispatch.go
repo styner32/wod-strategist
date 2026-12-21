@@ -89,29 +89,6 @@ func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, 
 	return p.RunID, dispatchHardSub(ctx, database, queue, p)
 }
 
-// Save the reservation with the main analysis. A crash before dispatch leaves a
-// named pending run for recovery, while a failed savepoint preserves the analysis.
-func (w *Worker) prepareAutomaticHardSub(tx *gorm.DB, p VideoAnalysisPayload) *HardSubPayload {
-	if w.QueueClient == nil || p.ProfileID == 0 {
-		return nil
-	}
-	request := HardSubPayload{ProfileID: p.ProfileID, SessionID: p.SessionID, EnableTTS: p.EnableTTS}
-	var created bool
-	err := tx.Transaction(func(savepoint *gorm.DB) error {
-		var err error
-		created, err = reserveHardSub(savepoint, w.QueueClient, &request)
-		return err
-	})
-	if err != nil {
-		w.logger.Warn("Failed to reserve hardsub generation", zap.String("session_id", p.SessionID), zap.Error(err))
-		return nil
-	}
-	if !created {
-		return nil
-	}
-	return &request
-}
-
 func reserveHardSub(tx *gorm.DB, queue QueueClient, p *HardSubPayload) (bool, error) {
 	existing, err := loadHardSubProcessing(tx, *p)
 	if err != nil {
@@ -190,7 +167,7 @@ func (w *Worker) executeHardSub(ctx context.Context, task *asynq.Task, backend s
 		}
 	}
 	claimed := false
-	err := db.WithSessionAutomaticWork(ctx, w.DB, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
+	claim := func(tx *gorm.DB) error {
 		state, err := loadHardSubProcessing(tx, p)
 		if errors.Is(err, ErrHardSubAnalysisNotReady) {
 			return nil
@@ -212,6 +189,9 @@ func (w *Worker) executeHardSub(ctx context.Context, task *asynq.Task, backend s
 		state.NextCheckAt = &expires
 		claimed = true
 		return saveHardSubProcessing(hardSubAnalysis(tx, p), state)
+	}
+	err := w.withTaskClaim(ctx, backend == "cloud_tasks", func(owner *Worker) error {
+		return db.WithSessionAutomaticWork(ctx, owner.DB, p.ProfileID, p.SessionID, claim)
 	})
 	if err != nil || !claimed {
 		return sessionWorkResult(ctx, err)
@@ -249,6 +229,10 @@ func (w *Worker) executeHardSub(ctx context.Context, task *asynq.Task, backend s
 	}
 	if status == "failed" {
 		w.logger.Error("Hardsub generation failed", zap.String("run_id", p.RunID), zap.String("session_id", p.SessionID), zap.Error(err))
+		if backend == "cloud_tasks" {
+			// A recorded failure can only be retried with a new manual run ID.
+			return nil
+		}
 	}
 	return sessionWorkResult(workCtx, err)
 }

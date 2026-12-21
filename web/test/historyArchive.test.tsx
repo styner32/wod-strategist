@@ -183,3 +183,23 @@ it("shows archived saved results read-only without benchmark, effort or analysis
   expect(tree.root.findByProps({ "data-read-only": true }).children).toContain("saved evidence");
   expect(tree.root.findAllByType("button")).toHaveLength(0);
 });
+
+it("styles active archive action as destructive warning while keeping restore and processing neutral", async () => {
+  await mount(createElement(HistoryArchiveAction, { result: record(42, false) }));
+  const archiveBtn = tree.root.findByType("button");
+  expect(archiveBtn.props.className).toContain("text-error");
+  expect(archiveBtn.props.className).toContain("bg-error/10");
+  expect(archiveBtn.props.className).toContain("border-error/40");
+
+  await act(async () => tree.update(createElement(QueryClientProvider, { client }, createElement(HistoryArchiveAction, { result: record(42, true) }))));
+  const restoreBtn = tree.root.findByType("button");
+  expect(restoreBtn.props.children).toBe("복원");
+  expect(restoreBtn.props.className).not.toContain("text-error");
+  expect(restoreBtn.props.className).toContain("border-border");
+
+  await act(async () => tree.update(createElement(QueryClientProvider, { client }, createElement(HistoryArchiveAction, { result: { ...record(42, false), status: "PENDING" } }))));
+  const processingBtn = tree.root.findByType("button");
+  expect(processingBtn.props.children).toBe("분석 중");
+  expect(processingBtn.props.disabled).toBe(true);
+  expect(processingBtn.props.className).not.toContain("text-error");
+});

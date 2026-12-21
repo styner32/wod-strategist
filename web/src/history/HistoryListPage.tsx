@@ -2,7 +2,11 @@ import { HeartRateBadge } from "./components/HeartRateSummaryPanel";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { newWODScore, suggestWODEffort } from "../../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  newWODScore,
+  suggestWODEffort,
+} from "../../../shared/wodTraining";
 import { historyApi, type AnalysisResult, type HistoryMissingFilter } from "../api/history";
 import { useAuth } from "../auth/useAuth";
 import {
@@ -251,6 +255,9 @@ const HistoryCard = memo(function HistoryCard({
   const subline = [timeLabel, kindLabel].filter(Boolean).join(" · ");
 
   const wodScore = isCompleted ? newWODScore(result.session_score) : undefined;
+  const confidencePct = formatObservationCoveragePercent(
+    wodScore?.observation_coverage,
+  );
   const trimmedWod = result.wod_description?.trim() ?? "";
   const showWodExcerpt =
     trimmedWod.length > 0 &&
@@ -346,7 +353,7 @@ const HistoryCard = memo(function HistoryCard({
 
           {isCompleted && wodScore?.overall != null && (
             <span className="inline-flex items-center gap-1 text-xs bg-accent/5 text-accent border border-dashed border-accent/40 px-2 py-0.5 rounded-md font-medium">
-              AI 평가 {Math.round(wodScore.overall)}점
+              AI 평가 {Math.round(wodScore.overall)}점{confidencePct ? ` (${confidencePct})` : ""}
             </span>
           )}
 

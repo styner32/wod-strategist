@@ -33,3 +33,11 @@ output "analysis_summary_queue_path" {
 output "hardsub_generate_queue_path" {
   value = google_cloud_tasks_queue.hardsub_generate.id
 }
+
+output "media_prepare_chunk_queue_path" {
+  value = google_cloud_tasks_queue.media_prepare_chunk.id
+}
+
+output "merge_job_name" {
+  value = one(google_cloud_run_v2_job.media_merge[*].id)
+}

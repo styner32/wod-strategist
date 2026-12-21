@@ -27,7 +27,12 @@ type sessionWorkGuard struct {
 
 func (g *sessionWorkGuard) allowed(ctx context.Context) error {
 	if g.automatic {
-		if err := db.SessionAutomaticWorkAllowed(ctx, g.database, g.profileID, g.sessionID); err != nil {
+		// A conditional GCS publication already owns the Job's only connection.
+		database := g.database
+		if tx, ok := ctx.Value(sessionPublicationTransactionKey{}).(*gorm.DB); ok {
+			database = tx
+		}
+		if err := db.SessionAutomaticWorkAllowed(ctx, database, g.profileID, g.sessionID); err != nil {
 			return err
 		}
 	} else if g.database != nil {
@@ -78,13 +83,20 @@ func (w *Worker) withSessionWorkContext(ctx context.Context, sessionID string, p
 	} else if err := guard.allowed(ctx); err != nil {
 		return ctx, func() {}, err
 	}
+	workCtx, done := w.bindSessionWorkContext(ctx, guard)
+	return workCtx, done, nil
+}
+
+// A handler that checks the session under its own claim lock can bind the
+// guard directly. Later checks must use the pool after the claim returns.
+func (w *Worker) bindSessionWorkContext(ctx context.Context, guard *sessionWorkGuard) (context.Context, context.CancelFunc) {
 	workCtx, cancel := context.WithCancelCause(
 		workfence.WithGuard(
 			context.WithValue(withWorkerMediaRuntime(ctx, w), sessionWorkContextKey{}, guard),
 			guard.allowed,
 		),
 	)
-	return workCtx, func() { cancel(context.Canceled) }, nil
+	return workCtx, func() { cancel(context.Canceled) }
 }
 
 func sessionWorkResult(ctx context.Context, err error) error {
@@ -138,8 +150,12 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
 		return asynq.SkipRetry
 	}
+	isPoll := t.Type() == TypeRecordingPass2Poll
 	if p.MediaRunID > 0 {
-		return w.handleRecordingVideoAnalysisTask(ctx, t, p)
+		return w.handleRecordingVideoAnalysisTask(ctx, p, isPoll)
+	}
+	if isPoll {
+		return asynq.SkipRetry
 	}
 
 	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
@@ -147,7 +163,7 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, t))
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, p, nil))
 }
 
 func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
@@ -165,22 +181,35 @@ func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 }
 
 func (w *Worker) HandleActivityReviewTask(ctx context.Context, t *asynq.Task) error {
+	return w.executeActivityReview(ctx, t, false)
+}
+
+func (w *Worker) handleCloudActivityReviewTask(ctx context.Context, t *asynq.Task) error {
+	// Delivery retries never grant another execution attempt.
+	return w.executeActivityReview(WithMaxRetry(ctx, 0), t, true)
+}
+
+func (w *Worker) executeActivityReview(ctx context.Context, t *asynq.Task, cloud bool) error {
 	var p activityReviewPayload
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
 		return asynq.SkipRetry
 	}
 
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		if errors.Is(err, db.ErrSessionWorkCancelled) {
-			if cancelErr := w.cancelActivityReviewBatchJobs(ctx, p); cancelErr != nil {
-				return cancelErr
-			}
-		}
-		return sessionWorkResult(workCtx, err)
+	var workCtx context.Context
+	var done context.CancelFunc
+	var runErr error
+	if cloud {
+		// The window claim checks the automatic session fence on the bounded connection.
+		workCtx, done = w.bindSessionWorkContext(ctx, &sessionWorkGuard{
+			database: w.DB, sessionID: p.SessionID, profileID: p.ProfileID, automatic: true,
+		})
+	} else {
+		workCtx, done, runErr = w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
 	}
 	defer done()
-	runErr := w.scopedSessionWorker(workCtx).handleActivityReviewTask(workCtx, t)
+	if runErr == nil {
+		runErr = w.scopedSessionWorker(workCtx).handleActivityReviewTaskWindowRetry(workCtx, p, cloud)
+	}
 	if errors.Is(runErr, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(workCtx), db.ErrSessionWorkCancelled) {
 		if cancelErr := w.cancelActivityReviewBatchJobs(ctx, p); cancelErr != nil {
 			return cancelErr
@@ -248,27 +277,11 @@ func (w *Worker) HandleGenerateHardSubTask(ctx context.Context, t *asynq.Task) e
 }
 
 func (w *Worker) HandleSensorTelemetryTask(ctx context.Context, t *asynq.Task) error {
-	var p SensorTelemetryPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-	var parent db.AnalysisResult
-	if w.DB == nil {
-		return w.handleSensorTelemetryTask(ctx, t)
-	}
-	if err := w.DB.WithContext(ctx).Select("session_id, profile_id").First(&parent, p.AnalysisResultID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		return err
-	}
+	return w.handleSensorTelemetryTask(ctx, t, false)
+}
 
-	workCtx, done, err := w.withSessionWorkContext(ctx, parent.SessionID, parent.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleSensorTelemetryTask(workCtx, t))
+func (w *Worker) handleCloudSensorTelemetryTask(ctx context.Context, t *asynq.Task) error {
+	return w.handleSensorTelemetryTask(ctx, t, true)
 }
 
 func (w *Worker) HandleChunkDebugReanalysisTask(ctx context.Context, t *asynq.Task) error {
@@ -431,34 +444,5 @@ func (w *Worker) handleEnrichmentDelivery(ctx context.Context, t *asynq.Task, cl
 	default:
 		return asynq.SkipRetry
 	}
-	if p.Phase == "cleanup" || w.DB == nil {
-		return w.handleAnalysisEnrichmentTask(ctx, p, cloud)
-	}
-	var a db.AnalysisResult
-	if err := w.DB.WithContext(ctx).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
-		return err
-	}
-	current := func(probe context.Context) (bool, error) {
-		var row db.AnalysisResult
-		if err := w.DB.WithContext(probe).Select("analysis_summary, agentic_highlight_analysis").Where("id = ?", a.ID).First(&row).Error; err != nil {
-			return false, err
-		}
-		s, b := decodeEnrichment(row)
-		if p.Phase == "summary" {
-			return s.RunID == p.RunID && activeEnrichment(s.Status), nil
-		}
-		if b.RunID != p.RunID || !activeEnrichment(b.Status) {
-			return false, nil
-		}
-		if p.Phase == "highlight" && (p.Index < 0 || p.Index >= len(b.Items) || (b.Items[p.Index].Status != "pending" && b.Items[p.Index].Status != "running")) {
-			return false, nil
-		}
-		return true, nil
-	}
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, a.ProfileID, true, current)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleAnalysisEnrichmentTask(workCtx, p, cloud))
+	return w.handleAnalysisEnrichmentTask(ctx, p, cloud)
 }

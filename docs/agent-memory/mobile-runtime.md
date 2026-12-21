@@ -1,9 +1,9 @@
 # Mobile Runtime Memory
 
 ## Android recording performance
-Android performance protections must be controlled by user-configurable flags, not hardcoded platform checks in `visionTestPage.tsx`.
+Android performance protections must be controlled by user-configurable flags, not hardcoded platform checks in `record.tsx`.
 
-### Configurable flags (setup.tsx → visionTestPage.tsx via route params)
+### Configurable flags (setup.tsx → record.tsx via route params)
 
 | Flag | Param | Android Default | iOS Default |
 |---|---|---|---|
@@ -20,7 +20,7 @@ Android performance protections must be controlled by user-configurable flags, n
 | `android:largeHeap` | `AndroidManifest.xml` | `true` | N/A |
 
 ### Rules
-- Do NOT hardcode `IS_ANDROID` for feature gating in `visionTestPage.tsx` — use the route-param configuration pattern.
+- Do NOT hardcode `IS_ANDROID` for feature gating in `record.tsx` — use the route-param configuration pattern.
 - Enabled MoveNet previews use the `usePoseDetection.ts` throttle via `runAtTargetFps()` from `react-native-vision-camera`. Keep the throttle to bound resize/inference allocations and protect Android memory.
 - The recording dashboard shows **OPT FLAGS** during recording. Keep this in sync when adding new flags.
 - `onDeviceAi` defaults OFF and controls the Apple Foundation Models feedback experiment independently of MoveNet. See [apple-on-device-ai.md](apple-on-device-ai.md) for the iOS 27 native build requirement, image sampling, cancellation, and power protection contract.
@@ -28,7 +28,7 @@ Android performance protections must be controlled by user-configurable flags, n
 
 ### MoveNet preview scope
 
-- Enable MoveNet only in the `previewOnly=true` camera preview and the standalone `poseTestPage`, while the screen is focused and the app is active.
+- Enable MoveNet only in the `previewOnly=true` camera preview and the standalone `pose-debug.tsx`, while the screen is focused and the app is active.
 - `usePoseDetection(enabled, options)` takes activation as its first argument, not recording state. Disabled hooks do not load the model or create a resize plugin or polling timer; the camera receives no frame processor.
 - Frame history and motion state use worklets-core shared values. The JS bridge alone updates the Reanimated value consumed by the skeleton. Generation checks reject old model loads, worklet writes, and JS callbacks after preview closes or restarts.
 - The normal recording route does not load the MoveNet model, initialize its resize plugin, run inference or monitor polling, register pose telemetry providers, or send `workout_confidence` for new chunks, including upload retries.
@@ -63,7 +63,7 @@ The scan filter matches devices by name or HR service UUID (`180D`) and explicit
 - Keep `BleManager` as a singleton outside React components to prevent memory leaks.
 - `react-native-ble-plx` v3.5.1+ is required — earlier versions crash on Android (RN 0.76+) when `Promise.reject` receives a `null` error code.
 - Optional device registration is stored in `AsyncStorage` under `wod_registered_ble_hr_device` (`{ id, name }`). When registered, `useBleHeartRate` only auto-connects to a matching device (`id` or `name`) while still populating `discoveredDevices` so the user can switch or register from the recording screen's BPM pill (`ble-hr-device-pill`), the Home tab's HR card (`HomeBleHeartRateCard`), or clear registration in `setup.tsx`.
-- Any `<Tabs>` screen using `useBleHeartRate` (such as `HomeBleHeartRateCard` on `app/(tabs)/index.tsx`) MUST gate `enabled` on screen focus and `AppState === "active"` (and avoid auto-scanning when no sensor is registered unless explicitly tapped). Tab screens stay mounted during `/workout/setup` and `/workout/visionTestPage`; passing `enabled: false` on blur cancels scans, reconnect timers, and GATT connections cleanly so `visionTestPage.tsx` has exclusive access to the singleton `BleManager` and Polar PMD stream.
+- Any `<Tabs>` screen using `useBleHeartRate` (such as `HomeBleHeartRateCard` on `app/(tabs)/index.tsx`) MUST gate `enabled` on screen focus and `AppState === "active"` (and avoid auto-scanning when no sensor is registered unless explicitly tapped). Tab screens stay mounted during `/workout/setup` and `/workout/record`; passing `enabled: false` on blur cancels scans, reconnect timers, and GATT connections cleanly so `record.tsx` has exclusive access to the singleton `BleManager` and Polar PMD stream.
 - `H10MemoryRecorder` checks `isH10Device` (`"polar h10"` case-insensitive) before issuing PS-FTP commands; non-H10 sensors (such as Polar Sense) record `UNSUPPORTED_DEVICE` without showing an error banner.
 
 ### Chunk heart rate sampling (Peak BPM)
@@ -85,11 +85,11 @@ The scan filter matches devices by name or HR service UUID (`180D`) and explicit
 
 ## Recording screen orientation
 
-- `RootLayout` sets `OrientationLock.PORTRAIT_UP`. On iOS, `visionTestPage.tsx` must override it on every focus: use `OrientationLock.DEFAULT` for device-driven rotation, or `LANDSCAPE` when `landscapeMode=true`. Omitting the default override leaves ordinary recordings locked in portrait. Restore `PORTRAIT_UP` on blur and report rejected orientation requests.
+- `RootLayout` sets `OrientationLock.PORTRAIT_UP`. On iOS, `record.tsx` must override it on every focus: use `OrientationLock.DEFAULT` for device-driven rotation, or `LANDSCAPE` when `landscapeMode=true`. Omitting the default override leaves ordinary recordings locked in portrait. Restore `PORTRAIT_UP` on blur and report rejected orientation requests.
 - Use current window dimensions for the iOS layout. Size the viewfinder within its measured flex area after safe-area insets and recording controls; rotation must not remount the camera or restart recording.
 - In a physically landscape window (`width > height`), put header/status in one row and the camera beside a controls/telemetry sidebar. Expanded telemetry must not share the camera's vertical space or impose the portrait thumbnail height cap. Keep the same camera subtree across orientation/toggle changes.
 - Android retains the existing portrait Activity restriction for CameraX; `landscapeMode` uses the sideways-mount layout there. JavaScript tests do not establish physical-device rotation or capture continuity.
-- **iOS `fullScreenModal` safe-area & back navigation (`visionTestPage.tsx`)**: Under Fabric, `<SafeAreaView>` inside `presentation: "fullScreenModal"` mounts in a separate UIKit `UITransitionView` without an ancestor `RNCSafeAreaProviderComponentView` and falls back to `0` insets (placing top-left controls under the status bar / Dynamic Island). Wrap `fullScreenModal` screens in a modal-local `<SafeAreaProvider>` and apply insets from `SafeAreaInsetsContext` (`initialWindowMetrics` portrait fallback), and dispatch back navigation via screen-scoped `useNavigation().goBack()` before falling back to `router.back()`.
+- **iOS `fullScreenModal` safe-area & back navigation (`record.tsx`)**: Under Fabric, `<SafeAreaView>` inside `presentation: "fullScreenModal"` mounts in a separate UIKit `UITransitionView` without an ancestor `RNCSafeAreaProviderComponentView` and falls back to `0` insets (placing top-left controls under the status bar / Dynamic Island). Wrap `fullScreenModal` screens in a modal-local `<SafeAreaProvider>` and apply insets from `SafeAreaInsetsContext` (`initialWindowMetrics` portrait fallback), and dispatch back navigation via screen-scoped `useNavigation().goBack()` before falling back to `router.back()`.
 
 ## iOS sensor upload startup safety
 - A reinstall can change the absolute `file:///var/mobile/Containers/Data/Application/{UUID}/Documents/` prefix while retaining the files. `loadQueue()` rebases saved `Documents/sensor/*.ndjson` paths against the current `documentDirectory`, including backup recovery, without changing request IDs or upload stages.
@@ -100,7 +100,7 @@ The scan filter matches devices by name or HR service UUID (`180D`) and explicit
 ## Chunk upload retry policy
 - Chunk uploads (`processWorkoutChunk` in `features/wod/api.ts`) retry transient network and 5xx errors up to 5 times with a 5000ms fixed interval.
 - 4xx client errors (400, 401, 403, 404, 422) are non-retryable and abort immediately via `is4xxError`.
-- In `visionTestPage.tsx`, retry attempts and terminal failures display an on-screen status banner (`uploadBanner`) with translated strings (`overlay.recording.chunkRetrying`, `overlay.recording.chunk4xxError`, `overlay.recording.chunkUploadFailed`).
+- In `record.tsx`, retry attempts and terminal failures display an on-screen status banner (`uploadBanner`) with translated strings (`overlay.recording.chunkRetrying`, `overlay.recording.chunk4xxError`, `overlay.recording.chunkUploadFailed`).
 - If all retries fail or a 4xx error occurs, the failed chunk is skipped and execution proceeds to the next chunk; upon workout completion, `mergeChunks` proceeds with all successfully uploaded chunks.
 
 ## Internationalization (i18n)
@@ -135,7 +135,7 @@ Setup lives in `features/i18n/index.ts`. Locale resources are at `features/i18n/
 - See [environment-observation.md](environment-observation.md) for source separation, shared AI slot, evidence uploads, review, and device validation boundaries.
 
 ## Stitch Tactical Bento theme & floating dock
-- Design system tokens from Stitch project `projects/11381319408891102008` (*Tactical Bento Metrics*) live in `constants/theme.ts` as `TacticalTheme.light` (default Bright Bento: `#F1F4F9` canvas, `#FFFFFF` cards, `#D4FF00` Volt CTA, `#0B0E14` ink, `#003EC6` electric blue) and `TacticalTheme.dark` (reserved for `visionTestPage.tsx` HUD and `player.tsx`). Do not mutate `Colors` in `constants/theme.ts` (`constants/__snapshots__/theme.test.ts.snap` locks its shape).
+- Design system tokens from Stitch project `projects/11381319408891102008` (*Tactical Bento Metrics*) live in `constants/theme.ts` as `TacticalTheme.light` (default Bright Bento: `#F1F4F9` canvas, `#FFFFFF` cards, `#D4FF00` Volt CTA, `#0B0E14` ink, `#003EC6` electric blue) and `TacticalTheme.dark` (reserved for `record.tsx` HUD and `player.tsx`). Do not mutate `Colors` in `constants/theme.ts` (`constants/__snapshots__/theme.test.ts.snap` locks its shape).
 - Shared UI motion helpers (`constants/motion.ts`, `components/ui/TacticalBento.tsx`) must use React Native's built-in `Animated` (`useNativeDriver: true`), `LayoutAnimation`, and `AccessibilityInfo` instead of importing `react-native-reanimated` directly, because `jest.config.js` `transformIgnorePatterns` excludes `react-native-worklets` (`0.10.1`) ESM.
 - `app/(tabs)/_layout.tsx` renders an absolute-positioned `FloatingTacticalDock`. Every tab screen `<ScrollView>` / `<FlatList>` content container must keep `paddingBottom: 112` (or greater), and `components/VideoQueueOverlay.tsx` stays anchored at `bottom: 98` so controls never collide with the dock.
 - Data honesty rule: never display unbacked Stitch mockup metrics (`HRV`, `VO2 Peak`, `WOD BPM Cap`, `Bar Velocity`); bind strictly to real backend/device fields.

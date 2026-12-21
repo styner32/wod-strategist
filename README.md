@@ -38,6 +38,10 @@ React Native workout recording, Go video analysis, and a separate React web revi
 
 Use the [web app](web/README.md) for authenticated upload, analysis review, highlights, and playback; use the mobile app to exercise recording and stop/merge behavior. For retained video/H10 replay through the live APIs, see the [live replay guide](docs/agent-memory/live-replay.md). The local API examples use `PORT=8088`; the server default without that override is `8080`.
 
+## Local motion training
+
+Run `python3 train/run.py status` for local samples or `python3 train/run.py check` to check the latest upload. See [train/README.md](train/README.md) for the review and training workflow. Private clips, annotations and models stay under the Git-ignored `train/data/` directory.
+
 ## Cloud SQL (Dev)
 
 Connect to the dev PostgreSQL instance via [Cloud SQL Auth Proxy](https://cloud.google.com/sql/docs/postgres/connect-auth-proxy):

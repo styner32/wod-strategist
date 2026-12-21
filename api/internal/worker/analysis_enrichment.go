@@ -30,7 +30,7 @@ import (
 const TypeAnalysisEnrichment = "analysis:enrichment"
 const TypeAnalysisSummary = "analysis:summary"
 const enrichmentTaskTimeout = 12 * time.Minute
-const enrichmentPromptVersion = "highlight-observation-v3"
+const enrichmentPromptVersion = "highlight-observation-v4"
 const maxEnrichmentCleanupAttempts = 5
 
 // enrichmentOpenPredicate must match the partial index in migration 000053.
@@ -78,15 +78,16 @@ type AgenticObservation struct {
 	Limitations       []string          `json:"limitations"`
 }
 type AgenticHighlight struct {
-	Key         string                  `json:"key"`
-	Highlight   HighlightSegment        `json:"highlight"`
-	Status      string                  `json:"status"`
-	StartedAt   *time.Time              `json:"started_at,omitempty"`
-	CompletedAt *time.Time              `json:"completed_at,omitempty"`
-	Result      *AgenticObservation     `json:"result,omitempty"`
-	LastSuccess *AgenticObservation     `json:"last_success,omitempty"`
-	Error       string                  `json:"error,omitempty"`
-	Metrics     *gemini.VideoModeResult `json:"metrics,omitempty"`
+	Key            string                  `json:"key"`
+	Highlight      HighlightSegment        `json:"highlight"`
+	Status         string                  `json:"status"`
+	StartedAt      *time.Time              `json:"started_at,omitempty"`
+	CompletedAt    *time.Time              `json:"completed_at,omitempty"`
+	Result         *AgenticObservation     `json:"result,omitempty"`
+	LastSuccess    *AgenticObservation     `json:"last_success,omitempty"`
+	Error          string                  `json:"error,omitempty"`
+	ValidationCode string                  `json:"validation_code,omitempty"`
+	Metrics        *gemini.VideoModeResult `json:"metrics,omitempty"`
 }
 type AgenticHighlights struct {
 	RunID            string             `json:"run_id"`
@@ -234,8 +235,11 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 					RunID: uuid.NewString(), Fingerprint: afp, Status: "pending",
 					StartedAt: now, UpdatedAt: now, Person: staged.buildTargetPersonContext(a.ProfileID, a.SessionID),
 					SessionMovements: extractAgenticSessionMovements(tx, a),
-					Items:            []AgenticHighlight{}, Model: gemini.ModelHydrogen4,
-					Thinking: "HIGH", Resolution: "LOW", PromptVersion: enrichmentPromptVersion,
+					Items:            []AgenticHighlight{},
+					Model:            gemini.DefaultLightModel,
+					Thinking:         gemini.HighlightAgenticThinkingLevel,
+					Resolution:       "LOW",
+					PromptVersion:    enrichmentPromptVersion,
 				}
 				router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 				if router.RoutesToCloudTasks(TypeAnalysisEnrichment) {
@@ -615,7 +619,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 	var s AnalysisSummary
 	var b AgenticHighlights
 	claimed := false
-	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	claim := func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
 			return err
 		}
@@ -625,6 +629,9 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		}
 		now := time.Now().UTC()
 		if p.Phase == "summary" {
+			if s.RunID != p.RunID || s.Status != "pending" {
+				return nil
+			}
 			if cloudDelivery != (s.CloudTaskID != "") || (cloudDelivery && s.CloudTaskCheckAt == nil) {
 				return nil
 			}
@@ -632,7 +639,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 			if err != nil {
 				return err
 			}
-			if s.RunID != p.RunID || s.Status != "pending" || s.Fingerprint != sfp {
+			if s.Fingerprint != sfp {
 				return nil
 			}
 			s.Status = "running"
@@ -694,21 +701,65 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		default:
 			return nil
 		}
+		// Only claimed work is upgraded. Older runs used Hydrogen and
+		// recorded HIGH even though their requests used MEDIUM.
+		if b.Model == "" {
+			b.Model = gemini.ModelHydrogen4
+		}
+		b.Thinking = gemini.HighlightAgenticThinkingLevel
 		b.UpdatedAt = now
 		claimed = true
 		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
+	}
+	err := w.withTaskClaim(ctx, cloudDelivery, func(owner *Worker) error {
+		return owner.DB.WithContext(ctx).Transaction(claim)
 	})
 	if err != nil || !claimed {
-		return err
+		return sessionWorkResult(ctx, err)
 	}
+	// Owned uploads still need cleanup after archive.
+	if p.Phase == "cleanup" {
+		return w.runClaimedEnrichment(ctx, p, a, s, b)
+	}
+
+	// The locked row authorized this delivery. Subsequent outbound calls must
+	// recheck the exact phase using the pool after the claim connection returns.
+	current := func(probe context.Context) (bool, error) {
+		var row db.AnalysisResult
+		if err := w.DB.WithContext(probe).Select("analysis_summary, agentic_highlight_analysis").First(&row, a.ID).Error; err != nil {
+			return false, err
+		}
+		summary, agentic := decodeEnrichment(row)
+		if p.Phase == "summary" {
+			return summary.RunID == p.RunID && summary.Status == "running", nil
+		}
+		if agentic.RunID != p.RunID {
+			return false, nil
+		}
+		if p.Phase == "prepare" {
+			return agentic.Status == "preparing", nil
+		}
+		return agentic.Status == "running" && p.Index >= 0 && p.Index < len(agentic.Items) && agentic.Items[p.Index].Status == "running", nil
+	}
+	workCtx, done := w.bindSessionWorkContext(ctx, &sessionWorkGuard{
+		database:     w.DB,
+		sessionID:    p.SessionID,
+		profileID:    a.ProfileID,
+		stillCurrent: current,
+	})
+	defer done()
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).runClaimedEnrichment(workCtx, p, a, s, b))
+}
+
+func (w *Worker) runClaimedEnrichment(ctx context.Context, p enrichmentTask, a db.AnalysisResult, s AnalysisSummary, b AgenticHighlights) error {
 	defer w.reconcileEnrichment(context.WithoutCancel(ctx), p.SessionID)
 	switch p.Phase {
 	case "summary":
 		return w.generateAnalysisSummary(ctx, a, s, b)
 	case "prepare":
-		w.prepareAgenticHighlights(ctx, a, b)
+		return w.prepareAgenticHighlights(ctx, a, b)
 	case "highlight":
-		w.generateAgenticHighlight(ctx, a, b, p.Index)
+		return w.generateAgenticHighlight(ctx, a, b, p.Index)
 	case "cleanup":
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		err := w.GeminiClient.DeleteFile(cleanupCtx, b.FileName)
@@ -719,14 +770,17 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		}
 		saveCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer done()
-		w.saveAgenticState(saveCtx, a, b, false)
+		_, saveErr := w.saveAgenticState(saveCtx, a, b, false)
+		return saveErr
 	}
 	return nil
 }
 
-func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, checkSource bool) bool {
+// A superseded result is safe to acknowledge. A failed transaction must reach
+// the dispatcher even when the DB claim prevents another execution.
+func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, checkSource bool) (bool, error) {
 	saved := false
-	_ = w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current db.AnalysisResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, a.ID).Error; err != nil {
 			return err
@@ -779,9 +833,10 @@ func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b Ag
 		saved = err == nil
 		return err
 	})
-	return saved
+	return saved && err == nil, err
 }
-func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResult, b AgenticHighlights) {
+
+func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResult, b AgenticHighlights) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	start := time.Now()
@@ -800,7 +855,7 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 		}
 		_ = w.GeminiClient.DeleteFile(cleanup, b.FileName)
 	}()
-	fail := func() {
+	fail := func() error {
 		b.Status = "failed"
 		b.Error = "영상 준비에 실패했습니다."
 		now := time.Now().UTC()
@@ -811,13 +866,13 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 			b.Items[i].Error = b.Error
 		}
 		// Checked, so a source change becomes stale (and restarts) instead of failed.
-		w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+		_, err := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+		return err
 	}
 	if a.GeminiFileURI != "" && a.GeminiFileExpiresAt != nil && time.Now().Before(*a.GeminiFileExpiresAt) {
 		duration, exists, err := w.GeminiClient.FileVideoDuration(ctx, a.GeminiFileName)
 		if err != nil {
-			fail()
-			return
+			return fail()
 		}
 		if exists && duration > 0 {
 			b.FileURI = a.GeminiFileURI
@@ -829,25 +884,26 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 	if b.FileURI == "" {
 		source, err := w.findSourceVideo(ctx, a.ProfileID, a.SessionID)
 		if err != nil {
-			fail()
-			return
+			return fail()
 		}
 		path, err := createTempFile("agentic-highlights", ".mp4")
 		if err != nil {
-			fail()
-			return
+			return fail()
 		}
 		defer os.Remove(path)
 		if err = w.StorageClient.DownloadFile(ctx, source, path); err != nil {
-			fail()
-			return
+			return fail()
 		}
 		upload, err := w.GeminiClient.UploadVideoWithObserver(ctx, path, func(upload *gemini.UploadResult) error {
 			b.FileURI = upload.FileURI
 			b.FileName = upload.FileName
 			b.MIMEType = upload.MIMEType
 			b.OwnedUpload = true
-			if !w.saveAgenticState(context.WithoutCancel(ctx), a, b, true) {
+			saved, err := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+			if err != nil {
+				return err
+			}
+			if !saved {
 				return fmt.Errorf("upload ownership could not be persisted")
 			}
 			return nil
@@ -858,11 +914,12 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 			b.MIMEType = upload.MIMEType
 			b.Duration = upload.VideoDuration.Seconds()
 			b.OwnedUpload = b.FileName != ""
-			w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+			if _, saveErr := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true); saveErr != nil {
+				return saveErr
+			}
 		}
 		if err != nil || b.Duration <= 0 {
-			fail()
-			return
+			return fail()
 		}
 	}
 	for i := range b.Items {
@@ -878,11 +935,9 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 	}
 	b.PreparationSeconds = time.Since(start).Seconds()
 	b.Status = "running"
-	if !w.saveAgenticState(context.WithoutCancel(ctx), a, b, true) && b.OwnedUpload {
-		cleanupCtx, c := context.WithTimeout(context.Background(), time.Minute)
-		defer c()
-		_ = w.GeminiClient.DeleteFile(cleanupCtx, b.FileName)
-	}
+	// The deferred ownership check cleans up uploads the database did not retain.
+	_, err := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+	return err
 }
 
 var leadingEnglishContinuityRegex = regexp.MustCompile(`(?i)^(?:continuous|interrupted|unclear)\s*[,:\-–—.]\s*`)
@@ -924,12 +979,25 @@ func extractAgenticSessionMovements(conn *gorm.DB, a db.AnalysisResult) []string
 	return out
 }
 
+// Apply the padding before converting to seconds so that a decimal boundary
+// such as 2.1s - 2s compares equal to a model timestamp of 0.1s.
+func agenticHighlightBounds(h HighlightSegment, duration float64) (start, end, contextStart, contextEnd float64) {
+	from, _ := parseSegmentTimestamp(h.Start)
+	to, _ := parseSegmentTimestamp(h.End)
+	contextStart = max(0, from-2*time.Second).Seconds()
+	contextEnd = min(duration, (to + 2*time.Second).Seconds())
+	return from.Seconds(), to.Seconds(), contextStart, contextEnd
+}
+
 func agenticHighlightPrompt(b AgenticHighlights, it AgenticHighlight) string {
-	start, _ := parseTimestampToSeconds(it.Highlight.Start)
-	end, _ := parseTimestampToSeconds(it.Highlight.End)
-	ranges := make([][2]string, 0, len(it.Highlight.Observations))
+	start, end, contextStart, contextEnd := agenticHighlightBounds(it.Highlight, b.Duration)
+	ranges := make([][2]float64, 0, len(it.Highlight.Observations))
 	for _, o := range it.Highlight.Observations {
-		ranges = append(ranges, [2]string{o.Start, o.End})
+		from, startErr := parseTimestampToSeconds(o.Start)
+		to, endErr := parseTimestampToSeconds(o.End)
+		if startErr == nil && endErr == nil && from >= contextStart && to <= contextEnd && from <= to {
+			ranges = append(ranges, [2]float64{from, to})
+		}
 	}
 	focus, _ := json.Marshal(ranges)
 	candidateContext := ""
@@ -942,42 +1010,67 @@ func agenticHighlightPrompt(b AgenticHighlights, it AgenticHighlight) string {
 	return fmt.Sprintf(`Independently observe the target person in this workout video. Return Korean observations in one JSON object, without markdown fences. Video duration: %.3f seconds. Parent playback interval: %.3f–%.3f seconds. Inspect only this parent and up to two seconds of context: %.3f–%.3f seconds. Focus evidence timestamps: %s. All timestamps use the FULL VIDEO clock in seconds. These are candidate windows, not proof of exercise. Do not search elsewhere. Whole-video access means these instructions do not technically restrict tool navigation.
 %s
 Do not assign background athletes' movements to the target. If identity is ambiguous, report unclear rather than choose a person. Fast-exit rule: on your initial overview of the allowed context window, if no visible person matches the target's persistent appearance cues (athlete out of frame or occluded), stop zooming/cropping immediately and return target_status "absent" and activity "unclear" without scanning outside the context window or substituting a center bystander. Distinguish no exercise from an unknown exercise. Include positive technique as well as issues. Do not infer motion across gaps. Minimize redundant inspections. Prior labels and judgments are deliberately omitted. Occluded apparatus rule: when rear or distant camera angles hide the front apparatus or handle, do not guess a specific gym machine variant (e.g., Seated Row vs rowing ergometer) unless that apparatus is directly visible; record the visual occlusion in limitations.%s
-Schema: {"target_status":"confirmed|unclear|absent", "activity":"exercise|none|unclear", "movement":"visible movement name or Unknown", "direct_observation":"visible apparatus contact, position and motion", "evidence":[{"start":0.0,"end":0.0,"observation":"direct observation"}], "continuity":"동작 연속성 (연속적, 중단/끊김 등 상태와 구체적 이유를 한국어로 작성)", "noteworthy":["positive features or concerns"], "limitations":["uncertainties"]}. Evidence must be inside the context window. When target is not confirmed do not assert exercise or a movement.`, b.Duration, start, end, math.Max(0, start-2), math.Min(b.Duration, end+2), focus, b.Person, candidateContext) + promptpkg.ObservationOnlyRulesPrompt + promptpkg.ObservationOnlyOutputCheckPrompt
+Schema: {"target_status":"confirmed|unclear|absent", "activity":"exercise|none|unclear", "movement":"visible movement name or Unknown", "direct_observation":"visible apparatus contact, position and motion", "evidence":[], "continuity":"동작 연속성 (연속적, 중단/끊김 등 상태와 구체적 이유를 한국어로 작성)", "noteworthy":["positive features or concerns"], "limitations":["uncertainties"]}.
+Evidence must be inside the context window. For exercise, include at least one object in evidence. Each object requires start and end as JSON numbers in absolute video seconds and observation as a nonempty Korean description of visible motion. When the target is unclear or absent, use activity "none" or "unclear" and movement "Unknown".`, b.Duration, start, end, contextStart, contextEnd, focus, b.Person, candidateContext) + promptpkg.ObservationOnlyRulesPrompt + promptpkg.ObservationOnlyOutputCheckPrompt
 }
+
+// Only fixed codes may leave the validator. Decoder messages can contain
+// generated content and must stay out of public metrics and replay reports.
+type agenticValidationError string
+
+func (e agenticValidationError) Error() string { return string(e) }
+
 func validateAgenticObservation(raw string, b AgenticHighlights, it AgenticHighlight) (*AgenticObservation, error) {
 	var out AgenticObservation
 	if err := json.Unmarshal([]byte(stripJSONFence(raw)), &out); err != nil {
-		return nil, err
+		if mismatch, ok := err.(*json.UnmarshalTypeError); ok {
+			// Array indices in the field path depend on the Go JSON decoder.
+			if strings.HasPrefix(mismatch.Field, "evidence.") &&
+				(strings.HasSuffix(mismatch.Field, ".start") || strings.HasSuffix(mismatch.Field, ".end")) {
+				return nil, agenticValidationError("invalid_evidence_time_type")
+			}
+			return nil, agenticValidationError("invalid_field_type")
+		}
+		return nil, agenticValidationError("invalid_json")
 	}
 	if out.TargetStatus != "confirmed" && out.TargetStatus != "unclear" && out.TargetStatus != "absent" {
-		return nil, fmt.Errorf("invalid target state")
+		return nil, agenticValidationError("invalid_target_status")
 	}
 	if out.Activity != "exercise" && out.Activity != "none" && out.Activity != "unclear" {
-		return nil, fmt.Errorf("invalid activity")
+		return nil, agenticValidationError("invalid_activity")
 	}
 	if out.TargetStatus != "confirmed" && (out.Activity == "exercise" || (out.Movement != "" && out.Movement != "Unknown")) {
-		return nil, fmt.Errorf("unconfirmed target movement")
+		return nil, agenticValidationError("unconfirmed_target_movement")
 	}
-	if strings.TrimSpace(out.DirectObservation) == "" || strings.TrimSpace(out.Continuity) == "" {
-		return nil, fmt.Errorf("missing observation")
+	if strings.TrimSpace(out.DirectObservation) == "" {
+		return nil, agenticValidationError("missing_direct_observation")
+	}
+	if strings.TrimSpace(out.Continuity) == "" {
+		return nil, agenticValidationError("missing_continuity")
 	}
 	out.Continuity = cleanLeadingEnglishContinuity(out.Continuity)
-	if out.Activity == "exercise" && (len(out.Evidence) == 0 || out.Movement == "") {
-		return nil, fmt.Errorf("missing evidence")
+	if out.Activity == "exercise" && out.Movement == "" {
+		return nil, agenticValidationError("missing_movement")
 	}
-	start, _ := parseTimestampToSeconds(it.Highlight.Start)
-	end, _ := parseTimestampToSeconds(it.Highlight.End)
+	if out.Activity == "exercise" && len(out.Evidence) == 0 {
+		return nil, agenticValidationError("missing_evidence")
+	}
+	_, _, contextStart, contextEnd := agenticHighlightBounds(it.Highlight, b.Duration)
 	for _, e := range out.Evidence {
-		if math.IsNaN(e.Start) || math.IsNaN(e.End) || e.Start < math.Max(0, start-2) || e.End > math.Min(b.Duration, end+2) || e.End < e.Start || e.Observation == "" {
-			return nil, fmt.Errorf("invalid evidence range")
+		if math.IsNaN(e.Start) || math.IsNaN(e.End) || e.Start < contextStart || e.End > contextEnd || e.End < e.Start {
+			return nil, agenticValidationError("invalid_evidence_range")
+		}
+		if e.Observation == "" {
+			return nil, agenticValidationError("missing_evidence_observation")
 		}
 	}
 	return &out, nil
 }
-func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, index int) {
+func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, index int) error {
 	it := &b.Items[index]
-	response := w.GeminiClient.AnalyzeHighlightAgentic(ctx, b.FileURI, b.MIMEType, agenticHighlightPrompt(b, *it))
-	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "highlight:agentic", fmt.Sprintf("agentic:%s:%d:%s", b.RunID, index, it.Key), gemini.UsageFromComparisonWithThoughts(response.Usage, gemini.ModelHydrogen4, response.ThoughtSummary))
+	response := w.GeminiClient.AnalyzeHighlightAgentic(ctx, b.FileURI, b.MIMEType, agenticHighlightPrompt(b, *it), b.Model)
+	usage := gemini.UsageFromComparisonWithThoughts(response.Usage, b.Model, response.ThoughtSummary)
+	w.saveTokenUsageForRequest(a.SessionID, a.ProfileID, "highlight:agentic", fmt.Sprintf("agentic:%s:%d:%s", b.RunID, index, it.Key), usage)
 	// The public metrics contain neither raw SSE nor thought/request text.
 	metrics := response.VideoModeResult
 	metrics.Text = ""
@@ -987,12 +1080,21 @@ func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResu
 	metrics.Error = ""
 	it.Metrics = &metrics
 	result, err := validateAgenticObservation(response.Text, b, *it)
+	it.ValidationCode = ""
 	now := time.Now().UTC()
 	it.CompletedAt = &now
 	if response.Outcome != "completed" || err != nil {
 		it.Status = "failed"
 		it.Error = "분석이 완료되지 않았거나 응답 형식·근거 시각이 유효하지 않습니다."
 		switch {
+		case response.Outcome == "completed":
+			if code, ok := err.(agenticValidationError); ok {
+				it.ValidationCode = string(code)
+				w.logger.Warn("Agentic highlight validation failed",
+					zap.String("session_id", a.SessionID), zap.String("run_id", b.RunID),
+					zap.Int("index", index), zap.String("validation_code", it.ValidationCode),
+					zap.String("start", it.Highlight.Start), zap.String("end", it.Highlight.End))
+			}
 		case response.FinishReason == "TOO_MANY_TOOL_CALLS":
 			it.Error = "도구 호출 한도에 도달했습니다. 자동 재호출하지 않습니다."
 		case response.FinishReason == "MAX_TOKENS":
@@ -1013,7 +1115,8 @@ func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResu
 		it.Result = result
 		it.LastSuccess = result
 	}
-	w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+	_, saveErr := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+	return saveErr
 }
 
 func sanitizeSummaryContent(c *SummaryContent) {

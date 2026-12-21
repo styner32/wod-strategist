@@ -135,7 +135,7 @@ export default function TabLayout() {
       <Tabs.Screen
         name="stretches"
         options={{
-          title: t("tabs.stretches"),
+          title: t("tabs.stretchesTab"),
           tabBarIcon: ({ color, size }) => (
             <IconSymbol name="figure.flexibility" size={size} color={color} />
           ),
@@ -184,7 +184,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 48,
     paddingVertical: 6,
-    paddingHorizontal: 4,
+    paddingHorizontal: 2,
     borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
@@ -196,7 +196,7 @@ const styles = StyleSheet.create({
   tabLabel: {
     fontSize: 10,
     fontWeight: "800",
-    letterSpacing: 0.5,
+    letterSpacing: 0.2,
     textTransform: "uppercase",
     color: T.inkMuted,
     flexShrink: 1,

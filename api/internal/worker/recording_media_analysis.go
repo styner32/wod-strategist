@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -9,11 +10,40 @@ import (
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
+	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asynq.Task, p VideoAnalysisPayload) error {
+func (w *Worker) enqueueRecordingAnalysis(p VideoAnalysisPayload, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation, due *time.Time) error {
+	p.SessionID, p.ProfileID, p.MediaRunID = run.SessionID, run.ProfileID, run.ID
+	p.FilePath = "gs://" + w.BucketName + "/" + prep.OutputObject
+	p.SourceGeneration, p.AnalysisPreparationID = prep.OutputGeneration, prep.ID
+	p.MediaDispatchVersion = run.DispatchVersion
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	opts := []asynq.Option{
+		asynq.Timeout(videoAnalysisTaskTimeout), asynq.Retention(24 * time.Hour),
+		asynq.TaskID(recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)),
+	}
+	kind := TypeVideoAnalysis
+	if run.State == recordingPass2State {
+		kind = TypeRecordingPass2Poll
+		opts = append(opts, asynq.Queue(RecordingPass2QueueName))
+	}
+	if due != nil {
+		opts = append(opts, asynq.ProcessAt(*due))
+	}
+	_, err = recordingBaseQueue(w.QueueClient).Enqueue(asynq.NewTask(kind, data, opts...))
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		return nil
+	}
+	return err
+}
+
+func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAnalysisPayload, isPoll bool) error {
 	if p.AnalysisPreparationID == 0 || p.SourceGeneration <= 0 {
 		return fmt.Errorf("recording analysis input is not prepared: %w", asynq.SkipRetry)
 	}
@@ -25,7 +55,10 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asy
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND profile_id = ? AND session_id = ? AND version = ?", p.MediaRunID, p.ProfileID, p.SessionID, db.RecordingMediaVersion).First(&run).Error; err != nil {
 			return err
 		}
-		if run.State != "READY_FOR_ANALYSIS" && run.State != "ANALYZING" {
+		if isPoll != (run.State == recordingPass2State) {
+			return errRecordingMediaStale
+		}
+		if !isPoll && run.State != "READY_FOR_ANALYSIS" && run.State != "ANALYZING" {
 			return errRecordingMediaStale
 		}
 		if p.MediaDispatchVersion != run.DispatchVersion {
@@ -48,12 +81,24 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asy
 		if prep.OutputGeneration != p.SourceGeneration || p.FilePath != "gs://"+w.BucketName+"/"+prep.OutputObject {
 			return fmt.Errorf("recording analysis source does not match prepared generation: %w", asynq.SkipRetry)
 		}
-		if run.AnalysisAttempts >= recordingMediaMaxAttempts {
+		if isPoll && len(prep.Pass2Batch) == 0 {
+			return fmt.Errorf("Pass 2 poll missing persisted plan: %w", asynq.SkipRetry)
+		}
+		run.State = "ANALYZING"
+		if len(prep.Pass2Batch) > 0 {
+			run.State = recordingPass2State
+			if run.NextAttemptAt != nil && run.NextAttemptAt.After(time.Now()) {
+				return errRecordingMediaStale
+			}
+		} else if run.AnalysisAttempts >= recordingMediaMaxAttempts {
 			ctx = WithRetryCount(ctx, 3)
 		} else {
 			run.AnalysisAttempts++
 		}
-		return tx.Model(&run).Updates(map[string]any{"state": "ANALYZING", "lease_token": token, "lease_expires_at": time.Now().UTC().Add(recordingMediaLeaseDuration), "analysis_attempts": run.AnalysisAttempts, "analysis_dispatched": true}).Error
+		return tx.Model(&run).Updates(map[string]any{
+			"state": run.State, "lease_token": token, "lease_expires_at": time.Now().UTC().Add(recordingMediaLeaseDuration),
+			"analysis_attempts": run.AnalysisAttempts, "analysis_dispatched": true, "next_attempt_at": nil,
+		}).Error
 	})
 	if err != nil {
 		if recordingMediaIgnored(err) {
@@ -69,14 +114,46 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asy
 		return err
 	}
 	defer done()
-	err = w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, task)
-	state := "COMPLETED"
-	failedStage := ""
-	if err != nil {
-		state = "ANALYZING" // Asynq owns ordinary AI retries; media artifacts stay READY.
-		if errors.Is(err, asynq.SkipRetry) || getRetryCount(ctx) >= 3 {
-			state, failedStage = "FAILED", "analysis"
+	deliveryStarted := time.Now()
+	scoped := w.scopedSessionWorker(workCtx)
+	err = scoped.handleVideoAnalysisTask(workCtx, p, &prep)
+	var pending *pass2PollPending
+	if errors.As(err, &pending) {
+		// Commit ownership of the next delivery before contacting Redis. Recovery
+		// can reconstruct this exact task if enqueue fails or the worker exits.
+		run.State = recordingPass2State
+		run.DispatchVersion++
+		releaseErr := scoped.withSessionPublication(workCtx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+			result := tx.Model(&db.RecordingMediaRun{}).
+				Where("id = ? AND state = ? AND lease_token = ? AND dispatch_version = ?", run.ID, recordingPass2State, token, p.MediaDispatchVersion).
+				Updates(map[string]any{
+					"lease_token": "", "lease_expires_at": nil,
+					"next_attempt_at": pending.at, "dispatch_version": run.DispatchVersion,
+				})
+			if result.Error == nil && result.RowsAffected != 1 {
+				return errRecordingMediaStale
+			}
+			return result.Error
+		})
+		if releaseErr != nil {
+			return sessionWorkResult(workCtx, releaseErr)
 		}
+		w.logger.Info("Pass 2 batch awaiting poll", zap.String("session_id", run.SessionID),
+			zap.Int64("dispatch_version", run.DispatchVersion), zap.Time("next_attempt_at", pending.at),
+			zap.Int64("delivery_ms", time.Since(deliveryStarted).Milliseconds()))
+		if err := w.enqueueRecordingAnalysis(p, run, prep, &pending.at); err != nil {
+			w.logger.Warn("Pass 2 poll enqueue deferred to recovery", zap.String("session_id", run.SessionID), zap.Error(err))
+		}
+		return nil
+	}
+	// A retriable error can follow an uncertain DB commit. Keep the persisted
+	// state so a completed batch reservation never reverts to ANALYZING.
+	release := map[string]any{"lease_token": "", "lease_expires_at": nil, "failed_stage": ""}
+	failed := err != nil && (errors.Is(err, asynq.SkipRetry) || getRetryCount(ctx) >= 3)
+	if err == nil {
+		release["state"] = "COMPLETED"
+	} else if failed {
+		release["state"], release["failed_stage"] = "FAILED", "analysis"
 	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -85,7 +162,11 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, task *asy
 		return nil
 	}
 	persistErr := db.WithSessionAutomaticWork(persistCtx, w.DB, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-		return tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND lease_token = ?", run.ID, token).Updates(map[string]any{"state": state, "failed_stage": failedStage, "lease_token": "", "lease_expires_at": nil}).Error
+		result := tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND lease_token = ?", run.ID, token).Updates(release)
+		if result.Error != nil || result.RowsAffected == 0 || !failed {
+			return result.Error
+		}
+		return detachPass2Batch(tx, prep.ID)
 	})
 	if persistErr != nil {
 		return persistErr
@@ -103,10 +184,14 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 		return errors.New("analysis recovery requires a queue inspector")
 	}
 	var prep db.AnalysisVideoPreparation
-	if err := w.DB.WithContext(ctx).Where("run_id = ? AND source_generation = ? AND state = ?", run.ID, run.MergedGeneration, "READY").First(&prep).Error; err != nil {
+	if err := w.DB.WithContext(ctx).Where("run_id = ? AND source_generation = ? AND preset_version = ? AND state = ?", run.ID, run.MergedGeneration, RecordingAnalysisPreset, "READY").First(&prep).Error; err != nil {
 		return err
 	}
-	info, err := w.QueueInspector.GetTaskInfo("default", recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion))
+	queue := "default"
+	if run.State == recordingPass2State {
+		queue = RecordingPass2QueueName
+	}
+	info, err := w.QueueInspector.GetTaskInfo(queue, recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion))
 	if err != nil && !errors.Is(err, asynq.ErrTaskNotFound) && !errors.Is(err, asynq.ErrQueueNotFound) {
 		return err
 	}
@@ -116,12 +201,16 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 			return nil
 		}
 	}
-	return db.WithSessionAutomaticWork(ctx, w.DB, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+	var resume *db.RecordingMediaRun
+	err = db.WithSessionAutomaticWork(ctx, w.DB, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		var current db.RecordingMediaRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, run.ID).Error; err != nil {
 			return err
 		}
-		if (current.State != "ANALYZING" && current.State != "READY_FOR_ANALYSIS") || current.DispatchVersion != run.DispatchVersion || (current.LeaseExpiresAt != nil && current.LeaseExpiresAt.After(time.Now())) {
+		if current.State != recordingPass2State && current.State != "ANALYZING" && current.State != "READY_FOR_ANALYSIS" {
+			return nil
+		}
+		if current.State != run.State || current.DispatchVersion != run.DispatchVersion || (current.LeaseExpiresAt != nil && current.LeaseExpiresAt.After(time.Now())) {
 			return nil
 		}
 		var completed int64
@@ -131,7 +220,21 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 		if completed > 0 {
 			return tx.Model(&current).Updates(map[string]any{"state": "COMPLETED", "lease_token": "", "lease_expires_at": nil}).Error
 		}
-		if current.AnalysisAttempts >= recordingMediaMaxAttempts {
+		if len(prep.Pass2Batch) > 0 {
+			resume = &current
+			if current.State == recordingPass2State && info == nil && current.LeaseToken == "" {
+				// Missing enqueue after a committed handoff: reuse the reserved ID.
+				return nil
+			}
+			// A retained terminal task owns its ID for 24h. Fence it and any
+			// expired claimant without moving the next poll ahead of its due time.
+			current.State = recordingPass2State
+			current.DispatchVersion++
+			return tx.Model(&current).Updates(map[string]any{
+				"state": current.State, "dispatch_version": current.DispatchVersion, "lease_token": "", "lease_expires_at": nil,
+			}).Error
+		}
+		if current.State == recordingPass2State || current.AnalysisAttempts >= recordingMediaMaxAttempts {
 			// Keep the existing history status terminal too when a worker dies
 			// before its ordinary final retry can publish the failure.
 			scoped := *w
@@ -145,4 +248,12 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 		}
 		return tx.Model(&current).Updates(map[string]any{"state": "READY_FOR_ANALYSIS", "analysis_dispatched": false, "dispatch_version": gorm.Expr("dispatch_version + 1"), "lease_token": "", "lease_expires_at": nil}).Error
 	})
+	if err != nil || resume == nil {
+		return err
+	}
+	var payload VideoAnalysisPayload
+	if err := json.Unmarshal(resume.Payload, &payload); err != nil {
+		return err
+	}
+	return w.enqueueRecordingAnalysis(payload, *resume, prep, resume.NextAttemptAt)
 }

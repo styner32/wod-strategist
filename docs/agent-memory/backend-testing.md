@@ -242,7 +242,7 @@ Shared worker test utilities live in `worker_test_helpers_test.go` (plus suite D
 | `mockGeminiGenerateContent(t, model, text)` | Stubs a `POST /v1beta/models/<model>:generateContent` single-text candidate reply (chainable) |
 | `makeVideoAnalysisTask(p)` | Marshals a payload into `*asynq.Task` |
 | `ptr[T](v)` | Returns a pointer to literal/value `v` (`worker_test_helpers_test.go`) |
-| `mockGeminiTextSuccess(t, text)` | Stubs a `Hydrogen4` `:generateContent` text reply on `MockTransport` (`preferred_client_test.go`) |
+| `mockGeminiTextSuccess(t, text)` | Stubs a `gemini-helium` `:generateContent` text reply on `MockTransport` (`preferred_client_test.go`) |
 | `hasFfmpeg()` | Returns true if `ffmpeg` is in `PATH` |
 | `createTinyMP4(t)` | Creates a 1-second black mp4 via ffmpeg; skips the test if unavailable |
 

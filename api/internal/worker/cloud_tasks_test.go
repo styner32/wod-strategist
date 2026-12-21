@@ -77,6 +77,52 @@ func hasTaskIDOption(opts []asynq.Option) bool {
 	return false
 }
 
+var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() {
+	const sessionID = "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
+	var w *Worker
+
+	BeforeAll(func() {
+		w = &Worker{DB: ensureWorkerTestDB(), logger: zap.NewNop()}
+	})
+
+	DescribeTable("returns 503 before claiming work when both connections are busy", func(kind string, payload any) {
+		pool, err := w.DB.DB()
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(pool.SetMaxOpenConns, pool.Stats().MaxOpenConnections)
+		pool.SetMaxOpenConns(2)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for range 2 {
+			conn, err := pool.Conn(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+		}
+
+		body := recordingJSON(CloudTasksTaskEnvelope{
+			Type: kind, Payload: json.RawMessage(recordingJSON(payload)),
+		})
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/tasks", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		w.NewHTTPTaskHandler().ServeHTTP(rec, req)
+		Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(rec.Header().Get("Retry-After")).To(Equal("30"))
+		Expect(rec.Body.String()).To(MatchJSON(`{"status":"db_busy"}`))
+	},
+		Entry("activity review", TypeActivityReview, ActivityReviewPayload{
+			ProfileID: 10, SessionID: sessionID, Generation: 17, SourceVersion: "src",
+			Object: "videos/10/" + sessionID + "/merged.mp4", RunSeq: 1,
+		}),
+		Entry("sensor telemetry", TypeSensorTelemetry, SensorTelemetryPayload{
+			AnalysisResultID: 1, ProfileID: 10, Version: 1, RequestID: "req", CloudTaskID: "sensor-1",
+		}),
+		Entry("summary", TypeAnalysisSummary, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "summary"}),
+		Entry("prepare", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "prepare"}),
+		Entry("highlight", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "highlight"}),
+		Entry("cleanup", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "cleanup"}),
+		Entry("hardsub", TypeGenerateHardSub, HardSubPayload{ProfileID: 10, SessionID: sessionID, RunID: "hardsub-1"}),
+	)
+})
+
 var _ = Describe("sanitizeCloudTaskID", func() {
 	It("returns empty string for empty or whitespace input", func() {
 		Expect(sanitizeCloudTaskID("")).To(Equal(""))
@@ -110,6 +156,7 @@ var _ = Describe("RoutingQueueClient", func() {
 
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
 	const summaryQueue = "projects/p/locations/l/queues/summary"
+	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
 
 	DescribeTable("creates a named dispatch on its dedicated queue", func(taskType, queue, taskID string) {
 		fullName := queue + "/tasks/" + sanitizeCloudTaskID(taskID)
@@ -119,11 +166,12 @@ var _ = Describe("RoutingQueueClient", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:     []string{taskType},
-			QueuePath:        testQueuePath,
-			SensorQueuePath:  sensorQueue,
-			SummaryQueuePath: summaryQueue,
-			TargetURL:        "https://worker.run.app/tasks",
+			EnabledTypes:          []string{taskType},
+			QueuePath:             testQueuePath,
+			SensorQueuePath:       sensorQueue,
+			SummaryQueuePath:      summaryQueue,
+			PrepareChunkQueuePath: prepareChunkQueue,
+			TargetURL:             "https://worker.run.app/tasks",
 		})
 		task := asynq.NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
 		_, err = client.Enqueue(task, asynq.TaskID(taskID))
@@ -132,6 +180,7 @@ var _ = Describe("RoutingQueueClient", func() {
 	},
 		Entry("sensor telemetry", TypeSensorTelemetry, sensorQueue, "sensor:4:retry"),
 		Entry("analysis summary", TypeAnalysisSummary, summaryQueue, "summary:run-1"),
+		Entry("chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, "recording:4:media:prepare_chunk:8:1"),
 	)
 
 	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
@@ -336,6 +385,7 @@ var _ = Describe("IsUncertainEnqueueError", func() {
 var _ = Describe("CloudTaskExists", func() {
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
 	const summaryQueue = "projects/p/locations/l/queues/summary"
+	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
 
 	DescribeTable("checks the named task on its original queue after routing is disabled", func(taskType, queue string, code int, exists bool) {
 		const taskID = "task:4:retry"
@@ -345,8 +395,9 @@ var _ = Describe("CloudTaskExists", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SensorQueuePath:  sensorQueue,
-			SummaryQueuePath: summaryQueue,
+			SensorQueuePath:       sensorQueue,
+			SummaryQueuePath:      summaryQueue,
+			PrepareChunkQueuePath: prepareChunkQueue,
 		})
 		got, err := client.CloudTaskExists(context.Background(), taskType, taskID)
 		if code == http.StatusForbidden {
@@ -364,6 +415,8 @@ var _ = Describe("CloudTaskExists", func() {
 		Entry("unknown status due to IAM denial", TypeSensorTelemetry, sensorQueue, http.StatusForbidden, false),
 		Entry("active summary", TypeAnalysisSummary, summaryQueue, http.StatusOK, true),
 		Entry("deleted summary", TypeAnalysisSummary, summaryQueue, http.StatusNotFound, false),
+		Entry("active chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, http.StatusOK, true),
+		Entry("deleted chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, http.StatusNotFound, false),
 	)
 
 	It("bounds the lookup even when the caller has no deadline", func() {

@@ -131,13 +131,37 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
 - For each source chunk, include one neighboring chunk on either side only
   when both capture and verified media clocks are continuous (1 ms rounding
   tolerance). Actual pauses/camera cooldown are hard evidence boundaries.
+- `FilterIsolatedBlackFrames` is opt-in and enabled only in
+  `activityReviewFrameGridOptions()` so live 2 FPS chunk analysis and
+  `frame-grid-v1` reanalysis caches stay unchanged. `filterIsolatedBlackFrames`
+  drops only strictly interior isolated pure-black frames (`0 < i < n-1`, both
+  neighbors non-black, `>= 98%` sampled pixels with `R,G,B <= 16` and BT.601
+  `Y <= 13`), preserving exact media timestamps on kept tiles as well as
+  boundary black frames and consecutive dark frames (`>= 2`).
+- When `FrameGridSheet.DroppedFrames > 0`, `buildFrameGridPromptContext` uses
+  `nominal <N>ms step; <M> isolated black transition frame(s) omitted` and
+  instructs the model to rely on per-tile stamped timestamps rather than uniform
+  step spacing.
+- Review prompts narrow the ignore exception strictly to isolated single
+  black/blank transition frames while preserving `incomplete_cycle`,
+  `occlusion`, `target_not_visible`, `ambiguous`, and consecutive unreadable
+  spans (`win_start <= start_secs < end_secs <= win_end`, non-empty reason).
+- `activity.Decode` requires explicit `start_secs` and `end_secs` on every raw
+  `unassessed` entry (`MissingBounds: true` when omitted) and ignores
+  zero-duration in-window point entries only when `reason == "unreadable_frame"`.
+  Reversed, out-of-window, reason-less, or other zero-duration entries return
+  `InvalidUnassessedIntervalError` (zero-based index, original times, window,
+  `missing_reason`, and optional `missing_bounds=true`). Parse failure logs
+  include both `raw_snippet` and `raw_tail` (when truncated). In-loop
+  synchronous retries include only those diagnostics from the failed response,
+  never its free text.
 - Own repetitions by completion in `(core_start, core_end]`; clip timed events
   to the core. Reviewed evidence replaces that core's provisional evidence. When aggregating totals in `activity.Build`, reviewed `clock == "media"` `reps` events are deduplicated across chunk boundaries if they overlap a previously counted same-movement (`CanonicalMovement`) rep by `>= 50%` of the shorter event duration (while preserving touching/minor-jitter reps, `seconds` events, and chunk-local `clock == "chunk"` provisional events).
 - Persist each window and resume successful windows on retry. Asynq has two
   retries, a 20-minute task timeout, and 90-second window deadlines. Failed
   windows retain provisional evidence with explicit unassessed coverage.
 - **Frame-Grid Contact Sheet Review (2026-10-22, Option 1 — Single-Chunk Window):**
-  - `HandleActivityReviewTask` probes the downloaded merged video locally via `probeVideoDuration`. When local probing succeeds (`duration > 0`), it skips `GeminiClient.UploadVideo` (0s Files API upload/polling) and analyzes each 30s sliding window (`10s` owned chunk + up to `10s` leading/trailing adjacent context) via `AnalyzeVideoIntervalWithFrameGrids` using `activityReviewFrameGridOptions()` (`FPS=4.0`, `Cols=8`, `Rows=4` = 4 JPEG contact sheets per 30s window, `FormatSecondsBadge: true` burning decimal `%.2fs` media seconds onto each tile, `ThinkingLevel: "MEDIUM"` via `gemini.WithThinkingLevel`, `gemini-4-hydrogen`).
+  - `HandleActivityReviewTask` probes the downloaded merged video locally via `probeVideoDuration`. When local probing succeeds (`duration > 0`), it skips `GeminiClient.UploadVideo` (0s Files API upload/polling) and analyzes each 30s sliding window (`10s` owned chunk + up to `10s` leading/trailing adjacent context) via `AnalyzeVideoIntervalWithFrameGrids` using `activityReviewFrameGridOptions()` (`FPS=4.0`, `Cols=8`, `Rows=4` = 4 JPEG contact sheets per 30s window, `FormatSecondsBadge: true` burning decimal `%.2fs` media seconds onto each tile, `GEMINI_THINKING_ACTIVITY_REVIEW` defaults to `LOW`, Gemini route `gemini-helium`).
   - Why: Concurrent `VideoMetadata` slicing on large uploaded Files API videos (`79 MB+`) triggered server-side HTTP 504 `DEADLINE_EXCEEDED` at ~89s on 57.6% (19/33) of windows in the 33-chunk (`327.96s`) Grace benchmark. Switching to 4-sheet Frame-Grid contact sheets reduced input tokens per 30s window by 52.2% (`11,770` -> `5,632` prompt tokens), cut per-window cost by 36% (`$0.078` -> `$0.050`/window), lowered median call latency from `88.78s` to `34.90s`, and achieved `33/33` (100%) single-pass completion with accurate rep detection.
   - Fallback: If `probeVideoDuration` returns `<= 0` (e.g., synthetic non-MP4 test stubs or missing `ffprobe`) or `GenerateFrameGrids` fails with `len(sheets) == 0`, `HandleActivityReviewTask` lazily uploads the video once via `ensureUploaded` (`UploadVideo` + `defer DeleteFile`) and falls back to `AnalyzeSegmentWithModel` (`VideoMetadata`).
 - **Rest-Confidence Skipping & Batch-3 Frame-Grid Grouping (2026-10-26):**

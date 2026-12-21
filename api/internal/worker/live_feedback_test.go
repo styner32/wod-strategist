@@ -366,7 +366,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 	})
 
 	mockGeneration := func(reply string) *testhelpers.Expectation {
-		return mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, reply)
+		return mockGeminiGenerateContent(transport, gemini.ModelHelium, reply)
 	}
 
 	mockFile := func(duration string) {
@@ -626,7 +626,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			createRow(0, 10)
 			current := createRow(10, 20)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				Reply(400).
 				JSON(map[string]any{"error": map[string]any{"message": "bad response", "code": 400}})
 
@@ -849,7 +849,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+object, []byte("video"))
 			mockFile("10s")
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				Reply(400).
 				JSON(map[string]any{"error": map[string]any{"code": 400, "message": "failed review"}})
 
@@ -1181,7 +1181,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Expect(err).NotTo(HaveOccurred())
 			for i := 0; i < 2; i++ {
 				transport.New(testGeminiBaseURL).
-					Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+					Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 					MatchBodyContains(`"includeThoughts":true`).
 					Reply(200).
 					JSON(map[string]any{

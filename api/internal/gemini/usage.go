@@ -19,7 +19,6 @@ const (
 // rejected responses. The recorder is per request; headers and keys never persist.
 func (c *Client) generateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, *TokenUsage, error) {
 	frontier4 := isGemini4FrontierModel(model)
-	gemini4 := isGemini4Model(model)
 	if frontier4 {
 		// v1.71 does not support long-decode continuation. Bound one request and
 		// reject truncated output rather than passing it to downstream parsers.
@@ -42,9 +41,9 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, frontier4RequestTimeout)
 		defer cancel()
-	} else {
-		needStripBudget := gemini4 && config != nil && config.ThinkingConfig != nil && config.ThinkingConfig.ThinkingBudget != nil
-		needThoughts := c != nil && c.includeThoughts && supportsThinking(model) && (config == nil || config.ThinkingConfig == nil || !config.ThinkingConfig.IncludeThoughts)
+	} else if supportsThinkingLevel(model) {
+		needStripBudget := config != nil && config.ThinkingConfig != nil && config.ThinkingConfig.ThinkingBudget != nil
+		needThoughts := c != nil && c.includeThoughts && (config == nil || config.ThinkingConfig == nil || !config.ThinkingConfig.IncludeThoughts)
 		if needStripBudget || needThoughts {
 			cfgCopy := genai.GenerateContentConfig{}
 			if config != nil {
@@ -54,10 +53,8 @@ func (c *Client) generateContent(ctx context.Context, model string, contents []*
 			if cfgCopy.ThinkingConfig != nil {
 				thinking = *cfgCopy.ThinkingConfig
 			}
-			if gemini4 {
-				thinking.ThinkingBudget = nil
-			}
-			if c != nil && c.includeThoughts && supportsThinking(model) {
+			thinking.ThinkingBudget = nil
+			if c != nil && c.includeThoughts {
 				thinking.IncludeThoughts = true
 			}
 			if thinking.ThinkingLevel == "" && thinking.ThinkingBudget == nil && !thinking.IncludeThoughts {

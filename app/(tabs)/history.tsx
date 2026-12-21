@@ -1,7 +1,8 @@
-import React, { useCallback, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -10,23 +11,50 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
-import { useLocalSearchParams } from "expo-router";
+import { router, useLocalSearchParams } from "expo-router";
 
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
+import type { HistoryMissingFilter } from "@/features/wod/history";
 import { HistoryList, useHistoryData } from "@/features/wod/ui/HistoryList";
 
 const T = TacticalTheme.light;
 
+const FILTER_OPTIONS: { value: HistoryMissingFilter | undefined; labelKey: string }[] = [
+  { value: undefined, labelKey: "history.filterAll" },
+  { value: "any", labelKey: "history.filterInputNeeded" },
+  { value: "effort", labelKey: "history.filterEffortMissing" },
+  { value: "performance", labelKey: "history.filterPerformanceMissing" },
+];
+
 export default function HistoryScreen() {
   useLocale();
   const { focusSessionId } = useLocalSearchParams<{ focusSessionId?: string }>();
+  const [missingFilter, setMissingFilter] = useState<HistoryMissingFilter | undefined>(
+    undefined,
+  );
   const { data, loading, refreshing, onRefresh, onArchive } = useHistoryData({
     limit: focusSessionId ? 100 : undefined,
+    missing: missingFilter,
   });
 
   const scrollViewRef = useRef<ScrollView>(null);
   const currentOffsetRef = useRef<number>(0);
+  const lastRedirectedFocusRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!focusSessionId) {
+      lastRedirectedFocusRef.current = undefined;
+      return;
+    }
+    if (lastRedirectedFocusRef.current === focusSessionId) return;
+    lastRedirectedFocusRef.current = focusSessionId;
+    router.setParams?.({ focusSessionId: undefined });
+    router.push({
+      pathname: "/history/[sessionId]" as any,
+      params: { sessionId: focusSessionId },
+    });
+  }, [focusSessionId]);
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     currentOffsetRef.current = event.nativeEvent.contentOffset.y;
@@ -63,6 +91,30 @@ export default function HistoryScreen() {
           <Text style={styles.subtitle}>{t("history.subtitle")}</Text>
         </View>
 
+        <View style={styles.filterRow} accessibilityRole="tablist">
+          {FILTER_OPTIONS.map((option) => {
+            const active = missingFilter === option.value;
+            return (
+              <Pressable
+                key={option.labelKey}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setMissingFilter(option.value)}
+                style={[styles.filterChip, active && styles.filterChipActive]}
+              >
+                <Text
+                  style={[
+                    styles.filterChipText,
+                    active && styles.filterChipTextActive,
+                  ]}
+                >
+                  {t(option.labelKey)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
         <HistoryList
           data={data}
           loading={loading}
@@ -71,6 +123,9 @@ export default function HistoryScreen() {
           focusSessionId={focusSessionId}
           scrollViewRef={scrollViewRef}
           currentOffsetRef={currentOffsetRef}
+          missingFilter={missingFilter}
+          onClearMissingFilter={() => setMissingFilter(undefined)}
+          variant="compact"
         />
       </ScrollView>
     </SafeAreaView>
@@ -88,7 +143,7 @@ const styles = StyleSheet.create({
     paddingBottom: 112,
   },
   topBar: {
-    marginBottom: 16,
+    marginBottom: 12,
     gap: 2,
   },
   eyebrowRow: {
@@ -104,9 +159,9 @@ const styles = StyleSheet.create({
     backgroundColor: T.electricBlue,
   },
   eyebrowText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "800",
-    letterSpacing: 1.1,
+    letterSpacing: 1.0,
     color: T.electricBlue,
     textTransform: "uppercase",
     flexShrink: 1,
@@ -134,7 +189,38 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: 13,
     fontWeight: "600",
-    color: T.inkMuted,
+    color: T.inkSecondary,
     marginTop: 2,
+  },
+  filterRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 14,
+  },
+  filterChip: {
+    minHeight: 44,
+    justifyContent: "center",
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: T.border,
+    backgroundColor: T.surface,
+  },
+  filterChipActive: {
+    borderWidth: 1.5,
+    borderColor: T.ink,
+    backgroundColor: T.volt,
+  },
+  filterChipText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: T.inkSecondary,
+    flexShrink: 1,
+  },
+  filterChipTextActive: {
+    color: T.voltInk,
+    fontWeight: "800",
   },
 });

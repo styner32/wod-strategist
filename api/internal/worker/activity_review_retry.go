@@ -25,6 +25,7 @@ import (
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/openai"
+	"github.com/wod-strategist/api/internal/sensor"
 	"go.uber.org/zap"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
@@ -317,6 +318,18 @@ func truncateActivityReviewRawSnippet(raw string, maxRunes int) string {
 	return trimmed
 }
 
+func truncateActivityReviewRawTail(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if maxRunes <= 0 || trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return ""
+	}
+	return "..." + string(runes[len(runes)-maxRunes:])
+}
+
 func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -370,16 +383,15 @@ func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool
 	return false
 }
 
-func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asynq.Task) (taskErr error) {
-	var p activityReviewPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
+func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p activityReviewPayload, cloud bool) (taskErr error) {
+	if p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
 	}
 
-	timeline := w.loadSessionSensorTimeline(ctx, p.ProfileID, p.SessionID)
 	workerToken := newActivityReviewLeaseToken()
 
 	var (
+		timeline                 *sensor.SensorTimelineData
 		session                  db.Session
 		rows                     []db.ChunkAnalysisResult
 		ledger                   activityReviewWindowLedger
@@ -390,24 +402,22 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		poll                     activityReviewPoll
 	)
 
-	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
+	claim := func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
 			First(&session).Error; err != nil {
 			return err
 		}
-		var txRows []db.ChunkAnalysisResult
-		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&txRows).Error; err != nil {
-			return err
+		existingLedger, hasParsedLedger := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+		hasMatchingLedger := hasParsedLedger && p.matchesReviewSource(existingLedger)
+		if cloud {
+			name, _ := ctx.Value(cloudTaskNameKey{}).(string)
+			legacy := p.RunSeq == 0 && existingLedger.SourceVersion == ""
+			if (!legacy && !hasMatchingLedger) || !p.matchesCloudDelivery(name, existingLedger) {
+				doneEarly = true
+				return nil
+			}
 		}
-		rows = activity.CanonicalChunks(txRows)
-		var existingLedger activityReviewWindowLedger
-		hasParsedLedger := len(session.ActivityReviewAttempts) > 0 &&
-			json.Unmarshal(session.ActivityReviewAttempts, &existingLedger) == nil
-		hasMatchingLedger := hasParsedLedger &&
-			existingLedger.SourceVersion == p.SourceVersion &&
-			existingLedger.MediaGeneration == p.Generation &&
-			existingLedger.ReviewVersion == activity.Version
 
 		// A pre-migration delivery has run_seq=0 and is current only
 		// until a newer run reserves the same source and media.
@@ -415,6 +425,11 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			doneEarly = true
 			return nil
 		}
+		var txRows []db.ChunkAnalysisResult
+		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&txRows).Error; err != nil {
+			return err
+		}
+		rows = activity.CanonicalChunks(txRows)
 		clearSupersededBatchJobs := func() error {
 			if !hasMatchingLedger {
 				return nil
@@ -453,6 +468,13 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 
 		initialSummary := activity.Build(rows, &stored)
+		if cloud && existingLedger.NextPollAt == nil {
+			switch initialSummary.ReviewState {
+			case "failed", "disabled", "partial", "running":
+				doneEarly = true
+				return nil
+			}
+		}
 		if initialSummary.ReviewState == "completed" {
 			doneEarly = true
 			return clearSupersededBatchJobs()
@@ -827,6 +849,10 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			"activity_review_attempts":       db.NullableJSONDocument(rawLedger),
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
 		}).Error
+	}
+	err := w.withTaskClaim(ctx, cloud, func(owner *Worker) error {
+		timeline = owner.loadSessionSensorTimeline(ctx, p.ProfileID, p.SessionID)
+		return owner.withSessionPublication(ctx, p.ProfileID, p.SessionID, claim)
 	})
 	if err != nil {
 		return err
@@ -857,7 +883,11 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			!errors.Is(taskErr, db.ErrSessionWorkCancelled) &&
 			!errors.Is(taskErr, asynq.SkipRetry) &&
 			getRetryCount(ctx) >= getMaxRetry(ctx, 2) {
-			_ = w.recordActivityReviewExecutionFailure(cleanupCtx, p, workerToken, taskErr.Error())
+			saveErr := w.recordActivityReviewExecutionFailure(cleanupCtx, p, workerToken, taskErr.Error())
+			if cloud && saveErr == nil && !doneEarly {
+				w.logger.Warn("Activity review execution failed", zap.String("session_id", p.SessionID), zap.Error(taskErr))
+				taskErr = nil
+			}
 		}
 	}()
 	hasPendingCancelToRetry := false
@@ -899,6 +929,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			}
 
 			pollCtx, cancelPoll := context.WithTimeout(ctx, activityReviewBatchPollTimeout)
+			// Submitted jobs keep their original model for usage accounting across deployments.
 			pollRes, pollErr := poller.PollBatchJob(pollCtx, job.Model, job.JobName, len(job.WindowKeys))
 			cancelPoll()
 			if pollErr != nil && (ctx.Err() != nil || errors.Is(pollErr, db.ErrSessionWorkCancelled)) {
@@ -1242,7 +1273,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			failureMessage := "activity review batch failed; falling back to synchronous window execution"
 			if useAsyncBatch {
 				submitCtx, cancel := context.WithTimeout(ctx, activityReviewAICallTimeout)
-				submitStatus, submitErr := batchClient.SubmitFrameGridsBatch(submitCtx, gemini.ModelHydrogen4, reqs)
+				submitStatus, submitErr := batchClient.SubmitFrameGridsBatch(submitCtx, gemini.DefaultLightModel, reqs)
 				cancel()
 				if submitErr != nil && (ctx.Err() != nil || errors.Is(submitErr, db.ErrSessionWorkCancelled)) {
 					return submitErr
@@ -1259,7 +1290,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 					nextPollAt := earlierActivityReviewPoll(poll.at, submittedAt.Add(w.nextActivityReviewBatchPollDelay(0, submittedAt)))
 					subErr := w.recordActivityReviewBatchSubmitted(ctx, p, workerToken, activityReviewBatchJob{
 						JobName:     submitStatus.JobName,
-						Model:       gemini.ModelHydrogen4,
+						Model:       gemini.DefaultLightModel,
 						WindowKeys:  winKeys,
 						AttemptNums: attemptNums,
 						SubmittedAt: submittedAt,
@@ -1285,7 +1316,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 				}
 			} else {
 				batchCtx, cancel := context.WithTimeout(ctx, w.geminiBatchTimeout())
-				batchResults, batchErr = batchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.ModelHydrogen4, reqs)
+				batchResults, batchErr = batchClient.AnalyzeFrameGridsBatch(batchCtx, gemini.DefaultLightModel, reqs)
 				cancel()
 				if batchErr != nil && (ctx.Err() != nil || errors.Is(batchErr, db.ErrSessionWorkCancelled)) {
 					return batchErr
@@ -1411,11 +1442,23 @@ func buildActivityReviewWindowPromptSplit(session db.Session, rows []db.ChunkAna
 		"\n\n## Review Window\n"+
 			"- Use absolute media seconds for all timestamps.\n"+
 			"- Context window: %.6f-%.6fs; primary ownership window: (%.6f, %.6f]s.\n"+
+			"- Every unassessed interval must have a non-empty reason and satisfy %.6f <= start_secs < end_secs <= %.6f (never identical endpoints).\n"+
+			"- Exception for isolated single black or blank transition frames: ignore a single isolated black/blank tile (do not list it in unassessed, and still count a repetition when surrounding frames confirm its start and completion). Continue recording all other unassessable evidence normally (consecutive black/unreadable frames, occlusion, off-frame/ambiguous target, or clipped incomplete_cycle spans).\n"+
 			"- Confirm cycle start and completion directly in context; never infer counts from prior totals or WOD targets.\n"+
 			"- If target or exercise is confirmed in part of the window while a sub-interval is occluded/off-frame/unreadable, keep target_state: \"identified\" and record only the unreadable sub-interval in unassessed; output \"unknown\" only if target is unidentifiable across the entire window.",
 		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
+		slot.WinStart, slot.WinEnd,
 	)
 	return staticPrefix, dynamicSuffix
+}
+
+func activityReviewRetryPrompt(prompt string, err error) string {
+	var gap *activity.InvalidUnassessedIntervalError
+	if !errors.As(err, &gap) {
+		return prompt
+	}
+	return prompt + "\n- The previous response had an " + gap.Error() +
+		". Recheck the frames and return the full observation with valid intervals (ignore isolated single black frames; preserve all other unassessable spans)."
 }
 
 func parseAndOwnActivityReviewWindow(raw string, slot activityReviewWindowSlot, rows []db.ChunkAnalysisResult) ([]activity.ReviewedChunk, error) {
@@ -1552,13 +1595,13 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 				fellBackFromOpenAI = true
 				w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "activity:review", reqKey+":fallback-primary", u)
 			}
-			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.ModelHydrogen4, callOpts)
+			raw, usage, attemptErr = w.AnalyzePreparedFrameGrids(structuredCtx, wi.sheets, wi.prompt, gemini.DefaultLightModel, callOpts)
 		} else if up, upErr := ensureUploaded(callCtx); upErr != nil {
 			attemptErr = upErr
 		} else {
 			segCtx := gemini.WithThinkingLevel(structuredCtx, w.activityReviewThinkingLevel())
 			raw, usage, attemptErr = w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-				segCtx, up.FileURI, up.MIMEType, wi.start, wi.end, wi.prompt, gemini.ModelHydrogen4, wi.gridOpts.ReferenceImages,
+				segCtx, up.FileURI, up.MIMEType, wi.start, wi.end, wi.prompt, gemini.DefaultLightModel, wi.gridOpts.ReferenceImages,
 			)
 		}
 		cancel()
@@ -1622,11 +1665,15 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 				zap.Int("raw_len", len(raw)),
 				zap.String("raw_snippet", truncateActivityReviewRawSnippet(raw, activityReviewRawSnippetMaxRunes)),
 			)
+			if rawTail := truncateActivityReviewRawTail(raw, activityReviewRawSnippetMaxRunes); rawTail != "" {
+				fields = append(fields, zap.String("raw_tail", rawTail))
+			}
 		}
 		w.logger.Warn("activity review window attempt failed", fields...)
 		if delay == 0 {
 			return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, stage, attemptErr.Error())
 		}
+		wi.prompt = activityReviewRetryPrompt(wi.prompt, attemptErr)
 		nextAt := time.Now().UTC().Add(delay)
 		if err := w.recordActivityReviewWindowBackoff(ctx, p, slot.Key, workerToken, stage, attemptErr.Error(), nextAt); err != nil {
 			if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
@@ -1913,22 +1960,17 @@ func (w *Worker) finalizeActivityReviewLedger(ctx context.Context, p activityRev
 	})
 }
 
+func batchPollDelay(pollCount int) time.Duration {
+	return time.Duration(min(3, max(0, pollCount))+1) * 15 * time.Second
+}
+
 func (w *Worker) nextActivityReviewBatchPollDelay(pollCount int, submittedAt time.Time) time.Duration {
 	var delay time.Duration
 	customHook := w != nil && w.activityReviewBatchPollDelay != nil
 	if customHook {
 		delay = w.activityReviewBatchPollDelay(pollCount)
 	} else {
-		switch {
-		case pollCount <= 0:
-			delay = 15 * time.Second
-		case pollCount == 1:
-			delay = 30 * time.Second
-		case pollCount == 2:
-			delay = 45 * time.Second
-		default:
-			delay = 60 * time.Second
-		}
+		delay = batchPollDelay(pollCount)
 	}
 	remaining := w.geminiBatchTimeout() - time.Since(submittedAt)
 	if remaining > 0 && remaining < delay && !(customHook && delay < time.Second) {
@@ -2565,7 +2607,7 @@ func (w *Worker) applyActivityReviewBatchResults(
 			if len(slot.ChunkIDs) > 0 {
 				firstChunkID = slot.ChunkIDs[0]
 			}
-			w.logger.Warn("activity review batch window attempt failed",
+			fields := []zap.Field{
 				zap.String("session_id", p.SessionID),
 				zap.String("window_key", windowKey),
 				zap.Uint("chunk_id", firstChunkID),
@@ -2575,7 +2617,12 @@ func (w *Worker) applyActivityReviewBatchResults(
 				zap.Bool("retryable", delay > 0),
 				zap.Int("raw_len", len(res.Analysis)),
 				zap.String("raw_snippet", truncateActivityReviewRawSnippet(res.Analysis, activityReviewRawSnippetMaxRunes)),
-				zap.Error(attemptErr))
+				zap.Error(attemptErr),
+			}
+			if rawTail := truncateActivityReviewRawTail(res.Analysis, activityReviewRawSnippetMaxRunes); rawTail != "" {
+				fields = append(fields, zap.String("raw_tail", rawTail))
+			}
+			w.logger.Warn("activity review batch window attempt failed", fields...)
 		}
 		if delay == 0 {
 			if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, stage, attemptErr.Error()); err != nil {

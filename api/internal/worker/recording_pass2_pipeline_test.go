@@ -1,0 +1,374 @@
+package worker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/hibiken/asynq"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/gemini"
+	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/workoutprogress"
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+)
+
+var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, ContinueOnFailure, func() {
+	var (
+		conn      *gorm.DB
+		inspector *asynq.Inspector
+		transport *testhelpers.MockTransport
+		w         *Worker
+		run       db.RecordingMediaRun
+		prep      db.AnalysisVideoPreparation
+		first     *asynq.Task
+		fileURI   string
+		create    *testhelpers.Expectation
+	)
+	const sid = "WARMUP-20261221-01JRECORDINGPASS2POLL00000"
+	ctx := context.Background()
+	media := []byte("prepared recording")
+	pending := json.RawMessage(`{"name":"batches/recording-pass2","metadata":{"state":"JOB_STATE_RUNNING"}}`)
+	unavailable := json.RawMessage(`{"error":{"code":503,"status":"UNAVAILABLE","message":"transient outage"}}`)
+
+	observation := "Air Squat\n```workout_observations\n" + `{
+			"intervals": [{
+				"start_secs":0,"end_secs":20,"movement":"Air Squat","activity":"exercise","target_confirmed":true,
+				"rep_events":[{"movement":"Air Squat","unit":"reps","start_secs":1,"end_secs":3,"complete":true,"evidence":"clear rep"}],
+				"form_observations":[],"rom_observations":[],"pace_observations":[]
+			}],
+			"unassessed":[]
+		}` + "\n```"
+
+	BeforeAll(func() {
+		conn = ensureWorkerTestDB()
+		transport = testhelpers.NewMockTransport()
+		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		queue := testhelpers.NewQueueClient()
+		inspector = testhelpers.NewQueueInspector()
+		DeferCleanup(queue.Close)
+		DeferCleanup(inspector.Close)
+		w = NewWorker(conn, storage, "test-bucket", newTestGeminiClient(transport), queue, zap.NewNop())
+		w.QueueInspector = inspector
+		w.GeminiBatchTimeout = 5 * time.Minute
+	})
+
+	BeforeEach(func() {
+		testhelpers.CleanupDB(conn)
+		testhelpers.FlushRedis()
+		transport.Reset()
+		w.GeminiBatchEnabled = true
+
+		profile := testhelpers.CreateProfile(conn, &db.Profile{})
+		testhelpers.CreateSession(conn, &db.Session{
+			SessionID: sid, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup,
+		})
+		prefix := fmt.Sprintf("videos/%d/%s/", profile.ID, sid)
+		testhelpers.CreateChunkAnalysisResult(conn, &db.ChunkAnalysisResult{
+			SessionID: sid, ProfileID: profile.ID, FilePath: "gs://test-bucket/" + prefix + "chunk_0.mp4",
+			Status: "COMPLETED", ExerciseType: "Air Squat",
+			ObservedSignals: `{"movement":"Air Squat","activity_state":"exercise"}`,
+			StartSecs:       ptr(0.0), EndSecs: ptr(20.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(20.0),
+		})
+		payload := VideoAnalysisPayload{SessionID: sid, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup}
+		run = testhelpers.CreateRecordingMediaRun(conn, &db.RecordingMediaRun{
+			SessionID: sid, ProfileID: profile.ID, Version: db.RecordingMediaVersion,
+			State: "READY_FOR_ANALYSIS", AnalysisDispatched: true, Payload: recordingJSON(payload),
+			MergedObject: prefix + "merged.mp4", MergedGeneration: 51, MergedBytes: 1024,
+		})
+		prep = testhelpers.CreateAnalysisVideoPreparation(conn, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration,
+			PresetVersion: RecordingAnalysisPreset, State: "READY",
+			OutputObject: prefix + "derived/analysis/1/prepared.mp4", OutputGeneration: 52, OutputBytes: int64(len(media)),
+		})
+		payload.MediaRunID, payload.AnalysisPreparationID = run.ID, prep.ID
+		payload.FilePath, payload.SourceGeneration = "gs://test-bucket/"+prep.OutputObject, prep.OutputGeneration
+		payload.MediaDispatchVersion = run.DispatchVersion
+		first = makeVideoAnalysisTask(payload)
+		testhelpers.MockGCSDownloadWithBody(transport, payload.FilePath, media)
+		testhelpers.MockGCSListObjects(transport, "test-bucket", run.MergedObject, []string{run.MergedObject})
+		fileURI = mockGeminiFileUpload(transport, "files/recording-pass2", "20s")
+		create = transport.New(testGeminiBaseURL).
+			Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
+			MatchBodyContains(fileURI)
+	})
+
+	AfterEach(func() {
+		Expect(transport.Verify()).To(Succeed())
+		// Reject unexpected requests even if a best-effort cleanup swallowed the error.
+		Expect(transport.Requests()).To(HaveLen(len(transport.Expectations)))
+	})
+
+	scheduledPoll := func(version int64, attempts int) *asynq.TaskInfo {
+		GinkgoHelper()
+		Expect(transport.Verify()).To(Succeed())
+		var waiting db.RecordingMediaRun
+		Expect(conn.First(&waiting, run.ID).Error).To(Succeed())
+		Expect(waiting.State).To(Equal(recordingPass2State))
+		Expect(waiting.DispatchVersion).To(Equal(version))
+		Expect(waiting.AnalysisAttempts).To(Equal(attempts))
+		Expect(waiting.LeaseToken).To(BeEmpty())
+		Expect(waiting.LeaseExpiresAt).To(BeNil())
+		Expect(waiting.NextAttemptAt).To(HaveValue(BeTemporally(">", time.Now())))
+		var saved db.AnalysisVideoPreparation
+		Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
+		Expect(string(saved.Pass2Batch)).To(ContainSubstring("batches/recording-pass2"))
+		var terminal int64
+		Expect(conn.Model(&db.AnalysisResult{}).Where("session_id = ? AND status IN ?", sid,
+			[]string{"COMPLETED", "FAILED"}).Count(&terminal).Error).To(Succeed())
+		Expect(terminal).To(BeZero())
+
+		id := recordingAnalysisTaskID(run.ID, prep.ID, version)
+		_, legacyErr := inspector.GetTaskInfo("default", id)
+		Expect(errors.Is(legacyErr, asynq.ErrTaskNotFound) || errors.Is(legacyErr, asynq.ErrQueueNotFound)).To(BeTrue())
+		info, err := inspector.GetTaskInfo(RecordingPass2QueueName, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.State).To(Equal(asynq.TaskStateScheduled))
+		Expect(info.Type).To(Equal(TypeRecordingPass2Poll))
+		Expect(info.NextProcessAt).To(BeTemporally("~", *waiting.NextAttemptAt, time.Second))
+		return info
+	}
+
+	takePoll := func(info *asynq.TaskInfo) *asynq.Task {
+		GinkgoHelper()
+		Expect(inspector.DeleteTask(RecordingPass2QueueName, info.ID)).To(Succeed())
+		Expect(conn.Model(&run).Update("next_attempt_at", time.Now().Add(-time.Minute)).Error).To(Succeed())
+		return asynq.NewTask(info.Type, info.Payload)
+	}
+
+	expireBatch := func() {
+		GinkgoHelper()
+		var saved db.AnalysisVideoPreparation
+		Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
+		var plan pass2BatchState
+		Expect(json.Unmarshal(saved.Pass2Batch, &plan)).To(Succeed())
+		Expect(plan.Jobs).To(HaveLen(1))
+		plan.Jobs[0].Deadline = time.Now().Add(-time.Minute)
+		Expect(conn.Model(&saved).Update("pass2_batch", recordingJSON(plan)).Error).To(Succeed())
+	}
+
+	mockBatchResult := func() {
+		transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+			Reply(http.StatusOK).JSON(json.RawMessage(fmt.Sprintf(`{
+				"name":"batches/recording-pass2",
+				"metadata":{
+					"state":"JOB_STATE_SUCCEEDED",
+					"output":{"inlinedResponses":{"inlinedResponses":[{"response":{
+						"candidates":[{"content":{"parts":[{"text":%q}]}}],
+						"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":100,"totalTokenCount":600}
+					}}]}}
+				}
+			}`, observation)))
+	}
+	mockBatchSuccess := func() {
+		mockBatchResult()
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, `{
+			"overall":85,"form":85,"intensity":80,"consistency":85,
+			"movements":{"Air Squat":{"form":85,"intensity":80}},"summary":"batch final summary"
+		}`).MatchBodyContains("workout_progress")
+	}
+
+	It("releases the lease between scheduled polls and publishes the original recording exactly once", func() {
+		create.Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		poll := takePoll(scheduledPoll(run.DispatchVersion+1, 1))
+		// Neither a stale delivery nor a default-queue task with the current
+		// dispatch version may consume the saved poll.
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		Expect(w.HandleVideoAnalysisTask(ctx, asynq.NewTask(TypeVideoAnalysis, poll.Payload()))).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(len(transport.Expectations)))
+		w.GeminiBatchEnabled = false // Drain already-submitted work after configuration changes.
+		transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+			Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, poll)).To(Succeed())
+		last := takePoll(scheduledPoll(run.DispatchVersion+2, 1))
+		// A late delivery can still collect a successful result at the deadline.
+		expireBatch()
+
+		mockBatchSuccess()
+		Expect(w.HandleVideoAnalysisTask(ctx, last)).To(Succeed())
+		Expect(w.HandleVideoAnalysisTask(ctx, last)).To(Succeed())
+
+		var completed db.RecordingMediaRun
+		Expect(conn.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.State).To(Equal("COMPLETED"))
+		Expect(completed.AnalysisAttempts).To(Equal(1))
+		Expect(completed.NextAttemptAt).To(BeNil())
+		Expect(completed.LeaseToken).To(BeEmpty())
+		var published db.AnalysisVideoPreparation
+		Expect(conn.First(&published, prep.ID).Error).To(Succeed())
+		Expect(published.Pass2Batch).To(BeEmpty())
+		Expect([]byte(published.Pass2Checkpoint)).To(MatchJSON("{}"))
+		var result db.AnalysisResult
+		Expect(conn.Where("session_id = ?", sid).First(&result).Error).To(Succeed())
+		Expect(result.Status).To(Equal("COMPLETED"))
+		Expect(result.GeminiFileURI).To(Equal(fileURI))
+		progress, err := workoutprogress.Decode(result.WorkoutProgress)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(progress.MediaSourceID).To(Equal(fmt.Sprintf("media-sha256:%x", sha256.Sum256(media))))
+		Expect(progress.Intervals).To(HaveLen(1))
+		Expect(progress.Intervals[0].RepEvents).To(HaveLen(1))
+		var usages int64
+		Expect(conn.Model(&db.TokenUsage{}).Where("session_id = ? AND task_type = ?", sid, "video:segment:batch").
+			Count(&usages).Error).To(Succeed())
+		Expect(usages).To(Equal(int64(1)))
+	})
+
+	It("recovers a lost poll at the attempt limit and reschedules the same job after a transient GET error", func() {
+		Expect(conn.Model(&run).Update("analysis_attempts", recordingMediaMaxAttempts-1).Error).To(Succeed())
+		create.Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		version := run.DispatchVersion + 1
+		original := scheduledPoll(version, recordingMediaMaxAttempts)
+		Expect(inspector.DeleteTask(RecordingPass2QueueName, original.ID)).To(Succeed())
+
+		var waiting db.RecordingMediaRun
+		Expect(conn.First(&waiting, run.ID).Error).To(Succeed())
+		Expect(w.recoverRecordingVideoAnalysis(ctx, waiting)).To(Succeed())
+		recovered := scheduledPoll(version, recordingMediaMaxAttempts)
+		Expect(recovered.Payload).To(MatchJSON(original.Payload))
+		Expect(w.HandleVideoAnalysisTask(ctx, asynq.NewTask(recovered.Type, recovered.Payload))).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(len(transport.Expectations)))
+
+		poll := takePoll(recovered)
+		transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+			Reply(http.StatusServiceUnavailable).JSON(unavailable)
+		Expect(w.HandleVideoAnalysisTask(ctx, poll)).To(Succeed())
+		scheduledPoll(version+1, recordingMediaMaxAttempts)
+	})
+
+	It("rotates a retained terminal task ID without losing the next poll deadline", func() {
+		create.Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		original := scheduledPoll(run.DispatchVersion+1, 1)
+		Expect(inspector.ArchiveTask(RecordingPass2QueueName, original.ID)).To(Succeed())
+		var current db.RecordingMediaRun
+		Expect(conn.First(&current, run.ID).Error).To(Succeed())
+		Expect(w.recoverRecordingVideoAnalysis(ctx, current)).To(Succeed())
+		restored := scheduledPoll(run.DispatchVersion+2, 1)
+		Expect(restored.NextProcessAt).To(Equal(original.NextProcessAt))
+	})
+
+	It("collects a late success after cancellation failed without submitting the windows again", func() {
+		create.Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		poll := takePoll(scheduledPoll(run.DispatchVersion+1, 1))
+		expireBatch()
+		transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+			Reply(http.StatusOK).JSON(pending)
+		transport.New(testGeminiBaseURL).Post("/v1beta/batches/recording-pass2:cancel").
+			Reply(http.StatusServiceUnavailable).JSON(unavailable)
+		Expect(w.HandleVideoAnalysisTask(ctx, poll)).To(Succeed())
+		last := takePoll(scheduledPoll(run.DispatchVersion+2, 1))
+		mockBatchSuccess()
+		Expect(w.HandleVideoAnalysisTask(ctx, last)).To(Succeed())
+		var completed db.RecordingMediaRun
+		Expect(conn.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.State).To(Equal("COMPLETED"))
+		var published db.AnalysisVideoPreparation
+		Expect(conn.First(&published, prep.ID).Error).To(Succeed())
+		Expect(published.Pass2Cleanup).To(BeNil())
+		Expect(published.Pass2Batch).To(BeNil())
+	})
+
+	It("waits for terminal cancellation before starting synchronous analysis", func() {
+		create.Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		expireBatch()
+		for i := int64(1); i <= 2; i++ {
+			poll := takePoll(scheduledPoll(run.DispatchVersion+i, 1))
+			transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+				Reply(http.StatusOK).JSON(pending)
+			if i == 1 {
+				transport.New(testGeminiBaseURL).Post("/v1beta/batches/recording-pass2:cancel").
+					Reply(http.StatusOK).BodyString("{}")
+			}
+			Expect(w.HandleVideoAnalysisTask(ctx, poll)).To(Succeed())
+		}
+		last := takePoll(scheduledPoll(run.DispatchVersion+3, 1))
+		transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+			Reply(http.StatusOK).BodyString(`{"name":"batches/recording-pass2","metadata":{"state":"JOB_STATE_CANCELLED"}}`)
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, observation).MatchBodyContains(fileURI)
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, `{"overall":85,"summary":"fallback"}`).MatchBodyContains("workout_progress")
+		Expect(w.HandleVideoAnalysisTask(ctx, last)).To(Succeed())
+		var completed db.RecordingMediaRun
+		Expect(conn.First(&completed, run.ID).Error).To(Succeed())
+		Expect(completed.State).To(Equal("COMPLETED"))
+	})
+
+	It("stops for manual retry and retains the cleanup identity after repeated cancellation errors", func() {
+		create.Reply(http.StatusOK).JSON(pending)
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		expireBatch()
+		for i := 1; i <= maxPass2CancelChecks+1; i++ {
+			poll := takePoll(scheduledPoll(run.DispatchVersion+int64(i), 1))
+			transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+				Reply(http.StatusOK).JSON(pending)
+			if i > maxPass2CancelChecks {
+				Expect(w.HandleVideoAnalysisTask(ctx, poll)).To(MatchError(asynq.SkipRetry))
+				break
+			}
+			transport.New(testGeminiBaseURL).Post("/v1beta/batches/recording-pass2:cancel").
+				Reply(http.StatusServiceUnavailable).JSON(unavailable)
+			Expect(w.HandleVideoAnalysisTask(ctx, poll)).To(Succeed())
+		}
+		var failed db.RecordingMediaRun
+		Expect(conn.First(&failed, run.ID).Error).To(Succeed())
+		Expect(failed.State).To(Equal("FAILED"))
+		Expect(failed.FailedStage).To(Equal("analysis"))
+		var stopped db.AnalysisVideoPreparation
+		Expect(conn.First(&stopped, prep.ID).Error).To(Succeed())
+		Expect(stopped.Pass2Batch).To(BeNil())
+		Expect(string(stopped.Pass2Cleanup)).To(ContainSubstring("batches/recording-pass2"))
+
+		// The remote job won the cancellation race after the run had failed.
+		mockBatchResult()
+		mockGeminiFileDelete(transport, "files/recording-pass2")
+		w.cleanupStoppedPass2Batches(ctx)
+		var cleaned db.AnalysisVideoPreparation
+		Expect(conn.First(&cleaned, prep.ID).Error).To(Succeed())
+		Expect(cleaned.Pass2Cleanup).To(BeNil())
+		texts, err := pass2CheckpointTexts(cleaned.Pass2Checkpoint)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(texts).To(ContainElement(observation))
+		var usages int64
+		Expect(conn.Model(&db.TokenUsage{}).Where("session_id = ? AND task_type = ?", sid, "video:segment:batch").
+			Count(&usages).Error).To(Succeed())
+		Expect(usages).To(Equal(int64(1)))
+		Expect(conn.First(&failed, run.ID).Error).To(Succeed())
+		Expect(failed.State).To(Equal("FAILED"))
+	})
+
+	It("stops for manual retry after an ambiguous batch submission instead of issuing a second paid request", func() {
+		create.Reply(http.StatusServiceUnavailable).JSON(unavailable)
+		err := w.HandleVideoAnalysisTask(ctx, first)
+		Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue(), "unexpected submission result: %v", err)
+		var failed db.RecordingMediaRun
+		Expect(conn.First(&failed, run.ID).Error).To(Succeed())
+		Expect(failed.State).To(Equal("FAILED"))
+		Expect(failed.FailedStage).To(Equal("analysis"))
+		Expect(failed.LeaseToken).To(BeEmpty())
+		Expect(failed.NextAttemptAt).To(BeNil())
+		var stopped db.AnalysisVideoPreparation
+		Expect(conn.First(&stopped, prep.ID).Error).To(Succeed())
+		Expect(stopped.Pass2Batch).To(BeNil())
+		Expect(string(stopped.Pass2Cleanup)).To(ContainSubstring("files/recording-pass2"))
+		var result db.AnalysisResult
+		Expect(conn.Where("session_id = ?", sid).First(&result).Error).To(Succeed())
+		Expect(result.Status).To(Equal("FAILED"))
+		Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+		scheduled, err := inspector.ListScheduledTasks(RecordingPass2QueueName)
+		if !errors.Is(err, asynq.ErrQueueNotFound) {
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(scheduled).To(BeEmpty())
+	})
+})

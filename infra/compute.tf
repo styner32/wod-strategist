@@ -184,6 +184,10 @@ resource "google_cloud_run_v2_service" "api" {
         value = google_cloud_tasks_queue.hardsub_generate.id
       }
       env {
+        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
+        value = google_cloud_tasks_queue.media_prepare_chunk.id
+      }
+      env {
         name  = "CLOUD_TASKS_TARGET_URL"
         value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
       }
@@ -221,6 +225,13 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
   name         = "${var.app_name}-worker-${var.environment}"
   location     = var.region
   launch_stage = "BETA"
+
+  lifecycle {
+    precondition {
+      condition     = !var.merge_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
+    }
+  }
 
   scaling {
     manual_instance_count = 1
@@ -360,6 +371,10 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = google_cloud_tasks_queue.hardsub_generate.id
       }
       env {
+        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
+        value = google_cloud_tasks_queue.media_prepare_chunk.id
+      }
+      env {
         name  = "CLOUD_TASKS_TARGET_URL"
         value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
       }
@@ -367,12 +382,25 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
         value = google_service_account.run_sa.email
       }
+      # Keep two DB connections available while job-owned runs drain on rollback.
+      dynamic "env" {
+        for_each = local.merge_job_provisioned ? {
+          DB_MAX_OPEN_CONNS = "4"
+          MERGE_JOB_NAME    = google_cloud_run_v2_job.media_merge[0].id
+          MERGE_JOB_ENABLED = tostring(var.merge_job_enabled)
+        } : {}
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
     }
   }
 
   depends_on = [
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
+    google_cloud_run_v2_job_iam_member.merge_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

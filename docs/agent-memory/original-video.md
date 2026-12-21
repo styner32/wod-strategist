@@ -2,7 +2,7 @@
 
 ## Contract
 
-- `app/workout/visionTestPage.tsx` records directly into `documentDirectory/originals/{profileId}/{sessionId}/sources/{order}/`. The Camera `path` option is a pre-created decoded absolute **directory**, not a filename.
+- `app/workout/record.tsx` records directly into `documentDirectory/originals/{profileId}/{sessionId}/sources/{order}/`. The Camera `path` option is a pre-created decoded absolute **directory**, not a filename.
 - `features/video/originalVideoStore.ts` owns append-only manifest revisions, account/profile identity checks, ordered expected sources, completion evidence, Photos state and eligible cleanup. Persist relative paths because the iOS application container UUID can change.
 - Camera-original quality means the camera's initial encode at the selected format. Gallery preparation never performs another lossy encode. Analysis compression and server processing remain separate.
 - When restoring a partial server session from a complete retained original, back up the existing session rows and canonical media under `videos/{profileId}/{sessionId}/recovery/` before replacement. Check object generations and checksums; preserve the existing session ID, owner, capture date, and sensor data.
@@ -78,7 +78,7 @@ Apple references: [fragmented MP4 authoring](https://developer.apple.com/videos/
 From the repository root:
 
 ```sh
-npm test -- --runInBand app/workout/__tests__/visionTestPage.original.test.tsx features/wod/__tests__ features/video/originalVideoStore.test.ts features/video/OriginalVideosPending.test.tsx features/environment/__tests__/recorder.test.ts features/health/polar/__tests__/polarSensorRecorder.test.ts
+npm test -- --runInBand app/workout/__tests__/record.original.test.tsx features/wod/__tests__ features/video/originalVideoStore.test.ts features/video/OriginalVideosPending.test.tsx features/environment/__tests__/recorder.test.ts features/health/polar/__tests__/polarSensorRecorder.test.ts
 npm run typecheck
 scripts/native-video-tests/run-segmented-smoke.sh
 python3 modules/video-merger/tests/verify_passthrough.py

@@ -136,6 +136,10 @@ describe("ProfileTab (Phase 2 Light Bento)", () => {
     fireEvent.press(getByTestId("profile-switch-btn"));
     expect(mockRouterPush).toHaveBeenCalledWith("/profiles");
 
+    // Developer storage diagnostics are collapsed by default
+    expect(queryByText("Scan Storage")).toBeNull();
+    expect(queryByText("Manage Documents")).toBeNull();
+
     // Mandatory App Store Delete Account compliance
     fireEvent.press(getByTestId("delete-account-btn"));
     expect(mockRouterPush).toHaveBeenCalledWith("/settings/deleteAccount");
@@ -149,8 +153,9 @@ describe("ProfileTab (Phase 2 Light Bento)", () => {
       { name: "one-mb.mp4", isDirectory: false, sizeBytes: 1024 * 1024 },
       { name: "one-gb.mp4", isDirectory: false, sizeBytes: 1024 * 1024 * 1024 },
     ]);
-    const { getByText } = render(<ProfileTab />);
+    const { getByTestId, getByText } = render(<ProfileTab />);
 
+    fireEvent.press(getByTestId("profile-developer-toggle"));
     fireEvent.press(getByText("Manage Documents"));
 
     await waitFor(() => expect(getByText("100.0 KB")).toBeTruthy());

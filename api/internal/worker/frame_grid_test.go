@@ -143,6 +143,74 @@ var _ = Describe("frame_grid", func() {
 			Expect(sheets[0].FrameCount).To(Equal(16))
 			Expect(sheets[1].FrameCount).To(Equal(16))
 		})
+
+		It("keeps isolated black frames when FilterIsolatedBlackFrames is disabled by default", func() {
+			bright := makeSolidFrame(64, 40, color.RGBA{R: 180, G: 180, B: 180, A: 255})
+			black := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			sheets, err := composeFrameGridImages([]image.Image{bright, black, bright}, 0, 750*time.Millisecond, FrameGridOptions{FPS: 4.0})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sheets).To(HaveLen(1))
+			Expect(sheets[0].FrameCount).To(Equal(3))
+			Expect(sheets[0].DroppedFrames).To(Equal(0))
+		})
+
+		It("drops only strictly interior isolated pure-black frames and preserves boundary frames and true timestamps", func() {
+			bright := makeSolidFrame(64, 40, color.RGBA{R: 180, G: 180, B: 180, A: 255})
+			black := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			baseOffset := 10 * time.Second
+			// Indices: 0=black (kept: boundary), 1=bright (10.25s), 2=black (dropped: interior), 3=bright (10.75s), 4=black (kept: boundary)
+			sheets, err := composeFrameGridImages(
+				[]image.Image{black, bright, black, bright, black},
+				baseOffset,
+				1250*time.Millisecond,
+				FrameGridOptions{FPS: 4.0, FilterIsolatedBlackFrames: true},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sheets).To(HaveLen(1))
+			Expect(sheets[0].FrameCount).To(Equal(4))
+			Expect(sheets[0].DroppedFrames).To(Equal(1))
+			Expect(sheets[0].Start).To(Equal(baseOffset))
+			Expect(sheets[0].End).To(Equal(baseOffset + 1250*time.Millisecond))
+
+			interior, err := composeFrameGridImages(
+				[]image.Image{bright, black, bright},
+				baseOffset,
+				750*time.Millisecond,
+				FrameGridOptions{FPS: 4.0, FilterIsolatedBlackFrames: true},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(interior[0].FrameCount).To(Equal(2))
+			Expect(interior[0].DroppedFrames).To(Equal(1))
+			Expect(interior[0].Start).To(Equal(baseOffset))
+			Expect(interior[0].End).To(Equal(baseOffset + 750*time.Millisecond))
+		})
+
+		It("preserves consecutive black frames, short (<3) inputs, and dark non-black frames when filtering is enabled", func() {
+			bright := makeSolidFrame(64, 40, color.RGBA{R: 180, G: 180, B: 180, A: 255})
+			black := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			navy := makeSolidFrame(64, 40, color.RGBA{R: 0, G: 0, B: 128, A: 255})
+			opts := FrameGridOptions{FPS: 4.0, FilterIsolatedBlackFrames: true}
+
+			consecutive, err := composeFrameGridImages([]image.Image{bright, black, black, bright}, 0, time.Second, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(consecutive[0].FrameCount).To(Equal(4))
+			Expect(consecutive[0].DroppedFrames).To(Equal(0))
+
+			allBlack, err := composeFrameGridImages([]image.Image{black, black, black}, 0, 750*time.Millisecond, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allBlack[0].FrameCount).To(Equal(3))
+			Expect(allBlack[0].DroppedFrames).To(Equal(0))
+
+			twoFrames, err := composeFrameGridImages([]image.Image{black, bright}, 0, 500*time.Millisecond, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(twoFrames[0].FrameCount).To(Equal(2))
+			Expect(twoFrames[0].DroppedFrames).To(Equal(0))
+
+			darkNavy, err := composeFrameGridImages([]image.Image{bright, navy, bright}, 0, 750*time.Millisecond, opts)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(darkNavy[0].FrameCount).To(Equal(3))
+			Expect(darkNavy[0].DroppedFrames).To(Equal(0))
+		})
 	})
 
 	Describe("GenerateFrameGrids and AnalyzeVideoIntervalWithFrameGrids", func() {
@@ -659,6 +727,23 @@ var _ = Describe("frame_grid", func() {
 			Expect(emptyKeyframePrompt).To(ContainSubstring("set target_person.boxes to []"))
 			Expect(emptyKeyframePrompt).NotTo(ContainSubstring("standalone raw frame at t="))
 		})
+
+		It("notes omitted isolated black frames and warns against assuming uniform step spacing", func() {
+			unmodified := []FrameGridSheet{{Start: 0, End: 10 * time.Second, FrameCount: 40, Cols: 8, Rows: 4}}
+			unmodifiedText := buildFrameGridPromptContext(unmodified, FrameGridOptions{FPS: 4.0, FormatSecondsBadge: true})
+			Expect(unmodifiedText).To(ContainSubstring("250ms step"))
+			Expect(unmodifiedText).NotTo(ContainSubstring("omitted"))
+
+			filtered := []FrameGridSheet{
+				{Start: 0, End: 8 * time.Second, FrameCount: 31, DroppedFrames: 2, Cols: 8, Rows: 4},
+				{Start: 8 * time.Second, End: 10 * time.Second, FrameCount: 7, Cols: 8, Rows: 4},
+			}
+			for _, fmtSecs := range []bool{true, false} {
+				text := buildFrameGridPromptContext(filtered, FrameGridOptions{FPS: 4.0, FormatSecondsBadge: fmtSecs})
+				Expect(text).To(ContainSubstring("nominal 250ms step; 2 isolated black transition frame(s) omitted"))
+				Expect(text).To(ContainSubstring("Do not assume uniform step spacing between adjacent tiles"))
+			}
+		})
 	})
 
 	DescribeTable("shouldFallbackOpenAIActivityReviewParse switches retry to Gemini once",
@@ -755,7 +840,7 @@ var _ = Describe("frame_grid", func() {
 			}
 		}`
 
-		registerGeminiChunkMocks := func(gemTransport *testhelpers.MockTransport, responseJSON string) {
+		newChunkGeminiClient := func(gemTransport *testhelpers.MockTransport, responseJSON string) *gemini.Client {
 			gemTransport.New(gemBase).
 				Post("/upload/v1beta/files").
 				Reply(http.StatusOK).
@@ -780,7 +865,12 @@ var _ = Describe("frame_grid", func() {
 					"state": "ACTIVE",
 				})
 			gemTransport.New(gemBase).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
+				MatchBodyContains(`"mediaProcessing":"STATIC"`).
+				MatchBodyContains(`"thinkingLevel":"LOW"`).
+				MatchBodyContains(`"videoMetadata":{"fps":2}`).
+				MatchBodyContains(`"maxOutputTokens":4096`).
+				MatchBodyContains(`"responseMimeType":"application/json"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"candidates": []map[string]any{{
@@ -798,6 +888,12 @@ var _ = Describe("frame_grid", func() {
 				Delete("/v1beta/files/mock-chunk").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
+			return newTestGeminiClient(gemTransport, func(opts *gemini.Options) {
+				opts.APIKey = gemKey
+				opts.BaseURL = gemBase
+				opts.ChunkFPS = 2
+				opts.ThinkingLevelChunk = "LOW"
+			})
 		}
 
 		It("routes warmup chunk to OpenAI with contact sheet + mid-chunk keyframe and passes ParseChunkResponseStrict", func() {
@@ -898,15 +994,7 @@ var _ = Describe("frame_grid", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			gemTransport := testhelpers.NewMockTransport()
-			registerGeminiChunkMocks(gemTransport, validChunkJSON)
-			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey:       gemKey,
-				BaseURL:      gemBase,
-				HTTPClient:   &http.Client{Transport: gemTransport},
-				PollInterval: time.Millisecond,
-				Sleep:        func(time.Duration) {},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			gemClient := newChunkGeminiClient(gemTransport, validChunkJSON)
 
 			w := &Worker{
 				GeminiClient:         gemClient,
@@ -926,7 +1014,7 @@ var _ = Describe("frame_grid", func() {
 				nil,
 			)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(usage.Model).To(Equal(gemini.ModelHelium))
 			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
 			Expect(oaTransport.Requests()).To(BeEmpty())
 			Expect(gemTransport.Verify()).To(Succeed())
@@ -953,15 +1041,7 @@ var _ = Describe("frame_grid", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			gemTransport := testhelpers.NewMockTransport()
-			registerGeminiChunkMocks(gemTransport, validChunkJSON)
-			gemClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
-				APIKey:       gemKey,
-				BaseURL:      gemBase,
-				HTTPClient:   &http.Client{Transport: gemTransport},
-				PollInterval: time.Millisecond,
-				Sleep:        func(time.Duration) {},
-			})
-			Expect(err).NotTo(HaveOccurred())
+			gemClient := newChunkGeminiClient(gemTransport, validChunkJSON)
 
 			w := &Worker{
 				GeminiClient:         gemClient,
@@ -982,7 +1062,7 @@ var _ = Describe("frame_grid", func() {
 				nil,
 			)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(usage.Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(usage.Model).To(Equal(gemini.ModelHelium))
 			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
 			Expect(oaTransport.Verify()).To(Succeed())
 			Expect(gemTransport.Verify()).To(Succeed())

@@ -696,7 +696,7 @@ export default function WorkoutSetup() {
   const [sessionAppearance, setSessionAppearance] = useState("");
   const [isStarting, setIsStarting] = useState(false);
 
-  const navigateToVisionTest = async () => {
+  const navigateToRecord = async () => {
     try {
       await AsyncStorage.setItem(VIDEO_PREFS_KEY, JSON.stringify(videoPrefs));
     } catch (e) {
@@ -720,7 +720,7 @@ export default function WorkoutSetup() {
     setVerifyVisible(false);
 
     router.push({
-      pathname: "/workout/visionTestPage",
+      pathname: "/workout/record",
       params: {
         resolution: videoPrefs.resolution,
         continuousRecording: videoPrefs.continuousRecording ? "true" : "false",
@@ -790,7 +790,7 @@ export default function WorkoutSetup() {
             {
               text: t("auth.continueWorkout"),
               onPress: () => {
-                navigateToVisionTest();
+                navigateToRecord();
               },
             },
           ],
@@ -798,7 +798,7 @@ export default function WorkoutSetup() {
         return;
       }
 
-      await navigateToVisionTest();
+      await navigateToRecord();
     } finally {
       setTimeout(() => setIsStarting(false), 1500);
     }
@@ -806,7 +806,7 @@ export default function WorkoutSetup() {
 
   const handlePreview = () => {
     router.push({
-      pathname: "/workout/visionTestPage",
+      pathname: "/workout/record",
       params: {
         resolution: videoPrefs.resolution,
         continuousRecording: videoPrefs.continuousRecording ? "true" : "false",

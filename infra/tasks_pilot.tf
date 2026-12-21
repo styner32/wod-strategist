@@ -1,4 +1,6 @@
 # Cloud Tasks queues and shared scale-to-zero Cloud Run HTTP worker
+# Six deliveries include the initial request. The worker claims each execution
+# in the DB and acknowledges recorded failures for manual recovery.
 
 resource "google_cloud_tasks_queue" "activity_review" {
   name     = "${var.app_name}-activity-review-${var.environment}"
@@ -10,10 +12,10 @@ resource "google_cloud_tasks_queue" "activity_review" {
   }
 
   retry_config {
-    max_attempts  = 1
+    max_attempts  = 6
     min_backoff   = "10s"
     max_backoff   = "120s"
-    max_doublings = 4
+    max_doublings = 3
   }
 
   depends_on = [
@@ -31,7 +33,10 @@ resource "google_cloud_tasks_queue" "sensor_telemetry" {
   }
 
   retry_config {
-    max_attempts = 1
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
   }
 
   depends_on = [google_project_service.apis]
@@ -47,7 +52,10 @@ resource "google_cloud_tasks_queue" "analysis_summary" {
   }
 
   retry_config {
-    max_attempts = 1
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
   }
 
   depends_on = [google_project_service.apis]
@@ -63,7 +71,10 @@ resource "google_cloud_tasks_queue" "analysis_enrichment" {
   }
 
   retry_config {
-    max_attempts = 1
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
   }
 
   depends_on = [google_project_service.apis]
@@ -79,7 +90,29 @@ resource "google_cloud_tasks_queue" "hardsub_generate" {
   }
 
   retry_config {
-    max_attempts = 1
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "media_prepare_chunk" {
+  name     = "${var.app_name}-media-prepare-chunk-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
   }
 
   depends_on = [google_project_service.apis]
@@ -170,6 +203,10 @@ resource "google_cloud_run_v2_service" "worker_http" {
       env {
         name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
         value = google_cloud_tasks_queue.hardsub_generate.id
+      }
+      env {
+        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
+        value = google_cloud_tasks_queue.media_prepare_chunk.id
       }
       env {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"

@@ -4,7 +4,7 @@
 - `environmentObservation` defaults OFF; independent of `onDeviceAi` (posture) and MoveNet.
 - `environmentObservation` defaults OFF; independent of `onDeviceAi` (posture) and MoveNet.
 - Inside the enabled journal, `visualQuestions` defaults to false (mapped from setup's AI observation toggle). Visual LLM questions (camera, behavior, space) are OFF by default, avoiding NPU load and segment read races. When false, motion/power/events and sound analysis are retained without visual LLM questions. Explicit `environmentAnalysis: false` sets `measurements_only` without audio classification.
-- `observationIntervalSeconds`: 120, 300 (default for new/reset settings), or 600. Backward compatible with 30 and 60. Setup persists and passes all parameters to `visionTestPage`.
+- `observationIntervalSeconds`: 120, 300 (default for new/reset settings), or 600. Backward compatible with 30 and 60. Setup persists and passes all parameters to `app/workout/record.tsx`.
 - Periodic WeatherKit probe in recorder and pre-recording location permission prompt are disabled (`weatherEnabled = false`) until Apple Developer capability and entitlement are provisioned.
 - Native protocol `environmentVersion = 1`; posture remains `promptVersion = 3`. Older binaries report `module_missing` rather than accepting ignored parameters.
 - Only within-recording exercise/rest/space interactions. No equipment cleanup, character, intent, inferred bystander emotions, repetition totals or unobserved actions.

@@ -177,7 +177,7 @@ func (w *Worker) analyzeChunkWithFrameGridOrGeminiSplit(
 		callCtx,
 		localPath,
 		prompt,
-		gemini.ModelHydrogen4,
+		gemini.DefaultLightModel,
 		trackingImages,
 	)
 	if geminiFile != "" {

@@ -16,6 +16,9 @@ export interface WODScore {
   consistency: number | null;
   wod_start: WODStart;
   evidence_status: string;
+  observation_coverage?: number | null;
+  observed_seconds?: number | null;
+  unobserved_seconds?: number | null;
 }
 export interface WODTraining {
   eligible: boolean;
@@ -48,6 +51,29 @@ export interface WODTrainingLoad {
 export function newWODScore(raw?: string): WODScore | undefined {
   try { const s = JSON.parse(raw || "{}"); return s.evaluation_version === 1 ? s : undefined; }
   catch { return undefined; }
+}
+
+/**
+ * Formats continuous observation coverage (0..1) as a percent string without
+ * hiding partial gaps via rounding to 100% or non-zero coverage to 0%.
+ */
+export function formatObservationCoveragePercent(coverage?: number | null): string | null {
+  if (coverage == null || !Number.isFinite(coverage)) return null;
+  const clamped = Math.min(1, Math.max(0, coverage));
+  let pct = Math.round(clamped * 1000) / 10;
+  if (clamped < 1 && pct === 100) pct = 99.9;
+  if (clamped > 0 && pct === 0) pct = 0.1;
+  return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+}
+
+/**
+ * Formats positive unobserved duration in seconds rounded to one decimal place.
+ */
+export function formatUnobservedSeconds(seconds?: number | null): string | null {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const rounded = Math.round(seconds * 10) / 10;
+  if (rounded <= 0) return null;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
 export interface SuggestedWODEffort {

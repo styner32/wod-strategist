@@ -1,9 +1,11 @@
 package wodeval
 
 import (
+	"math"
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"time"
 )
 
 var _ = Describe("WOD training load", func() {
@@ -87,5 +89,38 @@ var _ = Describe("WOD training load", func() {
 		Normalize(&s, false)
 		Expect(s.Intensity).NotTo(BeNil())
 		Expect(*s.Intensity).To(Equal(0))
+	})
+	It("retains scores when WOD start is unresolved while keeping training load duration nil, and sanitizes coverage fields", func() {
+		cov := 0.988
+		obs := 98.8
+		unobs := 1.2
+		s := Score{
+			Form:                integer(80),
+			Intensity:           integer(60),
+			Consistency:         integer(90),
+			WODStart:            Start{Status: "unresolved"},
+			ObservationCoverage: &cov,
+			ObservedSeconds:     &obs,
+			UnobservedSeconds:   &unobs,
+		}
+		Normalize(&s, false)
+		Expect(s.Intensity).To(HaveValue(Equal(60)))
+		Expect(s.Consistency).To(HaveValue(Equal(90)))
+		Expect(s.Overall).To(HaveValue(Equal(76)))
+		Expect(s.ObservationCoverage).To(HaveValue(Equal(0.988)))
+		Expect(s.ObservedSeconds).To(HaveValue(Equal(98.8)))
+		Expect(s.UnobservedSeconds).To(HaveValue(Equal(1.2)))
+		Expect(DurationSeconds(s.WODStart)).To(BeNil())
+		Expect(SessionLoad(Workout{Effort: integer(8), Start: s.WODStart})).To(BeNil())
+
+		badCov := 1.2
+		negSecs := -3.0
+		s.ObservationCoverage = &badCov
+		s.ObservedSeconds = &negSecs
+		s.UnobservedSeconds = number(math.NaN())
+		Normalize(&s, false)
+		Expect(s.ObservationCoverage).To(BeNil())
+		Expect(s.ObservedSeconds).To(BeNil())
+		Expect(s.UnobservedSeconds).To(BeNil())
 	})
 })

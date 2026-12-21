@@ -341,3 +341,30 @@ var _ = Describe("Live replay activity review validation", func() {
 		Expect(err).To(MatchError(ContainSubstring("omitted")))
 	})
 })
+
+var _ = Describe("validateModelUsage", func() {
+	It("accepts Helium alongside Carbon and OpenAI on mixed production routes", func() {
+		usage := map[string]map[string]int64{
+			"video:segment:batch": {"gemini-4-carbon": 120, "gemini-helium": 30},
+			"activity:review":     {"gpt-6.2-sol": 50},
+			"highlight:agentic":   {"gemini-helium": 90},
+		}
+		Expect(validateModelUsage(usage, "gemini-helium")).To(Succeed())
+	})
+
+	DescribeTable("rejects missing or conflicting usage evidence", func(task, model string, tokens int64, message string) {
+		usage := map[string]map[string]int64{
+			"highlight:agentic": {"gemini-helium": 90},
+			"video:segment":     {"gemini-4-carbon": 60},
+		}
+		usage[task] = map[string]int64{model: tokens}
+		Expect(validateModelUsage(usage, "gemini-helium")).To(MatchError(ContainSubstring(message)))
+	},
+		Entry("only Agentic", "chunk:analysis", "gpt-6.2-sol", int64(10), "ordinary=0"),
+		Entry("old worker on batch", "activity:review:batch", "gemini-4-hydrogen", int64(12), "gemini-4-hydrogen"),
+		Entry("wrong model on forced path", "video:wod-start", "gemini-4-carbon", int64(12), "video:wod-start"),
+		Entry("no billed model evidence", "video:index", "gemini-helium", int64(0), "ordinary=0"),
+		Entry("no Agentic tokens", "highlight:agentic", "gemini-helium", int64(0), "agentic=0"),
+		Entry("unrelated text usage", "session:summary", "gemini-helium", int64(100), "ordinary=0"),
+	)
+})

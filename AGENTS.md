@@ -77,3 +77,4 @@ Consult these when working on the relevant domain:
 - [docs/agent-memory/web-media-playback.md](docs/agent-memory/web-media-playback.md) — `<video>` seek-loop gotcha, convergence rules for media event handlers
 - [docs/agent-memory/movement-catalog.md](docs/agent-memory/movement-catalog.md) — Static movement catalog touchpoints and dynamic Web catalog TODO
 - [docs/agent-memory/live-replay.md](docs/agent-memory/live-replay.md) — Live dev replay (`make test-live`) workflow, fixture preparation, validation contracts
+- [train/README.md](train/README.md) and [docs/agent-memory/local-motion.md](docs/agent-memory/local-motion.md) — Local motion training. Start with `python3 train/run.py status`. Keep all private samples, annotations and models in ignored `train/data/`.

@@ -34,7 +34,7 @@ variable "gemini_api_key" {
 }
 
 variable "gemini_model" {
-  description = "Default Gemini model for deep video analysis; short chunks and indexing use Gemini 4 Hydrogen"
+  description = "Default Gemini model for deep video analysis. Lightweight Gemini calls use Helium."
   type        = string
   default     = "gemini-4-carbon"
 }
@@ -173,7 +173,21 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment and hardsub:generate routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
+  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate and media:prepare_chunk routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
   type        = string
   default     = ""
+}
+
+variable "merge_job_image_tag" {
+  description = "Worker image tag to provision the media merge job. Use the short commit SHA and keep it set while draining job-owned runs."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "merge_job_enabled" {
+  description = "Route new recording merges to the provisioned Cloud Run job."
+  type        = bool
+  default     = false
+  nullable    = false
 }

@@ -409,7 +409,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 	mockFinalAssessment := func(transport *testhelpers.MockTransport) {
 		mockGeminiGenerateContent(
 			transport,
-			gemini.ModelHydrogen4,
+			gemini.ModelHelium,
 			`{"overall":85,"form":85,"intensity":80,"consistency":85,"movements":{"Power Snatch":{"form":85,"intensity":80},"Pull-up":{"form":85,"intensity":80}},"summary":"batch final summary"}`,
 		).MatchBodyContains("workout_progress")
 	}
@@ -521,7 +521,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 		transport := testhelpers.NewMockTransport()
 		mockGeminiUpload(transport)
 		transport.New(testGeminiBaseURL).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 			MatchBodyContains(`"startOffset":"0s"`).
 			Reply(http.StatusOK).
 			JSON(map[string]any{
@@ -546,7 +546,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 	}
 
 	Context("single-batch and fallback routing", func() {
-		It("routes Warmup Pass 2 through Batch API at 2 FPS with Hydrogen and records video:segment:batch", func() {
+		It("routes Warmup Pass 2 through Batch API at 2 FPS with Helium and records video:segment:batch", func() {
 			const sessionID = "WARMUP-20261201-01JBATCHWARMUPTEST0000000"
 			testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: profile.ID, WorkoutType: WorkoutTypeWarmup})
 			seedPass2Chunks(sessionID)
@@ -555,7 +555,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"fps":2`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -595,7 +595,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			var batchUsages []db.TokenUsage
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "video:segment:batch").Find(&batchUsages).Error).To(Succeed())
 			Expect(batchUsages).To(HaveLen(2))
-			Expect(batchUsages[0].Model).To(Equal(gemini.ModelHydrogen4))
+			Expect(batchUsages[0].Model).To(Equal(gemini.ModelHelium))
 		})
 
 		It("falls back to synchronous Pass 2 when batch job submission fails", func() {
@@ -652,7 +652,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			mockGeminiUpload(transport)
 			// Only :generateContent expectations are registered; calling :batchGenerateContent would fail Verify/RoundTrip.
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -660,7 +660,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 					"usageMetadata": map[string]any{"promptTokenCount": 310, "candidatesTokenCount": 50, "totalTokenCount": 360},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -700,7 +700,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -722,7 +722,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 					},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -763,7 +763,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARALLEL000"
 			transport := prepareParallelPass2(sessionID)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -821,7 +821,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			const sessionID = "WARMUP-20261201-01JBATCHPASS2PARTIAL00000"
 			transport := prepareParallelPass2(sessionID)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -889,7 +889,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -911,12 +911,12 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 					},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "sub-batch 1 failed"}})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -960,7 +960,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -968,7 +968,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 					"metadata": map[string]any{"state": "JOB_STATE_RUNNING"},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1064,7 +1064,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			transport := testhelpers.NewMockTransport()
 			mockGeminiUpload(transport)
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains(`"startOffset":"0s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1086,7 +1086,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 					},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains(`"startOffset":"47.500s"`).
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1240,7 +1240,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			transport := testhelpers.NewMockTransport()
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1310,12 +1310,12 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			transport := testhelpers.NewMockTransport()
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusInternalServerError).
 				JSON(map[string]any{"error": map[string]any{"code": 500, "message": "batch failed"}})
 
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1362,7 +1362,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1392,6 +1392,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(json.Unmarshal(mid1.ActivityReviewAttempts, &ledger1)).To(Succeed())
 			Expect(ledger1.BatchJobs).To(HaveLen(1))
 			Expect(ledger1.BatchJobs[0].JobName).To(Equal("batches/act-async-1"))
+			Expect(ledger1.BatchJobs[0].Model).To(Equal(gemini.ModelHelium))
 			Expect(ledger1.BatchJobs[0].PollCount).To(Equal(0))
 
 			scheduled1, err := inspector.ListScheduledTasks("default")
@@ -1482,6 +1483,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			var usages []db.TokenUsage
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "activity:review:batch").Find(&usages).Error).To(Succeed())
 			Expect(usages).To(HaveLen(1))
+			Expect(usages[0].Model).To(Equal(gemini.ModelHelium))
 		})
 
 		It("cancels timed-out async batch job on poll and falls back to synchronous execution", func() {
@@ -1499,7 +1501,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-timeout-1",
@@ -1563,7 +1565,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
 			timeoutTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1587,9 +1589,10 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			var usages []db.TokenUsage
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "activity:review").Find(&usages).Error).To(Succeed())
 			Expect(usages).To(HaveLen(1))
+			Expect(usages[0].Model).To(Equal(gemini.ModelHelium))
 		})
 
-		It("drains an already-submitted batch job even if GeminiBatchEnabled is disabled mid-flight", func() {
+		It("drains an existing Hydrogen job and preserves its usage model even when Batch is disabled mid-flight", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
 			}
@@ -1602,7 +1605,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-drain-1",
@@ -1623,7 +1626,16 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
-			// Toggle batch flag off before polling.
+			// Simulate a pre-deployment Hydrogen job. Its recorded model must
+			// survive the switch to Helium and disabling new Batch submissions.
+			var pending db.Session
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&pending).Error).To(Succeed())
+			var ledger activityReviewWindowLedger
+			Expect(json.Unmarshal(pending.ActivityReviewAttempts, &ledger)).To(Succeed())
+			Expect(ledger.BatchJobs).To(HaveLen(1))
+			ledger.BatchJobs[0].Model = gemini.ModelHydrogen4
+			Expect(dbConn.Model(&pending).Update("activity_review_attempts", recordingJSON(ledger)).Error).To(Succeed())
+
 			w.GeminiBatchEnabled = false
 
 			winDoc, err := json.Marshal(activity.Observations{
@@ -1673,6 +1685,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			var usages []db.TokenUsage
 			Expect(dbConn.Where("session_id = ? AND task_type = ?", sessionID, "activity:review:batch").Find(&usages).Error).To(Succeed())
 			Expect(usages).To(HaveLen(1))
+			Expect(usages[0].Model).To(Equal(gemini.ModelHydrogen4))
 		})
 
 		It("retries a transient per-item BatchItemError synchronously instead of permanently failing on attempt 1", func() {
@@ -1699,7 +1712,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			transport := testhelpers.NewMockTransport()
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-item-transient-1",
@@ -1720,7 +1733,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 					},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1762,7 +1775,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-missing-404",
@@ -1805,7 +1818,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusNotFound).
 				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "batch job not found"}})
 			fallbackTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -1847,7 +1860,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-lease-1",
@@ -1917,7 +1930,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-archived-1",
@@ -2036,7 +2049,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			gen1Transport := testhelpers.NewMockTransport()
 			gen1Transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-gen1-1",
@@ -2067,7 +2080,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
 			gen2Transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-gen2-1",
@@ -2111,7 +2124,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-archive-retry-1",
@@ -2255,7 +2268,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(err).NotTo(HaveOccurred())
 			transport := testhelpers.NewMockTransport()
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 10.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "```movement_observations\n" + string(win1Doc) + "\n```"}}}}}})
@@ -2292,7 +2305,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			// Turn 1: Submit async batch.
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-to-sync-1", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
 			attachGeminiClient(submitTransport)
@@ -2319,7 +2332,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusNotFound).
 				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
 			poll404Transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "transient sync error"}})
 			attachGeminiClient(poll404Transport)
@@ -2352,7 +2365,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(err).NotTo(HaveOccurred())
 			restartTransport := testhelpers.NewMockTransport()
 			restartTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2386,7 +2399,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			gen1Transport := testhelpers.NewMockTransport()
 			gen1Transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-gen1-durable", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
 			attachGeminiClient(gen1Transport)
@@ -2409,7 +2422,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel unavailable"}})
 			gen2SubmitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-gen2-durable", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
 			attachGeminiClient(gen2SubmitTransport)
@@ -2504,7 +2517,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
 					"name": "batches/act-timeout-cancel-durable",
@@ -2569,7 +2582,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel transiently unavailable"}})
 			timeoutTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2631,7 +2644,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-cancel-403", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
 			attachGeminiClient(submitTransport)
@@ -2708,7 +2721,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			submitTransport := testhelpers.NewMockTransport()
 			submitTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				Reply(http.StatusOK).
 				JSON(map[string]any{"name": "batches/act-cleanup-enq-fail", "metadata": map[string]any{"state": "JOB_STATE_RUNNING"}})
 			attachGeminiClient(submitTransport)
@@ -2769,7 +2782,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Reply(http.StatusServiceUnavailable).
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel unavailable"}})
 			timeoutTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2830,7 +2843,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			var batchCreateBody []byte
 			submitBase := testhelpers.NewMockTransport()
 			submitBase.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2928,7 +2941,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 					},
 				})
 			pollBase.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -2980,7 +2993,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 
 			transport := testhelpers.NewMockTransport()
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":batchGenerateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":batchGenerateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{
@@ -3005,7 +3018,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 					},
 				})
 			transport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+				Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 				MatchBodyContains("(0.000000, 15.000000]").
 				Reply(http.StatusOK).
 				JSON(map[string]any{

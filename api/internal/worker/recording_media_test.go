@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -16,6 +18,84 @@ import (
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
+
+var _ = Describe("prepareRecordingAnalysisVideo", Ordered, ContinueOnFailure, func() {
+	ctx := context.Background()
+	var w *Worker
+	var transport *testhelpers.MockTransport
+	var run db.RecordingMediaRun
+	var prep db.AnalysisVideoPreparation
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+		client, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		w = &Worker{DB: ensureWorkerTestDB(), StorageClient: client, BucketName: "test-bucket", logger: zap.NewNop()}
+	})
+	BeforeEach(func() {
+		transport.Reset()
+		testhelpers.CleanupDB(w.DB)
+		run = testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
+			Version: db.RecordingMediaVersion, State: "PREPARING_ANALYSIS",
+			MergedGeneration: 23, MergedBytes: maxAnalysisFileSizeBytes + 1,
+		})
+		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
+		Expect(w.DB.Model(&run).Update("merged_object", run.MergedObject).Error).To(Succeed())
+		prep = testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset,
+		})
+		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, prep.DispatchVersion, "PENDING")
+		Expect(err).NotTo(HaveOccurred())
+		prep.LeaseToken = token
+		prep.OutputObject = recordingAnalysisPrefix(run, prep.ID) + token + ".mp4"
+		prep.OutputGeneration, prep.OutputBytes = 37, 4096
+	})
+
+	mockOutput := func(generation string) {
+		transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + url.PathEscape(prep.OutputObject)).
+			Reply(http.StatusOK).JSON(map[string]string{
+			"bucket": "test-bucket", "name": prep.OutputObject, "generation": generation, "size": "4096",
+		})
+	}
+
+	It("keeps a verified encode private until a new delivery publishes it without re-encoding", func() {
+		Expect(w.saveRecordingAnalysisVideo(ctx, run, prep, "RUNNING")).To(Succeed())
+		Expect(w.DB.First(&run, run.ID).Error).To(Succeed())
+		Expect(run.State).To(Equal("PREPARING_ANALYSIS"))
+		Expect(w.failRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, prep.LeaseToken,
+			"analysis_preparation", errors.New("interrupted before publication"))).To(Succeed())
+		Expect(w.DB.Model(&prep).Update("next_attempt_at", nil).Error).To(Succeed())
+		var retry db.AnalysisVideoPreparation
+		Expect(w.DB.First(&retry, prep.ID).Error).To(Succeed())
+		Expect(retry.State).To(Equal("PENDING"))
+		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", retry.ID, retry.DispatchVersion, "PENDING")
+		Expect(err).NotTo(HaveOccurred())
+
+		mockOutput("37")
+		Expect(w.prepareRecordingAnalysisVideo(ctx, run, retry, token)).To(Succeed())
+		Expect(transport.Verify()).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(w.DB.First(&retry, prep.ID).Error).To(Succeed())
+		Expect(retry.State).To(Equal("READY"))
+		Expect(retry.OutputObject).To(Equal(prep.OutputObject))
+		Expect(retry.OutputGeneration).To(Equal(prep.OutputGeneration))
+		Expect(w.DB.First(&run, run.ID).Error).To(Succeed())
+		Expect(run.State).To(Equal("READY_FOR_ANALYSIS"))
+	})
+
+	It("rejects an encoded object replaced at the same path", func() {
+		mockOutput("38")
+		reusable, err := w.reusableRecordingAnalysisVideo(ctx, run, prep)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reusable).To(BeFalse())
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("rejects a checkpoint if the pinned merge changed during encoding", func() {
+		Expect(w.DB.Model(&db.RecordingMediaRun{}).Where("id = ?", run.ID).Update("merged_generation", 24).Error).To(Succeed())
+		Expect(w.saveRecordingAnalysisVideo(ctx, run, prep, "RUNNING")).To(MatchError(errRecordingMediaStale))
+	})
+})
 
 var _ = Describe("Recording media durable orchestration", Ordered, func() {
 	var database *gorm.DB
@@ -113,7 +193,8 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 	It("schedules incompatible audio preparation from the original generation", func() {
 		run := newRun("WAITING_PREPARATION")
 		profile := chunkStreamProfile{Width: 64, Height: 64, DisplayWidth: 64, DisplayHeight: 64, VideoCodec: "h264", PixFmt: "yuv420p", VideoTimeBase: "1/30000", VideoTimescale: 30000}
-		first, _ := newChunk(run, 1, profile, recordingConcatProfile{64, 64, false})
+		first, native := newChunk(run, 1, profile, recordingConcatProfile{64, 64, false})
+		Expect(database.Model(&native).Update("use_cloud_tasks", true).Error).To(Succeed())
 		profile.HasAudio = true
 		profile.AudioCodec = "aac"
 		profile.SampleRate = 44100
@@ -125,6 +206,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		Expect(database.Where("run_id = ? AND state = ?", run.ID, "PENDING").Find(&pending).Error).To(Succeed())
 		Expect(pending).To(HaveLen(1))
 		Expect(pending[0].ChunkID).To(Equal(first.ID))
+		Expect(pending[0].UseCloudTasks).To(BeTrue())
 		Expect(pending[0].SourceGeneration).To(Equal(first.SourceGeneration))
 		Expect(pending[0].OutputObject).To(BeEmpty())
 		var output recordingConcatProfile
@@ -283,7 +365,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		run.MergedGeneration = 23
 		run.MergedBytes = maxAnalysisVideoSizeBytes
 		Expect(database.Model(&run).Updates(map[string]any{"merged_object": run.MergedObject, "merged_generation": run.MergedGeneration, "merged_bytes": run.MergedBytes}).Error).To(Succeed())
-		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: recordingAnalysisPreset})
+		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset})
 		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, 0, "PENDING")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.prepareRecordingAnalysisVideo(ctx, run, prep, token)).To(Succeed())

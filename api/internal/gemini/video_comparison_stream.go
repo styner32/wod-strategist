@@ -113,9 +113,9 @@ func (b *streamRecordingBody) Read(p []byte) (int, error) {
 
 func (b *streamRecordingBody) Close() error { b.end(); return b.ReadCloser.Close() }
 
-// compareVideoModeStream uses the same model, thinking and retry policy as
-// CompareVideoMode, with an optional media resolution override. Keep the partial
-// result on errors, and require final STOP plus body EOF before calling it complete.
+// compareVideoModeStream uses the client model and thinking level, including
+// overrides on the per-run highlight client. Keep the partial result on errors
+// and require final STOP plus body EOF before calling it complete.
 func (c *Client) compareVideoModeStream(ctx context.Context, fileURI, mimeType, prompt string, mode genai.MediaProcessing, opts StreamComparisonOptions) StreamComparisonResult {
 	r := StreamComparisonResult{VideoModeResult: VideoModeResult{Mode: string(mode), Outcome: "failed"}}
 	if mode != genai.MediaProcessingStatic && mode != genai.MediaProcessingAgentic {
@@ -136,7 +136,7 @@ func (c *Client) compareVideoModeStream(ctx context.Context, fileURI, mimeType, 
 	}
 	config := &genai.GenerateContentConfig{
 		MediaResolution: resolution,
-		ThinkingConfig:  c.thinkingConfigForModel(ModelHydrogen4),
+		ThinkingConfig:  c.thinkingConfigForModel(c.model),
 		HTTPOptions:     &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr(int32(1))}},
 	}
 	if maxTokens > 0 {
@@ -147,7 +147,7 @@ func (c *Client) compareVideoModeStream(ctx context.Context, fileURI, mimeType, 
 		genai.NewPartFromText(prompt),
 	}}}
 	var streamErr error
-	for chunk, err := range c.client.Models.GenerateContentStream(ctx, ModelHydrogen4, contents, config) {
+	for chunk, err := range c.client.Models.GenerateContentStream(ctx, c.model, contents, config) {
 		if err != nil {
 			streamErr = err
 			break

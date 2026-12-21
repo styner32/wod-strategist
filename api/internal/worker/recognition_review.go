@@ -75,6 +75,22 @@ func (w *Worker) handleRecognitionReviewTask(ctx context.Context, task *asynq.Ta
 	})
 }
 
+// One delivery shares the pinned download across batches. A restart rebuilds
+// this state from the run's snapshot and batch journal.
+type recognitionReviewAttempt struct {
+	run         *db.RecognitionReviewRun
+	snapshot    recognitionreview.Snapshot
+	batches     []recognitionreview.Batch
+	byID        map[int]*recognitionreview.Batch
+	source      string
+	duration    float64
+	apiCalls    int
+	uploadBytes int64
+	batchErrors []error
+}
+
+var errRecognitionRecordUnavailable = errors.New("The confirmed record for this diagnostic interval is unavailable.")
+
 func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retErr error) {
 	started := time.Now()
 	var run db.RecognitionReviewRun
@@ -98,8 +114,9 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 		updates["started_at"] = now
 		run.StartedAt = &now
 	}
-	if err := w.DB.WithContext(ctx).Model(&run).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Updates(updates).Error; err != nil {
-		return err
+	claim := w.DB.WithContext(ctx).Model(&run).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Updates(updates)
+	if claim.Error != nil || claim.RowsAffected == 0 {
+		return claim.Error
 	}
 	run.Status = db.RecognitionReviewStatusRunning
 	defer func() {
@@ -118,33 +135,46 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 			return err
 		}
 	}
-	apiCalls, skippedCalls := 0, 0
-	var uploadBytes int64
+	attempt := recognitionReviewAttempt{
+		run:      &run,
+		snapshot: snapshot,
+		batches:  batches,
+		byID:     make(map[int]*recognitionreview.Batch, len(batches)),
+	}
+	skippedCalls := 0
 	defer func() {
-		w.recordStageMetrics(run.SessionID, run.ProfileID, "recognition_review", "native-5fps", apiCalls, skippedCalls, uploadBytes, time.Since(started))
+		w.recordStageMetrics(run.SessionID, run.ProfileID, "recognition_review", "native-5fps", attempt.apiCalls, skippedCalls, attempt.uploadBytes, time.Since(started))
 	}()
 
 	// Clean uploads journaled before an interrupted upload/poll/generation.
 	for i := range batches {
-		if batches[i].GeminiFileName != "" {
-			if err := w.cleanupRecognitionUpload(ctx, batches[i].GeminiFileName); err != nil {
+		batch := &batches[i]
+		if batch.GeminiFileName != "" {
+			if err := w.cleanupRecognitionUpload(ctx, batch.GeminiFileName); err != nil {
 				return w.retryRecognitionReview(ctx, &run, batches, started, "An earlier diagnostic upload could not be cleaned up.", err)
 			}
-			batches[i].GeminiFileName = ""
+			batch.GeminiFileName = ""
+			if batch.Status == "COMPLETED" {
+				batch.Error = ""
+			}
 		}
+	}
+	var pending []int
+	for i := range batches {
+		batch := &batches[i]
+		if batch.ID <= 0 || attempt.byID[batch.ID] != nil {
+			return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusFailed, "The saved diagnostic batch identity is invalid.")
+		}
+		attempt.byID[batch.ID] = batch
+		if batch.Status != "COMPLETED" {
+			pending = append(pending, batch.ID)
+		}
+	}
+	if len(pending) == 0 {
+		return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusCompleted, "")
 	}
 	if err := w.persistRecognitionBatches(ctx, &run, batches); err != nil {
 		return err
-	}
-	allCompleted := true
-	for _, batch := range batches {
-		if batch.Status != "COMPLETED" {
-			allCompleted = false
-			break
-		}
-	}
-	if allCompleted {
-		return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusCompleted, "")
 	}
 
 	temp, err := os.MkdirTemp("", "recognition-review-")
@@ -152,83 +182,90 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 		return w.retryRecognitionReview(ctx, &run, batches, started, "The diagnostic video could not be prepared.", err)
 	}
 	defer os.RemoveAll(temp)
-	source := filepath.Join(temp, "source.mp4")
-	if err := w.downloadRecognitionSource(ctx, &run, source); err != nil {
+	attempt.source = filepath.Join(temp, "source.mp4")
+	if err := w.downloadRecognitionSource(ctx, &run, attempt.source); err != nil {
 		return w.retryRecognitionReview(ctx, &run, batches, started, "The preserved original video is unavailable.", err)
 	}
-	duration := w.MediaRunner.ProbeVideoDuration(ctx, source)
-	if duration <= 0 {
+	attempt.duration = w.MediaRunner.ProbeVideoDuration(ctx, attempt.source)
+	if attempt.duration <= 0 {
 		return w.retryRecognitionReview(ctx, &run, batches, started, "The original video's duration could not be verified.", errors.New("source probe failed"))
 	}
 
-	var batchErrors []error
-	for i := range batches {
-		batch := &batches[i]
-		if batch.Status == "COMPLETED" {
-			skippedCalls++
-			continue
+	skippedCalls = len(batches) - len(pending)
+	for _, id := range pending {
+		err := w.executeRecognitionBatch(ctx, &attempt, id)
+		if errors.Is(err, errRecognitionRecordUnavailable) {
+			return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusFailed, err.Error())
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if batch.StartSecs < run.StartSecs-1e-6 || batch.EndSecs > run.EndSecs+1e-6 || batch.EndSecs > duration+0.001 || !validRecognitionBatch(*batch) {
-			batch.Status, batch.Error = "FAILED", "The saved diagnostic interval is outside the original video."
-			batchErrors = append(batchErrors, errors.New(batch.Error))
-			if err := w.persistRecognitionBatches(ctx, &run, batches); err != nil {
-				return err
-			}
-			continue
-		}
-		input, ok := recognitionBatchInput(snapshot, *batch)
-		if !ok {
-			return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusFailed, "The confirmed record for this diagnostic interval is unavailable.")
-		}
-		prompt := buildRecognitionReviewPrompt(input, *batch)
-		hash := sha256.Sum256([]byte(prompt))
-		if run.PromptHash == "" {
-			run.PromptHash = hex.EncodeToString(hash[:])
-			if err := w.DB.WithContext(ctx).Model(&run).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Update("prompt_hash", run.PromptHash).Error; err != nil {
-				return err
-			}
-		}
-		batch.Status, batch.Error = "RUNNING", ""
-		if err := w.persistRecognitionBatches(ctx, &run, batches); err != nil {
-			return err
-		}
-		clip := filepath.Join(temp, fmt.Sprintf("clip-%d.mp4", batch.ID))
-		clipDuration, clipErr := w.MediaRunner.EncodeAccurateClip(ctx, source, clip, batch.StartSecs, batch.EndSecs)
-		if clipErr == nil {
-			if stat, statErr := os.Stat(clip); statErr == nil {
-				uploadBytes += stat.Size()
-			}
-			trackingPrompt, images := w.recognitionTrackingInputs(ctx, snapshot, *batch)
-			prompt += trackingPrompt
-			findings, callErr := w.analyzeRecognitionBatch(ctx, &run, batches, i, clip, clipDuration, prompt, input, images, &apiCalls)
-			clipErr = callErr
-			if callErr == nil {
-				batch.Findings = findings
-			}
-		}
-		_ = os.Remove(clip)
-		if clipErr != nil {
-			batch.Status, batch.Error = "FAILED", "The video evidence for this interval could not be diagnosed."
-			batchErrors = append(batchErrors, clipErr)
-			w.logger.Warn("Recognition diagnostic interval failed", zap.Uint("run_id", run.ID), zap.Int("batch_id", batch.ID), zap.Error(clipErr))
-		} else {
-			batch.Status, batch.Error = "COMPLETED", ""
-		}
-		if batch.GeminiFileName != "" {
-			batch.Error = "The temporary diagnostic upload is awaiting cleanup."
-			batchErrors = append(batchErrors, errors.New(batch.Error))
-		}
-		if err := w.persistRecognitionBatches(ctx, &run, batches); err != nil {
+		if err != nil {
 			return err
 		}
 	}
-	if len(batchErrors) > 0 {
-		return w.retryRecognitionReview(ctx, &run, batches, started, "Some diagnostic intervals are unavailable; completed findings have been preserved.", errors.Join(batchErrors...))
+	if len(attempt.batchErrors) > 0 {
+		return w.retryRecognitionReview(ctx, &run, batches, started, "Some diagnostic intervals are unavailable; completed findings have been preserved.", errors.Join(attempt.batchErrors...))
 	}
 	return w.finishRecognitionReview(ctx, &run, batches, started, db.RecognitionReviewStatusCompleted, "")
+}
+
+// executeRecognitionBatch runs under the run's advisory lock. A failed clip
+// is checkpointed so later batches may proceed. Persistence errors stop the run.
+func (w *Worker) executeRecognitionBatch(ctx context.Context, attempt *recognitionReviewAttempt, batchID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	run := attempt.run
+	batch := attempt.byID[batchID]
+	if batch == nil {
+		return fmt.Errorf("unknown recognition batch %d for run %d", batchID, run.ID)
+	}
+	if batch.Status == "COMPLETED" {
+		return nil
+	}
+	if batch.StartSecs < run.StartSecs-1e-6 || batch.EndSecs > run.EndSecs+1e-6 || batch.EndSecs > attempt.duration+0.001 || !validRecognitionBatch(*batch) {
+		batch.Status, batch.Error = "FAILED", "The saved diagnostic interval is outside the original video."
+		attempt.batchErrors = append(attempt.batchErrors, errors.New(batch.Error))
+		return w.persistRecognitionBatches(ctx, run, attempt.batches)
+	}
+	input, ok := recognitionBatchInput(attempt.snapshot, *batch)
+	if !ok {
+		return errRecognitionRecordUnavailable
+	}
+	prompt := buildRecognitionReviewPrompt(input, *batch)
+	if run.PromptHash == "" {
+		hash := sha256.Sum256([]byte(prompt))
+		run.PromptHash = hex.EncodeToString(hash[:])
+		if err := w.DB.WithContext(ctx).Model(run).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Update("prompt_hash", run.PromptHash).Error; err != nil {
+			return err
+		}
+	}
+	batch.Status, batch.Error = "RUNNING", ""
+	if err := w.persistRecognitionBatches(ctx, run, attempt.batches); err != nil {
+		return err
+	}
+	clip := filepath.Join(filepath.Dir(attempt.source), fmt.Sprintf("clip-%d.mp4", batch.ID))
+	defer os.Remove(clip)
+	clipDuration, clipErr := w.MediaRunner.EncodeAccurateClip(ctx, attempt.source, clip, batch.StartSecs, batch.EndSecs)
+	if clipErr == nil {
+		if stat, statErr := os.Stat(clip); statErr == nil {
+			attempt.uploadBytes += stat.Size()
+		}
+		trackingPrompt, images := w.recognitionTrackingInputs(ctx, attempt.snapshot, *batch)
+		clipErr = w.analyzeRecognitionBatch(ctx, attempt, batch, clip, clipDuration, prompt+trackingPrompt, input, images)
+	}
+	if clipErr != nil {
+		// A failed checkpoint after successful generation must not discard
+		// the result when cancellation recovery saves the journal.
+		if batch.Status != "COMPLETED" {
+			batch.Status, batch.Error = "FAILED", "The video evidence for this interval could not be diagnosed."
+		}
+		attempt.batchErrors = append(attempt.batchErrors, clipErr)
+		w.logger.Warn("Recognition diagnostic interval failed", zap.Uint("run_id", run.ID), zap.Int("batch_id", batch.ID), zap.Error(clipErr))
+	}
+	if batch.GeminiFileName != "" {
+		batch.Error = "The temporary diagnostic upload is awaiting cleanup."
+		attempt.batchErrors = append(attempt.batchErrors, errors.New(batch.Error))
+	}
+	return w.persistRecognitionBatches(ctx, run, attempt.batches)
 }
 
 func validRecognitionBatch(b recognitionreview.Batch) bool {
@@ -258,13 +295,13 @@ func (w *Worker) downloadRecognitionSource(ctx context.Context, run *db.Recognit
 	return errors.Join(copyErr, file.Close())
 }
 
-func (w *Worker) analyzeRecognitionBatch(ctx context.Context, run *db.RecognitionReviewRun, batches []recognitionreview.Batch, index int, clip string, duration float64, prompt string, input recognitionReviewInput, images [][]byte, apiCalls *int) (findings []recognitionreview.Finding, retErr error) {
-	batch := &batches[index]
+func (w *Worker) analyzeRecognitionBatch(ctx context.Context, attempt *recognitionReviewAttempt, batch *recognitionreview.Batch, clip string, duration float64, prompt string, input recognitionReviewInput, images [][]byte) error {
+	run := attempt.run
 	// Journal ownership before Files processing, so redelivery can clean up a
 	// file even when the process died during polling or generation.
 	upload, err := w.GeminiClient.UploadVideoWithObserver(ctx, clip, func(upload *gemini.UploadResult) error {
 		batch.GeminiFileName = upload.FileName
-		return w.persistRecognitionBatches(ctx, run, batches)
+		return w.persistRecognitionBatches(ctx, run, attempt.batches)
 	})
 	defer func() {
 		name := batch.GeminiFileName
@@ -283,35 +320,32 @@ func (w *Worker) analyzeRecognitionBatch(ctx context.Context, run *db.Recognitio
 		}
 	}()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if upload == nil || upload.FileURI == "" {
-		return nil, errors.New("diagnostic upload has no usable video")
+		return errors.New("diagnostic upload has no usable video")
 	}
 	batch.Attempts++
-	if err := w.persistRecognitionBatches(ctx, run, batches); err != nil {
-		return nil, err
+	if err := w.persistRecognitionBatches(ctx, run, attempt.batches); err != nil {
+		return err
 	}
-	(*apiCalls)++
+	attempt.apiCalls++
 	result, usage, callErr := w.GeminiClient.AnalyzeSegmentWithModelAndImages(ctx, upload.FileURI, chunkDebugMIMEType(upload.MIMEType), 0, time.Duration(duration*float64(time.Second)), prompt, run.Model, images)
 	if usage != nil {
 		w.saveTokenUsageForRequest(run.SessionID, run.ProfileID, TypeRecognitionReview, fmt.Sprintf("recognition-review:%d:batch:%d:attempt:%d", run.ID, batch.ID, batch.Attempts), usage)
 	}
 	addRecognitionUsage(batch, usage)
 	if callErr != nil {
-		return nil, callErr
+		return callErr
 	}
-	findings, err = parseRecognitionFindings(result, *batch, duration, input)
+	findings, err := parseRecognitionFindings(result, *batch, duration, input)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Persist the paid-for result before potentially slow remote deletion. A
 	// process interrupted during cleanup must not rerun this diagnosis.
 	batch.Findings, batch.Status = findings, "COMPLETED"
-	if err := w.persistRecognitionBatches(ctx, run, batches); err != nil {
-		return nil, err
-	}
-	return findings, nil
+	return w.persistRecognitionBatches(ctx, run, attempt.batches)
 }
 
 func (w *Worker) cleanupRecognitionUpload(ctx context.Context, name string) error {
@@ -361,7 +395,20 @@ func (w *Worker) persistRecognitionBatches(ctx context.Context, run *db.Recognit
 	}
 	input, output, total := aggregateRecognitionUsage(batches)
 	run.Batches, run.InputTokens, run.OutputTokens, run.TotalTokens = raw, input, output, total
-	return w.DB.WithContext(ctx).Model(run).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Updates(map[string]any{"batches": db.JSONDocument(raw), "input_tokens": input, "output_tokens": output, "total_tokens": total, "updated_at": time.Now().UTC()}).Error
+	saved := w.DB.WithContext(ctx).Model(run).Where("status IN ?", []string{"QUEUED", "RUNNING"}).Updates(map[string]any{
+		"batches":       db.JSONDocument(raw),
+		"input_tokens":  input,
+		"output_tokens": output,
+		"total_tokens":  total,
+		"updated_at":    time.Now().UTC(),
+	})
+	if saved.Error != nil {
+		return saved.Error
+	}
+	if saved.RowsAffected == 0 {
+		return db.ErrSessionWorkCancelled
+	}
+	return nil
 }
 
 func aggregateRecognitionUsage(batches []recognitionreview.Batch) (input, output, total *int64) {

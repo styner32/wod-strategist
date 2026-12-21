@@ -11,6 +11,15 @@ import (
 )
 
 var _ = Describe("buildActivityReviewWindowPrompt", func() {
+	It("bounds unassessed spans to the context and ignores isolated single black frames", func() {
+		slot := activityReviewWindowSlot{WinStart: 29.5, WinEnd: 79.5, CoreStart: 39.5, CoreEnd: 69.5}
+		prompt := buildActivityReviewWindowPrompt(db.Session{}, nil, slot, "", "")
+		Expect(prompt).To(ContainSubstring("29.500000 <= start_secs < end_secs <= 79.500000"))
+		Expect(prompt).To(ContainSubstring("non-empty reason"))
+		Expect(prompt).To(ContainSubstring("Exception for isolated single black or blank transition frames"))
+		Expect(prompt).To(ContainSubstring("clipped incomplete_cycle spans"))
+	})
+
 	It("counts a connected Clean & Jerk once in both live and review observations", func() {
 		live := promptpkg.BuildChunkAnalysis(promptpkg.ChunkAnalysisInput{WorkoutType: WorkoutTypeWOD})
 		review := buildActivityReviewWindowPrompt(db.Session{}, nil, activityReviewWindowSlot{}, "", "")

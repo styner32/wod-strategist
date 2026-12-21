@@ -66,12 +66,13 @@ var retryBackoffs = []time.Duration{
 	120 * time.Second,
 }
 
-// HandleSensorTelemetryTask handles a sensor processing task from the asynq queue.
-func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) error {
+func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task, cloud bool) error {
 	var payload SensorTelemetryPayload
-	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
-		w.logger.Error("failed to unmarshal sensor task payload", zap.Error(err))
-		return nil // Non-retryable
+	if t == nil || json.Unmarshal(t.Payload(), &payload) != nil || payload.AnalysisResultID == 0 {
+		return asynq.SkipRetry
+	}
+	if cloud && payload.CloudTaskID == "" {
+		return asynq.SkipRetry
 	}
 
 	w.logger.Info("received sensor telemetry task",
@@ -87,8 +88,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 		leaseToken string
 	)
 
-	claimed := false
-	txErr := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	claim := func(tx *gorm.DB) error {
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND archived_at IS NULL AND automatic_processing_cancelled_at IS NULL", payload.AnalysisResultID).
 			First(&row).Error
@@ -139,19 +139,37 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task) e
 		processing.LeaseToken = &leaseToken
 		processing.LeaseStartedAt = &now
 		nextAttempt := now.Add(60 * time.Second)
-		claimed = true
-
 		return tx.Model(&row).Updates(map[string]any{
 			"sensor_state":           db.SensorStateRunning,
 			"sensor_processing":      gorm.Expr("sensor_processing || ?::jsonb", processing.executionJSON()),
 			"sensor_next_attempt_at": &nextAttempt,
 			"updated_at":             now,
 		}).Error
+	}
+	err := w.withTaskClaim(ctx, cloud, func(owner *Worker) error {
+		var parent db.AnalysisResult
+		err := owner.DB.WithContext(ctx).Select("session_id, profile_id").First(&parent, payload.AnalysisResultID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return db.WithSessionAutomaticWork(ctx, owner.DB, parent.ProfileID, parent.SessionID, claim)
 	})
-	if txErr != nil || !claimed {
-		return txErr
+	if err != nil || leaseToken == "" {
+		return sessionWorkResult(ctx, err)
 	}
 
+	workCtx, done := w.bindSessionWorkContext(ctx, &sessionWorkGuard{
+		database: w.DB, sessionID: row.SessionID, profileID: row.ProfileID, automatic: true,
+	})
+	defer done()
+	err = w.scopedSessionWorker(workCtx).processSensorTelemetry(workCtx, &row, processing, leaseToken)
+	return sessionWorkResult(workCtx, err)
+}
+
+func (w *Worker) processSensorTelemetry(ctx context.Context, row *db.AnalysisResult, processing SensorProcessingRecord, leaseToken string) error {
 	// Step 2: Set execution context (max 120s) and heartbeat
 	execCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()

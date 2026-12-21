@@ -19,6 +19,15 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import {
+  buildVideoFeedbackTimeline,
+  filterVideoFeedbackItems,
+  findActiveFeedbackIds,
+  formatFeedbackTime,
+  type ObservedOutcome,
+  type VideoFeedbackFilter,
+  type VideoFeedbackItem,
+} from "../../../shared/videoFeedbackTimeline";
 import type { ChunkAnalysisResult } from "../api";
 import {
   getHighlightSeekTime,
@@ -33,15 +42,9 @@ export type { HighlightSegment } from "../highlights";
 // Types
 // ─────────────────────────────────────────
 
-export interface GuidanceCue {
-  startSecs: number;
-  endSecs: number;
-  text: string;
-  exerciseType?: string;
-}
-
 interface Props {
   videoUrl: string;
+  videoKind?: "merged" | "hardsubbed" | "encoded";
   sessionLabel: string;
   chunks: ChunkAnalysisResult[];
   highlightSegments: unknown;
@@ -54,48 +57,35 @@ interface Props {
 // Helpers
 // ─────────────────────────────────────────
 
-function formatTime(secs: number): string {
-  const m = Math.floor(secs / 60);
-  const s = Math.floor(secs % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
+const OUTCOME_STYLE: Record<
+  ObservedOutcome,
+  { color: string; bgColor: string; borderColor: string; labelKey: string }
+> = {
+  good: {
+    color: "#30D158",
+    bgColor: "rgba(48,209,88,0.14)",
+    borderColor: "rgba(48,209,88,0.5)",
+    labelKey: "player.outcomeGood",
+  },
+  needs_work: {
+    color: "#FF9F0A",
+    bgColor: "rgba(255,159,10,0.14)",
+    borderColor: "rgba(255,159,10,0.5)",
+    labelKey: "player.outcomeNeedsWork",
+  },
+  fatigue: {
+    color: "#FF453A",
+    bgColor: "rgba(255,69,58,0.14)",
+    borderColor: "rgba(255,69,58,0.5)",
+    labelKey: "player.outcomeFatigue",
+  },
+};
 
-/** Strip fenced code blocks (```...```) that may leak from AI output */
-function stripCodeBlocks(text: string): string {
-  return text.replace(/```[\s\S]*?```/g, "").trim();
-}
-
-function buildCues(chunks: ChunkAnalysisResult[]): GuidanceCue[] {
-  return chunks
-    .filter(
-      (c) =>
-        c.status === "COMPLETED" &&
-        c.start_secs != null &&
-        c.end_secs != null &&
-        c.output,
-    )
-    .sort((a, b) => (a.start_secs ?? 0) - (b.start_secs ?? 0))
-    .map((c) => ({
-      startSecs: c.start_secs!,
-      endSecs: c.end_secs!,
-      text: stripCodeBlocks(c.output),
-      exerciseType: c.exercise_type,
-    }))
-    .filter((c) => c.text.length > 0);
-}
-
-/** Find the active cue for a given playback position */
-function findActiveCue(
-  cues: GuidanceCue[],
-  timeSecs: number,
-): GuidanceCue | null {
-  for (const cue of cues) {
-    if (timeSecs >= cue.startSecs && timeSecs < cue.endSecs) {
-      return cue;
-    }
-  }
-  return null;
-}
+const FILTER_OPTIONS: Array<{ id: VideoFeedbackFilter; labelKey: string }> = [
+  { id: "all", labelKey: "player.filterAll" },
+  { id: "realtime", labelKey: "player.filterRealtime" },
+  { id: "observed", labelKey: "player.filterObserved" },
+];
 
 const HIGHLIGHT_TYPE_CONFIG: Record<
   string,
@@ -138,6 +128,7 @@ const VIDEO_HEIGHT = Math.min(SCREEN_WIDTH * (16 / 9), SCREEN_HEIGHT * 0.5);
 
 export function WorkoutVideoPlayer({
   videoUrl,
+  videoKind = "merged",
   sessionLabel,
   chunks,
   highlightSegments,
@@ -149,6 +140,8 @@ export function WorkoutVideoPlayer({
   const insets = useSafeAreaInsets();
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [feedbackFilter, setFeedbackFilter] = useState<VideoFeedbackFilter>("all");
+  const [showEmptyRealtime, setShowEmptyRealtime] = useState(false);
   const reviewEnd = useRef<number | undefined>(reviewInterval?.end);
   const reviewStarted = useRef(false);
   const [activeHighlight, setActiveHighlight] =
@@ -159,13 +152,27 @@ export function WorkoutVideoPlayer({
     () => parseHighlightSegments(highlightSegments),
     [highlightSegments],
   );
+  const isOriginalVideo = videoKind === "merged";
 
-  // Build guidance cues from chunk analysis
-  const cues = useMemo(() => buildCues(chunks), [chunks]);
-  const activeCue = useMemo(
-    () => findActiveCue(cues, currentTime),
-    [cues, currentTime],
+  // Build unified realtime feedback + post-hoc outcome timeline on verified media offsets
+  const timelineItems = useMemo(
+    () => buildVideoFeedbackTimeline(chunks, normalizedHighlights, locale),
+    [chunks, normalizedHighlights, locale],
   );
+  const filteredTimelineItems = useMemo(
+    () => filterVideoFeedbackItems(timelineItems, feedbackFilter, showEmptyRealtime),
+    [timelineItems, feedbackFilter, showEmptyRealtime],
+  );
+  const activeIds = useMemo(
+    () => findActiveFeedbackIds(filteredTimelineItems, currentTime),
+    [filteredTimelineItems, currentTime],
+  );
+  const activeItems = useMemo(
+    () => timelineItems.filter((item) => findActiveFeedbackIds(timelineItems, currentTime).has(item.id)),
+    [timelineItems, currentTime],
+  );
+  const activeRealtime = activeItems.find((item) => item.source === "realtime" && item.hasContent);
+  const activeObserved = activeItems.filter((item) => item.source === "observed");
 
   // Video player
   const player = useVideoPlayer(videoUrl, (p) => {
@@ -412,25 +419,81 @@ export function WorkoutVideoPlayer({
           <Text style={styles.sectionTitle}>
             {t("player.coachingGuidance")}
           </Text>
-          {activeCue ? (
-            <View style={styles.guidanceBubble}>
-              {activeCue.exerciseType && (
-                <View style={styles.exerciseBadge}>
-                  <Text style={styles.exerciseBadgeText}>
-                    🏋️ {activeCue.exerciseType}
+          {activeRealtime || activeObserved.length > 0 ? (
+            <View style={styles.activeStripStack}>
+              {activeRealtime && (
+                <View style={styles.guidanceBubble}>
+                  <View style={styles.badgeRow}>
+                    <View style={styles.sourceRealtimeBadge}>
+                      <Text style={styles.sourceRealtimeBadgeText}>
+                        {t("player.sourceRealtime")}
+                      </Text>
+                    </View>
+                    {activeRealtime.isContextual && (
+                      <View style={styles.contextualBadge}>
+                        <Text style={styles.contextualBadgeText}>
+                          {t("player.contextualBadge")}
+                        </Text>
+                      </View>
+                    )}
+                    {activeRealtime.movement && (
+                      <View style={styles.exerciseBadge}>
+                        <Text style={styles.exerciseBadgeText}>
+                          {activeRealtime.movement}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  {activeRealtime.coachingText && (
+                    <Text style={styles.guidanceText}>{activeRealtime.coachingText}</Text>
+                  )}
+                  {activeRealtime.captureAdvice && (
+                    <View style={styles.captureAdviceBox}>
+                      <Text style={styles.captureAdviceText}>
+                        {t("player.captureAdviceLabel")}: {activeRealtime.captureAdvice}
+                      </Text>
+                    </View>
+                  )}
+                  <Text style={styles.guidanceTime}>
+                    {formatFeedbackTime(activeRealtime.startSecs)} –{" "}
+                    {formatFeedbackTime(activeRealtime.endSecs)}
                   </Text>
                 </View>
               )}
-              <Text style={styles.guidanceText}>{activeCue.text}</Text>
-              <Text style={styles.guidanceTime}>
-                {formatTime(activeCue.startSecs)} –{" "}
-                {formatTime(activeCue.endSecs)}
-              </Text>
+              {activeObserved.map((item: VideoFeedbackItem) => {
+                const outcomeCfg = item.outcome ? OUTCOME_STYLE[item.outcome] : undefined;
+                return (
+                  <View
+                    key={`active-${item.id}`}
+                    style={[
+                      styles.observedStrip,
+                      outcomeCfg && {
+                        borderLeftColor: outcomeCfg.color,
+                        backgroundColor: outcomeCfg.bgColor,
+                      },
+                    ]}
+                  >
+                    <View style={styles.badgeRow}>
+                      {outcomeCfg && (
+                        <Text style={[styles.observedBadgeText, { color: outcomeCfg.color }]}>
+                          {t(outcomeCfg.labelKey)}
+                        </Text>
+                      )}
+                      {item.movement && (
+                        <Text style={styles.timelineCueExercise}>{item.movement}</Text>
+                      )}
+                    </View>
+                    {item.observationText && (
+                      <Text style={styles.guidanceText}>{item.observationText}</Text>
+                    )}
+                  </View>
+                );
+              })}
             </View>
           ) : (
             <View style={styles.guidanceBubbleEmpty}>
               <Text style={styles.guidanceEmptyText}>
-                {cues.length > 0
+                {timelineItems.length > 0
                   ? t("player.noGuidanceNow")
                   : t("player.noGuidanceSession")}
               </Text>
@@ -460,53 +523,190 @@ export function WorkoutVideoPlayer({
           </View>
         )}
 
-        {/* ── All Guidance Cues Timeline ── */}
-        {cues.length > 0 && (
+        {/* ── Unified Realtime Feedback & Post-hoc Observations Timeline ── */}
+        {timelineItems.length > 0 && (
           <View style={styles.timelineSection}>
-            <Text style={styles.sectionTitle}>{t("player.fullTimeline")}</Text>
-            {cues.map((cue, i) => {
-              const isActive = activeCue === cue;
-              return (
+            <Text style={styles.sectionTitle}>{t("player.realtimeObservedTitle")}</Text>
+
+            <View style={styles.filterRow}>
+              {FILTER_OPTIONS.map((opt) => {
+                const selected = feedbackFilter === opt.id;
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    style={[styles.filterChip, selected && styles.filterChipActive]}
+                    onPress={() => setFeedbackFilter(opt.id)}
+                    activeOpacity={0.7}
+                  >
+                    <Text
+                      style={[
+                        styles.filterChipText,
+                        selected && styles.filterChipTextActive,
+                      ]}
+                    >
+                      {t(opt.labelKey)}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+              {feedbackFilter !== "observed" && (
                 <TouchableOpacity
-                  key={`cue-${i}`}
                   style={[
-                    styles.timelineCue,
-                    isActive && styles.timelineCueActive,
+                    styles.filterChip,
+                    showEmptyRealtime && styles.filterChipActive,
                   ]}
-                  onPress={() => {
-                    reviewEnd.current = undefined;
-                    player.currentTime = cue.startSecs;
-                    player.play();
-                  }}
+                  onPress={() => setShowEmptyRealtime((prev) => !prev)}
                   activeOpacity={0.7}
                 >
                   <Text
                     style={[
-                      styles.timelineCueTime,
-                      isActive && styles.timelineCueTimeActive,
+                      styles.filterChipText,
+                      showEmptyRealtime && styles.filterChipTextActive,
                     ]}
                   >
-                    {formatTime(cue.startSecs)}
+                    {t("player.showEmptyRealtime")}
                   </Text>
-                  <View style={styles.timelineCueTextCol}>
-                    {cue.exerciseType && (
-                      <Text style={styles.timelineCueExercise}>
-                        {cue.exerciseType}
-                      </Text>
-                    )}
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {!isOriginalVideo && (
+              <Text style={styles.nonOriginalNotice}>
+                {t("player.nonOriginalSeekNotice")}
+              </Text>
+            )}
+
+            {filteredTimelineItems.length === 0 ? (
+              <View style={styles.guidanceBubbleEmpty}>
+                <Text style={styles.guidanceEmptyText}>
+                  {t("player.noFilteredItems")}
+                </Text>
+              </View>
+            ) : (
+              filteredTimelineItems.map((item) => {
+                const isActive = activeIds.has(item.id);
+                const canSeekRow =
+                  isOriginalVideo && item.isMapped && item.startSecs != null;
+                const outcomeCfg =
+                  item.source === "observed" && item.outcome
+                    ? OUTCOME_STYLE[item.outcome]
+                    : undefined;
+                const timeText = item.isMapped
+                  ? formatFeedbackTime(item.startSecs)
+                  : t("player.unmappedTime");
+
+                return (
+                  <TouchableOpacity
+                    key={item.id}
+                    disabled={!canSeekRow}
+                    style={[
+                      styles.timelineCue,
+                      isActive && styles.timelineCueActive,
+                      isActive &&
+                        outcomeCfg && {
+                          backgroundColor: outcomeCfg.bgColor,
+                          borderColor: outcomeCfg.borderColor,
+                          borderWidth: 1,
+                        },
+                      !canSeekRow && styles.timelineCueDisabled,
+                    ]}
+                    onPress={() => {
+                      if (!canSeekRow || item.startSecs == null) return;
+                      reviewEnd.current = undefined;
+                      player.currentTime = item.startSecs;
+                      player.play();
+                    }}
+                    activeOpacity={0.7}
+                  >
                     <Text
                       style={[
-                        styles.timelineCueText,
-                        isActive && styles.timelineCueTextActive,
+                        styles.timelineCueTime,
+                        isActive && styles.timelineCueTimeActive,
+                        isActive && outcomeCfg && { color: outcomeCfg.color },
                       ]}
-                      numberOfLines={3}
                     >
-                      {cue.text}
+                      {timeText}
                     </Text>
-                  </View>
-                </TouchableOpacity>
-              );
-            })}
+                    <View style={styles.timelineCueTextCol}>
+                      <View style={styles.badgeRow}>
+                        {item.source === "realtime" ? (
+                          <View style={styles.sourceRealtimeBadge}>
+                            <Text style={styles.sourceRealtimeBadgeText}>
+                              {t("player.sourceRealtime")}
+                            </Text>
+                          </View>
+                        ) : outcomeCfg ? (
+                          <View
+                            style={[
+                              styles.observedBadge,
+                              {
+                                backgroundColor: outcomeCfg.bgColor,
+                                borderColor: outcomeCfg.borderColor,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.observedBadgeText,
+                                { color: outcomeCfg.color },
+                              ]}
+                            >
+                              {t(outcomeCfg.labelKey)}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {item.source === "realtime" && item.isContextual && (
+                          <View style={styles.contextualBadge}>
+                            <Text style={styles.contextualBadgeText}>
+                              {t("player.contextualBadge")}
+                            </Text>
+                          </View>
+                        )}
+                        {item.movement && (
+                          <Text style={styles.timelineCueExercise}>
+                            {item.movement}
+                          </Text>
+                        )}
+                        {item.source === "realtime" && item.heartRateBpm != null && (
+                          <Text style={styles.hrBadgeText}>
+                            ♥ {item.heartRateBpm}
+                          </Text>
+                        )}
+                      </View>
+                      {item.source === "realtime" ? (
+                        <>
+                          <Text
+                            style={[
+                              styles.timelineCueText,
+                              isActive && styles.timelineCueTextActive,
+                              !item.coachingText && styles.timelineEmptyText,
+                            ]}
+                          >
+                            {item.coachingText ?? t("player.noRealtimeFeedback")}
+                          </Text>
+                          {item.captureAdvice && (
+                            <View style={styles.captureAdviceBox}>
+                              <Text style={styles.captureAdviceText}>
+                                {t("player.captureAdviceLabel")}: {item.captureAdvice}
+                              </Text>
+                            </View>
+                          )}
+                        </>
+                      ) : item.observationText ? (
+                        <Text
+                          style={[
+                            styles.timelineCueText,
+                            isActive && styles.timelineCueTextActive,
+                          ]}
+                        >
+                          {item.observationText}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </TouchableOpacity>
+                );
+              })
+            )}
           </View>
         )}
       </ScrollView>
@@ -803,5 +1003,121 @@ const styles = StyleSheet.create({
   },
   timelineCueTextActive: {
     color: "#E8E8E8",
+  },
+  timelineCueDisabled: {
+    opacity: 0.72,
+  },
+  timelineEmptyText: {
+    color: "#666",
+    fontStyle: "italic",
+  },
+  activeStripStack: {
+    gap: 8,
+  },
+  observedStrip: {
+    backgroundColor: "rgba(255,255,255,0.06)",
+    borderRadius: 12,
+    padding: 12,
+    borderLeftWidth: 3,
+    borderLeftColor: "#30D158",
+    gap: 6,
+  },
+  badgeRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    marginBottom: 4,
+  },
+  sourceRealtimeBadge: {
+    backgroundColor: "rgba(100,210,255,0.16)",
+    borderColor: "rgba(100,210,255,0.45)",
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  sourceRealtimeBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#64D2FF",
+  },
+  contextualBadge: {
+    backgroundColor: "rgba(255,255,255,0.08)",
+    borderColor: "rgba(255,255,255,0.18)",
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  contextualBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+    color: "#D0D0D0",
+  },
+  observedBadge: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  observedBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  hrBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+    color: "#A0A0A0",
+  },
+  captureAdviceBox: {
+    marginTop: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: "rgba(255,159,10,0.35)",
+    backgroundColor: "rgba(255,159,10,0.1)",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  captureAdviceText: {
+    fontSize: 11,
+    color: "#FF9F0A",
+  },
+  filterRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 10,
+  },
+  filterChip: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.18)",
+    backgroundColor: "rgba(255,255,255,0.04)",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  filterChipActive: {
+    borderColor: "rgba(100,210,255,0.5)",
+    backgroundColor: "rgba(100,210,255,0.15)",
+  },
+  filterChipText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#A0A0A0",
+  },
+  filterChipTextActive: {
+    color: "#64D2FF",
+  },
+  nonOriginalNotice: {
+    fontSize: 12,
+    color: "#FF9F0A",
+    backgroundColor: "rgba(255,159,10,0.1)",
+    borderColor: "rgba(255,159,10,0.3)",
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    marginBottom: 10,
   },
 });

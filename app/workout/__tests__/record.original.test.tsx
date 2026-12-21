@@ -2,7 +2,7 @@ import React from "react";
 import { Alert } from "react-native";
 import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
 
-import VisionTestPage from "../visionTestPage";
+import WorkoutRecordPage from "../record";
 import type { RecentSetupSnapshot } from "@/features/wod/recentWorkoutSetup";
 
 const mockRef = { ownerUserId: 7, profileId: 3, sessionId: "WOD-20260929-LIFECYCLE" };
@@ -193,7 +193,7 @@ afterEach(() => {
 it("retains an incomplete session without acquiring a hold when unmounted before session preparation resolves", async () => {
   const session = deferred<typeof mockRef>();
   mockPrepare.mockReturnValueOnce(session.promise);
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockPrepare).toHaveBeenCalledTimes(1));
   view.unmount();
   await act(async () => { session.resolve(mockRef); });
@@ -211,7 +211,7 @@ it("retains an incomplete session without acquiring a hold when unmounted before
 it("does not start native capture and releases its hold when unmounted before source directory preparation resolves", async () => {
   const folder = deferred<string>();
   mockBegin.mockReturnValueOnce(folder.promise);
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockBegin).toHaveBeenCalledTimes(1));
   expect(mockReleases).toHaveLength(1);
   view.unmount();
@@ -230,7 +230,7 @@ it("does not start native capture and releases its hold when unmounted before so
 it("waits for initial durable source preparation before requesting native stop", async () => {
   const folder = deferred<string>();
   mockBegin.mockReturnValueOnce(folder.promise);
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockBegin).toHaveBeenCalledTimes(1));
   fireEvent.press(view.getByText("square.fill"));
   expect(mockStartCamera).not.toHaveBeenCalled();
@@ -247,7 +247,7 @@ it("waits for initial durable source preparation before requesting native stop",
 it("starts gallery saving after source finalization but retains the session hold through derivative and environment drains", async () => {
   const environment = deferred<void>();
   mockEnvironment.stop.mockReturnValue(environment.promise);
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   fireEvent.press(view.getByText("square.fill"));
@@ -264,7 +264,7 @@ it("starts gallery saving after source finalization but retains the session hold
 });
 
 it("does not resume another camera run until the paused source has finalized", async () => {
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const first = mockStartCamera.mock.calls[0][0];
   fireEvent.press(view.getByText("pause.fill"));
@@ -286,7 +286,7 @@ it("does not resume another camera run until the paused source has finalized", a
 it("marks unexpected unmount incomplete and releases only after native and environment readers finish", async () => {
   const environment = deferred<void>();
   mockEnvironment.stop.mockReturnValue(environment.promise);
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   view.unmount();
@@ -304,7 +304,7 @@ it("marks unexpected unmount incomplete and releases only after native and envir
 
 it("retains the default-mode original and drains readers when native detach finalization follows a missing-view stop error", async () => {
   mockContinuousRecording = false;
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   expect(callbacks.segmented).toBeUndefined();
@@ -325,7 +325,7 @@ it("retains the default-mode original and drains readers when native detach fina
 });
 
 it("keeps the resumed writer active when a source-accepted older run reports a late preparation error", async () => {
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const first = mockStartCamera.mock.calls[0][0];
   fireEvent.press(view.getByText("pause.fill"));
@@ -355,7 +355,7 @@ it("keeps the resumed writer active when a source-accepted older run reports a l
 });
 
 it("resumes recording after pause-time dropped buffers, saves the finalized original to gallery, and triggers server merge", async () => {
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const first = mockStartCamera.mock.calls[0][0];
 
@@ -416,7 +416,7 @@ it("resumes recording after pause-time dropped buffers, saves the finalized orig
 });
 
 it("triggers gallery save and server merge when the only segment is emitted during drain after tailDrainTimedOut", async () => {
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
 
@@ -458,7 +458,7 @@ it("triggers gallery save and server merge when the only segment is emitted duri
 
 it("keeps complete originals saveable and releases readers after an analysis network failure", async () => {
   mockProcessChunk.mockRejectedValue(new Error("offline"));
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   await act(async () => { callbacks.onRecordingSegment({ status: "ready", path: "file:///documents/run-1/analysis/part.mp4",
@@ -484,7 +484,7 @@ it.each(["exception", "missing_output", "empty_output"])("falls back to native a
       failure === "missing_output" ? { exists: false } : { exists: true, size: 0 },
     );
   }
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   const start = Date.now();
@@ -512,7 +512,7 @@ it("cancels hung compression after timeout, falls back to native analysis chunks
     options?.getCancellationId?.("cancel-hung-11");
     return new Promise<string>(() => {});
   });
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   try {
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];
@@ -556,7 +556,7 @@ it("does not publish a partial server video when one upload succeeds and the nex
     })
     .mockRejectedValue(new Error("offline"));
   const notice = jest.spyOn(Alert, "alert");
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   const start = Date.now();
@@ -577,7 +577,7 @@ it("does not publish a partial server video when one upload succeeds and the nex
 
 it("recovers a failed chunk via deferred recovery queue and completes server merge", async () => {
   mockProcessChunk.mockRejectedValueOnce(new Error("offline"));
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   const start = Date.now();
@@ -600,7 +600,7 @@ it("seals chunk receipts in capture order after out-of-order upload completion",
   mockProcessChunk.mockReturnValueOnce(first.promise).mockResolvedValueOnce({
     taskId: "second", sessionId: mockRef.sessionId, chunkId: "22", sourceGeneration: "9007199254740995", gcsUri: "gs://bucket/22.mp4",
   });
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   const start = Date.now();
@@ -631,7 +631,7 @@ it("retains the logical chunk ID and order when a failed upload is recovered fro
   mockProcessChunk.mockRejectedValueOnce(new Error("offline")).mockImplementation(async (_path, _sessionId, options) => ({
     taskId: "chunk", sessionId: mockRef.sessionId, chunkId: String(options.captureOrder + 40), sourceGeneration: "1234",
   }));
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   const start = Date.now();
@@ -659,7 +659,7 @@ it("retains the logical chunk ID and order when a failed upload is recovered fro
 it("withholds a merge if upload completion lacks an approved source receipt", async () => {
   mockProcessChunk.mockResolvedValue(undefined);
   const notice = jest.spyOn(Alert, "alert");
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
   await act(async () => { callbacks.onRecordingSegment({ status: "ready",
@@ -679,7 +679,7 @@ it("withholds server merge after the upload wait expires while preserving reader
   const upload = deferred<{ taskId: string; sessionId: string; chunkId: string; sourceGeneration: string; gcsUri: string }>();
   mockProcessChunk.mockReturnValueOnce(upload.promise);
   const notice = jest.spyOn(Alert, "alert");
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   try {
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];
@@ -717,7 +717,7 @@ it.each(["callback", "throw"])("allows a new session after native startup %s fai
   if (delivery === "throw") mockStartCamera.mockImplementationOnce(() => { throw error; });
   const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
   try {
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     if (delivery === "callback") {
       await act(async () => { mockStartCamera.mock.calls[0][0].onRecordingError(error); });
@@ -735,7 +735,7 @@ it.each(["callback", "throw"])("allows a new session after native startup %s fai
     await waitFor(() => expect(mockReleases[0]).toHaveBeenCalledTimes(1));
     view.unmount();
 
-    const next = render(<VisionTestPage />);
+    const next = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(2));
     expect(mockSetRecording).toHaveBeenLastCalledWith(true);
     const callbacks = mockStartCamera.mock.calls[1][0];
@@ -751,7 +751,7 @@ it("displays 4xx upload error notice on the screen when chunk upload fails with 
   err400.status = 400;
   mockProcessChunk.mockRejectedValueOnce(err400);
 
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
 
@@ -780,7 +780,7 @@ it("displays retry notice when chunk upload triggers onRetry callback", async ()
     });
   });
 
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
   const callbacks = mockStartCamera.mock.calls[0][0];
 
@@ -820,7 +820,7 @@ it("binds recent setup once after the first original is accepted without delayin
   mockPrepare.mockReturnValueOnce(prepared.promise);
   mockAdd.mockReturnValueOnce(registered.promise);
   mockSaveRecordingSetup.mockReturnValueOnce(setupSaved.promise);
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockPrepare).toHaveBeenCalled());
   expect(mockSaveRecordingSetup).not.toHaveBeenCalled();
   await act(async () => { prepared.resolve(mockRef); });
@@ -847,7 +847,7 @@ it("preserves inherited setup provenance when registering the first original fai
   mockAdd.mockRejectedValueOnce(new Error("Original manifest write failed"));
   const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
   try {
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];
     await act(async () => { await callbacks.onRecordingFinished(source()); });
@@ -859,7 +859,7 @@ it("preserves inherited setup provenance when registering the first original fai
 
 it("rechecks inherited setup at actual start and never creates a new capture after its source was archived", async () => {
   mockValidateRecordingSetup.mockRejectedValueOnce(new Error("archived_source"));
-  const view = render(<VisionTestPage />);
+  const view = render(<WorkoutRecordPage />);
   await waitFor(() => expect(mockValidateRecordingSetup).toHaveBeenCalledWith("launch-snapshot", { ownerUserId: 7, profileId: 3 }));
   expect(mockPrepare).toHaveBeenCalledTimes(1);
   expect(mockStopped).toHaveBeenCalledWith(mockRef, {complete:false,reason:"recording_source_unavailable"});
@@ -871,7 +871,7 @@ it("rechecks inherited setup at actual start and never creates a new capture aft
 it("retires prepared originals when their inherited source is archived during asynchronous preparation", async () => {
   const prepared=deferred<typeof mockRef>();
   mockPrepare.mockReturnValueOnce(prepared.promise);
-  const view=render(<VisionTestPage />);
+  const view=render(<WorkoutRecordPage />);
   await waitFor(()=>expect(mockPrepare).toHaveBeenCalledTimes(1));
   mockValidateRecordingSetup.mockRejectedValueOnce(new Error("archived_source"));
   await act(async()=>{prepared.resolve(mockRef);});
@@ -882,7 +882,7 @@ it("retires prepared originals when their inherited source is archived during as
 it("checks again after first source-directory preparation before starting the native camera", async () => {
   const directory=deferred<string>();
   mockBegin.mockReturnValueOnce(directory.promise);
-  const view=render(<VisionTestPage />);
+  const view=render(<WorkoutRecordPage />);
   await waitFor(()=>expect(mockBegin).toHaveBeenCalledTimes(1));
   mockValidateRecordingSetup.mockRejectedValueOnce(new Error("archived_source"));
   await act(async()=>{directory.resolve("file:///documents/run-1/");});
@@ -917,7 +917,7 @@ describe("recording setup validation at camera start", () => {
     const raw = launchParam();
     mockRecordingSetupParam = paramKind === "array" ? [raw] : raw;
     const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     try {
       await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
       expect(mockValidateRecordingSetup).toHaveBeenCalledTimes(2);
@@ -932,7 +932,7 @@ describe("recording setup validation at camera start", () => {
 
   it("starts native recording with selected movements and no WOD description", async () => {
     mockRecordingSetupParam = launchParam({ selectedMovements: ["Air Squat"] });
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     try {
       await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
       expect(mockValidateRecordingSetup).toHaveBeenCalledTimes(2);
@@ -955,7 +955,7 @@ describe("recording setup validation at camera start", () => {
       });
     }
     const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     try {
       await waitFor(() => expect(mockStopped).toHaveBeenCalledWith(mockRef, { complete: false, reason: "recording_source_unavailable" }));
       expect(mockStartCamera).not.toHaveBeenCalled();
@@ -973,7 +973,7 @@ describe("session registration and offline gating", () => {
     const createDeferred = deferred<{ session_id: string; status: string; workout_type: string }>();
     mockCreateSession.mockReturnValueOnce(createDeferred.promise);
 
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
 
@@ -998,7 +998,7 @@ describe("session registration and offline gating", () => {
     mockValidateRecordingSetup.mockRejectedValueOnce(new Error("archived_source"));
     const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
     try {
-      const view = render(<VisionTestPage />);
+      const view = render(<WorkoutRecordPage />);
       await waitFor(() => expect(mockStopped).toHaveBeenCalledWith(mockRef, {
         complete: false,
         reason: "recording_source_unavailable",
@@ -1016,7 +1016,7 @@ describe("session registration and offline gating", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValue({ session_id: mockRef.sessionId, status: "started", workout_type: "wod" });
 
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];
@@ -1079,7 +1079,7 @@ describe("session registration and offline gating", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValue({ session_id: mockRef.sessionId, status: "started", workout_type: "wod" });
 
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];
@@ -1128,7 +1128,7 @@ describe("session registration and offline gating", () => {
     jest.useFakeTimers();
     mockCreateSession.mockRejectedValue(new Error("offline"));
     const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     try {
       await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
@@ -1175,7 +1175,7 @@ describe("session registration and offline gating", () => {
     err409.status = 409;
     mockCreateSession.mockRejectedValueOnce(err409);
 
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];
@@ -1220,7 +1220,7 @@ describe("session registration and offline gating", () => {
       .mockRejectedValueOnce(err429)
       .mockResolvedValue({ session_id: mockRef.sessionId, status: "started", workout_type: "wod" });
 
-    const view = render(<VisionTestPage />);
+    const view = render(<WorkoutRecordPage />);
     await waitFor(() => expect(mockStartCamera).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mockCreateSession).toHaveBeenCalledTimes(1));
     const callbacks = mockStartCamera.mock.calls[0][0];

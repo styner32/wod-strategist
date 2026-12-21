@@ -1,0 +1,961 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>FormBuddy · 운동 기록 검수</title>
+<style>
+:root{--ink:#132b40;--sub:#516578;--line:#d8e2ec;--blue:#1a53be;--ok:#076851;--no:#a13722;--wash:#eff3f8}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7fb;color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;letter-spacing:-.02em;word-break:keep-all;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+main,.wrap{max-width:1320px;margin:auto;padding:0 20px}
+header{background:var(--ink);color:white}.wrap,.flex,.controls,.actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.wrap{padding-block:13px}.brand{font-size:19px;letter-spacing:-.04em;font-weight:800}.local{color:#d7faad;font-size:12px}
+h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.055em}h2{font-size:17px;letter-spacing:-.045em}
+small,.note{font-size:13px;color:var(--sub)}.intro{padding:17px 0 14px}.intro .note{margin-top:2px}
+button,select{font:inherit;line-height:1.4;border:1px solid var(--line);border-radius:9px;background:white;padding:9px 12px;cursor:pointer;color:var(--ink);max-width:100%}
+button{font-weight:640}button:hover:enabled{filter:brightness(.96);border-color:#98afc8}button:disabled,select:disabled{opacity:.5;cursor:default}
+button:focus-visible,select:focus-visible{outline:3px solid #668ef8;outline-offset:2px}
+.blue{color:white;background:var(--blue);border-color:var(--blue)}
+.grid{display:grid;grid-template-columns:minmax(215px,1fr) minmax(375px,2fr) minmax(255px,1.2fr);grid-template-areas:"dates player clips";gap:14px;align-items:start}
+.panel{padding:15px;background:white;border:1px solid var(--line);border-radius:16px;min-width:0}
+.dates{grid-area:dates}.player{grid-area:player}.clips{grid-area:clips}
+.green{color:var(--ok)}.red{color:var(--no)}
+progress{width:100%;height:7px;display:block;accent-color:var(--ok);margin:8px 0}
+#stats{display:flex;gap:8px;justify-content:space-between;font-size:12px}
+#sessions,#list{max-height:clamp(270px,60vh,750px);overflow:auto;margin-top:12px}
+.item{display:grid;width:100%;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;padding:10px 8px;border-radius:8px;border:1px solid transparent;text-align:left;font-size:13px}
+.item+.item{margin-top:3px}.item[aria-current=true]{background:#e9f0ff;border-color:#a8bff0;color:#173b82}
+.item strong{font:600 12px ui-monospace,monospace}.item small{display:block;font-size:12px;font-weight:400;margin-top:3px}
+#sessions .item{display:block}.date{display:block;font-size:12px;color:var(--sub);margin-bottom:3px}
+#state{font-size:13px;padding:7px}#visible,.note{margin-top:6px}
+#session{display:none}
+#screen{position:relative;background:#0d1c2b;display:grid;place-items:center;margin:10px 0;border-radius:12px;overflow:hidden;color:white}
+#screen>*{grid-area:1/1}video{height:clamp(230px,43vh,540px);width:100%;min-width:0;object-fit:contain;cursor:pointer}
+#overlay{width:100%;height:100%;pointer-events:none;z-index:2}
+#timeline{position:relative;height:12px;background:#dce4ee;border-radius:6px;margin:0 0 10px;overflow:hidden}
+#core-band{position:absolute;top:0;bottom:0;background:rgba(7,104,81,.32);border-inline:2px solid var(--ok)}
+#playhead{position:absolute;top:0;bottom:0;width:2px;background:var(--ink);left:0}
+#empty{background:#0d1c2be8;text-align:center;padding:18px;z-index:3;max-width:95%}
+.warn-badge{color:var(--no);font-weight:700}
+.amber{color:#8a5300}
+.badge{display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:700;background:var(--wash);color:var(--sub);margin-left:4px;vertical-align:middle}
+.badge.ok{background:#e1f3ec;color:var(--ok)}
+.badge.warn{background:#fff0db;color:#8a5300}
+.badge.err{background:#fdeae6;color:var(--no)}
+.pred-bar{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin:10px 0;padding:8px 10px;background:#f4f7fc;border:1px solid var(--line);border-radius:9px;font-size:12px}
+.pred-bar.mismatch{background:#fff4f1;border-color:#ebbdb2}
+.pred-bar.low{background:#fff9ec;border-color:#ecd19a}
+.pred-bar button{font-size:12px;padding:5px 9px}
+.bulk-row{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.bulk-row button{flex:1;min-width:110px;font-size:12px;padding:7px 9px}
+dialog#bulk-dialog{max-width:460px;width:calc(100% - 24px);padding:20px;border:1px solid var(--line);border-radius:16px;background:white;color:var(--ink);box-shadow:0 18px 48px rgba(13,28,43,.24)}
+dialog#bulk-dialog:modal{overscroll-behavior:contain}
+dialog#bulk-dialog::backdrop{background:rgba(13,28,43,.45);overflow:hidden;overscroll-behavior:contain}
+#bulk-dialog h1{font-size:18px;letter-spacing:-.04em;margin:0 0 8px}
+#bulk-dialog p{margin:6px 0;font-size:13px;color:var(--sub)}
+#bulk-dialog p.amber{color:#8a5300}
+.bulk-check{display:flex;gap:8px;align-items:flex-start;margin:12px 0;padding:10px;background:var(--wash);border-radius:9px;font-size:13px;cursor:pointer}
+.bulk-check input{margin-top:3px}
+.bulk-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
+.filter-row{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.filter-row select{flex:1;min-width:110px;font-size:12px;padding:6px 8px}
+.relabel{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:10px 0;padding:8px 10px;background:#f8fafc;border:1px solid var(--line);border-radius:9px}
+.relabel label{font-size:12px;font-weight:700;color:var(--sub)}
+.relabel select,.relabel input{font:inherit;font-size:13px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:white;color:var(--ink)}
+.relabel input{width:160px}
+.relabel button{font-size:12px;padding:6px 10px}
+#qa-link{font-size:12px;color:var(--blue);text-decoration:none;font-weight:600}
+#qa-link:hover{text-decoration:underline}
+[hidden]{display:none!important}
+#idx{background:#e6edf9;color:#23488a;font:600 13px ui-monospace,monospace;padding:4px 7px;border-radius:5px}
+#title{font-size:20px;letter-spacing:-.03em}
+.cue{padding:10px 12px;background:var(--wash);border-radius:9px;margin:11px 0}.cue small{display:block;margin-top:3px}
+.controls,.actions{justify-content:start;gap:6px}.controls button,.controls select{font-size:13px;padding:8px}
+.actions button{flex:1;min-width:86px;padding:12px 4px}.accept{background:var(--ok);color:white;border-color:var(--ok)}.reject{background:#fff0ea;color:var(--no);border-color:#e7cabe}
+kbd{font:600 11px ui-monospace,monospace;border:1px solid #9998;border-radius:4px;padding:2px 4px}
+footer{padding:10px 0 24px}.info{margin:9px 0;font-size:13px;color:var(--blue);min-height:21px}
+code{display:block;margin-top:6px;color:var(--ink);font:13px/1.6 ui-monospace,monospace;user-select:all}
+@media(max-width:960px){
+ .grid{grid-template-columns:minmax(0,1.6fr) minmax(250px,1fr);grid-template-areas:"dates dates" "player clips"}
+ #sessions{display:none}#session{display:block;width:100%;margin-top:8px}
+}
+@media(max-width:695px){
+ .grid{grid-template-columns:minmax(0,1fr);grid-template-areas:"dates" "player" "clips";gap:10px}
+ .wrap,main{padding-inline:11px}.panel{padding:12px}.intro{padding-block:12px}h1{font-size:22px}
+ video{height:36vh;min-height:215px}.controls button,.controls select{padding:7px 6px}.actions button{font-size:13px}#list{max-height:300px}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap"><span class="brand">FormBuddy</span><span class="local">● 로컬 검수 · 외부 전송 없음</span></div></header>
+<main>
+<div class="intro flex">
+<div><h1>운동 기록 검수</h1><p class="note">최근 운동부터 한 번씩 확인하세요. 중간에 쉬려면 '전체 판정 저장' 후 import로 누적 반영하면 대기 구간부터 이어서 검수할 수 있습니다.</p></div>
+<div class="controls">
+<span id="dirty" class="red" hidden>저장 전</span>
+<input hidden id="file" type="file" accept=".json,application/json"><button id="load">판정 불러오기</button><button id="save" class="blue">전체 판정 저장</button>
+</div>
+</div>
+<div class="grid">
+<aside class="panel dates">
+<div class="flex"><h2>운동 기록</h2><b id="count"></b></div>
+<progress id="progress" aria-label="전체 검수 진행률" value="0" max="1"></progress>
+<div id="stats"><span class="green">채택 <b id="yes"></b></span><span class="red">제외 <b id="no"></b></span><span>대기 <b id="wait"></b></span></div>
+<div class="filter-row">
+<select id="session-filter" aria-label="세션 필터">
+<option value="all">전체 세션</option>
+<option value="waiting">미검수 남음</option>
+<option value="untrained">미학습 · 재학습필요</option>
+<option value="trained">학습완료</option>
+<option value="warn">경고 포함</option>
+<option value="pred_mismatch">AI 예측 불일치 · 저신뢰</option>
+</select>
+</div>
+<select id="session" aria-label="운동 기록 선택"></select>
+<div id="sessions"></div>
+</aside>
+<section class="panel player">
+<div class="flex"><div class="controls"><span id="idx"></span><h2 id="title"></h2></div><strong id="choice"></strong></div>
+<p id="meta" class="note"></p>
+<div id="screen">
+<video id="video" autoplay muted loop playsinline preload="auto" aria-label="현재 반복 구간, 클릭하면 재생 또는 일시정지"></video>
+<canvas id="overlay" aria-hidden="true"></canvas>
+<div id="empty" hidden></div>
+</div>
+<div id="timeline" hidden aria-label="클립 내 핵심 구간 위치"><div id="core-band"></div><div id="playhead"></div></div>
+<div class="flex">
+<div class="controls"><button id="play">재생</button><button id="core" hidden><kbd>C</kbd> 핵심 시작</button><button id="toggle-box"><kbd>B</kbd> 추적박스</button><select id="speed" aria-label="속도"><option value=".25">0.25배</option><option value=".5">0.5배</option><option value="1" selected>1배</option><option value="1.5">1.5배</option><option value="2">2배</option></select></div>
+<div class="controls"><a id="qa-link" hidden target="_blank" rel="noopener">QA 프리뷰 열기</a><button id="prev">← 이전</button><button id="next">다음 →</button><button id="advance">다음 운동</button></div>
+</div>
+<div class="cue"><b id="cue-title">본인이 표시된 동작을 한 번 온전히 수행했나요?</b>
+<small id="cue-desc">다른 사람이나 동작, 잘린 구간, 두 번 이상 반복한 구간은 제외하세요. 가려져서 확인하기 어렵다면 보류하세요.</small></div>
+<div id="pred-bar" class="pred-bar" hidden>
+<span id="pred-text"></span>
+<button id="pred-apply" type="button" hidden>예측값으로 교정</button>
+</div>
+<div class="relabel">
+<label for="relabel-select">동작 교정</label>
+<select id="relabel-select" aria-label="올바른 동작 선택"></select>
+<input id="relabel-custom" type="text" placeholder="동작명 직접 입력" hidden aria-label="동작명 직접 입력">
+<button id="relabel-apply" type="button">교정</button>
+<button id="relabel-reset" type="button" hidden>원래대로</button>
+<small id="relabel-orig" hidden></small>
+</div>
+<div class="actions">
+<button id="accept" class="accept"><kbd>A</kbd> 채택</button>
+<button id="reject" class="reject"><kbd>X</kbd> 제외</button>
+<button id="pending"><kbd>P</kbd> 보류</button>
+</div>
+<p class="info" role="status" id="message"></p>
+<small>스페이스로 재생 또는 정지 · B 추적박스 토글 · C 핵심 시작 · 방향키로 이동 · 판정하면 다음 대기 구간으로 이동</small>
+</section>
+<aside class="panel clips">
+<div class="flex"><h2>반복 구간</h2></div>
+<div class="filter-row">
+<select id="state" aria-label="판정 기준">
+<option value="all">전체 판정</option>
+<option value="pending">미검토 · 보류</option>
+<option value="accept">채택</option>
+<option value="reject">제외</option>
+<option value="rest">휴식 구간만</option>
+<option value="warn">경고 · 불일치만</option>
+<option value="pred_mismatch">AI 예측 불일치 · 저신뢰</option>
+<option value="relabeled">종목 교정됨</option>
+</select>
+<select id="movement-filter" aria-label="동작 필터">
+<option value="all">전체 동작</option>
+</select>
+</div>
+<div class="bulk-row">
+<button id="bulk-accept" type="button">대기 일괄 채택</button>
+<button id="undo-bulk" type="button" hidden>일괄 되돌리기</button>
+</div>
+<p class="note" id="visible"></p><p class="note" id="detail"></p><div id="list"></div>
+</aside>
+</div>
+<dialog id="bulk-dialog" aria-labelledby="bulk-dialog-title">
+<h1 id="bulk-dialog-title">표시된 대기 구간 일괄 채택</h1>
+<p id="bulk-summary"></p>
+<p id="bulk-flags" class="amber" hidden></p>
+<label class="bulk-check">
+<input id="bulk-skip-flagged" type="checkbox" checked>
+<span>경고 · AI 예측 불일치/저신뢰 · 미등록 동작 구간 제외하고 보류 유지 (권장)</span>
+</label>
+<p id="bulk-target"></p>
+<form method="dialog" class="bulk-actions">
+<button value="cancel" autofocus>취소</button>
+<button id="bulk-confirm-btn" value="confirm" class="accept">일괄 채택</button>
+</form>
+</dialog>
+<footer class="note"><b>중간 저장이나 종료 전에 '전체 판정 저장'을 누르세요.</b> 자동으로 저장되지 않습니다. 보류(pending) 구간은 충돌 없이 덮어쓰며, 다시 열면 남은 대기 구간부터 이어집니다. 여러 번 저장했다면 가장 최근에 받은 파일명을 사용하세요.
+<code>1) 판정 반영 + 자동 누적 재학습: __CMD_PREFIX__ import ~/Downloads/motion-decisions.json</code>
+<code>2) 누적 학습 상태 확인: __CMD_PREFIX__ status</code>
+<code>3) 다음 새/과거 세션 수집: __CMD_PREFIX__ sync --limit 1</code></footer>
+</main>
+<script>
+'use strict';
+const sessions = __DATA__;
+const knownMovements = __MOVEMENTS__;
+const predMeta = __PRED_META__;
+const predClasses = new Set(Array.isArray(predMeta?.classes) ? predMeta.classes : []);
+const $ = id => document.getElementById(id);
+const video = $('video');
+const overlay = $('overlay');
+const labels = {accept:'채택', reject:'제외', pending:'대기'};
+const tones = {accept:'green', reject:'red', pending:''};
+const allRows = sessions.flatMap(s => s.rows);
+const rowById = new Map(allRows.map(r => [r.id, r]));
+const decisions = new Map(allRows.map(r => [r.id, r.decision]));
+const relabels = new Map(allRows.filter(r => r.relabeled).map(r => [r.id, r.movement]));
+const initialRelabeledIds = new Set(allRows.filter(r => r.relabeled).map(r => r.id));
+const brokenIds = new Set();
+const fmt = n => Number(n).toFixed(2);
+const period = r => fmt(r.start_sec)+'–'+fmt(r.end_sec)+'초';
+const isWaiting = r => decisions.get(r.id)==='pending';
+const origMovement = r => r.original_movement || r.movement;
+const canonicalMovement = m => {
+  const cleaned = String(m || '').trim();
+  const low = cleaned.toLowerCase();
+  return (low === 'rest' || low === '휴식') ? 'Rest' : cleaned;
+};
+const effectiveMovement = r => canonicalMovement(relabels.get(r.id) || origMovement(r));
+const isRelabeled = r => Boolean(r && relabels.has(r.id) && canonicalMovement(relabels.get(r.id)) !== canonicalMovement(origMovement(r)));
+const isWarn = r => Boolean(r && (
+  r.confirmation_status === 'rest_override' ||
+  r.confirmation_status === 'confirmed_count_mismatch' ||
+  r.confirmation_status === 'confirmed_movement_mismatch' ||
+  r.confirmation_status === 'confirmed_incomplete' ||
+  Number(r.tracking_boxes) === 0
+));
+const hasPred = r => Boolean(r && r.pred_movement && Number.isFinite(Number(r.pred_conf)));
+const isPredKnown = r => Boolean(r && predClasses.has(effectiveMovement(r)));
+const isPredUnknown = r => Boolean(r && predClasses.size > 0 && !predClasses.has(effectiveMovement(r)));
+const isPredMismatch = r => hasPred(r) && isPredKnown(r) && r.pred_movement !== effectiveMovement(r);
+const isPredLowConf = r => hasPred(r) && Number(r.pred_conf) < 0.75;
+const isPredReview = r => isPredMismatch(r) || isPredLowConf(r);
+const isBulkFlagged = r => isWarn(r) || isPredReview(r) || isPredUnknown(r);
+function bulkAcceptTargets(rows, skipFlagged){
+  const activeSession = visibleSessionIndices.includes(sessionIndex) ? sessions[sessionIndex] : null;
+  const activeIds = activeSession ? new Set(activeSession.rows.map(r => r.id)) : new Set();
+  return rows.filter(r =>
+    activeIds.has(r.id) &&
+    isWaiting(r) &&
+    !brokenIds.has(r.id) &&
+    (!skipFlagged || !isBulkFlagged(r))
+  );
+}
+const startIndex = () => Math.max(0, sessions.findIndex(s => s.rows.some(isWaiting)));
+const confLabels = {
+  confirmed_exact: '웹확정 일치',
+  confirmed_count_mismatch: '웹확정 횟수불일치',
+  confirmed_interval: '웹확정 구간',
+  confirmed_incomplete: '⚠ 웹확정 미완료',
+  confirmed_rest: '웹확정 휴식',
+  rest_override: '⚠ 웹에서 휴식 교정됨',
+  confirmed_movement_mismatch: '⚠ 웹확정 동작불일치',
+};
+const restSourceLabels = {
+  confirmed_rest: '확정 휴식',
+  observed_rest: '관찰 휴식',
+  skipped_non_exercise: '비운동',
+};
+const isRest = r => {
+  if(!r) return false;
+  const mov = effectiveMovement(r).trim().toLowerCase();
+  if(mov) return mov === 'rest' || mov === '휴식';
+  return r.sample_kind === 'rest';
+};
+const clipDuration = r => {
+  const cs = Number(r.clip_start_sec), ce = Number(r.clip_end_sec);
+  return (Number.isFinite(cs) && Number.isFinite(ce) && ce > cs) ? ce - cs : Number(r.end_sec) - Number(r.start_sec);
+};
+const coreStart = r => Number.isFinite(Number(r.core_offset_start)) ? Number(r.core_offset_start) : 0;
+const coreEnd = r => {
+  const ce = Number(r.core_offset_end);
+  return (Number.isFinite(ce) && ce > 0) ? ce : Number(r.end_sec) - Number(r.start_sec);
+};
+const hasPadding = r => Boolean(r) && clipDuration(r) > (Number(r.end_sec) - Number(r.start_sec)) + 0.05;
+const rowName = i => String(i+1).padStart(3,'0');
+let sessionIndex = startIndex(), current = null, filtered = [], visibleSessionIndices = [], dirty = false, broken = false, showOverlay = true, lastBulkUndo = null, bulkPendingSnapshot = [];
+
+function node(tag, text, cls=''){
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = cls;
+  return el;
+}
+function note(s, warning=false){
+  $('message').textContent = s;
+  $('message').style.color = warning ? 'var(--no)' : '';
+}
+function setDirty(value){
+  dirty = value;
+  $('dirty').hidden = !dirty;
+}
+function sessionMatchesFilter(s, filter){
+  if(filter === 'all') return true;
+  if(filter === 'waiting') return s.rows.some(isWaiting);
+  if(filter === 'trained') return s.train_status_code === 'trained';
+  if(filter === 'untrained') return ['untrained', 'needs_retrain', 'stale', 'partial_trained'].includes(s.train_status_code);
+  if(filter === 'warn') return s.rows.some(isWarn);
+  if(filter === 'pred_mismatch') return s.rows.some(isPredReview);
+  return true;
+}
+function statusBadgeClass(code){
+  if(code === 'trained') return 'badge ok';
+  if(['untrained', 'needs_retrain', 'stale', 'partial_trained'].includes(code)) return 'badge warn';
+  return 'badge';
+}
+function updateSession(i){
+  const s = sessions[i];
+  const name = s.title || s.session_id;
+  const n = s.rows.length;
+  const progress = n ? (n-s.rows.filter(isWaiting).length)+' / '+n+' 검토' : '검수할 구간 없음';
+  const item = $('sessions').querySelector('[data-idx="'+i+'"]');
+  if(item){
+    const top = node('span', s.day, 'date');
+    if(s.train_status_label) top.append(node('span', s.train_status_label, statusBadgeClass(s.train_status_code)));
+    item.replaceChildren(top, node('span', name), node('small', progress));
+  }
+  const opt = Array.from($('session').options).find(o => Number(o.value) === i);
+  if(opt) opt.textContent = s.day+' · '+name+' · '+progress+(s.train_status_label ? ' · '+s.train_status_label : '');
+}
+function initSessions(){
+  const filter = $('session-filter').value;
+  $('sessions').replaceChildren();
+  $('session').replaceChildren();
+  visibleSessionIndices = [];
+  sessions.forEach((s,i) => {
+    if(!sessionMatchesFilter(s, filter)) return;
+    visibleSessionIndices.push(i);
+    const b = node('button','','item');
+    b.dataset.idx = String(i);
+    b.title = s.session_id;
+    b.onclick = () => selectSession(i);
+    $('sessions').append(b);
+    $('session').append(new Option('', String(i)));
+    updateSession(i);
+  });
+  $('session').disabled = !visibleSessionIndices.length;
+  $('save').disabled = !allRows.length;
+  if(visibleSessionIndices.length && !visibleSessionIndices.includes(sessionIndex)){
+    sessionIndex = visibleSessionIndices[0];
+  }
+  highlightSession(sessionIndex, false);
+}
+function highlightSession(i, scroll){
+  const list = $('sessions');
+  const old = list.querySelector('[aria-current=true]');
+  if(old) old.removeAttribute('aria-current');
+  const b = list.querySelector('[data-idx="'+i+'"]');
+  if(!b) return;
+  b.setAttribute('aria-current','true');
+  if(scroll){
+    const outer = list.getBoundingClientRect(), inner = b.getBoundingClientRect();
+    if(inner.top<outer.top || inner.bottom>outer.bottom)
+      list.scrollTop += inner.top-outer.top-outer.height/2+inner.height/2;
+  }
+}
+function showTotal(){
+  let ok = 0, bad = 0;
+  for(const v of decisions.values()){
+    if(v==='accept') ok++;
+    if(v==='reject') bad++;
+  }
+  $('yes').textContent = ok;
+  $('no').textContent = bad;
+  $('wait').textContent = allRows.length-ok-bad;
+  $('count').textContent = (ok+bad)+' / '+allRows.length+' 검토';
+  $('progress').max = allRows.length || 1;
+  $('progress').value = ok+bad;
+}
+function highlight(id,i,scroll){
+  const list = $(id);
+  const old = list.querySelector('[aria-current=true]');
+  if(old) old.removeAttribute('aria-current');
+  const b = list.children[i];
+  if(!b) return;
+  b.setAttribute('aria-current','true');
+  if(scroll){
+    const outer = list.getBoundingClientRect(), inner = b.getBoundingClientRect();
+    if(inner.top<outer.top || inner.bottom>outer.bottom)
+      list.scrollTop += inner.top-outer.top-outer.height/2+inner.height/2;
+  }
+}
+function controls(){
+  const pos = filtered.indexOf(current);
+  for(const key of ['accept','reject','pending','speed','play','relabel-select','relabel-apply'])
+    $(key).disabled = !current || (broken && ['accept','play'].includes(key));
+  $('relabel-reset').disabled = !current || !isRelabeled(current);
+  $('toggle-box').disabled = !current || broken;
+  $('toggle-box').textContent = showOverlay ? 'B 추적박스 켬' : 'B 추적박스 끔';
+  $('core').disabled = !current || broken || !hasPadding(current);
+  $('prev').disabled = pos<=0;
+  $('next').disabled = pos<0 || pos===filtered.length-1;
+  const visPos = visibleSessionIndices.indexOf(sessionIndex);
+  $('advance').disabled = visPos < 0 || visPos + 1 >= visibleSessionIndices.length;
+  $('play').textContent = video.paused ? '▶ 재생' : 'Ⅱ 정지';
+  const pendingFiltered = bulkAcceptTargets(filtered, false).length;
+  $('bulk-accept').disabled = pendingFiltered === 0;
+  $('bulk-accept').textContent = pendingFiltered > 0 ? '대기 일괄 채택 ('+pendingFiltered+')' : '대기 일괄 채택';
+  $('undo-bulk').hidden = !lastBulkUndo;
+}
+function syncPredBar(r){
+  const bar = $('pred-bar');
+  const text = $('pred-text');
+  const apply = $('pred-apply');
+  if(!hasPred(r)){
+    bar.hidden = true;
+    bar.className = 'pred-bar';
+    apply.hidden = true;
+    return;
+  }
+  const mismatch = isPredMismatch(r);
+  const low = isPredLowConf(r);
+  const known = isPredKnown(r);
+  const pct = Math.round(Number(r.pred_conf) * 100);
+  const modeLabel = predMeta.mode === 'preview' ? 'TCN·예비' : 'TCN·검수';
+  const trainTag = r.pred_trained ? '학습포함' : '미학습';
+  let msg = modeLabel + ' (' + trainTag + ') · 예측: ' + r.pred_movement + ' ' + pct + '%';
+  if(!known) msg += ' · 모델 미등록 동작';
+  if((mismatch || low) && r.pred_top2 && Number.isFinite(Number(r.pred_top2_conf))){
+    msg += ' (2순위: ' + r.pred_top2 + ' ' + Math.round(Number(r.pred_top2_conf) * 100) + '%)';
+  }
+  text.textContent = msg;
+  bar.className = mismatch ? 'pred-bar mismatch' : (low ? 'pred-bar low' : 'pred-bar');
+  bar.hidden = false;
+  apply.hidden = r.pred_movement === effectiveMovement(r);
+}
+function updateBulkDialog(){
+  const skip = $('bulk-skip-flagged').checked;
+  const brokenCnt = bulkPendingSnapshot.filter(r => brokenIds.has(r.id)).length;
+  const flagged = bulkPendingSnapshot.filter(r => !brokenIds.has(r.id) && isBulkFlagged(r)).length;
+  const targets = bulkAcceptTargets(bulkPendingSnapshot, skip);
+  const excluded = [];
+  if(brokenCnt) excluded.push('재생 실패 ' + brokenCnt + '개');
+  if(skip && flagged) excluded.push('경고·불일치/저신뢰·미등록 ' + flagged + '개');
+  $('bulk-target').textContent = '실제 채택 대상: ' + targets.length + '개' + (excluded.length ? ' (' + excluded.join(' · ') + ' 보류 유지)' : '');
+  $('bulk-confirm-btn').disabled = targets.length === 0;
+  $('bulk-confirm-btn').textContent = targets.length > 0 ? targets.length + '개 일괄 채택' : '채택 대상 없음';
+}
+function applyRelabelValue(nextMov){
+  if(!current) return;
+  const cleaned = canonicalMovement(nextMov);
+  if(!cleaned){note('교정할 동작명을 입력하세요.', true); return;}
+  lastBulkUndo = null;
+  const orig = canonicalMovement(origMovement(current));
+  if(cleaned === orig) relabels.delete(current.id);
+  else relabels.set(current.id, cleaned);
+  setDirty(true);
+  populateMovementFilter(sessions[sessionIndex]);
+  render(current);
+  note(cleaned === orig ? '원본 동작으로 되돌렸습니다.' : '동작을 '+cleaned+'(으)로 교정했습니다. 저장 후 반영하세요.');
+}
+function populateMovementFilter(s){
+  const sel = $('movement-filter');
+  const prev = sel.value;
+  sel.replaceChildren(new Option('전체 동작', 'all'));
+  if(s){
+    const movs = Array.from(new Set(s.rows.map(effectiveMovement))).sort();
+    for(const m of movs) sel.append(new Option(m, m));
+  }
+  sel.value = Array.from(sel.options).some(o => o.value === prev) ? prev : 'all';
+}
+function syncRelabelControls(r){
+  const sel = $('relabel-select');
+  const custom = $('relabel-custom');
+  sel.replaceChildren();
+  custom.hidden = true;
+  custom.value = '';
+  if(!r){
+    $('relabel-reset').hidden = true;
+    $('relabel-orig').hidden = true;
+    return;
+  }
+  const orig = origMovement(r);
+  const eff = effectiveMovement(r);
+  const options = Array.from(new Set([orig, eff, 'Rest', ...knownMovements, ...relabels.values()])).filter(Boolean).sort();
+  for(const m of options) sel.append(new Option(m, m));
+  sel.append(new Option('직접 입력...', '__custom__'));
+  sel.value = options.includes(eff) ? eff : orig;
+  const rel = isRelabeled(r);
+  $('relabel-reset').hidden = !rel;
+  $('relabel-orig').hidden = !rel;
+  $('relabel-orig').textContent = rel ? '원본: '+orig : '';
+}
+function drawOverlay(){
+  const cw = overlay.clientWidth, ch = overlay.clientHeight;
+  if(!cw || !ch) return;
+  const dpr = window.devicePixelRatio || 1;
+  if(overlay.width !== Math.round(cw * dpr) || overlay.height !== Math.round(ch * dpr)){
+    overlay.width = Math.round(cw * dpr);
+    overlay.height = Math.round(ch * dpr);
+  }
+  const ctx = overlay.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  if(!showOverlay || !current || broken || !current.anchors || !current.anchors.length) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if(!vw || !vh) return;
+  const scale = Math.min(cw / vw, ch / vh);
+  const rw = vw * scale, rh = vh * scale;
+  const ox = (cw - rw) * 0.5, oy = (ch - rh) * 0.5;
+  const t = Number(video.currentTime || 0);
+  const inClip = current.anchors.filter(a => !a.nearest);
+  let active = null, bestDt = Infinity;
+  for(const a of inClip){
+    const dt = Math.abs(Number(a.t) - t);
+    if(dt <= 2.5 && dt < bestDt){bestDt = dt; active = a;}
+  }
+  if(!active){
+    const fallback = current.anchors.find(a => a.nearest);
+    if(fallback) active = fallback;
+  }
+  if(!active || !Array.isArray(active.box_2d) || active.box_2d.length !== 4) return;
+  const [ymin, xmin, ymax, xmax] = active.box_2d.map(Number);
+  const x = ox + (xmin / 1000) * rw;
+  const y = oy + (ymin / 1000) * rh;
+  const w = ((xmax - xmin) / 1000) * rw;
+  const h = ((ymax - ymin) / 1000) * rh;
+  ctx.save();
+  ctx.lineWidth = 2.5;
+  if(active.nearest){
+    ctx.strokeStyle = '#ffb300';
+    ctx.setLineDash([6, 4]);
+  }else{
+    ctx.strokeStyle = '#22e066';
+    ctx.setLineDash([]);
+  }
+  ctx.strokeRect(x, y, w, h);
+  const label = active.nearest ? '근접 앵커' : 'TARGET';
+  ctx.setLineDash([]);
+  ctx.font = 'bold 12px -apple-system, BlinkMacSystemFont, sans-serif';
+  const tw = ctx.measureText(label).width + 10;
+  const ly = Math.max(0, y - 18);
+  ctx.fillStyle = active.nearest ? '#ffb300' : '#22e066';
+  ctx.fillRect(x, ly, tw, 18);
+  ctx.fillStyle = '#0b0e14';
+  ctx.fillText(label, x + 5, ly + 13);
+  ctx.restore();
+}
+function updateTimeline(r){
+  const padded = hasPadding(r);
+  $('timeline').hidden = !padded;
+  $('core').hidden = !padded;
+  if(!padded) return;
+  const total = Math.max(0.01, clipDuration(r));
+  const left = Math.max(0, Math.min(100, (coreStart(r) / total) * 100));
+  const width = Math.max(0, Math.min(100 - left, ((coreEnd(r) - coreStart(r)) / total) * 100));
+  $('core-band').style.left = left.toFixed(2) + '%';
+  $('core-band').style.width = width.toFixed(2) + '%';
+  $('playhead').style.left = '0%';
+}
+function show(r,scroll=true){
+  const s = sessions[sessionIndex];
+  const changed = current!==r;
+  current = r;
+  const choice = r && decisions.get(r.id);
+  $('idx').textContent = r ? rowName(s.rows.indexOf(r)) : '–';
+  $('idx').title = r ? r.id : '';
+  const effMov = r ? effectiveMovement(r) : '';
+  $('title').textContent = r ? (isRest(r) ? 'Rest · '+(restSourceLabels[r.rest_source]||'휴식') : effMov) : '검수할 구간 없음';
+  if(r && isRelabeled(r)) $('title').append(node('span', '교정됨', 'badge warn'));
+  $('choice').textContent = r ? labels[choice] : '';
+  $('choice').className = r ? tones[choice] : '';
+  const meta = $('meta');
+  meta.replaceChildren();
+  if(r){
+    const coreDur = Number(r.end_sec) - Number(r.start_sec);
+    const clipDur = clipDuration(r);
+    const parts = [s.day, '원본 '+period(r)+' ('+fmt(coreDur)+'초)'];
+    if(hasPadding(r)) parts.push('클립 '+fmt(clipDur)+'초');
+    parts.push(r.has_sensor?'가속도 포함':'영상만');
+    if(Number(r.tracking_boxes)>0) parts.push('추적박스 '+Number(r.tracking_boxes)+'개');
+    if(Number(r.black_frames_10fps)>0) parts.push('검은 화면 포함');
+    meta.append(document.createTextNode(parts.join(' · ')));
+    const conf = r.confirmation_status && confLabels[r.confirmation_status];
+    if(conf){
+      meta.append(document.createTextNode(' · '));
+      const warn = r.confirmation_status==='rest_override' || r.confirmation_status==='confirmed_movement_mismatch' || r.confirmation_status==='confirmed_incomplete';
+      meta.append(node('span', conf, warn ? 'warn-badge' : 'green'));
+    }
+  }
+  const qa = $('qa-link');
+  if(r && r.qa_preview){
+    qa.href = r.qa_preview;
+    qa.hidden = false;
+  }else{
+    qa.hidden = true;
+    qa.removeAttribute('href');
+  }
+  syncPredBar(r);
+  syncRelabelControls(r);
+  if(isRest(r)){
+    $('cue-title').textContent = '본인이 이 구간 동안 운동하지 않고 휴식·이동·준비 상태였나요?';
+    $('cue-desc').textContent = '실제 운동 반복이 포함되었거나 다른 사람만 보이면 제외하세요. 확인이 어려우면 보류하세요.';
+  }else{
+    $('cue-title').textContent = '본인이 표시된 동작을 한 번 온전히 수행했나요?';
+    $('cue-desc').textContent = '다른 사람이나 동작, 잘린 구간, 두 번 이상 반복한 구간은 제외하세요. 가려져서 확인하기 어렵다면 보류하세요.';
+  }
+  updateTimeline(r);
+  if(changed){
+    video.pause();
+    broken = Boolean(r && brokenIds.has(r.id));
+    $('empty').hidden = Boolean(r);
+    if(r){
+      video.muted = true;
+      video.src = r.clip;
+      video.defaultPlaybackRate = video.playbackRate = Number($('speed').value);
+      video.play().catch(()=>{});
+    }else{
+      video.removeAttribute('src');
+      video.load();
+    }
+  }
+  if(!r){
+    $('empty').hidden = false;
+    $('empty').textContent = !s ? '로컬에 준비된 운동 기록이 없습니다.' :
+      s.rows.length ? '선택한 조건에 맞는 구간이 없습니다.' : s.note || '이 운동에는 검수할 구간이 없습니다.';
+  }
+  highlight('list',filtered.indexOf(r),scroll);
+  drawOverlay();
+  controls();
+}
+function render(preferred){
+  const s = visibleSessionIndices.includes(sessionIndex) ? sessions[sessionIndex] : null;
+  const state = $('state').value;
+  const movFilter = $('movement-filter').value;
+  const list = $('list');
+  list.replaceChildren();
+  filtered = [];
+  bulkPendingSnapshot = [];
+  if(!s){
+    $('visible').textContent = '표시할 운동 기록이 없습니다.';
+    $('detail').textContent = '';
+    show(null);
+    return;
+  }
+  s.rows.forEach((r,i) => {
+      const decision = decisions.get(r.id);
+      if(state==='rest'){if(!isRest(r)) return;}
+      else if(state==='warn'){if(!isWarn(r)) return;}
+      else if(state==='pred_mismatch'){if(!isPredReview(r)) return;}
+      else if(state==='relabeled'){if(!isRelabeled(r)) return;}
+      else if(state!=='all' && state!==decision) return;
+      if(movFilter!=='all' && effectiveMovement(r)!==movFilter) return;
+      filtered.push(r);
+      const b = node('button','','item');
+      b.title = r.id;
+      const eff = effectiveMovement(r);
+      const name = node('span', isRest(r) ? 'Rest' : eff);
+      if(isRelabeled(r)) name.append(node('span', '교정', 'badge warn'));
+      if(hasPred(r)){
+        const pct = Math.round(Number(r.pred_conf) * 100);
+        if(isPredMismatch(r)) name.append(node('span', '⚠ TCN: '+r.pred_movement+' '+pct+'%', 'badge err'));
+        else if(!isPredKnown(r)) name.append(node('span', 'TCN 미등록', 'badge'));
+        else if(isPredLowConf(r)) name.append(node('span', 'TCN '+pct+'%', 'badge warn'));
+        else name.append(node('span', 'TCN '+pct+'%', 'badge ok'));
+      }
+      const subParts = [period(r)];
+      if(r.confirmation_status==='rest_override') subParts.push('⚠ 휴식 교정됨');
+      else if(r.confirmation_status==='confirmed_movement_mismatch') subParts.push('⚠ 동작 불일치');
+      else if(r.confirmation_status==='confirmed_incomplete') subParts.push('⚠ 미완료');
+      else if(r.confirmation_status==='confirmed_count_mismatch') subParts.push('횟수 불일치');
+      else if(r.confirmation_status==='confirmed_exact') subParts.push('확정 일치');
+      else if(isRest(r) && restSourceLabels[r.rest_source]) subParts.push(restSourceLabels[r.rest_source]);
+      if(Number(r.tracking_boxes)===0) subParts.push('앵커없음');
+      if(brokenIds.has(r.id)) subParts.push('⚠ 재생실패');
+      name.append(node('small', subParts.join(' · ')));
+      b.append(node('strong',rowName(i)), name, node('span',labels[decision],tones[decision]));
+      b.onclick = () => {show(r,false);note('')};
+      list.append(b);
+    });
+  $('visible').textContent = s.day+' · '+(s.title||s.session_id)+' · '+filtered.length+'개 표시';
+  $('detail').textContent = s.note || '';
+  show(filtered.includes(preferred) ? preferred : filtered.find(isWaiting)||filtered[0]||null);
+}
+function selectSession(i,preferred){
+  sessionIndex = i;
+  $('session').value = String(i);
+  $('state').value = 'all';
+  populateMovementFilter(sessions[i]);
+  highlightSession(i,true);
+  $('list').scrollTop = 0;
+  render(preferred);
+  note('');
+}
+function step(offset){
+  const r = filtered[filtered.indexOf(current)+offset];
+  if(r){show(r);note('')}
+}
+function mark(value){
+  if(!current || (broken && value==='accept')) return;
+  lastBulkUndo = null;
+  const r = current, i = filtered.indexOf(r);
+  const status = rowName(sessions[sessionIndex].rows.indexOf(r))+'번 '+(value==='pending'?'보류':labels[value]);
+  if(decisions.get(r.id)!==value) setDirty(true);
+  decisions.set(r.id,value);
+  updateSession(sessionIndex);
+  showTotal();
+  const filter = $('state').value;
+  const pendingMode = filter==='all'||filter==='pending';
+  const next = filtered.slice(i+1).find(row => !pendingMode || isWaiting(row));
+  if(next){render(next);note(status);return}
+  if(pendingMode){
+    const visPos = visibleSessionIndices.indexOf(sessionIndex);
+    const j = visPos >= 0 ? visibleSessionIndices.slice(visPos + 1).find(idx => sessions[idx].rows.some(isWaiting)) : undefined;
+    if(j !== undefined){
+      selectSession(j);
+      note(status+' · 다음 운동으로 이동했습니다.');
+      return;
+    }
+  }
+  render(r);
+  note(status+' · 현재 목록의 끝입니다. 판정을 저장하세요.');
+}
+for(const key of Object.keys(labels)) $(key).onclick = () => mark(key);
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+$('advance').onclick = () => {
+  const pos = visibleSessionIndices.indexOf(sessionIndex);
+  if(pos >= 0 && pos + 1 < visibleSessionIndices.length) selectSession(visibleSessionIndices[pos + 1]);
+};
+$('session-filter').onchange = e => {
+  e.target.blur();
+  initSessions();
+  if(visibleSessionIndices.length) selectSession(sessionIndex);
+  else {
+    bulkPendingSnapshot = [];
+    populateMovementFilter(null);
+    render(null);
+  }
+};
+$('session').onchange = e => {e.target.blur();selectSession(Number(e.target.value))};
+$('state').onchange = e => {e.target.blur();render(current);note('')};
+$('movement-filter').onchange = e => {e.target.blur();render(current);note('')};
+$('relabel-select').onchange = e => {
+  const isCustom = e.target.value === '__custom__';
+  $('relabel-custom').hidden = !isCustom;
+  if(isCustom) $('relabel-custom').focus();
+};
+$('pred-apply').onclick = () => {
+  if(!current || !hasPred(current)) return;
+  applyRelabelValue(current.pred_movement);
+};
+$('relabel-apply').onclick = () => {
+  if(!current) return;
+  const selVal = $('relabel-select').value;
+  applyRelabelValue(selVal === '__custom__' ? $('relabel-custom').value : selVal);
+};
+$('relabel-reset').onclick = () => {
+  if(!current) return;
+  lastBulkUndo = null;
+  relabels.delete(current.id);
+  setDirty(true);
+  populateMovementFilter(sessions[sessionIndex]);
+  render(current);
+  note('원본 동작으로 되돌렸습니다.');
+};
+$('bulk-accept').onclick = () => {
+  bulkPendingSnapshot = bulkAcceptTargets(filtered, false).length ? filtered.filter(isWaiting) : [];
+  if(!bulkPendingSnapshot.length) return;
+  const counts = new Map();
+  let warnCnt = 0, predCnt = 0, unknownCnt = 0, brokenCnt = 0;
+  for(const r of bulkPendingSnapshot){
+    const m = effectiveMovement(r);
+    counts.set(m, (counts.get(m) || 0) + 1);
+    if(brokenIds.has(r.id)) brokenCnt++;
+    if(isWarn(r)) warnCnt++;
+    if(isPredReview(r)) predCnt++;
+    if(isPredUnknown(r)) unknownCnt++;
+  }
+  const sortedMovs = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  const movText = sortedMovs.slice(0, 5).map(([m, c]) => m + ' ' + c).join(', ') + (sortedMovs.length > 5 ? ' 외 ' + (sortedMovs.length - 5) + '종' : '');
+  $('bulk-summary').textContent = '현재 필터의 대기 구간 ' + bulkPendingSnapshot.length + '개 (' + movText + ')';
+  const flagsEl = $('bulk-flags');
+  if(brokenCnt || warnCnt || predCnt || unknownCnt){
+    const parts = [];
+    if(brokenCnt) parts.push('재생 실패 ' + brokenCnt + '건');
+    if(warnCnt) parts.push('경고 ' + warnCnt + '건');
+    if(predCnt) parts.push('AI 예측 불일치/저신뢰 ' + predCnt + '건');
+    if(unknownCnt) parts.push('모델 미등록 동작 ' + unknownCnt + '건');
+    flagsEl.textContent = '주의 항목 포함: ' + parts.join(' · ');
+    flagsEl.hidden = false;
+  }else{
+    flagsEl.hidden = true;
+  }
+  $('bulk-skip-flagged').checked = true;
+  updateBulkDialog();
+  $('bulk-dialog').showModal();
+};
+$('bulk-skip-flagged').onchange = updateBulkDialog;
+$('bulk-dialog').addEventListener('close', () => {
+  const dlg = $('bulk-dialog');
+  const action = dlg.returnValue;
+  dlg.returnValue = '';
+  if(action !== 'confirm') return;
+  const skipFlagged = $('bulk-skip-flagged').checked;
+  const targets = bulkAcceptTargets(bulkPendingSnapshot, skipFlagged);
+  if(!targets.length){note('일괄 채택할 대상이 없습니다.', true); return;}
+  lastBulkUndo = { sessionIndex, items: targets.map(r => [r.id, decisions.get(r.id)]) };
+  for(const r of targets) decisions.set(r.id, 'accept');
+  setDirty(true);
+  updateSession(sessionIndex);
+  showTotal();
+  render(current);
+  note(targets.length + '개 대기 구간을 일괄 채택했습니다. 잘못 채택했다면 "일괄 되돌리기"를 누르세요.');
+});
+$('undo-bulk').onclick = () => {
+  if(!lastBulkUndo) return;
+  const undo = lastBulkUndo;
+  const count = undo.items.length;
+  for(const [id, prev] of undo.items) decisions.set(id, prev);
+  lastBulkUndo = null;
+  setDirty(true);
+  updateSession(undo.sessionIndex);
+  if(undo.sessionIndex !== sessionIndex) updateSession(sessionIndex);
+  showTotal();
+  render(current);
+  note(count + '개 구간의 일괄 채택을 되돌렸습니다.');
+};
+$('toggle-box').onclick = () => {
+  showOverlay = !showOverlay;
+  drawOverlay();
+  controls();
+};
+$('speed').onchange = e => {e.target.blur();video.defaultPlaybackRate=video.playbackRate=Number(e.target.value)};
+video.onloadedmetadata = () => {video.playbackRate=Number($('speed').value); drawOverlay();};
+video.ontimeupdate = () => {
+  if(current && hasPadding(current)){
+    const total = Math.max(0.01, Number.isFinite(video.duration) && video.duration > 0 ? video.duration : clipDuration(current));
+    const pct = Math.max(0, Math.min(100, (video.currentTime / total) * 100));
+    $('playhead').style.left = pct.toFixed(2) + '%';
+  }
+  drawOverlay();
+};
+window.addEventListener('resize', drawOverlay);
+video.onplay = video.onpause = controls;
+video.onloadeddata = () => {
+  if(!current) return;
+  brokenIds.delete(current.id);
+  broken = false;
+  $('empty').hidden = true;
+  drawOverlay();
+  controls();
+};
+video.onerror = () => {
+  if(!current || !video.error) return;
+  brokenIds.add(current.id);
+  broken = true;
+  $('empty').hidden = false;
+  $('empty').textContent = '클립을 열 수 없습니다. 검수 화면과 영상이 원래 경로에 있는지 확인하세요.';
+  drawOverlay();
+  controls();
+};
+$('core').onclick = () => {
+  if(!current || broken || !hasPadding(current)) return;
+  video.currentTime = coreStart(current);
+};
+$('play').onclick = video.onclick = () => {
+  if(!current || broken) return;
+  if(video.paused) video.play().catch(()=>note('재생할 수 없습니다. 파일을 확인하세요.',true));
+  else video.pause();
+};
+document.onkeydown = e => {
+  if($('bulk-dialog').open) return;
+  if(e.metaKey || e.altKey || e.ctrlKey || e.repeat || e.isComposing || ['SELECT','INPUT'].includes(e.target.tagName)) return;
+  const key = {a:'accept',x:'reject',p:'pending',c:'core',b:'toggle-box',' ':'play',arrowleft:'prev',arrowright:'next'}[e.key.toLowerCase()];
+  if(key){e.preventDefault();$(key).click()}
+};
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  const relabelOut = Object.fromEntries(relabels);
+  for(const id of initialRelabeledIds){
+    if(!relabels.has(id)) relabelOut[id] = '';
+  }
+  const text = JSON.stringify({version:2,decisions:Object.fromEntries(decisions),relabels:relabelOut,relabels_complete:true},null,2);
+  a.href = URL.createObjectURL(new Blob([text],{type:'application/json'}));
+  a.download = 'motion-decisions.json';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+  lastBulkUndo = null;
+  setDirty(false);
+  controls();
+  note('판정 파일이 다운로드됐는지 확인하세요. 하단 명령으로 로컬 학습 자료에 반영할 수 있습니다.');
+};
+$('load').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if(!file) return;
+  try{
+    const data = JSON.parse(await file.text());
+    if(!data || typeof data!=='object' || Array.isArray(data)) throw Error();
+    const d = data.decisions;
+    if(data.version!==2 || !d || typeof d!=='object' || Array.isArray(d)) throw Error();
+    const entries = Object.entries(d);
+    if(entries.some(([,v])=>!['accept','reject','pending'].includes(v))) throw Error();
+    if(data.relabels_complete !== undefined && typeof data.relabels_complete !== 'boolean') throw Error();
+    const hasRelabels = data.relabels !== undefined && data.relabels !== null;
+    if(hasRelabels){
+      if(typeof data.relabels !== 'object' || Array.isArray(data.relabels)) throw Error();
+      if(Object.entries(data.relabels).some(([,v])=>typeof v !== 'string')) throw Error();
+    }
+    const known = entries.filter(([id])=>decisions.has(id));
+    if(!known.length) throw Error();
+    const relabelUpdates = [];
+    let relabelConflicts = 0;
+    const seenRel = new Set();
+    if(hasRelabels){
+      for(const [id,v] of Object.entries(data.relabels)){
+        if(!decisions.has(id)) continue;
+        seenRel.add(id);
+        const cleaned = canonicalMovement(v);
+        const orig = canonicalMovement(origMovement(rowById.get(id)));
+        const target = (!cleaned || cleaned === orig) ? '' : cleaned;
+        const cur = canonicalMovement(relabels.get(id) || '');
+        if(cur !== target){
+          relabelUpdates.push([id, target]);
+          if(cur !== '' || decisions.get(id) !== 'pending') relabelConflicts++;
+        }
+      }
+    }
+    if(data.relabels_complete === true){
+      for(const [id] of known){
+        if(seenRel.has(id)) continue;
+        const cur = canonicalMovement(relabels.get(id) || '');
+        if(cur !== ''){
+          relabelUpdates.push([id, '']);
+          relabelConflicts++;
+        }
+      }
+    }
+    const decisionConflicts = known.filter(([id,v])=>decisions.get(id)!=='pending' && decisions.get(id)!==v).length;
+    if((dirty || decisionConflicts || relabelConflicts) && !confirm('같은 구간은 파일의 판정·교정으로 바뀝니다. 기존 판정 '+decisionConflicts+'개 · 종목 교정 '+relabelConflicts+'개가 변경됩니다. 계속할까요?')) return;
+    for(const [id,v] of known) decisions.set(id,v);
+    for(const [id,target] of relabelUpdates){
+      if(!target) relabels.delete(id);
+      else relabels.set(id, target);
+    }
+    const relabelApplied = relabelUpdates.length;
+    lastBulkUndo = null;
+    initSessions();
+    showTotal();
+    selectSession(startIndex());
+    setDirty(true);
+    note(known.length+'개 판정 적용'+(relabelApplied?' · 교정 '+relabelApplied+'건':'')+' · 다른 자료의 ID '+(entries.length-known.length)+'개 건너뜀 · 전체 판정을 다시 저장하세요.');
+  }catch{
+    note('판정 파일 형식이나 샘플 ID를 확인하세요. 기존 판정은 유지됩니다.',true);
+  }
+};
+window.onbeforeunload = e => {if(dirty){e.preventDefault();e.returnValue=''}};
+initSessions();
+showTotal();
+selectSession(sessionIndex);
+</script>
+</body>
+</html>

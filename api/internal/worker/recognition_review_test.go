@@ -232,7 +232,23 @@ var _ = Describe("recognition review helpers", func() {
 	})
 })
 
-var _ = Describe("HandleRecognitionReviewTask", func() {
+var _ = Describe("executeRecognitionBatch", func() {
+	var w Worker
+	It("stops before changing the next batch when a delivery is cancelled", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		batch := recognitionreview.Batch{ID: 2, Status: "QUEUED"}
+		attempt := recognitionReviewAttempt{
+			run:  &db.RecognitionReviewRun{ID: 1},
+			byID: map[int]*recognitionreview.Batch{batch.ID: &batch},
+		}
+		Expect(w.executeRecognitionBatch(ctx, &attempt, batch.ID)).To(MatchError(context.Canceled))
+		Expect(batch.Status).To(Equal("QUEUED"))
+		Expect(batch.Attempts).To(BeZero())
+	})
+})
+
+var _ = Describe("HandleRecognitionReviewTask", Ordered, ContinueOnFailure, func() {
 	const base = "https://recognition.test"
 	var conn *gorm.DB
 	var w *Worker
@@ -244,9 +260,8 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 	var inspector *asynq.Inspector
 	var snapshot recognitionreview.Snapshot
 
-	BeforeEach(func() {
+	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
-		testhelpers.CleanupDB(conn)
 		geminiTransport = testhelpers.NewMockTransport()
 		storageTransport = testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
@@ -255,9 +270,15 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 		Expect(err).NotTo(HaveOccurred())
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
-		testhelpers.FlushRedis()
-
+		DeferCleanup(inspector.Close)
+		DeferCleanup(queue.Close)
 		w = NewWorker(conn, storageClient, "test-bucket", client, queue, zap.NewNop())
+	})
+	BeforeEach(func() {
+		testhelpers.CleanupDB(conn)
+		testhelpers.FlushRedis()
+		geminiTransport.Reset()
+		storageTransport.Reset()
 		profile = testhelpers.CreateProfile(conn, &db.Profile{})
 		session = testhelpers.CreateSession(conn, &db.Session{ProfileID: profile.ID, SessionID: "WOD-20261028-01JRECOGNITIONREVIEW00", WorkoutType: "wod"})
 		p := workoutprogress.Progress{Version: 1, Clock: "media", SourceVersion: "test-source", Intervals: []workoutprogress.Interval{{ID: "one", Start: 0.2, End: 0.8, Activity: "exercise", Movement: "Deadlift", ObservationRefs: []string{"segment-1:interval-0"}, RepEvents: []activity.Observation{{Movement: "Deadlift", Unit: "reps", Start: 0.2, End: 0.4, Complete: true, Evidence: "original visible cycle"}}}}, Unassessed: []workoutprogress.Gap{}}
@@ -274,8 +295,6 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pending).To(BeEmpty())
 		}
-		Expect(inspector.Close()).To(Succeed())
-		Expect(queue.Close()).To(Succeed())
 	})
 	seedRun := func(batches []recognitionreview.Batch) db.RecognitionReviewRun {
 		snapshotRaw, _ := json.Marshal(snapshot)
@@ -363,6 +382,48 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 		Expect(storageTransport.Requests()).To(BeEmpty())
 		Expect(string(saved.Batches)).NotTo(ContainSubstring("gemini_file_name"))
 	})
+	It("rejects duplicate batch IDs before downloading or charging for ambiguous work", func() {
+		batches := newBatches()
+		run := seedRun(append(batches, batches[0]))
+		task, err := NewRecognitionReviewTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleRecognitionReviewTask(context.Background(), task)).To(Succeed())
+		Expect(readRun(run.ID).Status).To(Equal(db.RecognitionReviewStatusFailed))
+		Expect(storageTransport.Requests()).To(BeEmpty())
+		Expect(geminiTransport.Requests()).To(BeEmpty())
+	})
+	It("resumes the pending batch by its stored ID and preserves prior findings", func() {
+		batches := newBatches()
+		batches[0].ID = 7
+		completed := batches[0]
+		completed.ID = 3
+		completed.Status = "COMPLETED"
+		completed.Attempts = 1
+		completed.Findings = []recognitionreview.Finding{recognitionTestFinding(0.2, 0.4)}
+		run := seedRun(append([]recognitionreview.Batch{completed}, batches...))
+		Expect(conn.Model(&run).Update("status", db.RecognitionReviewStatusRunning).Error).To(Succeed())
+		reply, err := json.Marshal(map[string]any{
+			"findings": []recognitionreview.Finding{recognitionTestFinding(0.05, 0.3)},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		seedVideoAndCall(run, string(reply), http.StatusOK)
+		task, err := NewRecognitionReviewTask(run.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(w.HandleRecognitionReviewTask(context.Background(), task)).To(Succeed())
+		saved := readRun(run.ID)
+		Expect(saved.Status).To(Equal(db.RecognitionReviewStatusCompleted))
+		var results []recognitionreview.Batch
+		Expect(json.Unmarshal(saved.Batches, &results)).To(Succeed())
+		Expect(results).To(HaveLen(2))
+		Expect(results[0]).To(Equal(completed))
+		Expect(results[1].ID).To(Equal(7))
+		Expect(results[1].Attempts).To(Equal(1))
+		Expect(results[1].Status).To(Equal("COMPLETED"))
+		var keys []string
+		Expect(conn.Model(&db.TokenUsage{}).Where("session_id = ? AND task_type = ?", session.SessionID, TypeRecognitionReview).
+			Pluck("request_key", &keys).Error).To(Succeed())
+		Expect(keys).To(ConsistOf(fmt.Sprintf("recognition-review:%d:batch:7:attempt:1", run.ID)))
+	})
 	It("retries failed cleanup without repeating a completed paid diagnostic call", func() {
 		run := seedRun(newBatches())
 		reply, _ := json.Marshal(map[string]any{"findings": []recognitionreview.Finding{recognitionTestFinding(0.05, 0.3)}})
@@ -381,6 +442,9 @@ var _ = Describe("HandleRecognitionReviewTask", func() {
 		saved = readRun(run.ID)
 		Expect(saved.Status).To(Equal("COMPLETED"))
 		Expect(*saved.TotalTokens).To(Equal(int64(18)))
+		var cleaned []recognitionreview.Batch
+		Expect(json.Unmarshal(saved.Batches, &cleaned)).To(Succeed())
+		Expect(cleaned[0].Error).To(BeEmpty())
 	})
 	It("preserves completed batches and marks an invalid remaining diagnosis as partial after final retry", func() {
 		batches := newBatches()

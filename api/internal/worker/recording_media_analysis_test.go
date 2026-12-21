@@ -66,7 +66,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 		})
 		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{
 			RunID: run.ID, SourceObject: merged, SourceGeneration: run.MergedGeneration,
-			PresetVersion: recordingAnalysisPreset, State: "READY",
+			PresetVersion: RecordingAnalysisPreset, State: "READY",
 			OutputObject:     fmt.Sprintf("videos/%d/%s/derived/analysis/%d/prepared.mp4", profile.ID, sid, run.ID),
 			OutputGeneration: 52, OutputBytes: 512,
 		})
@@ -86,6 +86,36 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 		Expect(current.State).To(Equal("COMPLETED"))
 		Expect(current.AnalysisAttempts).To(BeZero())
 		Expect(current.LeaseToken).To(BeEmpty())
+	})
+
+	It("recovers only a poll when the first worker exits after reserving a batch", func() {
+		run, prep, payload := preparedRun("ANALYZING")
+		const token = "initial-analysis"
+		Expect(database.Model(&run).Updates(map[string]any{
+			"lease_token": token, "lease_expires_at": time.Now().Add(time.Minute),
+		}).Error).To(Succeed())
+		guarded, done, err := w.recordingMediaContext(ctx, run, "recording_media_runs", run.ID, token)
+		Expect(err).NotTo(HaveOccurred())
+		plan := &pass2BatchState{Jobs: []pass2Job{{Deadline: time.Now().Add(time.Minute)}}}
+		err = w.scopedSessionWorker(guarded).savePass2Batch(guarded, payload, &prep, plan, nil)
+		done()
+		Expect(err).NotTo(HaveOccurred())
+
+		// The worker died before it could schedule a poll or advance the dispatch version.
+		Expect(database.Model(&run).Update("lease_expires_at", time.Now().Add(-time.Minute)).Error).To(Succeed())
+		var current db.RecordingMediaRun
+		Expect(database.First(&current, run.ID).Error).To(Succeed())
+		Expect(current.State).To(Equal(recordingPass2State))
+		Expect(current.NextAttemptAt).To(BeNil())
+		Expect(current.DispatchVersion).To(Equal(payload.MediaDispatchVersion))
+		Expect(w.recoverRecordingVideoAnalysis(ctx, current)).To(Succeed())
+		id := recordingAnalysisTaskID(run.ID, prep.ID, current.DispatchVersion+1)
+		info, err := inspector.GetTaskInfo(RecordingPass2QueueName, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Type).To(Equal(TypeRecordingPass2Poll))
+		Expect(info.State).To(Equal(asynq.TaskStatePending))
+		_, err = inspector.GetTaskInfo("default", id)
+		Expect(err).To(Or(MatchError(asynq.ErrQueueNotFound), MatchError(asynq.ErrTaskNotFound)))
 	})
 
 	It("publishes a history failure when missing AI deliveries exhaust their attempt budget", func() {

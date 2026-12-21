@@ -163,7 +163,7 @@ func AnalyzeChunkVideo(
 		callCtx,
 		localFilePath,
 		prepared.Prompt,
-		gemini.ModelHydrogen4,
+		gemini.DefaultLightModel,
 		prepared.TrackingImages,
 	)
 

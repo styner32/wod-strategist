@@ -31,6 +31,10 @@ var ModelPricing = map[string]ModelRate{
 		PromptPerMillion:    1.50,
 		CandidatePerMillion: 7.50,
 	},
+	gemini.ModelHelium: {
+		PromptPerMillion:    1.50,
+		CandidatePerMillion: 7.50,
+	},
 	// Historical ledger rates retained for existing token_usages rows.
 	"gemini-4-argon": {
 		PromptPerMillion:    4.00,
@@ -82,6 +86,8 @@ func GetModelRate(model string) ModelRate {
 	}
 	// Fallbacks for known prefixes/suffixes
 	switch {
+	case strings.HasPrefix(normalized, gemini.ModelHelium+"-"):
+		return ModelPricing[gemini.ModelHelium]
 	case strings.Contains(normalized, "hydrogen"):
 		return ModelPricing[gemini.ModelHydrogen4]
 	case strings.Contains(normalized, "carbon"):
@@ -144,6 +150,9 @@ func IsBatchTaskType(taskType string) bool {
 }
 
 type BreakdownItem struct {
+	// ModelTokens is populated on task rows so callers can attribute mixed routes.
+	ModelTokens map[string]int64 `json:"model_tokens,omitempty"`
+
 	UnpricedCalls   int64   `json:"unpriced_calls"`
 	ThinkingTokens  int64   `json:"thinking_tokens"`
 	ToolUseTokens   int64   `json:"tool_use_tokens"`
@@ -216,6 +225,7 @@ func CalculateSessionCost(sessionID string, usages []db.TokenUsage) SessionCostR
 	var thinking, tool, cached, unmeasured, unpriced int64
 
 	type keyStats struct {
+		modelTokens                                  map[string]int64
 		thinking, tool, cached, unmeasured, unpriced int64
 		promptTokens                                 int64
 		candidateTokens                              int64
@@ -254,12 +264,18 @@ func CalculateSessionCost(sessionID string, usages []db.TokenUsage) SessionCostR
 		totalTokens += tot
 		totalUSD += usd
 
+		normModel := strings.ToLower(strings.TrimSpace(u.Model))
+		if normModel == "" {
+			normModel = "unknown"
+		}
+
 		// Task breakdown
 		if _, exists := byTask[u.TaskType]; !exists {
-			byTask[u.TaskType] = &keyStats{}
+			byTask[u.TaskType] = &keyStats{modelTokens: make(map[string]int64)}
 			taskKeys = append(taskKeys, u.TaskType)
 		}
 		ts := byTask[u.TaskType]
+		ts.modelTokens[normModel] += tot
 		ts.promptTokens += p
 		ts.candidateTokens += c
 		ts.totalTokens += tot
@@ -271,10 +287,6 @@ func CalculateSessionCost(sessionID string, usages []db.TokenUsage) SessionCostR
 		ts.unpriced += unknownPrice
 
 		// Model breakdown
-		normModel := strings.ToLower(strings.TrimSpace(u.Model))
-		if normModel == "" {
-			normModel = "unknown"
-		}
 		if _, exists := byModel[normModel]; !exists {
 			byModel[normModel] = &keyStats{}
 			modelKeys = append(modelKeys, normModel)
@@ -296,7 +308,13 @@ func CalculateSessionCost(sessionID string, usages []db.TokenUsage) SessionCostR
 		s := byTask[k]
 		costUSD := RoundUSD(s.costUSD)
 		costKRW := RoundKRW(costUSD * KRWPerUSD)
-		taskItems = append(taskItems, BreakdownItem{ThinkingTokens: s.thinking, ToolUseTokens: s.tool, CachedTokens: s.cached, UnmeasuredCalls: s.unmeasured, UnpricedCalls: s.unpriced,
+		taskItems = append(taskItems, BreakdownItem{
+			ModelTokens:     s.modelTokens,
+			ThinkingTokens:  s.thinking,
+			ToolUseTokens:   s.tool,
+			CachedTokens:    s.cached,
+			UnmeasuredCalls: s.unmeasured,
+			UnpricedCalls:   s.unpriced,
 			Key:             k,
 			PromptTokens:    s.promptTokens,
 			CandidateTokens: s.candidateTokens,

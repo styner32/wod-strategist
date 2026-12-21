@@ -11,6 +11,7 @@ import (
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/sensor"
 )
 
@@ -402,9 +403,22 @@ func sameOptionalTimelineValue(a, b *sensor.TimelineValue) bool {
 	return sameTimelineValue(*a, *b)
 }
 
-func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAgenticRunID, want string) (bool, error) {
+func (batch EnrichmentProgress) highlightLabel(index int) string {
+	item := batch.Items[index]
+	label := fmt.Sprintf("highlight %d", index)
+	if h := item.Highlight; h != nil {
+		label += fmt.Sprintf(" start=%q end=%q", h.Start, h.End)
+	}
+	if item.ValidationCode != "" {
+		label += fmt.Sprintf(" validation_code=%q", item.ValidationCode)
+	}
+	return label
+}
+
+func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAgenticRunID, want, wantModel string) (bool, error) {
+	strict := want != "" || wantModel != ""
 	if !enabled {
-		if want != "" {
+		if strict {
 			return false, fmt.Errorf("agentic enrichment is disabled")
 		}
 		return true, nil
@@ -413,29 +427,80 @@ func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAg
 	case "pending", "preparing", "running", "stale":
 		return false, nil
 	}
-	if want == "" {
+	if !strict {
 		// The base summary may still be visible while observations are incorporated.
 		needsFinalSummary := batch.Status == "completed" || batch.Status == "partial"
 		return !needsFinalSummary || linkedAgenticRunID == batch.RunID, nil
 	}
 	if batch.Status != "completed" {
-		return false, fmt.Errorf("enrichment %s: unexpected status %q", batch.RunID, batch.Status)
+		var details strings.Builder
+		for i, item := range batch.Items {
+			if item.Status == "failed" {
+				fmt.Fprintf(&details, "; %s failed", batch.highlightLabel(i))
+			}
+		}
+		return false, fmt.Errorf("enrichment %s: unexpected status %q%s", batch.RunID, batch.Status, details.String())
 	}
 	if strings.TrimSpace(batch.RunID) == "" || len(batch.Items) == 0 {
 		return false, fmt.Errorf("completed enrichment requires run_id and at least one highlight")
 	}
-	if batch.ExecutionBackend != want {
+	if want != "" && batch.ExecutionBackend != want {
 		return false, fmt.Errorf("enrichment %s used backend %q, expected %q", batch.RunID, batch.ExecutionBackend, want)
 	}
 	if batch.CleanupFailed {
 		return false, fmt.Errorf("enrichment %s cleanup failed", batch.RunID)
 	}
+	if wantModel != "" && (batch.Model != wantModel || batch.Thinking != gemini.HighlightAgenticThinkingLevel || batch.Resolution != "LOW") {
+		return false, fmt.Errorf("agentic settings %q/%q/%q, expected %s/%s/LOW", batch.Model, batch.Thinking, batch.Resolution, wantModel, gemini.HighlightAgenticThinkingLevel)
+	}
+	observed := false
 	for i, item := range batch.Items {
 		if item.Status != "completed" {
-			return false, fmt.Errorf("enrichment %s highlight %d: unexpected status %q", batch.RunID, i, item.Status)
+			return false, fmt.Errorf("enrichment %s %s: unexpected status %q", batch.RunID, batch.highlightLabel(i), item.Status)
+		}
+		if wantModel != "" {
+			if item.Metrics == nil || item.Metrics.Mode != "AGENTIC" {
+				return false, fmt.Errorf("highlight %d missing AGENTIC mode", i)
+			}
+			observed = observed || item.Metrics.AgenticObserved
 		}
 	}
+	if wantModel != "" && !observed {
+		return false, fmt.Errorf("no highlight observed an agentic media tool call and response")
+	}
 	return !batch.CleanupPending && linkedAgenticRunID == batch.RunID, nil
+}
+
+func validateModelUsage(tokens map[string]map[string]int64, want string) error {
+	var ordinary, agentic int64
+	for task, models := range tokens {
+		for model, total := range models {
+			if (model == gemini.ModelHydrogen4 || model == gemini.ModelHelium) && model != want {
+				return fmt.Errorf("%s used %s, expected %s", task, model, want)
+			}
+			switch strings.TrimSuffix(task, ":batch") {
+			case "highlight:agentic":
+				if model != want {
+					return fmt.Errorf("%s used %s, expected %s", task, model, want)
+				}
+				agentic += total
+			case "video:wod-start", "video:index", "video:triage", "highlight:verify":
+				if model != want {
+					return fmt.Errorf("%s used %s, expected %s", task, model, want)
+				}
+				ordinary += total
+			case "chunk:analysis", "activity:review", "video:segment":
+				// OpenAI frame grids and Carbon deep segments are still valid.
+				if model == want {
+					ordinary += total
+				}
+			}
+		}
+	}
+	if ordinary <= 0 || agentic <= 0 {
+		return fmt.Errorf("insufficient %s usage evidence: ordinary=%d agentic=%d tokens", want, ordinary, agentic)
+	}
+	return nil
 }
 
 func validateActivityResult(rows []db.ChunkAnalysisResult, summary activity.Summary) (bool, error) {

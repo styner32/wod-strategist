@@ -107,8 +107,9 @@ paused, never-played video.
 - `VideoTransportBar` renders directly beneath the player with a mini timeline scrubber
   (chunk interval bands + highlight markers), step seek buttons (`±1s`, `±5s`, `±10s`, or `±5s` on mobile/`docked`),
   play/pause, playback rate (`0.5x`–`2x`, inside `"영상 재생 옵션"` on mobile and omitted when `docked`),
-  responsive `optionsSlot` (for video kind selection on desktop inline and mobile options), and keyboard shortcuts
+  responsive `optionsSlot` (for video kind selection on desktop inline and mobile options; `encoded` is removed, `merged` is always default, and `Guided`/`hardsubbed` is shown only once available while manual generation/download lives in `GuidedVideoStatus`), and keyboard shortcuts
   (`←/→` ±5s, `Shift+←/→` ±1s, `J/L` ±10s, `K` play/pause, suppressed when typing inside interactive controls).
+- `VideoFeedbackList` renders directly beneath `VideoTransportBar` when undocked (`!isDocked`), merging realtime chunk feedback (`media_start_secs`/`media_end_secs` only, preferring valid `contextual_coaching`, plus `capture_assessment` advice) with post-hoc `highlight_segments` outcomes (`관찰 · 좋음`, `관찰 · 아쉬움`, `관찰 · 피로` + concise fact, excluding neutral events, confidence, verified flags, scores, and final evaluation prose) via `shared/videoFeedbackTimeline.ts`. It highlights all simultaneous active items, locks row seeks on non-original videos, and keeps auto-follow scrolling strictly inside its own `listRef.scrollTop` container (never calling `scrollIntoView()`).
 - Tab panels remain mounted with `hidden`, preserving performance editor drafts,
   query polling budgets and the player's playback position. Keyboard arrows/Home/End
   select and focus tabs. Do not place a second main player in each tab.

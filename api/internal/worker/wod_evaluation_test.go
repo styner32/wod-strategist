@@ -86,6 +86,178 @@ var _ = Describe("decodeWODEvidenceList", func() {
 	})
 })
 
+var _ = Describe("synthesizeWODWithProgress observation coverage", func() {
+	makeWorker := func(transport *testhelpers.MockTransport) *Worker {
+		client := newTestGeminiClient(transport, func(opts *gemini.Options) {
+			opts.APIKey = "test"
+		})
+		return &Worker{
+			GeminiClient: client,
+			logger:       zap.NewNop(),
+		}
+	}
+
+	makeSet := func(id string, from, to float64) workoutprogress.Interval {
+		return workoutprogress.Interval{
+			ID:       id,
+			Start:    from,
+			End:      to,
+			Activity: "exercise",
+			Movement: "Power Clean",
+			RepEvents: []activity.Observation{
+				{
+					Movement: "Power Clean",
+					Unit:     "reps",
+					Start:    from + 1,
+					End:      from + 3,
+					Complete: true,
+					Evidence: "complete rep",
+				},
+			},
+			FormObservations: []workoutprogress.Observation{
+				{Start: from + 1, End: from + 3, Evidence: "stable catch"},
+			},
+			PaceObservations: []workoutprogress.Observation{
+				{Start: from + 1, End: from + 3, Evidence: "steady pace"},
+			},
+		}
+	}
+
+	It("keeps partial evidence_status while returning scores, end_seconds, and continuous coverage for confirmed start", func() {
+		transport := testhelpers.NewMockTransport()
+		mockGeminiTextSuccess(transport, `{
+			"form": 80,
+			"intensity": 60,
+			"consistency": 90,
+			"movements": {"Power Clean": {"form": 80, "intensity": 60}},
+			"summary": "98.8% 구간을 관찰했습니다."
+		}`)
+		w := makeWorker(transport)
+
+		progress := workoutprogress.Build(
+			[]workoutprogress.Interval{makeSet("early", 10, 60), makeSet("late", 61.2, 110)},
+			[]workoutprogress.Gap{{Start: 60, End: 61.2, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		evidence := []wodSegmentEvidence{
+			{TargetConfirmed: true, Movement: "Power Clean", StartSecs: 10, EndSecs: 60, Pace: []string{"early pace"}},
+			{TargetConfirmed: true, Movement: "Power Clean", StartSecs: 61.2, EndSecs: 110, Pace: []string{"late pace"}},
+		}
+		start := 10.0
+
+		raw := w.synthesizeWODWithProgress(
+			context.Background(),
+			VideoAnalysisPayload{WorkoutType: "wod"},
+			wodeval.Start{Seconds: &start, Status: "confirmed"},
+			evidence,
+			true,
+			progress,
+			"",
+			func(string, *gemini.TokenUsage) {},
+		)
+
+		score, ok := wodeval.Decode(raw)
+		Expect(ok).To(BeTrue())
+		Expect(score.EvidenceStatus).To(Equal("partial"))
+		Expect(score.Form).To(HaveValue(Equal(80)))
+		Expect(score.Intensity).To(HaveValue(Equal(60)))
+		Expect(score.Consistency).To(HaveValue(Equal(90)))
+		Expect(score.Overall).To(HaveValue(Equal(76)))
+		Expect(score.WODStart.EndSeconds).To(HaveValue(Equal(110.0)))
+		Expect(score.ObservationCoverage).To(HaveValue(BeNumerically("~", 0.988, 1e-9)))
+		Expect(score.ObservedSeconds).To(HaveValue(BeNumerically("~", 98.8, 1e-9)))
+		Expect(score.UnobservedSeconds).To(HaveValue(BeNumerically("~", 1.2, 1e-9)))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("returns scores and coverage when WOD start is unresolved while keeping training load window invalid", func() {
+		transport := testhelpers.NewMockTransport()
+		mockGeminiTextSuccess(transport, `{
+			"form": 80,
+			"intensity": 60,
+			"consistency": 90,
+			"movements": {"Power Clean": {"form": 80, "intensity": 60}},
+			"summary": "시작 시점은 미확정입니다."
+		}`)
+		w := makeWorker(transport)
+
+		progress := workoutprogress.Build(
+			[]workoutprogress.Interval{makeSet("early", 0, 50), makeSet("late", 51.2, 100)},
+			[]workoutprogress.Gap{{Start: 50, End: 51.2, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		evidence := []wodSegmentEvidence{
+			{TargetConfirmed: true, Movement: "Power Clean", StartSecs: 0, EndSecs: 50, Pace: []string{"early pace"}},
+			{TargetConfirmed: true, Movement: "Power Clean", StartSecs: 51.2, EndSecs: 100, Pace: []string{"late pace"}},
+		}
+
+		raw := w.synthesizeWODWithProgress(
+			context.Background(),
+			VideoAnalysisPayload{WorkoutType: "wod"},
+			wodeval.Start{Status: "unresolved", Source: "video"},
+			evidence,
+			true,
+			progress,
+			"",
+			func(string, *gemini.TokenUsage) {},
+		)
+
+		score, ok := wodeval.Decode(raw)
+		Expect(ok).To(BeTrue())
+		Expect(score.EvidenceStatus).To(Equal("partial"))
+		Expect(score.WODStart.Status).To(Equal("unresolved"))
+		Expect(score.WODStart.EndSeconds).To(BeNil())
+		Expect(wodeval.ValidWindow(score.WODStart)).To(BeFalse())
+		Expect(score.Intensity).To(HaveValue(Equal(60)))
+		Expect(score.Consistency).To(HaveValue(Equal(90)))
+		Expect(score.Overall).To(HaveValue(Equal(76)))
+		Expect(score.ObservationCoverage).To(HaveValue(BeNumerically("~", 0.988, 1e-9)))
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	It("withholds consistency and overall when partial coverage has only a single non-comparable observation", func() {
+		transport := testhelpers.NewMockTransport()
+		mockGeminiTextSuccess(transport, `{
+			"form": 80,
+			"intensity": 60,
+			"consistency": 90,
+			"movements": {"Power Clean": {"form": 80, "intensity": 60}},
+			"summary": "단일 관찰"
+		}`)
+		w := makeWorker(transport)
+
+		progress := workoutprogress.Build(
+			[]workoutprogress.Interval{makeSet("only", 0, 50)},
+			[]workoutprogress.Gap{{Start: 50, End: 55, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		evidence := []wodSegmentEvidence{
+			{TargetConfirmed: true, Movement: "Power Clean", StartSecs: 0, EndSecs: 55, Pace: []string{"single pace"}},
+		}
+		start := 0.0
+
+		raw := w.synthesizeWODWithProgress(
+			context.Background(),
+			VideoAnalysisPayload{WorkoutType: "wod"},
+			wodeval.Start{Seconds: &start, Status: "confirmed"},
+			evidence,
+			true,
+			progress,
+			"",
+			func(string, *gemini.TokenUsage) {},
+		)
+
+		score, ok := wodeval.Decode(raw)
+		Expect(ok).To(BeTrue())
+		Expect(score.Form).To(HaveValue(Equal(80)))
+		Expect(score.Intensity).To(HaveValue(Equal(60)))
+		Expect(score.Consistency).To(BeNil())
+		Expect(score.Overall).To(BeNil())
+		Expect(score.ObservationCoverage).To(HaveValue(BeNumerically("~", 0.9091, 1e-9)))
+		Expect(transport.Verify()).To(Succeed())
+	})
+})
+
 var _ = Describe("WOD full-session evaluation", Ordered, ContinueOnFailure, func() {
 	var (
 		conn      *gorm.DB

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
 	"google.golang.org/api/cloudtasks/v2"
+	"google.golang.org/api/run/v2"
 )
 
 func main() {
@@ -36,32 +38,55 @@ func main() {
 	}
 	defer logger.Sync()
 
+	if err := runWorker(cfg); err != nil {
+		logger.Log.Fatal("Worker failed", zap.String("worker_mode", cfg.WorkerMode), zap.Error(err))
+	}
+}
+
+func runWorker(cfg config.Worker) error {
+	ctx := context.Background()
+	process := "worker"
+	if cfg.WorkerMode == config.WorkerModeMergeJob {
+		// Leave time for failure publication before Cloud Run's 60-minute cutoff.
+		signalCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		jobCtx, cancel := context.WithTimeout(signalCtx, 58*time.Minute)
+		defer cancel()
+		ctx = jobCtx
+		process = cfg.WorkerMode
+	}
+
 	// Initialize Database
 	dbConn, err := db.ConnectWithPool(cfg.DatabaseURL, db.PoolConfig{
 		MaxOpenConns: cfg.DBMaxOpenConns,
 		MaxIdleConns: cfg.DBMaxIdleConns,
 	})
 	if err != nil {
-		logger.Log.Fatal("Failed to connect to database", zap.Error(err))
+		return fmt.Errorf("connect to database: %w", err)
 	}
-	poolCtx, cancelPoolReporter := context.WithCancel(context.Background())
+	poolCtx, cancelPoolReporter := context.WithCancel(ctx)
 	defer cancelPoolReporter()
 	if sqlDB, sqlErr := dbConn.DB(); sqlErr == nil {
 		defer sqlDB.Close()
-		db.StartPoolStatsReporter(poolCtx, sqlDB, logger.Log, "worker", db.PoolStatsReportInterval)
+		db.StartPoolStatsReporter(poolCtx, sqlDB, logger.Log, process, db.PoolStatsReportInterval)
 	}
-	// db.Migrate() // Migration can be done in API server or a separate job, but usually safe to run here too if idempotent
+	storageClient, err := storage.NewClient(ctx, cfg.GCSBucketName)
+	if err != nil {
+		return fmt.Errorf("create storage client: %w", err)
+	}
+	if cfg.WorkerMode == config.WorkerModeMergeJob {
+		logger.Log.Info("Starting recording merge job",
+			zap.Uint("run_id", cfg.MergeRunID),
+			zap.Int64("dispatch_version", cfg.MergeDispatchVersion))
+		w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, nil, nil, logger.Log)
+		return w.RunMergeJob(ctx, cfg.MergeRunID, cfg.MergeDispatchVersion)
+	}
 
 	// Initialize Redis Connection for Asynq
 	redisAddr := cfg.RedisURL
 	redisOpt := asynq.RedisClientOpt{Addr: redisAddr, DB: 5} // Use DB 5 for Asynq tasks
 
 	logger.Log.Info("Redis connection established", zap.String("redis_addr", redisAddr))
-
-	storageClient, err := storage.NewClient(context.Background(), cfg.GCSBucketName)
-	if err != nil {
-		logger.Log.Fatal("Failed to create storage client", zap.Error(err))
-	}
 
 	geminiClient, err := gemini.NewClientWithOptions(context.Background(), logger.Log, gemini.Options{
 		APIKey:             cfg.GeminiAPIKey,
@@ -83,21 +108,22 @@ func main() {
 	// Recovery and in-flight enrichment runs outlive their producer flags.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" ||
 		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
-		cfg.CloudTasksHardSubQueuePath != "" {
+		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
 		}
 		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
-			EnabledTypes:        cfg.CloudTasksEnabledTypes,
-			QueuePath:           cfg.CloudTasksQueuePath,
-			SensorQueuePath:     cfg.CloudTasksSensorQueuePath,
-			SummaryQueuePath:    cfg.CloudTasksSummaryQueuePath,
-			EnrichmentQueuePath: cfg.CloudTasksEnrichmentQueuePath,
-			HardSubQueuePath:    cfg.CloudTasksHardSubQueuePath,
-			TargetURL:           cfg.CloudTasksTargetURL,
-			ServiceAccount:      cfg.CloudTasksServiceAccount,
-			Logger:              logger.Log,
+			EnabledTypes:          cfg.CloudTasksEnabledTypes,
+			QueuePath:             cfg.CloudTasksQueuePath,
+			SensorQueuePath:       cfg.CloudTasksSensorQueuePath,
+			SummaryQueuePath:      cfg.CloudTasksSummaryQueuePath,
+			EnrichmentQueuePath:   cfg.CloudTasksEnrichmentQueuePath,
+			HardSubQueuePath:      cfg.CloudTasksHardSubQueuePath,
+			PrepareChunkQueuePath: cfg.CloudTasksPrepareChunkQueuePath,
+			TargetURL:             cfg.CloudTasksTargetURL,
+			ServiceAccount:        cfg.CloudTasksServiceAccount,
+			Logger:                logger.Log,
 		})
 		logger.Log.Info("Cloud Tasks routing configured",
 			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
@@ -106,6 +132,7 @@ func main() {
 			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
 			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
 			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
+			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -173,11 +200,21 @@ func main() {
 	if cfg.WorkerMode == config.WorkerModeHTTP {
 		runHTTPWorker(cfg, w, quit)
 		logger.Log.Info("Worker exiting")
-		return
+		return nil
 	}
 
+	// Previously routed merges still need the Job client after producer rollback.
+	if cfg.MergeJobName != "" {
+		w.MergeJobClient, err = run.NewService(ctx)
+		if err != nil {
+			return fmt.Errorf("create Cloud Run Jobs client: %w", err)
+		}
+		w.MergeJobName = cfg.MergeJobName
+		w.MergeJobEnabled = cfg.MergeJobEnabled
+	}
 	runAsynqWorker(cfg, redisOpt, w, queueClient, quit)
 	logger.Log.Info("Worker exiting")
+	return nil
 }
 
 func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
@@ -221,6 +258,8 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 		redisOpt,
 		asynq.Config{
 			Concurrency: cfg.Concurrency,
+			// Only revisions that understand the saved Pass 2 plan consume polls.
+			Queues: map[string]int{"default": 1, worker.RecordingPass2QueueName: 1},
 		},
 	)
 	sensorSrv := asynq.NewServer(
@@ -244,6 +283,7 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)
 	mux.HandleFunc(worker.TypeVideoAnalysis, w.HandleVideoAnalysisTask)
+	mux.HandleFunc(worker.TypeRecordingPass2Poll, w.HandleVideoAnalysisTask)
 	mux.HandleFunc(worker.TypeChunkAnalysisWithSession, w.HandleChunkAnalysisWithSessionTask)
 	mux.HandleFunc(worker.TypeActivityReview, w.HandleActivityReviewTask)
 	mux.HandleFunc(worker.TypeInjuryAnalysis, w.HandleInjuryAnalysisTask)

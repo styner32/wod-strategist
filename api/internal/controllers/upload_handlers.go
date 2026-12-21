@@ -197,5 +197,5 @@ func (ctl *Controller) MergeChunks(c *gin.Context) {
 		return
 	}
 
-	ctl.handleRecordingMediaMerge(c, req)
+	ctl.handleRecordingMediaMerge(c, req, false)
 }

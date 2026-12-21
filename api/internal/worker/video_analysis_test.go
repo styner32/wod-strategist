@@ -441,7 +441,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 		w.GeminiClient = newTestGeminiClient(transport)
 
 		fileURI := mockGeminiFileUpload(transport, "files/mock-file", "45s")
-		mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, "[]").
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, "[]").
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey).
 			MatchBodyContains("Output JSON Schema")
 		mockGeminiGenerateContent(transport, gemini.ModelCarbon4, generateContentText).
@@ -480,7 +480,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			return "\n```wod_evidence\n" + string(raw) + "\n```"
 		}
 		if len(newWOD) > 0 && newWOD[0] {
-			mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, immediateWODStartReply).
+			mockGeminiGenerateContent(transport, gemini.ModelHelium, immediateWODStartReply).
 				MatchBodyContains("Locate the earliest actual WOD exercise onset")
 		}
 
@@ -506,7 +506,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 		mockGeminiGenerateContent(
 			transport,
-			gemini.ModelHydrogen4,
+			gemini.ModelHelium,
 			`{"overall":100,"form":80,"intensity":80,"consistency":80,"movements":{"Power Snatch":{"form":80,"intensity":80},"Pull-up":{"form":80,"intensity":80}},"summary":"모든 관찰 구간의 진행 평가입니다."}`,
 		).
 			MatchBodyContains("workout_progress").
@@ -591,17 +591,17 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 		w.GeminiClient = newTestGeminiClient(transport)
 
 		mockGeminiFileUpload(transport, fileName, "90s")
-		mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, "워밍업 1차"+observationFence("Power Snatch", 0, 45, false)).
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, "워밍업 1차"+observationFence("Power Snatch", 0, 45, false)).
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey).
 			MatchBodyContains(`"startOffset":"0s"`).
 			MatchBodyContains(`"endOffset":"47.500s"`)
-		mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, "워밍업 2차"+observationFence("Pull-up", 50, 90, false)).
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, "워밍업 2차"+observationFence("Pull-up", 50, 90, false)).
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey).
 			MatchBodyContains(`"startOffset":"47.500s"`).
 			MatchBodyContains(`"endOffset":"90s"`)
 		mockGeminiGenerateContent(
 			transport,
-			gemini.ModelHydrogen4,
+			gemini.ModelHelium,
 			`{"overall":80,"form":80,"intensity":0,"consistency":80,"movements":{},"summary":"좋습니다."}`,
 		).
 			MatchBodyContains("workout_progress")
@@ -658,7 +658,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			w.GeminiClient = newTestGeminiClient(transport)
 
 			mockGeminiFileUpload(transport, "files/mock-file", "45s")
-			mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, "[]").
+			mockGeminiGenerateContent(transport, gemini.ModelHelium, "[]").
 				MatchBodyContains("Output JSON Schema")
 
 			// ...but generateContent returns no candidates
@@ -989,7 +989,10 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					"Power Snatch": {"form": 80, "intensity": 80},
 					"Pull-up": {"form": 80, "intensity": 80}
 				},
-				"summary": "모든 관찰 구간의 진행 평가입니다."
+				"summary": "모든 관찰 구간의 진행 평가입니다.",
+				"observation_coverage": 1,
+				"observed_seconds": 90,
+				"unobserved_seconds": 0
 			}`))
 			progress, err := workoutprogress.Decode(result.WorkoutProgress)
 			Expect(err).NotTo(HaveOccurred())
@@ -1006,7 +1009,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					Expect(string(request.Body)).NotTo(ContainSubstring("모든 수신 청크 집계"))
 					Expect(string(request.Body)).NotTo(ContainSubstring("```score"))
 					Expect(string(request.Body)).To(ContainSubstring("workout_observations"))
-				} else if strings.Contains(request.URL, gemini.ModelHydrogen4+":generateContent") {
+				} else if strings.Contains(request.URL, gemini.ModelHelium+":generateContent") {
 					body := string(request.Body)
 					Expect(body).To(ContainSubstring("workout_progress"))
 					Expect(body).NotTo(ContainSubstring("fileUri"))
@@ -1015,9 +1018,9 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			pending, err := inspector.ListPendingTasks("default")
 			Expect(err).NotTo(HaveOccurred())
-			// Hardsub and text summary are enqueued; no injury task.
-			Expect(pending).To(HaveLen(2))
-			Expect([]string{pending[0].Type, pending[1].Type}).To(ConsistOf(TypeGenerateHardSub, TypeAnalysisEnrichment))
+			// Text summary is enqueued; hardsub is manual-only and no injury task is enqueued.
+			Expect(pending).To(HaveLen(1))
+			Expect(pending[0].Type).To(Equal(TypeAnalysisEnrichment))
 		})
 
 		It("enqueues injury task with file URI and does NOT delete file", func() {
@@ -1051,7 +1054,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			pending, err := inspector.ListPendingTasks("default")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(3))
+			Expect(pending).To(HaveLen(2))
 			var injuryTask *asynq.TaskInfo
 			var taskTypes []string
 			for _, info := range pending {
@@ -1060,7 +1063,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					injuryTask = info
 				}
 			}
-			Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeGenerateHardSub, TypeAnalysisEnrichment))
+			Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeAnalysisEnrichment))
 			Expect(injuryTask).NotTo(BeNil())
 
 			var injPayload InjuryAnalysisPayload
@@ -1082,7 +1085,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			testhelpers.MockGCSDownload(storageTransport, source)
 			merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
 			testhelpers.MockGCSListObjects(storageTransport, "test-bucket", merged, []string{merged})
-			transport := setupTwoPassTransportWithSegmentModel(analysisWithHighlights, gemini.ModelHydrogen4)
+			transport := setupTwoPassTransportWithSegmentModel(analysisWithHighlights, gemini.ModelHelium)
 
 			Expect(w.HandleVideoAnalysisTask(context.Background(), makeVideoAnalysisTask(VideoAnalysisPayload{
 				SessionID:   sessionID,
@@ -1103,13 +1106,16 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					"Power Snatch": {"form": 80},
 					"Pull-up": {"form": 80}
 				},
-				"summary": "모든 관찰 구간의 진행 평가입니다."
+				"summary": "모든 관찰 구간의 진행 평가입니다.",
+				"observation_coverage": 1,
+				"observed_seconds": 90,
+				"unobserved_seconds": 0
 			}`))
 			progress, err := workoutprogress.Decode(result.WorkoutProgress)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(progress.Intervals).To(HaveLen(2))
 			for _, request := range transport.Requests() {
-				if strings.Contains(request.URL, gemini.ModelHydrogen4+":generateContent") && strings.Contains(string(request.Body), `"videoMetadata"`) {
+				if strings.Contains(request.URL, gemini.ModelHelium+":generateContent") && strings.Contains(string(request.Body), `"videoMetadata"`) {
 					Expect(string(request.Body)).NotTo(ContainSubstring("```score"))
 					Expect(string(request.Body)).NotTo(ContainSubstring("모든 수신 청크 집계"))
 				}
@@ -1180,7 +1186,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 	})
 
 	Context("Pass 2 model and adaptive FPS routing", func() {
-		It("routes WARMUP Pass 2 segments to gemini-4-hydrogen at default 2 FPS", func() {
+		It("routes WARMUP Pass 2 segments to gemini-helium at default 2 FPS", func() {
 			const sessionID = "WARMUP-20261201-01JWARMUPDEFAULTFPS00000"
 			w.WarmupPass2FPS = 0
 			testhelpers.CreateSession(dbConn, &db.Session{
@@ -1208,7 +1214,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			for _, req := range transport.Requests() {
 				if strings.Contains(req.URL, ":generateContent") && strings.Contains(string(req.Body), `"videoMetadata"`) {
 					segCalls++
-					Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelHydrogen4 + ":generateContent"))
+					Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelHelium + ":generateContent"))
 					Expect(req.URL).NotTo(ContainSubstring("/models/" + gemini.ModelCarbon4 + ":generateContent"))
 					var body struct {
 						Contents []struct {
@@ -1256,7 +1262,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			for _, req := range transport.Requests() {
 				if strings.Contains(req.URL, ":generateContent") && strings.Contains(string(req.Body), `"videoMetadata"`) {
 					segCalls++
-					Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelHydrogen4 + ":generateContent"))
+					Expect(req.URL).To(ContainSubstring("/models/" + gemini.ModelHelium + ":generateContent"))
 					var body struct {
 						Contents []struct {
 							Parts []struct {
@@ -1446,7 +1452,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 				MatchBodyContains(`"endOffset":"90s"`)
 			mockGeminiGenerateContent(
 				transport,
-				gemini.ModelHydrogen4,
+				gemini.ModelHelium,
 				`{"overall":85,"form":85,"intensity":85,"consistency":85,"movements":{"Row":{"form":85,"intensity":85},"Power Snatch":{"form":85,"intensity":85}},"summary":"좋습니다."}`,
 			).
 				MatchBodyContains("workout_progress")
@@ -1531,12 +1537,13 @@ var _ = Describe("resolvePass2SegmentOptions", func() {
 		Entry("fast Pull-up -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Pull-up"}, "", 0.0),
 		Entry("fast Thruster -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Thruster"}, "", 0.0),
 		Entry("fast Deadlift -> 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Deadlift"}, "", 0.0),
-		Entry("Unknown routes to Hydrogen at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Unknown"}, gemini.ModelHydrogen4, 0.0),
+		Entry("Unknown routes to Helium at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Unknown"}, gemini.ModelHelium, 0.0),
 		Entry("Full Video stays at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Full Video"}, "", 0.0),
 		Entry("empty type stays at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: ""}, "", 0.0),
 		Entry("unrecognized stays at 5 FPS default (0)", WorkoutTypeWOD, Segment{Type: "Custom Mystery Lift"}, "", 0.0),
-		Entry("WARMUP routes Snatch to Hydrogen at WarmupPass2FPS", WorkoutTypeWarmup, Segment{Type: "Snatch"}, gemini.ModelHydrogen4, 2.0),
-		Entry("WARMUP routes Row to Hydrogen at WarmupPass2FPS", WorkoutTypeWarmup, Segment{Type: "Row"}, gemini.ModelHydrogen4, 2.0),
+		Entry("WARMUP routes Snatch to Helium at WarmupPass2FPS", WorkoutTypeWarmup, Segment{Type: "Snatch"}, gemini.ModelHelium, 2.0),
+		Entry("WARMUP routes Row to Helium at WarmupPass2FPS", WorkoutTypeWarmup, Segment{Type: "Row"}, gemini.ModelHelium, 2.0),
+		Entry("WARMUP keeps its FPS for Unknown on Helium", WorkoutTypeWarmup, Segment{Type: "Unknown"}, gemini.ModelHelium, 2.0),
 	)
 })
 

@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="robots" content="noindex, nofollow, noarchive" />
+    <title>FormBuddy Mobile Preview</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #e2e8f0;
+        color: #0f172a;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      .preview-shell {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+      }
+      .preview-toolbar {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 14px;
+        background: #0f172a;
+        color: #f8fafc;
+        border-bottom: 1px solid #1e293b;
+        font-size: 12px;
+        z-index: 200;
+      }
+      .preview-toolbar-left,
+      .preview-toolbar-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .preview-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: rgba(210, 255, 31, 0.14);
+        border: 1px solid rgba(210, 255, 31, 0.45);
+        color: #d2ff1f;
+        font-size: 11px;
+        font-weight: 800;
+        letter-spacing: 0.03em;
+        white-space: nowrap;
+      }
+      .preview-toolbar-btn {
+        appearance: none;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #e2e8f0;
+        border-radius: 8px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .preview-toolbar-btn:hover {
+        background: #334155;
+      }
+      .preview-toolbar-btn[aria-pressed="true"] {
+        background: #d2ff1f;
+        color: #0f172a;
+        border-color: #b5e600;
+      }
+      .preview-stage {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        overflow: auto;
+      }
+      .preview-device {
+        position: relative;
+        width: 390px;
+        height: 844px;
+        max-height: calc(100vh - 76px);
+        background: #f1f5f9;
+        border-radius: 28px;
+        border: 8px solid #0f172a;
+        box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .preview-full .preview-stage {
+        padding: 0;
+      }
+      .preview-full .preview-device {
+        width: 100%;
+        height: 100%;
+        max-height: none;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+      }
+      .preview-app-mount {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .preview-app-mount > * {
+        flex: 1;
+        min-height: 0;
+      }
+      @media (max-width: 520px) {
+        .preview-stage {
+          padding: 0;
+        }
+        .preview-device {
+          width: 100%;
+          height: 100%;
+          max-height: none;
+          border: none;
+          border-radius: 0;
+          box-shadow: none;
+        }
+        .preview-frame-toggle {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

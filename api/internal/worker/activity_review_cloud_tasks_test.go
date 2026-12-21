@@ -1,11 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"time"
 
@@ -42,6 +44,8 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
+		transport = testhelpers.NewMockTransport()
+		storageTransport = testhelpers.NewMockTransport()
 		queue = testhelpers.NewQueueClient()
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
@@ -58,8 +62,8 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 			ProfileID:   profile.ID,
 			WorkoutType: WorkoutTypeWOD,
 		})
-		transport = testhelpers.NewMockTransport()
-		storageTransport = testhelpers.NewMockTransport()
+		transport.Reset()
+		storageTransport.Reset()
 	})
 
 	makeWorker := func(ctService *cloudtasks.Service) *Worker {
@@ -93,6 +97,86 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		row.FilePath = fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_%g.mp4", profile.ID, session.SessionID, start)
 		return testhelpers.CreateChunkAnalysisResult(conn, &row)
 	}
+
+	Context("HTTP review redelivery", func() {
+		var handler http.Handler
+
+		BeforeAll(func() {
+			handler = makeWorker(nil).NewHTTPTaskHandler()
+			pool, err := conn.DB()
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(pool.SetMaxOpenConns, pool.Stats().MaxOpenConnections)
+			pool.SetMaxOpenConns(1)
+		})
+
+		DescribeTable("acknowledges a recorded execution failure and leaves it for manual resume", func(runSeq, pollSeq int) {
+			row := createChunkRow(0, 10)
+			summary := activity.Build([]db.ChunkAnalysisResult{row}, nil)
+			summary.MediaGeneration = "17"
+			summary.ReviewState = "queued"
+			p := ActivityReviewPayload{
+				SessionID: session.SessionID, ProfileID: profile.ID, SourceVersion: summary.SourceVersion,
+				Object:     fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID),
+				Generation: 17, RunSeq: runSeq,
+			}
+			ledger := activity.ReviewWindowLedger{
+				SourceVersion: p.SourceVersion, MediaGeneration: p.Generation, ReviewVersion: activity.Version,
+				RunSeq: runSeq, EnqueueStatus: activity.ReviewEnqueueDispatched,
+			}
+			initial := ActivityReviewTaskID(p.ProfileID, p.SessionID, p.SourceVersion, p.Generation, p.RunSeq)
+			current := initial
+			if pollSeq > 0 {
+				now := time.Now().UTC()
+				summary.ReviewState = "running"
+				ledger.StartedAt, ledger.NextPollAt = &now, &now
+				ledger.BatchPollSeq = pollSeq
+				ledger.PollEnqueueStatus = activity.ReviewEnqueueDispatched
+				current = ActivityReviewPollTaskID(p.ProfileID, p.SessionID, p.SourceVersion, p.Generation, p.RunSeq, pollSeq)
+			}
+			Expect(conn.Model(&session).Updates(map[string]any{
+				"activity_summary": recordingJSON(summary), "activity_review_attempts": recordingJSON(ledger),
+			}).Error).To(Succeed())
+
+			body := recordingJSON(CloudTasksTaskEnvelope{
+				Type: TypeActivityReview, Payload: json.RawMessage(recordingJSON(p)), MaxRetry: 5,
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			deliver := func(taskID string, retry string) {
+				GinkgoHelper()
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/tasks", bytes.NewReader(body))
+				req.Header.Set(cloudTasksNameHeader, sanitizeCloudTaskID(taskID))
+				req.Header.Set(cloudTasksRetryHeader, retry)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				Expect(rec.Code).To(Equal(http.StatusOK))
+			}
+			deliver("unknown", "1")
+			if pollSeq > 0 {
+				deliver("", "1")
+				deliver(initial, "1")
+				deliver(ActivityReviewPollTaskID(p.ProfileID, p.SessionID, p.SourceVersion, p.Generation, p.RunSeq, pollSeq-1), "1")
+			}
+			Expect(storageTransport.Requests()).To(BeEmpty())
+			storageTransport.New(testhelpers.GCSBaseURL).Get("/test-bucket/" + p.Object + "?generation=17").
+				Reply(http.StatusNotFound).BodyString("not found")
+			deliver(current, "1")
+			deliver(current, "2")
+			Expect(storageTransport.Verify()).To(Succeed())
+			Expect(storageTransport.Requests()).To(HaveLen(1))
+			Expect(transport.Requests()).To(BeEmpty())
+			Expect(conn.First(&session, session.ID).Error).To(Succeed())
+			Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
+			Expect(summary.ReviewState).To(Equal("failed"))
+			canResume, reason := activity.EvaluateResume(&summary, session.ActivityReviewAttempts, false, time.Now())
+			Expect(canResume).To(BeTrue())
+			Expect(reason).To(Equal(activity.ResumeReasonExecutionFailed))
+		},
+			Entry("initial delivery", 1, 0),
+			Entry("current poll after stale deliveries", 1, 3),
+			Entry("legacy unsequenced poll", 0, 2),
+		)
+	})
 
 	It("dispatches the current source when a failed chunk completes during the GCS lookup", func() {
 		row := createChunkRow(0, 10)
@@ -715,7 +799,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		transport.New(geminiBase).Get("/v1beta/files/resume-test").Reply(200).JSON(map[string]any{"name": "files/resume-test", "state": "ACTIVE", "videoMetadata": map[string]any{"videoDuration": "50s"}})
 
 		var generateCalls atomic.Int32
-		transport.New(geminiBase).Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+		transport.New(geminiBase).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			Reply(200).
 			JSON(map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": func() string {
 				generateCalls.Add(1)

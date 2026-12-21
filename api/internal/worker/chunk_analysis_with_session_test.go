@@ -70,7 +70,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		w.GeminiClient = newTestGeminiClient(transport)
 
 		mockGeminiFileUpload(transport, "files/mock-chunk", "")
-		mockGeminiGenerateContent(transport, gemini.ModelHydrogen4, generateContentText).
+		mockGeminiGenerateContent(transport, gemini.ModelHelium, generateContentText).
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey)
 		mockGeminiFileDelete(transport, "files/mock-chunk").
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey)
@@ -154,7 +154,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		mockGeminiFileUpload(transport, "files/mock-chunk", "")
 
 		transport.New(testGeminiBaseURL).
-			Post("/v1beta/models/" + gemini.ModelHydrogen4 + ":generateContent").
+			Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").
 			Reply(http.StatusOK).
 			JSON(map[string]any{"candidates": []map[string]any{}})
 
@@ -464,7 +464,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 		mockGeminiFileUpload(transport, "files/mock-chunk", "")
 		transport.New(testGeminiBaseURL).
-			Post("/v1beta/models/"+gemini.ModelHydrogen4+":generateContent").
+			Post("/v1beta/models/"+gemini.ModelHelium+":generateContent").
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey).
 			Reply(http.StatusOK).
 			JSON(map[string]any{
