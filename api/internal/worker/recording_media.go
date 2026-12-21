@@ -1003,7 +1003,7 @@ func (w *Worker) HandlePrepareAnalysisVideoTask(ctx context.Context, task *asynq
 	}
 	var completed db.AnalysisVideoPreparation
 	var uploadedBytes int64
-	if w.DB.WithContext(ctx).First(&completed, prep.ID).Error == nil && completed.OutputObject != prep.SourceObject {
+	if w.DB.WithContext(ctx).First(&completed, prep.ID).Error == nil && completed.OutputObject != prep.SourceObject && completed.OutputObject != prep.OutputObject {
 		uploadedBytes = completed.OutputBytes
 	}
 	w.recordStageMetrics(run.SessionID, run.ProfileID, "media:prepare_analysis", prep.PresetVersion, 0, 0, uploadedBytes, time.Since(started))
@@ -1012,59 +1012,81 @@ func (w *Worker) HandlePrepareAnalysisVideoTask(ctx context.Context, task *asynq
 }
 
 func (w *Worker) prepareRecordingAnalysisVideo(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation, token string) error {
-	if prep.SourceObject != run.MergedObject || prep.SourceGeneration != run.MergedGeneration || prep.PresetVersion != recordingAnalysisPreset {
+	if prep.RunID != run.ID || prep.SourceObject != run.MergedObject || prep.SourceGeneration != run.MergedGeneration || prep.PresetVersion != recordingAnalysisPreset {
 		return errRecordingMediaStale
 	}
-	object, generation, size := prep.SourceObject, prep.SourceGeneration, run.MergedBytes
-	if size > maxAnalysisVideoSizeBytes {
-		tmp, err := createTempDir("recording-analysis")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(tmp)
-		input, output := filepath.Join(tmp, "input.mp4"), filepath.Join(tmp, "analysis.mp4")
-		if err := w.downloadPinnedMedia(ctx, "gs://"+w.BucketName+"/"+prep.SourceObject, prep.SourceGeneration, input); err != nil {
-			return err
-		}
-		encodeErr := runFFmpegAnalysisEncode(ctx, w.logger, input, output)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if encodeErr != nil {
-			if size > maxAnalysisFileSizeBytes {
-				return encodeErr
-			}
-		} else {
-			info, err := os.Stat(output)
-			if err != nil {
+	prep.LeaseToken = token
+	reusable, err := w.reusableRecordingAnalysisVideo(ctx, run, prep)
+	if err != nil {
+		return err
+	}
+	if !reusable {
+		prep.OutputObject, prep.OutputGeneration, prep.OutputBytes = prep.SourceObject, prep.SourceGeneration, run.MergedBytes
+		if run.MergedBytes > maxAnalysisVideoSizeBytes {
+			if err := w.stageRecordingAnalysisVideo(ctx, run, &prep); err != nil {
 				return err
 			}
-			if info.Size() <= 0 || info.Size() > maxAnalysisFileSizeBytes {
-				return errors.New("analysis video exceeds hard size limit")
-			}
-			var intervals []concatMediaInterval
-			if err := json.Unmarshal(run.Intervals, &intervals); err != nil {
-				return err
-			}
-			if len(intervals) == 0 {
-				return errors.New("merged duration unavailable")
-			}
-			if err := verifyMediaEndpoints(ctx, output, intervals[len(intervals)-1].End, 2.0/30+1.0/30000); err != nil {
-				return err
-			}
-			object = fmt.Sprintf("videos/%d/%s/derived/analysis/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, token)
-			defer w.cleanupRecordingAttemptObject(ctx, object, "analysis_video_preparations", prep.ID, "output_object")
-			if _, err := w.StorageClient.UploadFromFile(ctx, output, object); err != nil {
-				return err
-			}
-			attrs, err := w.StorageClient.ObjectAttrs(ctx, object)
-			if err != nil {
-				return err
-			}
-			generation, size = attrs.Generation, attrs.Size
 		}
 	}
-	if generation <= 0 || size <= 0 || size > maxAnalysisFileSizeBytes {
+	return w.saveRecordingAnalysisVideo(ctx, run, prep, "READY")
+}
+
+// Only a verified encode needs a durable intermediate output. Small files and
+// allowed encode failures publish the original pinned generation directly.
+func (w *Worker) stageRecordingAnalysisVideo(ctx context.Context, run db.RecordingMediaRun, prep *db.AnalysisVideoPreparation) error {
+	tmp, err := createTempDir("recording-analysis")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	input, output := filepath.Join(tmp, "input.mp4"), filepath.Join(tmp, "analysis.mp4")
+	if err := w.downloadPinnedMedia(ctx, "gs://"+w.BucketName+"/"+prep.SourceObject, prep.SourceGeneration, input); err != nil {
+		return err
+	}
+	encodeErr := runFFmpegAnalysisEncode(ctx, w.logger, input, output)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if encodeErr != nil {
+		if run.MergedBytes > maxAnalysisFileSizeBytes {
+			return encodeErr
+		}
+		return nil
+	}
+	info, err := os.Stat(output)
+	if err != nil {
+		return err
+	}
+	if info.Size() <= 0 || info.Size() > maxAnalysisFileSizeBytes {
+		return errors.New("analysis video exceeds hard size limit")
+	}
+	var intervals []concatMediaInterval
+	if err := json.Unmarshal(run.Intervals, &intervals); err != nil {
+		return err
+	}
+	if len(intervals) == 0 {
+		return errors.New("merged duration unavailable")
+	}
+	if err := verifyMediaEndpoints(ctx, output, intervals[len(intervals)-1].End, 2.0/30+1.0/30000); err != nil {
+		return err
+	}
+	object := recordingAnalysisPrefix(run, prep.ID) + prep.LeaseToken + ".mp4"
+	defer w.cleanupRecordingAttemptObject(ctx, object, "analysis_video_preparations", prep.ID, "output_object")
+	if _, err := w.StorageClient.UploadFromFile(ctx, output, object); err != nil {
+		return err
+	}
+	attrs, err := w.StorageClient.ObjectAttrs(ctx, object)
+	if err != nil {
+		return err
+	}
+	prep.OutputObject, prep.OutputGeneration, prep.OutputBytes = object, attrs.Generation, attrs.Size
+	return w.saveRecordingAnalysisVideo(ctx, run, *prep, "RUNNING")
+}
+
+// RUNNING records the artifact under the active lease. READY atomically releases
+// it and advances the parent, the only transition visible to video:analysis.
+func (w *Worker) saveRecordingAnalysisVideo(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation, state string) error {
+	if prep.OutputObject == "" || prep.OutputGeneration <= 0 || prep.OutputBytes <= 0 || prep.OutputBytes > maxAnalysisFileSizeBytes {
 		return errors.New("analysis input metadata is invalid")
 	}
 	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
@@ -1072,17 +1094,31 @@ func (w *Worker) prepareRecordingAnalysisVideo(ctx context.Context, run db.Recor
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", run.ID).First(&current).Error; err != nil {
 			return err
 		}
-		if current.State != "PREPARING_ANALYSIS" || current.MergedGeneration != prep.SourceGeneration {
+		if current.State != "PREPARING_ANALYSIS" || current.MergedObject != prep.SourceObject || current.MergedGeneration != prep.SourceGeneration {
 			return errRecordingMediaStale
 		}
-		result := tx.Model(&db.AnalysisVideoPreparation{}).Where("id = ? AND state = ? AND lease_token = ?", prep.ID, "RUNNING", token).Updates(map[string]any{"state": "READY", "output_object": object, "output_generation": generation, "output_bytes": size, "lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "safe_error": ""})
+		updates := map[string]any{
+			"state": state, "output_object": prep.OutputObject,
+			"output_generation": prep.OutputGeneration, "output_bytes": prep.OutputBytes,
+		}
+		if state == "READY" {
+			updates["lease_token"], updates["lease_expires_at"] = "", nil
+			updates["next_attempt_at"], updates["safe_error"] = nil, ""
+		}
+		result := tx.Model(&db.AnalysisVideoPreparation{}).
+			Where("id = ? AND run_id = ? AND state = 'RUNNING' AND lease_token = ? AND lease_expires_at > ?", prep.ID, run.ID, prep.LeaseToken, time.Now().UTC()).
+			Where("source_object = ? AND source_generation = ? AND preset_version = ?", prep.SourceObject, prep.SourceGeneration, recordingAnalysisPreset).
+			Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
 			return errRecordingMediaStale
 		}
-		return tx.Model(&current).Update("state", "READY_FOR_ANALYSIS").Error
+		if state == "READY" {
+			return tx.Model(&current).Update("state", "READY_FOR_ANALYSIS").Error
+		}
+		return nil
 	})
 }
 

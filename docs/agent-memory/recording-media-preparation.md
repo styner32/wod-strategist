@@ -24,6 +24,7 @@
 ## Resuming long media tasks
 
 - `media:merge` resolves each manifest entry against the pinned source and target profile. After one concat and full frame/timeline verification, save the staging object, generation and intervals together. A retry with this checkpoint skips the chunk downloads and concat and resumes conditional publication.
+- `media:prepare_analysis` saves a verified encode in `output_object`, `output_generation` and `output_bytes` while the row is `RUNNING`. Only `READY` releases the lease and advances the parent. Reuse requires the same parent merge, preset, derived prefix, generation and size. Rebuild a missing or replaced object and propagate transient GCS errors.
 
 ## Cloud Tasks for chunk preparation
 

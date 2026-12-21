@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	gcs "cloud.google.com/go/storage"
@@ -147,6 +148,27 @@ func (w *Worker) downloadAnalysisInput(ctx context.Context, p VideoAnalysisPaylo
 		return w.downloadPinnedMedia(ctx, p.FilePath, p.SourceGeneration, path)
 	}
 	return w.StorageClient.DownloadFile(ctx, p.FilePath, path)
+}
+
+func recordingAnalysisPrefix(run db.RecordingMediaRun, preparationID uint) string {
+	return fmt.Sprintf("videos/%d/%s/derived/analysis/%d/", run.ProfileID, run.SessionID, preparationID)
+}
+
+// A retry may find a verified encode saved before the parent was advanced.
+// Rebuild a missing or replaced artifact, but retry a transient metadata error.
+func (w *Worker) reusableRecordingAnalysisVideo(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) (bool, error) {
+	if prep.OutputGeneration <= 0 || prep.OutputBytes <= 0 || prep.OutputBytes > maxAnalysisFileSizeBytes ||
+		!strings.HasPrefix(prep.OutputObject, recordingAnalysisPrefix(run, prep.ID)) {
+		return false, nil
+	}
+	attrs, err := w.StorageClient.ObjectAttrs(ctx, prep.OutputObject)
+	if errors.Is(err, gcs.ErrObjectNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return attrs.Generation == prep.OutputGeneration && attrs.Size == prep.OutputBytes, nil
 }
 
 // Only the short generation-conditional publication holds the session fence;
