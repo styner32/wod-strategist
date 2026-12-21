@@ -42,7 +42,7 @@ var _ = Describe("prepareRecordingAnalysisVideo", Ordered, ContinueOnFailure, fu
 		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
 		Expect(w.DB.Model(&run).Update("merged_object", run.MergedObject).Error).To(Succeed())
 		prep = testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
-			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: recordingAnalysisPreset,
+			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset,
 		})
 		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, prep.DispatchVersion, "PENDING")
 		Expect(err).NotTo(HaveOccurred())
@@ -365,7 +365,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		run.MergedGeneration = 23
 		run.MergedBytes = maxAnalysisVideoSizeBytes
 		Expect(database.Model(&run).Updates(map[string]any{"merged_object": run.MergedObject, "merged_generation": run.MergedGeneration, "merged_bytes": run.MergedBytes}).Error).To(Succeed())
-		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: recordingAnalysisPreset})
+		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset})
 		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, 0, "PENDING")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.prepareRecordingAnalysisVideo(ctx, run, prep, token)).To(Succeed())

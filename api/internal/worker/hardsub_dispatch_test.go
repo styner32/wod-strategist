@@ -138,7 +138,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(transport.Requests()).To(HaveLen(1))
 	})
 
-	It("shares one automatic and manual request and publishes once after a producer rollback", func() {
+	It("waits for manual requests after analysis and publishes once after a producer rollback", func() {
 		create(http.StatusOK)
 		media()
 		analysis := db.AnalysisResult{
@@ -149,7 +149,11 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(w.scopedSessionWorker(ctx).persistVideoAnalysisCompleted(ctx, payload, &analysis)).To(Succeed())
 		var before db.AnalysisResult
 		Expect(w.DB.Where("session_id = ?", sid).Take(&before).Error).To(Succeed())
+		Expect(load().RunID).To(BeEmpty())
+		firstID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		Expect(err).NotTo(HaveOccurred())
 		run := load()
+		Expect(run.RunID).To(Equal(firstID))
 		Expect(run.Status).To(Equal("pending"))
 		Expect(run.ExecutionBackend).To(BeEmpty())
 		body := delivery(run.RunID)

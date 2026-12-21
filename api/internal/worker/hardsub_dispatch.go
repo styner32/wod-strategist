@@ -89,29 +89,6 @@ func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, 
 	return p.RunID, dispatchHardSub(ctx, database, queue, p)
 }
 
-// Save the reservation with the main analysis. A crash before dispatch leaves a
-// named pending run for recovery, while a failed savepoint preserves the analysis.
-func (w *Worker) prepareAutomaticHardSub(tx *gorm.DB, p VideoAnalysisPayload) *HardSubPayload {
-	if w.QueueClient == nil || p.ProfileID == 0 {
-		return nil
-	}
-	request := HardSubPayload{ProfileID: p.ProfileID, SessionID: p.SessionID, EnableTTS: p.EnableTTS}
-	var created bool
-	err := tx.Transaction(func(savepoint *gorm.DB) error {
-		var err error
-		created, err = reserveHardSub(savepoint, w.QueueClient, &request)
-		return err
-	})
-	if err != nil {
-		w.logger.Warn("Failed to reserve hardsub generation", zap.String("session_id", p.SessionID), zap.Error(err))
-		return nil
-	}
-	if !created {
-		return nil
-	}
-	return &request
-}
-
 func reserveHardSub(tx *gorm.DB, queue QueueClient, p *HardSubPayload) (bool, error) {
 	existing, err := loadHardSubProcessing(tx, *p)
 	if err != nil {

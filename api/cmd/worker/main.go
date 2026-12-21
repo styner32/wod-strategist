@@ -258,6 +258,8 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 		redisOpt,
 		asynq.Config{
 			Concurrency: cfg.Concurrency,
+			// Only revisions that understand the saved Pass 2 plan consume polls.
+			Queues: map[string]int{"default": 1, worker.RecordingPass2QueueName: 1},
 		},
 	)
 	sensorSrv := asynq.NewServer(
@@ -281,6 +283,7 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)
 	mux.HandleFunc(worker.TypeVideoAnalysis, w.HandleVideoAnalysisTask)
+	mux.HandleFunc(worker.TypeRecordingPass2Poll, w.HandleVideoAnalysisTask)
 	mux.HandleFunc(worker.TypeChunkAnalysisWithSession, w.HandleChunkAnalysisWithSessionTask)
 	mux.HandleFunc(worker.TypeActivityReview, w.HandleActivityReviewTask)
 	mux.HandleFunc(worker.TypeInjuryAnalysis, w.HandleInjuryAnalysisTask)

@@ -28,6 +28,45 @@ import (
 	"gorm.io/gorm"
 )
 
+var _ = Describe("agenticHighlightPrompt", func() {
+	It("uses absolute numeric seconds for fractional and minute-crossing focus ranges", func() {
+		item := AgenticHighlight{Highlight: HighlightSegment{
+			Start: "0:19.7", End: "1:01.2",
+			Observations: []HighlightObservation{
+				{Start: "0:20", End: "0:22.6"},
+				{Start: "0:59.9", End: "1:00.1"},
+				{Start: "unknown", End: "1:01"},
+			},
+		}}
+		prompt := agenticHighlightPrompt(AgenticHighlights{Duration: 300}, item)
+		Expect(prompt).To(ContainSubstring("[[20,22.6],[59.9,60.1]]"))
+		Expect(prompt).NotTo(ContainSubstring("0:22.6"))
+	})
+})
+
+var _ = Describe("validateAgenticObservation", func() {
+	item := AgenticHighlight{Highlight: HighlightSegment{Start: "0:02.1", End: "0:07.1"}}
+	const observation = `{
+		"target_status":"confirmed", "activity":"exercise", "movement":"Clean & Jerk",
+		"direct_observation":"바벨 캐치", "continuity":"연속적",
+		"evidence":[{"start":%s, "end":4.5, "observation":"바벨을 받음"}]
+	}`
+	It("accepts the exact fractional context boundary shown in the prompt", func() {
+		_, err := validateAgenticObservation(fmt.Sprintf(observation, "0.1"), AgenticHighlights{Duration: 300}, item)
+		Expect(err).NotTo(HaveOccurred())
+	})
+	DescribeTable("returns a fixed diagnostic without including generated content",
+		func(raw, code string) {
+			_, err := validateAgenticObservation(raw, AgenticHighlights{Duration: 300}, item)
+			Expect(err).To(MatchError(code))
+		},
+		Entry("syntax", "private text", "invalid_json"),
+		Entry("wrong field type", `{"continuity":["private text"]}`, "invalid_field_type"),
+		Entry("clock string", fmt.Sprintf(observation, `"0:02.4"`), "invalid_evidence_time_type"),
+		Entry("outside context", fmt.Sprintf(observation, "0.099"), "invalid_evidence_range"),
+	)
+})
+
 var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, func() {
 	var conn *gorm.DB
 	var w *Worker
@@ -607,7 +646,9 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		s, b = load()
 		Expect(b.Status).To(Equal("partial"))
 		Expect(b.Items[0].LastSuccess).NotTo(BeNil())
+		Expect(b.Items[0].ValidationCode).To(BeEmpty())
 		Expect(b.Items[1].Status).To(Equal("failed"))
+		Expect(b.Items[1].ValidationCode).To(Equal("invalid_evidence_range"))
 		Expect(s.Stage).To(Equal("agentic"))
 		Expect(s.Result.Overview).To(Equal("기존 요약"))
 		Expect(s.Failed).To(Equal(1))
@@ -1096,6 +1137,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		_, b := load()
 		Expect(b.Items[0].Status).To(Equal("failed"))
 		Expect(b.Items[0].Error).To(Equal("응답 토큰 한도에 도달했습니다. 자동 재호출하지 않습니다."))
+		Expect(b.Items[0].ValidationCode).To(BeEmpty())
 
 		var usages []db.TokenUsage
 		Expect(conn.Where("session_id = ?", sid).Find(&usages).Error).To(Succeed())
@@ -1116,7 +1158,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		Expect(err).NotTo(HaveOccurred())
 
 		_, b := load()
-		Expect(b.PromptVersion).To(Equal("highlight-observation-v3"))
+		Expect(b.PromptVersion).To(Equal("highlight-observation-v4"))
 		Expect(b.SessionMovements).To(Equal([]string{"Wallball Shot", "Row"}))
 
 		promptText := agenticHighlightPrompt(b, b.Items[0])

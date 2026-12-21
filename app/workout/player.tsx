@@ -183,6 +183,7 @@ export default function WorkoutPlayerPage() {
   return (
     <WorkoutVideoPlayer
       videoUrl={videoUrl}
+      videoKind={kind}
       sessionLabel={sessionLabel}
       chunks={chunks}
       highlightSegments={highlights}

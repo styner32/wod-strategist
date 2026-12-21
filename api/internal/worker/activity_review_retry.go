@@ -1960,22 +1960,17 @@ func (w *Worker) finalizeActivityReviewLedger(ctx context.Context, p activityRev
 	})
 }
 
+func batchPollDelay(pollCount int) time.Duration {
+	return time.Duration(min(3, max(0, pollCount))+1) * 15 * time.Second
+}
+
 func (w *Worker) nextActivityReviewBatchPollDelay(pollCount int, submittedAt time.Time) time.Duration {
 	var delay time.Duration
 	customHook := w != nil && w.activityReviewBatchPollDelay != nil
 	if customHook {
 		delay = w.activityReviewBatchPollDelay(pollCount)
 	} else {
-		switch {
-		case pollCount <= 0:
-			delay = 15 * time.Second
-		case pollCount == 1:
-			delay = 30 * time.Second
-		case pollCount == 2:
-			delay = 45 * time.Second
-		default:
-			delay = 60 * time.Second
-		}
+		delay = batchPollDelay(pollCount)
 	}
 	remaining := w.geminiBatchTimeout() - time.Since(submittedAt)
 	if remaining > 0 && remaining < delay && !(customHook && delay < time.Second) {

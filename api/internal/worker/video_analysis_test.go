@@ -1018,9 +1018,9 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			pending, err := inspector.ListPendingTasks("default")
 			Expect(err).NotTo(HaveOccurred())
-			// Hardsub and text summary are enqueued; no injury task.
-			Expect(pending).To(HaveLen(2))
-			Expect([]string{pending[0].Type, pending[1].Type}).To(ConsistOf(TypeGenerateHardSub, TypeAnalysisEnrichment))
+			// Text summary is enqueued; hardsub is manual-only and no injury task is enqueued.
+			Expect(pending).To(HaveLen(1))
+			Expect(pending[0].Type).To(Equal(TypeAnalysisEnrichment))
 		})
 
 		It("enqueues injury task with file URI and does NOT delete file", func() {
@@ -1054,7 +1054,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			pending, err := inspector.ListPendingTasks("default")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(3))
+			Expect(pending).To(HaveLen(2))
 			var injuryTask *asynq.TaskInfo
 			var taskTypes []string
 			for _, info := range pending {
@@ -1063,7 +1063,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					injuryTask = info
 				}
 			}
-			Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeGenerateHardSub, TypeAnalysisEnrichment))
+			Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeAnalysisEnrichment))
 			Expect(injuryTask).NotTo(BeNil())
 
 			var injPayload InjuryAnalysisPayload

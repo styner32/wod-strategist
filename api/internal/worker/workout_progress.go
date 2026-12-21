@@ -39,21 +39,25 @@ func progressMediaSource(path string) (string, error) {
 }
 
 func (w *Worker) buildWorkoutProgress(ctx context.Context, p VideoAnalysisPayload, videoPath string, intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, duration float64, normalizedWorkout string) workoutprogress.Progress {
-	source, err := progressMediaSource(videoPath)
-	if err != nil {
+	source, _ := progressMediaSource(videoPath)
+	if w.DB != nil && strings.HasPrefix(videoPath, "https://") {
+		var prior db.AnalysisResult
+		if w.DB.WithContext(ctx).Select("workout_progress").Where("session_id = ? AND profile_id = ? AND gemini_file_uri = ?", p.SessionID, p.ProfileID, videoPath).First(&prior).Error == nil {
+			if progress, decodeErr := workoutprogress.Decode(prior.WorkoutProgress); decodeErr == nil && progress.MediaSourceID != "" {
+				source = progress.MediaSourceID
+			}
+		}
+	}
+	return w.buildWorkoutProgressFromSource(ctx, p, source, intervals, gaps, duration, normalizedWorkout)
+}
+
+func (w *Worker) buildWorkoutProgressFromSource(ctx context.Context, p VideoAnalysisPayload, source string, intervals []workoutprogress.Interval, gaps []workoutprogress.Gap, duration float64, normalizedWorkout string) workoutprogress.Progress {
+	if source == "" {
 		return workoutprogress.Build(nil, []workoutprogress.Gap{{Start: 0, End: duration, Clock: "media", Reason: "video_source_unverified"}}, "unverified:"+enrichmentHash([]string{p.SessionID, p.FilePath}))
 	}
 	gaps = subtractSkippedNonExerciseByIntervals(intervals, gaps)
 	var hardBoundaries []float64
 	if w.DB != nil {
-		if strings.HasPrefix(videoPath, "https://") {
-			var prior db.AnalysisResult
-			if w.DB.WithContext(ctx).Select("workout_progress").Where("session_id = ? AND profile_id = ? AND gemini_file_uri = ?", p.SessionID, p.ProfileID, videoPath).First(&prior).Error == nil {
-				if progress, decodeErr := workoutprogress.Decode(prior.WorkoutProgress); decodeErr == nil && progress.MediaSourceID != "" {
-					source = progress.MediaSourceID
-				}
-			}
-		}
 		var chunks []db.ChunkAnalysisResult
 		if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error == nil {
 			intervals, gaps = mergeChunkFallbackObservations(intervals, gaps, chunks, p.WorkoutType)

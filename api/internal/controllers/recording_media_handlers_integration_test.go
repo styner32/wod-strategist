@@ -825,7 +825,8 @@ var _ = Describe("RetryAnalysis", func() {
 			Entry("preserving a verified staging object after a publish failure", db.MergeBackendCloudRunJobs, int64(42)),
 		)
 
-		It("retries failed analysis from its ready pinned artifact with a new dispatch epoch", func() {
+		failedAnalysis := func() (db.RecordingMediaRun, db.AnalysisVideoPreparation) {
+			GinkgoHelper()
 			run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
 				ProfileID:             f.profile.ID,
 				SessionID:             f.sessionID,
@@ -843,12 +844,60 @@ var _ = Describe("RetryAnalysis", func() {
 				AnalysisDispatched:    true,
 				AnalysisAttempts:      3,
 			})
+			testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{
+				RunID: run.ID, State: "READY", ExecutionBackend: "cloud_tasks",
+			})
 			prep := testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
 				RunID:            run.ID,
 				State:            "READY",
+				SourceObject:     run.MergedObject,
+				SourceGeneration: run.MergedGeneration,
+				PresetVersion:    worker.RecordingAnalysisPreset,
 				OutputObject:     fmt.Sprintf("videos/%d/%s/analysis.mp4", f.profile.ID, f.sessionID),
 				OutputGeneration: 9,
+				OutputBytes:      1024,
 			})
+
+			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+				SessionID: f.sessionID, ProfileID: f.profile.ID, Status: "FAILED", Output: "analysis failed",
+			})
+			return run, prep
+		}
+
+		DescribeTable("guards retry of a failed analysis until the pinned input is available",
+			func(changes map[string]any, pending bool) {
+				run, prep := failedAnalysis()
+				Expect(dbConn.Model(&prep).Updates(changes).Error).To(Succeed())
+				status := f.analysis().ChunkPreparation
+				Expect(status).NotTo(BeNil())
+				Expect(status.CanRetry).To(BeFalse())
+				Expect(status.RetryPending).To(Equal(pending))
+				Expect(status.RetryStage).To(BeEmpty())
+				response := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
+				Expect(response.Code).To(Equal(http.StatusConflict), response.Body.String())
+				Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
+				Expect(run.State).To(Equal("FAILED"))
+				Expect(run.DispatchVersion).To(Equal(int64(4)))
+			},
+			Entry("during batch handoff", map[string]any{"pass2_batch": db.NullableJSONDocument(`{"Jobs":[{"Name":"batches/active"}]}`)}, true),
+			Entry("during batch cleanup", map[string]any{"pass2_cleanup": db.NullableJSONDocument(`[{"Jobs":[{"Name":"batches/stopped"}]}]`)}, true),
+			Entry("with a stale generation", map[string]any{"source_generation": 6}, false),
+			Entry("with an obsolete preset", map[string]any{"preset_version": "obsolete"}, false),
+		)
+
+		It("retries failed analysis from its ready pinned artifact with a new dispatch epoch", func() {
+			run, prep := failedAnalysis()
+			// A repeated merge receipt must not retry a potentially accepted batch.
+			resp := f.post("/api/v1/merge-chunks", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
+			Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
+			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
+			Expect(run.State).To(Equal("FAILED"))
+			status := f.analysis()
+			Expect(status.Analysis.Status).To(Equal("FAILED"))
+			Expect(status.ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
+				Total: 1, NativeReady: 1, CloudTasksReady: 1, MergeExecutionBackend: db.MergeBackendCloudRunJobs,
+				CanRetry: true, RetryStage: "analysis",
+			}))
 
 			response := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
 			Expect(response.Code).To(Equal(http.StatusAccepted), response.Body.String())
@@ -861,6 +910,10 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(run.DispatchVersion).To(Equal(int64(5)))
 			Expect(dbConn.First(&prep, prep.ID).Error).To(Succeed())
 			Expect(prep.OutputGeneration).To(Equal(int64(9)))
+			status = f.analysis()
+			Expect(status.Analysis.Status).To(Equal("PENDING"))
+			Expect(status.ChunkPreparation.CanRetry).To(BeFalse())
+			Expect(status.ChunkPreparation.RetryStage).To(BeEmpty())
 			Expect(f.transport.Requests()).To(BeEmpty())
 		})
 	})

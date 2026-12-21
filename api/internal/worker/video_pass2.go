@@ -36,20 +36,40 @@ type pass2Execution struct {
 }
 
 func (w *Worker) observePass2Windows(ctx context.Context, p VideoAnalysisPayload, upload *gemini.UploadResult, windows []pass2Window, newWOD bool, checkpoint db.JSONDocument) (pass2Execution, error) {
-	out := pass2Execution{results: make([]gemini.BatchSegmentResult, len(windows))}
-	var completed map[string]string
-	if len(checkpoint) > 0 {
-		if err := json.Unmarshal(checkpoint, &completed); err != nil {
-			return out, fmt.Errorf("decode Pass 2 checkpoint: %w", err)
-		}
+	items, err := w.preparePass2Windows(ctx, p, upload, windows, newWOD)
+	if err != nil {
+		return pass2Execution{}, err
 	}
+	completed, err := pass2CheckpointTexts(checkpoint)
+	if err != nil {
+		return pass2Execution{}, err
+	}
+	out, pending := pendingPass2Windows(items, completed)
+	out.calls = len(pending)
+	if client, enabled := w.segmentBatchClient(); enabled && len(pending) > 0 {
+		units, oversized := w.planPass2Batches(p.SessionID, pending)
+		retry, err := w.runPass2Batches(ctx, client, p, units, out.results)
+		if err != nil {
+			return out, err
+		}
+		for _, item := range retry {
+			if out.results[item.index].Usage != nil {
+				out.calls++
+			}
+		}
+		pending = append(retry, oversized...)
+	}
+	err = w.runPass2Sync(ctx, p, pending, out.results)
+	return out, err
+}
 
+func (w *Worker) preparePass2Windows(ctx context.Context, p VideoAnalysisPayload, upload *gemini.UploadResult, windows []pass2Window, newWOD bool) ([]preparedPass2Window, error) {
 	refs := w.loadTrackingReferences(ctx, p.SessionID, p.ProfileID)
 	wodContext := promptpkg.BuildWODContext(p.WODDescription)
-	pending := make([]preparedPass2Window, 0, len(windows))
+	items := make([]preparedPass2Window, len(windows))
 	for i, win := range windows {
 		if err := ctx.Err(); err != nil {
-			return out, err
+			return nil, err
 		}
 		prompt := w.buildSegmentAnalysisPrompt(p, win.Seg, wodContext)
 		tracking, images := w.pass2TrackingInputs(ctx, refs, win.ClipStart.Seconds(), win.ClipEnd.Seconds())
@@ -77,31 +97,34 @@ func (w *Worker) observePass2Windows(ctx context.Context, p VideoAnalysisPayload
 		}
 		if p.MediaRunID != 0 {
 			item.checkpointKey = pass2WindowKey(p, win, item, w.GeminiClient.SegmentThinkingLevel(ctx))
-			if text := completed[item.checkpointKey]; strings.TrimSpace(text) != "" {
-				out.results[i].Analysis = text
-				out.reused++
-				continue
-			}
 		}
-		pending = append(pending, item)
+		items[i] = item
 	}
+	return items, nil
+}
 
-	out.calls = len(pending)
-	if client, enabled := w.segmentBatchClient(); enabled && len(pending) > 0 {
-		units, oversized := w.planPass2Batches(p.SessionID, pending)
-		retry, err := w.runPass2Batches(ctx, client, p, units, out.results)
-		if err != nil {
-			return out, err
+func pass2CheckpointTexts(checkpoint db.JSONDocument) (map[string]string, error) {
+	completed := make(map[string]string)
+	if len(checkpoint) > 0 {
+		if err := json.Unmarshal(checkpoint, &completed); err != nil {
+			return nil, fmt.Errorf("decode Pass 2 checkpoint: %w", err)
 		}
-		for _, item := range retry {
-			if out.results[item.index].Usage != nil {
-				out.calls++
-			}
-		}
-		pending = append(retry, oversized...)
 	}
-	err := w.runPass2Sync(ctx, p, pending, out.results)
-	return out, err
+	return completed, nil
+}
+
+func pendingPass2Windows(items []preparedPass2Window, completed map[string]string) (pass2Execution, []preparedPass2Window) {
+	out := pass2Execution{results: make([]gemini.BatchSegmentResult, len(items))}
+	var pending []preparedPass2Window
+	for _, item := range items {
+		if text := completed[item.checkpointKey]; strings.TrimSpace(text) != "" {
+			out.results[item.index].Analysis = text
+			out.reused++
+		} else {
+			pending = append(pending, item)
+		}
+	}
+	return out, pending
 }
 
 // A re-upload changes the Gemini URI, not the immutable GCS input. Only a
@@ -144,14 +167,17 @@ func (w *Worker) checkpointPass2Windows(ctx context.Context, p VideoAnalysisPayl
 // Concurrent batches append disjoint keys atomically. A nil map clears the
 // checkpoint as part of publishing the final analysis.
 func updatePass2Checkpoint(tx *gorm.DB, p VideoAnalysisPayload, completed map[string]string) error {
-	value := gorm.Expr("'{}'::jsonb")
-	if completed != nil {
-		value = gorm.Expr("pass2_checkpoint || ?::jsonb", recordingJSON(completed))
+	if completed == nil {
+		return updatePass2Preparation(tx, p, map[string]any{"pass2_checkpoint": gorm.Expr("'{}'::jsonb"), "pass2_batch": nil})
 	}
+	return updatePass2Preparation(tx, p, map[string]any{"pass2_checkpoint": gorm.Expr("pass2_checkpoint || ?::jsonb", recordingJSON(completed))})
+}
+
+func updatePass2Preparation(tx *gorm.DB, p VideoAnalysisPayload, updates map[string]any) error {
 	result := tx.Model(&db.AnalysisVideoPreparation{}).
 		Where("id = ? AND run_id = ? AND state = 'READY' AND output_generation = ?",
 			p.AnalysisPreparationID, p.MediaRunID, p.SourceGeneration).
-		UpdateColumn("pass2_checkpoint", value)
+		UpdateColumns(updates)
 	if result.Error != nil {
 		return result.Error
 	}

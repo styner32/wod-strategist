@@ -403,6 +403,18 @@ func sameOptionalTimelineValue(a, b *sensor.TimelineValue) bool {
 	return sameTimelineValue(*a, *b)
 }
 
+func (batch EnrichmentProgress) highlightLabel(index int) string {
+	item := batch.Items[index]
+	label := fmt.Sprintf("highlight %d", index)
+	if h := item.Highlight; h != nil {
+		label += fmt.Sprintf(" start=%q end=%q", h.Start, h.End)
+	}
+	if item.ValidationCode != "" {
+		label += fmt.Sprintf(" validation_code=%q", item.ValidationCode)
+	}
+	return label
+}
+
 func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAgenticRunID, want, wantModel string) (bool, error) {
 	strict := want != "" || wantModel != ""
 	if !enabled {
@@ -421,7 +433,13 @@ func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAg
 		return !needsFinalSummary || linkedAgenticRunID == batch.RunID, nil
 	}
 	if batch.Status != "completed" {
-		return false, fmt.Errorf("enrichment %s: unexpected status %q", batch.RunID, batch.Status)
+		var details strings.Builder
+		for i, item := range batch.Items {
+			if item.Status == "failed" {
+				fmt.Fprintf(&details, "; %s failed", batch.highlightLabel(i))
+			}
+		}
+		return false, fmt.Errorf("enrichment %s: unexpected status %q%s", batch.RunID, batch.Status, details.String())
 	}
 	if strings.TrimSpace(batch.RunID) == "" || len(batch.Items) == 0 {
 		return false, fmt.Errorf("completed enrichment requires run_id and at least one highlight")
@@ -438,7 +456,7 @@ func validateEnrichmentProgress(enabled bool, batch EnrichmentProgress, linkedAg
 	observed := false
 	for i, item := range batch.Items {
 		if item.Status != "completed" {
-			return false, fmt.Errorf("enrichment %s highlight %d: unexpected status %q", batch.RunID, i, item.Status)
+			return false, fmt.Errorf("enrichment %s %s: unexpected status %q", batch.RunID, batch.highlightLabel(i), item.Status)
 		}
 		if wantModel != "" {
 			if item.Metrics == nil || item.Metrics.Mode != "AGENTIC" {

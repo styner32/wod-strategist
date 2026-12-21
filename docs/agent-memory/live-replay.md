@@ -76,7 +76,7 @@ LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
 # Agentic 하이라이트 처리와 정리 완료, 최종 요약의 실행 경로를 함께 확인
 LIVE_TEST_ENRICHMENT_BACKEND=cloud_tasks LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
 
-# 자동 생성된 자막 영상의 실행 경로와 실제 다운로드, 길이를 함께 확인
+# 수동 요청한 자막 영상의 실행 경로와 실제 다운로드, 길이를 함께 확인
 LIVE_TEST_HARDSUB_BACKEND=cloud_tasks make test-live WOD=grace
 
 # 전체 옵션과 기본값 확인
@@ -95,7 +95,8 @@ make live-test ARGS='-h'
 - `model_usage` 단계에서 `GET /sessions/:id/cost?profile_id=10`의 `by_task_type[].model_tokens`를 읽어 `report.json`의 `model_tokens`에 기록한다. 일반 영상 작업(청크·리뷰·Pass 2·인덱싱·분류·시작점·검증) 중 하나 이상과 `highlight:agentic`에서 각각 기대 모델의 양수 토큰이 필요하다. OpenAI 그리드와 Carbon 세그먼트는 함께 허용한다. 이 재생으로 실제 WARMUP 경로나 모든 분기의 동작을 보장할 수 없다.
 - `LIVE_TEST_SUMMARY_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 워커가 처리 시작 시 기록한 `execution_backend`가 누락되거나 다를 때 실패한다. 생략하면 요약 결과만 필수다. 센서와 Activity Review의 큐 경로는 HTTP 워커 로그에서 별도로 확인한다.
 - `LIVE_TEST_ENRICHMENT_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 같은 제한 시간 안에 Agentic 실행의 `execution_backend`, 하이라이트 1개 이상과 전 항목 `completed`, 정리 완료(`cleanup_pending`과 `cleanup_failed` 모두 false), 해당 실행과 `agentic_run_id`가 일치하는 `stage=agentic` 요약까지 확인한다. 기능이 꺼져 있거나 유효한 하이라이트가 없으면 검증에 실패한다. 보고서의 `enrichment`에 실행 ID, 상태, 백엔드, 정리 및 항목별 상태를 기록한다. 요약 백엔드는 `LIVE_TEST_SUMMARY_BACKEND`로 독립 지정한다.
-- `LIVE_TEST_HARDSUB_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `GET /sessions/:id/hardsub-status?profile_id=10`으로 자동 생성된 자막 작업을 기다린다. 같은 `run_id`로 `completed`, 지정한 `execution_backend`, `available=true`, TTS 꺼짐을 확인한다. `failed`, `skipped`, 대기 중 실행 교체는 즉시 실패한다. 요약·하이라이트 검증 옵션과 함께 사용할 수 있다.
+- 엄격한 검증에서 `partial`은 요약 완료 전에도 실패로 판정한다. 오류에 표시된 0부터 시작하는 인덱스로 `enrichment.items`에서 해당 구간의 `highlight.start`, `highlight.end`와 응답 검증 시 기록한 `validation_code`를 확인한다. 예전 실행에는 코드가 없을 수 있다.
+- `LIVE_TEST_HARDSUB_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `POST /generate-hardsub`(`enable_tts: false`)로 자막 작업을 명시적으로 요청한 뒤 `GET /sessions/:id/hardsub-status?profile_id=10`으로 결과를 기다린다. 같은 `run_id`로 `completed`, 지정한 `execution_backend`, `available=true`, TTS 꺼짐을 확인한다. `POST` 실패·빈 `task_id`·`failed`·`skipped`·대기 중 실행 교체는 즉시 실패한다. 요약·하이라이트 검증 옵션과 함께 사용할 수 있다.
 - 자막 검증 시 `GET /video-download/:id?profile_id=10&kind=hardsubbed`에서 서명 URL을 발급받아 `hardsubbed.mp4`를 저장한다. `ffprobe`로 영상 스트림과 병합 영상 대비 한 프레임 이내의 길이 일치를 확인하고, 보고서에 `hardsub`과 `hardsub_duration_secs`를 기록한다. 실제 자막 내용과 표시 위치는 저장된 영상을 재생해 검토한다.
 - 결과는 `api/tmp/live-replay/runs/{새 session ID}/report.json`에 저장한다. 재식별한 `sensor.ndjson`과 확인용 `merged.mp4`도 같은 실행 폴더에 저장한다. 실패·중단 시 보고서와 이미 생성된 운영 세션을 보존한다. HTTP 요청을 자동 재전송하지 않으며, 명령을 다시 실행하면 새 세션을 만든다.
 - `passed`는 업로드·분석 완료, 입력/결과의 session·profile·센서 version·샘플/시간 정합성, activity review, 최종 요약, 병합 영상 길이 확인을 뜻한다. **동작 분류·반복 수·코칭 내용의 정확도는 보고서와 웹 화면에서 수동 검토한다.** 계정 권한, 서버 기능 설정, 분석 실패와 timeout은 해당 단계의 실패로 기록한다.

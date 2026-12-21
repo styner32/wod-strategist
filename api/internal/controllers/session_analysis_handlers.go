@@ -10,6 +10,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
 	sessionpkg "github.com/wod-strategist/api/internal/modules/session"
+	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -135,6 +136,13 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 	})
 }
 
+// Both the retry button and the retry transaction require the same pinned
+// artifact that the recording coordinator will dispatch.
+const readyRecordingAnalysisSQL = `av.run_id = r.id AND r.merged_generation > 0
+	AND av.source_object = r.merged_object AND av.source_generation = r.merged_generation
+	AND av.preset_version = ? AND av.state = 'READY'
+	AND av.output_object <> '' AND av.output_generation > 0`
+
 // Count published artifacts by the worker that produced them. Old workers
 // did not record a backend, so they cannot satisfy a live routing check.
 func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, analysis *db.AnalysisResult) (*ChunkPreparationStatus, error) {
@@ -145,18 +153,23 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'cloud_tasks') AS cloud_tasks_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'redis') AS redis_ready,
 		       r.merge_execution_backend, r.failed_stage AS retry_stage,
+		       av.pass2_batch IS NOT NULL OR av.pass2_cleanup IS NOT NULL AS retry_pending,
 		       r.state = 'FAILED' AND r.manifest_hash <> '' AND (
 		           (r.failed_stage = 'chunk_preparation' AND BOOL_OR(p.use_cloud_tasks AND p.state = 'FAILED'))
 		           OR (r.failed_stage = 'merge' AND r.merge_backend = ?)
+		           OR av.id IS NOT NULL
 		       ) AS can_retry
 		  FROM recording_media_runs r JOIN chunk_media_preparations p ON p.run_id = r.id
+		  LEFT JOIN analysis_video_preparations av ON r.failed_stage = 'analysis' AND `+readyRecordingAnalysisSQL+`
 		 WHERE r.profile_id = ? AND r.session_id = ? AND r.version = ?
-		 GROUP BY r.id`, db.MergeBackendCloudRunJobs, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
+		 GROUP BY r.id, av.id`, db.MergeBackendCloudRunJobs, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
 	if err != nil || status.Total == 0 {
 		return nil, err
 	}
-	status.CanRetry = status.CanRetry && analysis.Status == "FAILED" &&
+	eligible := status.CanRetry && analysis.Status == "FAILED" &&
 		analysis.ArchivedAt == nil && analysis.AutomaticProcessingCancelledAt == nil
+	status.RetryPending = eligible && status.RetryPending
+	status.CanRetry = eligible && !status.RetryPending
 	if !status.CanRetry {
 		status.RetryStage = ""
 	}

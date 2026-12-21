@@ -150,8 +150,12 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
 		return asynq.SkipRetry
 	}
+	isPoll := t.Type() == TypeRecordingPass2Poll
 	if p.MediaRunID > 0 {
-		return w.handleRecordingVideoAnalysisTask(ctx, p)
+		return w.handleRecordingVideoAnalysisTask(ctx, p, isPoll)
+	}
+	if isPoll {
+		return asynq.SkipRetry
 	}
 
 	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)

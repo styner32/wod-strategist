@@ -72,7 +72,7 @@ type SensorUploadIdentity struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
-// Limit the replay report to routing and completion evidence from the public endpoint.
+// Keep structured diagnostics only. Worker errors and raw responses may include private data.
 type EnrichmentProgress struct {
 	Model            string `json:"model,omitempty"`
 	Thinking         string `json:"thinking,omitempty"`
@@ -83,7 +83,12 @@ type EnrichmentProgress struct {
 	CleanupPending   bool   `json:"cleanup_pending"`
 	CleanupFailed    bool   `json:"cleanup_failed"`
 	Items            []struct {
-		Status  string `json:"status"`
+		Status         string `json:"status"`
+		ValidationCode string `json:"validation_code,omitempty"`
+		Highlight      *struct {
+			Start string `json:"start,omitempty"`
+			End   string `json:"end,omitempty"`
+		} `json:"highlight,omitempty"`
 		Metrics *struct {
 			Mode            string `json:"mode"`
 			AgenticObserved bool   `json:"agentic_observed"`
@@ -814,11 +819,29 @@ func (r *replayRun) waitHardSub(ctx context.Context, remaining time.Duration) er
 	if remaining <= 0 {
 		return fmt.Errorf("analysis deadline expired before hardsub verification")
 	}
+	var requested struct {
+		TaskID string `json:"task_id"`
+	}
+	reqBody := map[string]any{
+		"session_id": r.report.SessionID,
+		"profile_id": targetProfileID,
+		"enable_tts": false,
+	}
+	if err := r.client.json(ctx, http.MethodPost, "/generate-hardsub", reqBody, &requested); err != nil {
+		return fmt.Errorf("request manual hardsub: %w", err)
+	}
+	expectedRunID := strings.TrimSpace(requested.TaskID)
+	if expectedRunID == "" {
+		return fmt.Errorf("manual hardsub returned empty task_id")
+	}
 	path := "/sessions/" + r.report.SessionID + "/hardsub-status?profile_id=10"
 	return r.poll(ctx, remaining, "hardsub", func(ctx context.Context) (bool, error) {
 		var progress HardSubProgress
 		if err := r.client.json(ctx, http.MethodGet, path, nil, &progress); err != nil {
 			return false, err
+		}
+		if progress.RunID != "" && progress.RunID != expectedRunID {
+			return false, fmt.Errorf("hardsub run_id changed during verification")
 		}
 		if previous := r.report.HardSub; previous != nil && previous.RunID != "" && progress.RunID != previous.RunID {
 			return false, fmt.Errorf("hardsub run_id changed during verification")

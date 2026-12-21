@@ -293,6 +293,14 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 		Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(Succeed())
 	})
 
+	It("accepts a linked partial summary without strict enrichment verification", func() {
+		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
+			"enabled":true, "analysis":{"run_id":"a","status":"partial","items":[{"status":"failed"},{"status":"completed"}]},
+			"summary":{"status":"completed","run_id":"summary","stage":"agentic","agentic_run_id":"a","result":{"overview":"done"}}
+		}`)
+		Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(Succeed())
+	})
+
 	Context("with enrichment verification", func() {
 		reply := func(enabled bool, analysis, stage, runID string) {
 			transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
@@ -318,6 +326,9 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 			Entry("missing", true, `{}`, "unexpected status"),
 			Entry("partial", true, `{"status":"partial"}`, "partial"),
 			Entry("failed", true, `{"status":"failed"}`, "failed"),
+			Entry("failed legacy items", true, `{
+				"status":"failed","run_id":"a","items":[{"status":"failed"},{"status":"failed"}]
+			}`, `unexpected status "failed"; highlight 0 failed; highlight 1 failed`),
 			Entry("no highlights", true, `{"status":"completed","run_id":"a","items":[]}`, "at least one highlight"),
 			Entry("no backend", true, `{"status":"completed","run_id":"a","items":[{"status":"completed"}]}`, "expected \"cloud_tasks\""),
 			Entry("unexpected backend", true, `{
@@ -332,6 +343,28 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 				"items":[{"status":"completed"}],"cleanup_failed":true
 			}`, "cleanup failed"),
 		)
+
+		It("reports only structured diagnostics for failed highlights in a partial batch", func() {
+			reply(true, `{
+				"run_id":"a","status":"partial","execution_backend":"cloud_tasks",
+				"items":[
+					{"status":"completed"},
+					{
+						"status":"failed","validation_code":"invalid_evidence_range",
+						"highlight":{"start":"0:19.7","end":"0:24.7","reason":"private"},
+						"error":"private","raw":"private"
+					}
+				]
+			}`, "agentic", "a")
+			err := run.waitAnalysisSummary(context.Background(), time.Second)
+			Expect(err).To(MatchError(`enrichment a: unexpected status "partial"; highlight 1 start="0:19.7" end="0:24.7" validation_code="invalid_evidence_range" failed`))
+			data, err := json.Marshal(run.report.Enrichment.Items)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(data).To(MatchJSON(`[
+				{"status":"completed"},
+				{"status":"failed","validation_code":"invalid_evidence_range","highlight":{"start":"0:19.7","end":"0:24.7"}}
+			]`))
+		})
 
 		DescribeTable("checks actual Agentic use when a light model is requested", func(model, mode string, observed bool, wantErr string) {
 			run.opts.ExpectedEnrichmentBackend = ""
@@ -388,8 +421,21 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 
 var _ = Describe("waitHardSub", Ordered, ContinueOnFailure, func() {
 	const path = "/api/v1/sessions/" + runTestSessionID + "/hardsub-status?profile_id=10"
+	const triggerPath = "/api/v1/generate-hardsub"
 	var transport *testhelpers.MockTransport
 	var run *replayRun
+
+	mockTrigger := func(taskID string) {
+		transport.New(runTestAPI).Post(triggerPath).
+			MatchBodyContains(`"session_id":"` + runTestSessionID + `"`).
+			MatchBodyContains(`"profile_id":10`).
+			MatchBodyContains(`"enable_tts":false`).
+			Reply(http.StatusAccepted).
+			JSON(map[string]string{
+				"task_id":    taskID,
+				"session_id": runTestSessionID,
+			})
+	}
 
 	BeforeAll(func() {
 		transport = testhelpers.NewMockTransport()
@@ -408,6 +454,7 @@ var _ = Describe("waitHardSub", Ordered, ContinueOnFailure, func() {
 
 	DescribeTable("requires a completed, available subtitle-only video from the requested worker",
 		func(response, message string) {
+			mockTrigger("a")
 			transport.New(runTestAPI).Get(path).Reply(200).BodyString(response)
 			err := run.waitHardSub(context.Background(), time.Second)
 			Expect(err).To(MatchError(ContainSubstring(message)))
@@ -432,8 +479,9 @@ var _ = Describe("waitHardSub", Ordered, ContinueOnFailure, func() {
 		Entry("pending at the shared deadline", `{"status":"pending","run_id":"a"}`, "hardsub timed out"),
 	)
 
-	It("waits for the automatically dispatched Redis run", func() {
+	It("requests manual hardsub and waits for the Redis run", func() {
 		run.opts.ExpectedHardSubBackend = "redis"
+		mockTrigger("a")
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"none"}`)
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"pending","run_id":"a"}`)
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
@@ -444,12 +492,23 @@ var _ = Describe("waitHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(run.report.HardSub.ExecutionBackend).To(Equal("redis"))
 	})
 
-	It("rejects a manually replaced run", func() {
+	It("rejects a replaced hardsub run", func() {
+		mockTrigger("a")
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"running","run_id":"a"}`)
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
 			"status":"completed","run_id":"b","execution_backend":"cloud_tasks","available":true
 		}`)
 		Expect(run.waitHardSub(context.Background(), 2*time.Second)).To(MatchError(ContainSubstring("run_id changed")))
+	})
+
+	It("fails when manual hardsub returns an empty task_id", func() {
+		mockTrigger("")
+		Expect(run.waitHardSub(context.Background(), time.Second)).To(MatchError(ContainSubstring("empty task_id")))
+	})
+
+	It("fails when manual hardsub request fails", func() {
+		transport.New(runTestAPI).Post(triggerPath).Reply(http.StatusConflict).BodyString(`{"error":"conflict"}`)
+		Expect(run.waitHardSub(context.Background(), time.Second)).To(MatchError(ContainSubstring("request manual hardsub")))
 	})
 })
 
@@ -622,6 +681,10 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		transport.New(runTestAPI).Get("/api/v1/video-download/" + runTestSessionID + "?profile_id=10&kind=merged").Reply(200).JSON(map[string]string{"session_id": runTestSessionID, "kind": "merged", "download_url": runTestStorage + "/merged?signature=private-signature"})
 		transport.New(runTestStorage).Get("/merged").Reply(200).Body(merged)
 		if hardSubBackend != "" {
+			transport.New(runTestAPI).Post("/api/v1/generate-hardsub").
+				MatchHeader("Authorization", "Bearer "+opts.Token).
+				Reply(http.StatusAccepted).
+				JSON(map[string]string{"task_id": "sub", "session_id": runTestSessionID})
 			transport.New(runTestAPI).Get(prefix+"/hardsub-status?profile_id=10").
 				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).BodyString(`{
 					"status":"completed","run_id":"sub","execution_backend":"cloud_tasks","available":true,"enable_tts":false

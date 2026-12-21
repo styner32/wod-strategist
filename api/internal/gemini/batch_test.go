@@ -17,6 +17,91 @@ import (
 	"google.golang.org/genai"
 )
 
+var _ = Describe("SubmitSegmentsBatch", Ordered, ContinueOnFailure, func() {
+	const baseURL = "https://batch.test"
+	const createPath = "/v1beta/models/" + ModelCarbon4 + ":batchGenerateContent"
+	ctx := context.Background()
+	requests := []BatchSegmentRequest{{
+		FileURI:  "https://generativelanguage.googleapis.com/v1beta/files/vid1",
+		MIMEType: "video/mp4",
+		Start:    1250 * time.Millisecond,
+		End:      47500 * time.Millisecond,
+		FPS:      2,
+		Prompt:   "Analyze segment",
+	}}
+	var transport *testhelpers.MockTransport
+	var client *Client
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+		var err error
+		client, err = NewClientWithOptions(ctx, zap.NewNop(), Options{
+			APIKey:     "test-key",
+			Model:      ModelCarbon4,
+			BaseURL:    baseURL,
+			HTTPClient: &http.Client{Transport: transport},
+			Sleep:      func(time.Duration) { Fail("submit must not wait for completion") },
+		})
+		Expect(err).NotTo(HaveOccurred())
+	})
+	BeforeEach(func() { transport.Reset() })
+	AfterEach(func() { Expect(transport.Verify()).To(Succeed()) })
+
+	It("returns a running job with exact segment boundaries for a later poll", func() {
+		transport.New(baseURL).Post(createPath).Reply(http.StatusOK).
+			BodyString(`{"name":"batches/segments","metadata":{"state":"JOB_STATE_RUNNING"}}`)
+		submitted, err := client.SubmitSegmentsBatch(ctx, "", requests)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(submitted.JobName).To(Equal("batches/segments"))
+		Expect(submitted.Done).To(BeFalse())
+		sent := transport.Requests()
+		Expect(sent).To(HaveLen(1))
+		Expect(string(sent[0].Body)).To(ContainSubstring(`"startOffset":"1.250s"`))
+		Expect(string(sent[0].Body)).To(ContainSubstring(`"endOffset":"47.500s"`))
+
+		transport.New(baseURL).Get("/v1beta/batches/segments").Reply(http.StatusOK).
+			BodyString(`{"name":"batches/segments","metadata":{
+				"state":"JOB_STATE_SUCCEEDED",
+				"output":{"inlinedResponses":{"inlinedResponses":[{"response":{
+					"candidates":[{"content":{"parts":[{"text":"clean reps"}]},"finishReason":"STOP"}],
+					"usageMetadata":{"promptTokenCount":90,"candidatesTokenCount":10}
+				}}]}}
+			}}`)
+		polled, err := client.PollBatchJob(ctx, "", submitted.JobName, len(requests))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(polled.Done).To(BeTrue())
+		Expect(polled.Err).NotTo(HaveOccurred())
+		Expect(polled.Results).To(HaveLen(1))
+		Expect(polled.Results[0].Analysis).To(Equal("clean reps"))
+		Expect(polled.Results[0].Usage.Model).To(Equal(ModelCarbon4))
+	})
+
+	It("returns a terminal job error separately from a create error", func() {
+		transport.New(baseURL).Post(createPath).Reply(http.StatusOK).
+			BodyString(`{"name":"batches/segments","metadata":{"state":"JOB_STATE_FAILED"}}`)
+		status, err := client.SubmitSegmentsBatch(ctx, ModelCarbon4, requests)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(status.Done).To(BeTrue())
+		Expect(status.Err).To(HaveOccurred())
+		Expect(transport.Requests()).To(HaveLen(1))
+	})
+
+	DescribeTable("avoids another create when acceptance is uncertain",
+		func(code int, body string, expectedErrorCode int) {
+			transport.New(baseURL).Post(createPath).Reply(code).BodyString(body)
+			status, err := client.SubmitSegmentsBatch(ctx, ModelCarbon4, requests)
+			Expect(status).To(BeNil())
+			Expect(err).To(HaveOccurred())
+			gotCode, _ := HTTPStatusCode(err)
+			Expect(gotCode).To(Equal(expectedErrorCode))
+			Expect(transport.Requests()).To(HaveLen(1))
+		},
+		Entry("truncated response", http.StatusOK, `{"name":`, 0),
+		Entry("missing job name", http.StatusOK, `{"metadata":{"state":"JOB_STATE_RUNNING"}}`, 0),
+		Entry("service unavailable", http.StatusServiceUnavailable, `{"error":{"code":503,"status":"UNAVAILABLE"}}`, 503),
+	)
+})
+
 var _ = Describe("Gemini Batch API", func() {
 	const baseURL = "https://batch.test"
 	var (
@@ -475,19 +560,19 @@ var _ = Describe("Gemini Batch API", func() {
 			Post("/v1beta/models/"+ModelCarbon4+":batchGenerateContent").
 			Reply(http.StatusOK).
 			JSON(map[string]any{
-				"name": "batches/poll-fail-cancel-1",
+				"name": "batches/poll-fail-cancel-503",
 				"metadata": map[string]any{
 					"state": "JOB_STATE_RUNNING",
 				},
 			})
 
 		transport.New(baseURL).
-			Get("/v1beta/batches/poll-fail-cancel-1").
+			Get("/v1beta/batches/poll-fail-cancel-503").
 			Reply(http.StatusBadRequest).
 			JSON(map[string]any{"error": map[string]any{"code": 400, "message": "invalid job poll"}})
 
 		transport.New(baseURL).
-			Post("/v1beta/batches/poll-fail-cancel-1:cancel").
+			Post("/v1beta/batches/poll-fail-cancel-503:cancel").
 			Reply(http.StatusOK).
 			JSON(map[string]any{})
 
@@ -499,7 +584,8 @@ var _ = Describe("Gemini Batch API", func() {
 			Prompt:   "Analyze segment",
 		}})
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("poll batch job batches/poll-fail-cancel-1"))
+		Expect(err.Error()).To(ContainSubstring("poll batch job batches/poll-fail-cancel-503"))
+		Expect(transport.Requests()).To(HaveLen(3))
 		Expect(transport.Verify()).To(Succeed())
 	})
 

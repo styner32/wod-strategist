@@ -107,7 +107,7 @@ func NewVideoAnalysisTask(sessionID, filePath, workoutType string, movements []s
 	return asynq.NewTask(TypeVideoAnalysis, data, asynq.Timeout(videoAnalysisTaskTimeout), asynq.Unique(videoAnalysisTaskTimeout)), nil
 }
 
-func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPayload, checkpoint db.JSONDocument) error {
+func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation) error {
 	retryCount := getRetryCount(ctx)
 
 	w.logger.Info("Processing video analysis",
@@ -147,6 +147,10 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPay
 		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
 	}
 
+	if prep != nil && len(prep.Pass2Batch) > 0 {
+		return w.handleVideoAnalysisTwoPass(ctx, p, prep)
+	}
+
 	profileID, err := w.resolveVideoAnalysisProfile(ctx, p.SessionID, p.ProfileID)
 	if err != nil {
 		w.logger.Error("Invalid video analysis profile",
@@ -162,7 +166,7 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPay
 		return err
 	}
 
-	return w.handleVideoAnalysisTwoPass(ctx, p, checkpoint)
+	return w.handleVideoAnalysisTwoPass(ctx, p, prep)
 }
 
 var legacySessionProfilePattern = regexp.MustCompile(`^P([1-9][0-9]*)-WOD-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$`)
@@ -236,9 +240,7 @@ func (w *Worker) resolveVideoAnalysisProfile(ctx context.Context, sessionID stri
 }
 
 func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnalysisPayload, result *db.AnalysisResult) error {
-	var hardSub *HardSubPayload
 	prepareFollowups := func(tx *gorm.DB) {
-		hardSub = w.prepareAutomaticHardSub(tx, p)
 		w.PrepareEnrichmentOutbox(ctx, tx, p.SessionID)
 	}
 	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
@@ -341,11 +343,6 @@ func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnaly
 
 	if err != nil {
 		return err
-	}
-	if hardSub != nil {
-		if err := dispatchHardSub(ctx, w.DB, w.QueueClient, *hardSub); err != nil {
-			w.logger.Warn("Failed to enqueue hardsub task", zap.String("session_id", p.SessionID), zap.Error(err))
-		}
 	}
 	w.PublishEnrichmentOutbox(ctx, p.SessionID)
 	return nil
@@ -520,14 +517,15 @@ func (w *Worker) ensureMergedPlaybackVideo(ctx context.Context, p VideoAnalysisP
 //  1. Upload video to Gemini Files API
 //  2. Index video with Flash model → find exercise segments
 //  3. Analyze each segment with Pro model + VideoMetadata → deep analysis
-func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysisPayload, checkpoint db.JSONDocument) (retErr error) {
+func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation) (retErr error) {
 	started := time.Now()
 	apiCalls := 0
 	mergedAvailable := false
 	// Deferred error handler: write FAILED analysis result to DB on any error
 	// so the user always sees something in history instead of silent nothingness.
 	defer func() {
-		if retErr != nil {
+		var pending *pass2PollPending
+		if retErr != nil && !errors.As(retErr, &pending) {
 			w.logger.Error("Video analysis failed",
 				zap.String("session_id", p.SessionID),
 				zap.Error(retErr))
@@ -561,6 +559,16 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			}
 		}
 	}()
+
+	if prep != nil && len(prep.Pass2Batch) > 0 {
+		var plan pass2BatchState
+		if err := json.Unmarshal(prep.Pass2Batch, &plan); err != nil {
+			return fmt.Errorf("decode Pass 2 batch: %w", err)
+		}
+		mergedAvailable = plan.MergedAvailable
+		p.WorkoutType, p.WODDescription = plan.WorkoutType, plan.WODDescription
+		return w.continueRecordingPass2(ctx, p, prep, &plan)
+	}
 
 	localFilePath, err := createTempFile("analysis", ".mp4")
 	if err != nil {
@@ -668,9 +676,9 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		return fmt.Errorf("failed to upload video: %w", err)
 	}
 
-	success := false
 	defer func() {
-		if !success {
+		// Once persisted, the batch owns the file across deliveries and retries.
+		if retErr != nil && (prep == nil || len(prep.Pass2Batch) == 0) {
 			w.logger.Info("Deleting Gemini file after two-pass analysis failure to prevent leak",
 				zap.String("session_id", p.SessionID),
 				zap.String("file_name", upload.FileName))
@@ -688,7 +696,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		return fmt.Errorf("%w (%s, max %s): %w",
 			errVideoTooLong, upload.VideoDuration, maxAnalysisVideoDuration, asynq.SkipRetry)
 	}
-	hasInjuries := len(p.Injuries) > 0
 
 	// ── Pass 1: Build segment index ──
 	// Prefer chunk analysis data from DB (app-recorded, accurate timestamps).
@@ -849,11 +856,38 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		minClipStart,
 		w.loadSessionTimelineChunks(p.SessionID, p.WorkoutType),
 	)
+	// The temp file belongs to this delivery. Only the digest is needed for
+	// workout_progress when a later delivery publishes the observations.
+	source, _ := progressMediaSource(localFilePath)
+	plan := &pass2BatchState{
+		Upload: upload, UploadTime: uploadTime, Started: started, FileSizeBytes: fileSizeBytes,
+		MediaSource: source, MergedAvailable: mergedAvailable, APICalls: apiCalls,
+		WorkoutType: p.WorkoutType, WODDescription: p.WODDescription,
+		NewWOD: newWOD, WODStart: wodStart, WODComplete: pass2.wodComplete,
+		Windows: windows, Gaps: pass2.gaps, SegmentCount: len(segments),
+	}
+	var checkpoint db.JSONDocument
+	if prep != nil {
+		if _, enabled := w.segmentBatchClient(); enabled {
+			return w.continueRecordingPass2(ctx, p, prep, plan)
+		}
+		checkpoint = prep.Pass2Checkpoint
+	}
 	observed, err := w.observePass2Windows(ctx, p, upload, windows, newWOD, checkpoint)
 	if err != nil {
 		return err
 	}
-	apiCalls += observed.calls
+	return w.finishVideoAnalysis(ctx, p, plan, observed)
+}
+
+func (w *Worker) finishVideoAnalysis(ctx context.Context, p VideoAnalysisPayload, plan *pass2BatchState, observed pass2Execution) error {
+	windows, upload, newWOD := plan.Windows, plan.Upload, plan.NewWOD
+	pass2 := pass2Results{wodComplete: plan.WODComplete, gaps: plan.Gaps}
+	apiCalls := plan.APICalls + observed.calls
+	observeWODUsage := func(task string, usage *gemini.TokenUsage) {
+		apiCalls++
+		w.saveTokenUsage(p.SessionID, p.ProfileID, task, usage)
+	}
 	for i, win := range windows {
 		res := observed.results[i]
 		if res.Err != nil {
@@ -884,14 +918,14 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	if (p.WorkoutType == "" || p.WorkoutType == WorkoutTypeWOD) && strings.TrimSpace(p.WODDescription) != "" {
 		normalizedWorkout = w.normalizeWorkout(ctx, p.SessionID, p.ProfileID, p.WODDescription, p.Movements)
 	}
-	progress := w.buildWorkoutProgress(ctx, p, localFilePath, pass2.intervals, pass2.gaps, upload.VideoDuration.Seconds(), normalizedWorkout)
+	progress := w.buildWorkoutProgressFromSource(ctx, p, plan.MediaSource, pass2.intervals, pass2.gaps, upload.VideoDuration.Seconds(), normalizedWorkout)
 	progressJSON, err := json.Marshal(progress)
 	if err != nil {
 		return fmt.Errorf("encode workout progress: %w", err)
 	}
 	var sessionScore string
 	if newWOD {
-		sessionScore = w.synthesizeWODWithProgress(ctx, p, wodStart, pass2.wodEvidence, pass2.wodComplete, progress, "", observeWODUsage)
+		sessionScore = w.synthesizeWODWithProgress(ctx, p, plan.WODStart, pass2.wodEvidence, pass2.wodComplete, progress, "", observeWODUsage)
 	} else {
 		sessionScore = w.assessWorkoutProgress(ctx, p, progress, "", observeWODUsage)
 	}
@@ -901,7 +935,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	mobilityJSON := marshalMobilityObservations(mobilityObs)
 	stretchRecsJSON := w.recommendStretches(ctx, p.ProfileID, p.SessionID, mobilityObs, p.Injuries)
 
-	expiresAt := uploadTime.Add(47 * time.Hour)
+	expiresAt := plan.UploadTime.Add(47 * time.Hour)
 	result := &db.AnalysisResult{
 		SessionID:              p.SessionID,
 		Status:                 "COMPLETED",
@@ -924,14 +958,13 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	if err := w.persistVideoAnalysisCompleted(ctx, p, result); err != nil {
 		return fmt.Errorf("failed to persist completed video analysis: %w", err)
 	}
-	success = true
 
 	w.logger.Info("Two-pass analysis completed",
 		zap.String("session_id", p.SessionID),
-		zap.Int("segments_analyzed", len(segments)))
+		zap.Int("segments_analyzed", plan.SegmentCount))
 
 	// Agentic follow-up: pass fileURI/fileName so injury analysis can reuse the uploaded video
-	if hasInjuries {
+	if len(p.Injuries) > 0 {
 		focusTimestamps := parseInjuryTimestamps(analysis)
 		injuryTask, taskErr := NewInjuryAnalysisTask(p.SessionID, p.FilePath, p.Injuries, p.ProfileID, focusTimestamps)
 		if taskErr != nil {
@@ -958,7 +991,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		}
 	}
 
-	w.recordStageMetrics(p.SessionID, p.ProfileID, "video_analysis", "optimized", apiCalls, observed.reused, fileSizeBytes, time.Since(started))
+	w.recordStageMetrics(p.SessionID, p.ProfileID, "video_analysis", "optimized", apiCalls, observed.reused, plan.FileSizeBytes, time.Since(plan.Started))
 	return nil
 }
 

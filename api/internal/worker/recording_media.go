@@ -22,6 +22,9 @@ import (
 )
 
 const (
+	RecordingPass2QueueName         = "video:pass2"
+	TypeRecordingPass2Poll          = "video:pass2_poll"
+	recordingPass2State             = "PASS2_BATCH"
 	RecordingChunkQueueName         = "media:chunk"
 	RecordingSessionQueueName       = "media:session"
 	TypePrepareRecordingChunk       = "media:prepare_chunk"
@@ -29,7 +32,7 @@ const (
 	TypeMergeRecordingMedia         = "media:merge"
 	TypePrepareAnalysisVideo        = "media:prepare_analysis"
 	recordingConcatRecipe           = "concat-v1"
-	recordingAnalysisPreset         = "h264-720w30-crf28-aac64-v1"
+	RecordingAnalysisPreset         = "h264-720w30-crf28-aac64-v1"
 	recordingMediaLeaseDuration     = 2 * time.Minute
 	recordingMediaHeartbeatInterval = 30 * time.Second
 	recordingMediaMaxAttempts       = 3
@@ -1036,7 +1039,7 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 				return nil
 			}
 			now := time.Now().UTC()
-			prep := db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: recordingAnalysisPreset, State: "PENDING", NextAttemptAt: &now}
+			prep := db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset, State: "PENDING", NextAttemptAt: &now}
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&prep).Error; err != nil {
 				return err
 			}
@@ -1047,20 +1050,11 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 		return nil
 	}
 	var prep db.AnalysisVideoPreparation
-	if err := w.DB.WithContext(ctx).Where("run_id = ? AND source_generation = ? AND preset_version = ? AND state = ?", run.ID, run.MergedGeneration, recordingAnalysisPreset, "READY").First(&prep).Error; err != nil {
-		return err
-	}
-	payload.FilePath = "gs://" + w.BucketName + "/" + prep.OutputObject
-	payload.SourceGeneration = prep.OutputGeneration
-	payload.AnalysisPreparationID = prep.ID
-	payload.MediaDispatchVersion = run.DispatchVersion
-	data, err := json.Marshal(payload)
-	if err != nil {
+	if err := w.DB.WithContext(ctx).Where("run_id = ? AND source_generation = ? AND preset_version = ? AND state = ?", run.ID, run.MergedGeneration, RecordingAnalysisPreset, "READY").First(&prep).Error; err != nil {
 		return err
 	}
 	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-		_, err := recordingBaseQueue(w.QueueClient).Enqueue(asynq.NewTask(TypeVideoAnalysis, data, asynq.Timeout(videoAnalysisTaskTimeout), asynq.TaskID(recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)), asynq.Retention(24*time.Hour)))
-		if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
+		if err := w.enqueueRecordingAnalysis(payload, run, prep, nil); err != nil {
 			return err
 		}
 		return tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND state = ?", run.ID, "READY_FOR_ANALYSIS").Update("analysis_dispatched", true).Error
@@ -1106,7 +1100,7 @@ func (w *Worker) HandlePrepareAnalysisVideoTask(ctx context.Context, task *asynq
 }
 
 func (w *Worker) prepareRecordingAnalysisVideo(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation, token string) error {
-	if prep.RunID != run.ID || prep.SourceObject != run.MergedObject || prep.SourceGeneration != run.MergedGeneration || prep.PresetVersion != recordingAnalysisPreset {
+	if prep.RunID != run.ID || prep.SourceObject != run.MergedObject || prep.SourceGeneration != run.MergedGeneration || prep.PresetVersion != RecordingAnalysisPreset {
 		return errRecordingMediaStale
 	}
 	prep.LeaseToken = token
@@ -1201,7 +1195,7 @@ func (w *Worker) saveRecordingAnalysisVideo(ctx context.Context, run db.Recordin
 		}
 		result := tx.Model(&db.AnalysisVideoPreparation{}).
 			Where("id = ? AND run_id = ? AND state = 'RUNNING' AND lease_token = ? AND lease_expires_at > ?", prep.ID, run.ID, prep.LeaseToken, time.Now().UTC()).
-			Where("source_object = ? AND source_generation = ? AND preset_version = ?", prep.SourceObject, prep.SourceGeneration, recordingAnalysisPreset).
+			Where("source_object = ? AND source_generation = ? AND preset_version = ?", prep.SourceObject, prep.SourceGeneration, RecordingAnalysisPreset).
 			Updates(updates)
 		if result.Error != nil {
 			return result.Error
@@ -1231,6 +1225,7 @@ func (w *Worker) RunRecordingMediaRecovery(ctx context.Context) {
 }
 
 func (w *Worker) recoverRecordingMedia(ctx context.Context) {
+	w.cleanupStoppedPass2Batches(ctx)
 	if err := w.recoverCloudChunks(ctx); err != nil {
 		w.logger.Warn("Recording chunk delivery check failed", zap.Error(err))
 	}
@@ -1295,7 +1290,7 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 				_ = w.failRecordingMedia(ctx, run, table, row.ID, row.LeaseToken, stage, errRecordingLeaseExpired)
 			}
 		}
-		if run.State == "ANALYZING" || (run.State == "READY_FOR_ANALYSIS" && run.AnalysisDispatched) {
+		if run.State == recordingPass2State || run.State == "ANALYZING" || (run.State == "READY_FOR_ANALYSIS" && run.AnalysisDispatched) {
 			if err := w.recoverRecordingVideoAnalysis(ctx, run); err != nil {
 				w.logger.Warn("Recording analysis recovery failed", zap.Uint("run_id", run.ID), zap.Error(err))
 			}

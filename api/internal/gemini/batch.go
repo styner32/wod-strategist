@@ -125,8 +125,19 @@ func (e *BatchItemError) HTTPStatusCode() (int, bool) {
 // AnalyzeSegmentsBatch submits multiple video segment requests in a single Gemini Batch API job
 // (InlinedRequests) for a 50% token cost discount and polls until completion.
 func (c *Client) AnalyzeSegmentsBatch(ctx context.Context, model string, requests []BatchSegmentRequest) ([]BatchSegmentResult, error) {
+	status, err := c.SubmitSegmentsBatch(ctx, model, requests)
+	if err != nil {
+		return nil, err
+	}
+	return c.waitInlineBatchJob(ctx, model, len(requests), status)
+}
+
+// SubmitSegmentsBatch returns the initial job state after one create request.
+// Persist JobName before scheduling PollBatchJob. A lost response can hide an
+// accepted job, so callers must not blindly retry creation on transport errors.
+func (c *Client) SubmitSegmentsBatch(ctx context.Context, model string, requests []BatchSegmentRequest) (*BatchJobStatus, error) {
 	if len(requests) == 0 {
-		return nil, nil
+		return &BatchJobStatus{Done: true}, nil
 	}
 	if c == nil || c.client == nil {
 		return nil, errors.New("gemini client is not initialized")
@@ -186,20 +197,17 @@ func (c *Client) AnalyzeSegmentsBatch(ctx context.Context, model string, request
 	}
 
 	batchCtx := context.WithValue(ctx, exactBatchSegmentOffsetsContextKey{}, offsets)
-	return c.runInlineBatchJob(ctx, batchCtx, model, inlined)
+	return c.submitInlineBatchJob(batchCtx, model, inlined)
 }
 
 // AnalyzeFrameGridsBatch submits multiple frame-grid image requests in a single Gemini Batch API job
 // (InlinedRequests) for a 50% token cost discount and polls until completion.
 func (c *Client) AnalyzeFrameGridsBatch(ctx context.Context, model string, requests []BatchFrameGridRequest) ([]BatchSegmentResult, error) {
-	resolvedModel, inlined, err := c.buildFrameGridInlinedRequests(ctx, model, requests)
+	status, err := c.SubmitFrameGridsBatch(ctx, model, requests)
 	if err != nil {
 		return nil, err
 	}
-	if len(inlined) == 0 {
-		return nil, nil
-	}
-	return c.runInlineBatchJob(ctx, ctx, resolvedModel, inlined)
+	return c.waitInlineBatchJob(ctx, model, len(requests), status)
 }
 
 // SubmitFrameGridsBatch submits frame-grid requests as a Gemini Batch API job and returns immediately
@@ -212,7 +220,11 @@ func (c *Client) SubmitFrameGridsBatch(ctx context.Context, model string, reques
 	if len(inlined) == 0 {
 		return &BatchJobStatus{Done: true}, nil
 	}
-	job, err := c.client.Batches.Create(ctx, resolvedModel, &genai.BatchJobSource{
+	return c.submitInlineBatchJob(ctx, resolvedModel, inlined)
+}
+
+func (c *Client) submitInlineBatchJob(ctx context.Context, model string, inlined []*genai.InlinedRequest) (*BatchJobStatus, error) {
+	job, err := c.client.Batches.Create(ctx, model, &genai.BatchJobSource{
 		InlinedRequests: inlined,
 	}, nil)
 	if err != nil {
@@ -221,7 +233,7 @@ func (c *Client) SubmitFrameGridsBatch(ctx context.Context, model string, reques
 	if job == nil || strings.TrimSpace(job.Name) == "" {
 		return nil, errors.New("batch job returned empty job name")
 	}
-	return evaluateBatchJobStatus(resolvedModel, job, len(inlined)), nil
+	return evaluateBatchJobStatus(model, job, len(inlined)), nil
 }
 
 // PollBatchJob queries a single Gemini Batch API job once and decodes terminal state/results.
@@ -389,52 +401,39 @@ func (c *Client) sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (c *Client) runInlineBatchJob(ctx, createCtx context.Context, model string, inlined []*genai.InlinedRequest) ([]BatchSegmentResult, error) {
-	job, err := c.client.Batches.Create(createCtx, model, &genai.BatchJobSource{
-		InlinedRequests: inlined,
-	}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create batch job: %w", err)
-	}
-	if job == nil || strings.TrimSpace(job.Name) == "" {
-		return nil, errors.New("batch job returned empty job name")
-	}
-
+func (c *Client) waitInlineBatchJob(ctx context.Context, model string, expectedCount int, status *BatchJobStatus) ([]BatchSegmentResult, error) {
+	jobName := status.JobName
 	pollAttempt := 0
 	consecutiveErrors := 0
-	for {
-		status := evaluateBatchJobStatus(model, job, len(inlined))
-		if status.Done {
-			if status.Err != nil {
-				return nil, status.Err
-			}
-			return status.Results, nil
-		}
+	for !status.Done {
 		pollAttempt++
 		if sleepErr := c.sleepWithContext(ctx, c.batchPollDelay(pollAttempt)); sleepErr != nil {
-			c.cancelBatchJobBestEffort(ctx, job.Name)
+			c.cancelBatchJobBestEffort(ctx, jobName)
 			return nil, sleepErr
 		}
-		polled, getErr := c.client.Batches.Get(ctx, job.Name, nil)
+		polled, getErr := c.PollBatchJob(ctx, model, jobName, expectedCount)
 		if getErr != nil {
-			if isRetryableFileGetError(getErr) && consecutiveErrors < maxConsecutiveFileGetErrors {
+			// Check the SDK error alone. The job name in PollBatchJob's
+			// wrapper may contain digits such as "503" that match retry hints.
+			if isRetryableFileGetError(errors.Unwrap(getErr)) && consecutiveErrors < maxConsecutiveFileGetErrors {
 				consecutiveErrors++
 				errDelay := c.batchPollDelay(pollAttempt) * time.Duration(consecutiveErrors)
 				if !c.customPollInterval && c.batchPollInterval == 0 && errDelay > maxBatchErrorPollDelay {
 					errDelay = maxBatchErrorPollDelay
 				}
 				if sleepErr := c.sleepWithContext(ctx, errDelay); sleepErr != nil {
-					c.cancelBatchJobBestEffort(ctx, job.Name)
+					c.cancelBatchJobBestEffort(ctx, jobName)
 					return nil, sleepErr
 				}
 				continue
 			}
-			c.cancelBatchJobBestEffort(ctx, job.Name)
-			return nil, fmt.Errorf("poll batch job %s: %w", job.Name, getErr)
+			c.cancelBatchJobBestEffort(ctx, jobName)
+			return nil, getErr
 		}
 		consecutiveErrors = 0
-		job = polled
+		status = polled
 	}
+	return status.Results, status.Err
 }
 
 func evaluateBatchJobStatus(model string, job *genai.BatchJob, expectedCount int) *BatchJobStatus {
