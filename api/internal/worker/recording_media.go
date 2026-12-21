@@ -684,99 +684,7 @@ func (w *Worker) HandleMergeRecordingMediaTask(ctx context.Context, task *asynq.
 
 func (w *Worker) mergeRecordingMedia(ctx context.Context, run db.RecordingMediaRun) error {
 	if run.MergedStagingGeneration <= 0 {
-		manifest, err := recordingManifest(run)
-		if err != nil {
-			return err
-		}
-		var target recordingConcatProfile
-		if err := json.Unmarshal(run.OutputProfile, &target); err != nil {
-			return err
-		}
-		key := recordingProfileKey(target)
-		tmp, err := createTempDir("recording-merge")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(tmp)
-		entries := make([]string, 0, len(manifest)*2)
-		signatures := make([]videoFrameSignature, 0, len(manifest))
-		intervals := make([]concatMediaInterval, 0, len(manifest))
-		cumulative := 0.0
-		for i, entry := range manifest {
-			var chunk db.RecordingChunk
-			if err := w.DB.WithContext(ctx).Where("id = ? AND run_id = ? AND source_generation = ?", entry.ChunkID, run.ID, entry.SourceGeneration).First(&chunk).Error; err != nil {
-				return err
-			}
-			var choices []db.ChunkMediaPreparation
-			if err := w.DB.WithContext(ctx).Where("run_id = ? AND chunk_id = ? AND source_generation = ? AND recipe_version = ? AND state = ? AND profile_key IN ?", run.ID, chunk.ID, entry.SourceGeneration, recordingConcatRecipe, "READY", []string{"native", key}).Find(&choices).Error; err != nil {
-				return err
-			}
-			var selected *db.ChunkMediaPreparation
-			for j := range choices {
-				var actual recordingConcatProfile
-				if json.Unmarshal(choices[j].ResolvedProfile, &actual) == nil && actual == target {
-					selected = &choices[j]
-					break
-				}
-			}
-			if selected == nil {
-				return errors.New("prepared recording chunk is unavailable")
-			}
-			signature, err := decodeFrameSignature(selected.Signature)
-			if err != nil {
-				return err
-			}
-			path := filepath.Join(tmp, fmt.Sprintf("chunk_%05d.mp4", i))
-			if err := w.downloadPinnedMedia(ctx, "gs://"+w.BucketName+"/"+selected.OutputObject, selected.OutputGeneration, path); err != nil {
-				return err
-			}
-			duration := signature.End - signature.Start
-			if duration <= 0 {
-				return errors.New("invalid prepared chunk duration")
-			}
-			entries = append(entries, fmt.Sprintf("file '%s'", strings.ReplaceAll(path, "'", "'\\''")), fmt.Sprintf("duration %.9f", duration))
-			signatures = append(signatures, signature)
-			intervals = append(intervals, concatMediaInterval{FilePath: chunk.SourceURI, Start: cumulative, End: cumulative + duration})
-			cumulative += duration
-		}
-		list := filepath.Join(tmp, "concat.txt")
-		if err := os.WriteFile(list, []byte(strings.Join(entries, "\n")), 0o600); err != nil {
-			return err
-		}
-		merged := filepath.Join(tmp, "merged.mp4")
-		if err := runFFmpegStreamCopyConcat(ctx, w.logger, list, merged, cumulative, target.IncludeAudio); err != nil {
-			return err
-		}
-		if err := verifyVideoFrameSequence(ctx, merged, signatures); err != nil {
-			return err
-		}
-		if err := verifyMergedDurationMatchesIntervals(ctx, merged, intervals); err != nil {
-			return err
-		}
-		object := fmt.Sprintf("videos/%d/%s/derived/merge/%d/%s.mp4", run.ProfileID, run.SessionID, run.ID, run.LeaseToken)
-		defer w.cleanupRecordingAttemptObject(ctx, object, "recording_media_runs", run.ID, "merged_staging_object")
-		if _, err := w.StorageClient.UploadFromFile(ctx, merged, object); err != nil {
-			return err
-		}
-		attrs, err := w.StorageClient.ObjectAttrs(ctx, object)
-		if err != nil {
-			return err
-		}
-		if attrs.Generation <= 0 || attrs.Size <= 0 {
-			return errors.New("merged staging metadata unavailable")
-		}
-		run.MergedStagingObject, run.MergedStagingGeneration = object, attrs.Generation
-		run.Intervals = recordingJSON(intervals)
-		if err := w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-			result := tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND state = ? AND lease_token = ?", run.ID, "MERGING", run.LeaseToken).Updates(map[string]any{"merged_staging_object": object, "merged_staging_generation": attrs.Generation, "intervals": run.Intervals})
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return errRecordingMediaStale
-			}
-			return nil
-		}); err != nil {
+		if err := w.stageRecordingMerge(ctx, &run); err != nil {
 			return err
 		}
 	}
@@ -785,7 +693,14 @@ func (w *Worker) mergeRecordingMedia(ctx context.Context, run db.RecordingMediaR
 		return err
 	}
 	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-		result := tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND state = ? AND lease_token = ?", run.ID, "MERGING", run.LeaseToken).Updates(map[string]any{"state": "MERGED", "merged_object": fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID), "merged_generation": attrs.Generation, "merged_bytes": attrs.Size, "lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "safe_error": ""})
+		result := tx.Model(&db.RecordingMediaRun{}).
+			Where("id = ? AND state = ? AND lease_token = ? AND manifest_hash = ?", run.ID, "MERGING", run.LeaseToken, run.ManifestHash).
+			Where("merged_staging_object = ? AND merged_staging_generation = ?", run.MergedStagingObject, run.MergedStagingGeneration).
+			Updates(map[string]any{
+				"state": "MERGED", "merged_object": fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID),
+				"merged_generation": attrs.Generation, "merged_bytes": attrs.Size,
+				"lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "safe_error": "",
+			})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -794,6 +709,118 @@ func (w *Worker) mergeRecordingMedia(ctx context.Context, run db.RecordingMediaR
 		}
 		return nil
 	})
+}
+
+// The immutable staging object and its verified timeline form one checkpoint.
+// A new lease can publish it without fetching and concatenating the chunks again.
+func (w *Worker) stageRecordingMerge(ctx context.Context, run *db.RecordingMediaRun) error {
+	manifest, err := recordingManifest(*run)
+	if err != nil {
+		return err
+	}
+	var target recordingConcatProfile
+	if err := json.Unmarshal(run.OutputProfile, &target); err != nil {
+		return err
+	}
+	tmp, err := createTempDir("recording-merge")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	entries := make([]string, 0, len(manifest)*2)
+	signatures := make([]videoFrameSignature, 0, len(manifest))
+	intervals := make([]concatMediaInterval, 0, len(manifest))
+	cumulative := 0.0
+	for i, entry := range manifest {
+		path := filepath.Join(tmp, fmt.Sprintf("chunk_%05d.mp4", i))
+		source, signature, err := w.downloadRecordingMergeChunk(ctx, run.ID, entry, target, path)
+		if err != nil {
+			return err
+		}
+		duration := signature.End - signature.Start
+		if duration <= 0 {
+			return errors.New("invalid prepared chunk duration")
+		}
+		entries = append(entries, fmt.Sprintf("file '%s'", strings.ReplaceAll(path, "'", "'\\''")), fmt.Sprintf("duration %.9f", duration))
+		signatures = append(signatures, signature)
+		intervals = append(intervals, concatMediaInterval{FilePath: source, Start: cumulative, End: cumulative + duration})
+		cumulative += duration
+	}
+	list := filepath.Join(tmp, "concat.txt")
+	if err := os.WriteFile(list, []byte(strings.Join(entries, "\n")), 0o600); err != nil {
+		return err
+	}
+	merged := filepath.Join(tmp, "merged.mp4")
+	if err := runFFmpegStreamCopyConcat(ctx, w.logger, list, merged, cumulative, target.IncludeAudio); err != nil {
+		return err
+	}
+	if err := verifyVideoFrameSequence(ctx, merged, signatures); err != nil {
+		return err
+	}
+	if err := verifyMergedDurationMatchesIntervals(ctx, merged, intervals); err != nil {
+		return err
+	}
+	object := fmt.Sprintf("videos/%d/%s/derived/merge/%d/%s.mp4", run.ProfileID, run.SessionID, run.ID, run.LeaseToken)
+	defer w.cleanupRecordingAttemptObject(ctx, object, "recording_media_runs", run.ID, "merged_staging_object")
+	if _, err := w.StorageClient.UploadFromFile(ctx, merged, object); err != nil {
+		return err
+	}
+	attrs, err := w.StorageClient.ObjectAttrs(ctx, object)
+	if err != nil {
+		return err
+	}
+	if attrs.Generation <= 0 || attrs.Size <= 0 {
+		return errors.New("merged staging metadata unavailable")
+	}
+	run.MergedStagingObject, run.MergedStagingGeneration = object, attrs.Generation
+	run.Intervals = recordingJSON(intervals)
+	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+		result := tx.Model(&db.RecordingMediaRun{}).
+			Where("id = ? AND state = ? AND lease_token = ? AND manifest_hash = ?", run.ID, "MERGING", run.LeaseToken, run.ManifestHash).
+			Updates(map[string]any{
+				"merged_staging_object": object, "merged_staging_generation": attrs.Generation,
+				"intervals": run.Intervals,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errRecordingMediaStale
+		}
+		return nil
+	})
+}
+
+func (w *Worker) downloadRecordingMergeChunk(ctx context.Context, runID uint, entry db.RecordingMediaManifestEntry, target recordingConcatProfile, path string) (string, videoFrameSignature, error) {
+	var chunk db.RecordingChunk
+	if err := w.DB.WithContext(ctx).
+		Where("id = ? AND run_id = ? AND source_generation = ?", entry.ChunkID, runID, entry.SourceGeneration).
+		First(&chunk).Error; err != nil {
+		return "", videoFrameSignature{}, err
+	}
+	var choices []db.ChunkMediaPreparation
+	profiles := []string{"native", recordingProfileKey(target)}
+	if err := w.DB.WithContext(ctx).
+		Where("run_id = ? AND chunk_id = ? AND source_generation = ?", runID, chunk.ID, entry.SourceGeneration).
+		Where("recipe_version = ? AND state = ? AND profile_key IN ?", recordingConcatRecipe, "READY", profiles).
+		Find(&choices).Error; err != nil {
+		return "", videoFrameSignature{}, err
+	}
+	for _, choice := range choices {
+		var actual recordingConcatProfile
+		if json.Unmarshal(choice.ResolvedProfile, &actual) != nil || actual != target {
+			continue
+		}
+		signature, err := decodeFrameSignature(choice.Signature)
+		if err != nil {
+			return "", videoFrameSignature{}, err
+		}
+		if err := w.downloadPinnedMedia(ctx, "gs://"+w.BucketName+"/"+choice.OutputObject, choice.OutputGeneration, path); err != nil {
+			return "", videoFrameSignature{}, err
+		}
+		return chunk.SourceURI, signature, nil
+	}
+	return "", videoFrameSignature{}, errors.New("prepared recording chunk is unavailable")
 }
 
 func (w *Worker) recordingChunkAITerminal(ctx context.Context, run db.RecordingMediaRun, payload VideoAnalysisPayload) (bool, error) {

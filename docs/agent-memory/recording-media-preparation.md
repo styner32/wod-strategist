@@ -21,6 +21,10 @@
 - Verified cumulative intervals are saved in the run before chunk AI is terminal. Before full analysis/activity review dispatch, finish the existing AI terminal/orphan checks and publish these intervals to `chunk_analysis_results.media_start_secs/media_end_secs`. Capture-clock offsets never substitute for verified merged-media offsets.
 - `h264-720w30-crf28-aac64-v1` analysis preparation encodes only above `1000 << 20` bytes, and enforces the `1 << 30` hard limit. A failed encode may use the original only within that hard limit. Prepared v1 input is shared by optimized/legacy full analysis and bypasses the old inline re-encode. More than 90 minutes retains merged playback but skips analysis preparation/AI/activity review.
 
+## Resuming long media tasks
+
+- `media:merge` resolves each manifest entry against the pinned source and target profile. After one concat and full frame/timeline verification, save the staging object, generation and intervals together. A retry with this checkpoint skips the chunk downloads and concat and resumes conditional publication.
+
 ## Cloud Tasks for chunk preparation
 
 - Apply migration `000068_prepare_chunk_cloud_tasks` first. Provision the dedicated queue, lookup permission and `CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH` on all three services with the existing producer flags. Deploy the HTTP worker, Asynq worker, API and web. Retire old revisions before adding `media:prepare_chunk` to `cloud_tasks_enabled_types`. Keep the queue and HTTP handler available on flag rollback.
