@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,6 +84,21 @@ func (w *Worker) activityRows(ctx context.Context, profileID uint, sessionID str
 
 func (p ActivityReviewPayload) matchesReviewSource(ledger activity.ReviewWindowLedger) bool {
 	return ledger.SourceVersion == p.SourceVersion && ledger.MediaGeneration == p.Generation && ledger.ReviewVersion == activity.Version
+}
+
+// Initial tasks and polls have the same payload. Only the currently reserved
+// poll may continue a started Cloud Tasks run, even if all leases have expired.
+func (p ActivityReviewPayload) matchesCloudDelivery(taskName string, ledger activity.ReviewWindowLedger) bool {
+	if ledger.RunSeq != p.RunSeq || ledger.EnqueueStatus == activity.ReviewEnqueueFailed {
+		return false
+	}
+	if ledger.NextPollAt != nil {
+		pollID := ActivityReviewPollTaskID(p.ProfileID, p.SessionID, p.SourceVersion, p.Generation, p.RunSeq, ledger.BatchPollSeq)
+		return ledger.BatchPollSeq > 0 && ledger.PollEnqueueStatus != activity.ReviewEnqueueFailed &&
+			path.Base(taskName) == sanitizeCloudTaskID(pollID)
+	}
+	initialID := ActivityReviewTaskID(p.ProfileID, p.SessionID, p.SourceVersion, p.Generation, p.RunSeq)
+	return ledger.StartedAt == nil && (taskName == "" || path.Base(taskName) == sanitizeCloudTaskID(initialID))
 }
 
 // Save under the session lock, compare the original source snapshot, then rebuild
@@ -843,8 +859,4 @@ func buildActivityReviewBatches(rows []db.ChunkAnalysisResult, completedIDs map[
 		i = j
 	}
 	return batches
-}
-
-func (w *Worker) handleActivityReviewTask(ctx context.Context, t *asynq.Task) (taskErr error) {
-	return w.handleActivityReviewTaskWindowRetry(ctx, t)
 }

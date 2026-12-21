@@ -33,6 +33,26 @@ var _ = Describe("AuditObjectInfosAgainstDB", Ordered, ContinueOnFailure, func()
 		testhelpers.CleanupDB(conn)
 	})
 
+	DescribeTable("checks staging references on a failed recording",
+		func(stage string, stagingGeneration, mergedGeneration int64, want storage.ReferenceStatus) {
+			profile := testhelpers.CreateProfile(conn, &db.Profile{})
+			sessionID := "WOD-20261106-01JAUDITFAILED000000004"
+			object := fmt.Sprintf("videos/%d/%s/derived/merge/1/attempt.mp4", profile.ID, sessionID)
+			testhelpers.CreateRecordingMediaRun(conn, &db.RecordingMediaRun{
+				ProfileID: profile.ID, SessionID: sessionID, Version: db.RecordingMediaVersion,
+				State: "FAILED", FailedStage: stage, MergeBackend: db.MergeBackendCloudRunJobs,
+				MergedStagingObject: object, MergedStagingGeneration: stagingGeneration, MergedGeneration: mergedGeneration,
+			})
+			objects := []storage.SizedObjectInfo{{Name: object, Size: 900, Generation: 7}}
+			report, err := storage.AuditObjectInfosAgainstDB(context.Background(), "test-bucket", "videos/", objects, conn)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(report.ByReference[want]).To(Equal(storage.AuditBucketSummary{ObjectCount: 1, TotalBytes: 900}))
+		},
+		Entry("retains a verified merge awaiting manual retry", "merge", int64(7), int64(0), storage.ReferenceReferenced),
+		Entry("ignores an unverified upload", "merge", int64(0), int64(0), storage.ReferenceUnreferenced),
+		Entry("releases staging after publication", "analysis", int64(7), int64(8), storage.ReferenceUnreferenced),
+	)
+
 	It("classifies referenced, unreferenced, and ambiguous objects across categories without modifying DB rows", func() {
 		profile := testhelpers.CreateProfile(conn, &db.Profile{Name: "Storage Audit Athlete"})
 		completedSID := "WOD-20261106-01JAUDITCOMPLETED000001"

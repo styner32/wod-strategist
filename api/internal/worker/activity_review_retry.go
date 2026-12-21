@@ -25,6 +25,7 @@ import (
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/openai"
+	"github.com/wod-strategist/api/internal/sensor"
 	"go.uber.org/zap"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
@@ -382,16 +383,15 @@ func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool
 	return false
 }
 
-func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asynq.Task) (taskErr error) {
-	var p activityReviewPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil || p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
+func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p activityReviewPayload, cloud bool) (taskErr error) {
+	if p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
 		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
 	}
 
-	timeline := w.loadSessionSensorTimeline(ctx, p.ProfileID, p.SessionID)
 	workerToken := newActivityReviewLeaseToken()
 
 	var (
+		timeline                 *sensor.SensorTimelineData
 		session                  db.Session
 		rows                     []db.ChunkAnalysisResult
 		ledger                   activityReviewWindowLedger
@@ -402,24 +402,22 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		poll                     activityReviewPoll
 	)
 
-	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
+	claim := func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).
 			First(&session).Error; err != nil {
 			return err
 		}
-		var txRows []db.ChunkAnalysisResult
-		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&txRows).Error; err != nil {
-			return err
+		existingLedger, hasParsedLedger := activity.ParseReviewLedger(session.ActivityReviewAttempts)
+		hasMatchingLedger := hasParsedLedger && p.matchesReviewSource(existingLedger)
+		if cloud {
+			name, _ := ctx.Value(cloudTaskNameKey{}).(string)
+			legacy := p.RunSeq == 0 && existingLedger.SourceVersion == ""
+			if (!legacy && !hasMatchingLedger) || !p.matchesCloudDelivery(name, existingLedger) {
+				doneEarly = true
+				return nil
+			}
 		}
-		rows = activity.CanonicalChunks(txRows)
-		var existingLedger activityReviewWindowLedger
-		hasParsedLedger := len(session.ActivityReviewAttempts) > 0 &&
-			json.Unmarshal(session.ActivityReviewAttempts, &existingLedger) == nil
-		hasMatchingLedger := hasParsedLedger &&
-			existingLedger.SourceVersion == p.SourceVersion &&
-			existingLedger.MediaGeneration == p.Generation &&
-			existingLedger.ReviewVersion == activity.Version
 
 		// A pre-migration delivery has run_seq=0 and is current only
 		// until a newer run reserves the same source and media.
@@ -427,6 +425,11 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			doneEarly = true
 			return nil
 		}
+		var txRows []db.ChunkAnalysisResult
+		if err := tx.Where("profile_id = ? AND session_id = ?", p.ProfileID, p.SessionID).Find(&txRows).Error; err != nil {
+			return err
+		}
+		rows = activity.CanonicalChunks(txRows)
 		clearSupersededBatchJobs := func() error {
 			if !hasMatchingLedger {
 				return nil
@@ -465,6 +468,13 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 		}
 
 		initialSummary := activity.Build(rows, &stored)
+		if cloud && existingLedger.NextPollAt == nil {
+			switch initialSummary.ReviewState {
+			case "failed", "disabled", "partial", "running":
+				doneEarly = true
+				return nil
+			}
+		}
 		if initialSummary.ReviewState == "completed" {
 			doneEarly = true
 			return clearSupersededBatchJobs()
@@ -839,6 +849,10 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			"activity_review_attempts":       db.NullableJSONDocument(rawLedger),
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
 		}).Error
+	}
+	err := w.withTaskClaim(ctx, cloud, func(owner *Worker) error {
+		timeline = owner.loadSessionSensorTimeline(ctx, p.ProfileID, p.SessionID)
+		return owner.withSessionPublication(ctx, p.ProfileID, p.SessionID, claim)
 	})
 	if err != nil {
 		return err
@@ -869,7 +883,11 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, t *asy
 			!errors.Is(taskErr, db.ErrSessionWorkCancelled) &&
 			!errors.Is(taskErr, asynq.SkipRetry) &&
 			getRetryCount(ctx) >= getMaxRetry(ctx, 2) {
-			_ = w.recordActivityReviewExecutionFailure(cleanupCtx, p, workerToken, taskErr.Error())
+			saveErr := w.recordActivityReviewExecutionFailure(cleanupCtx, p, workerToken, taskErr.Error())
+			if cloud && saveErr == nil && !doneEarly {
+				w.logger.Warn("Activity review execution failed", zap.String("session_id", p.SessionID), zap.Error(taskErr))
+				taskErr = nil
+			}
 		}
 	}()
 	hasPendingCancelToRetry := false

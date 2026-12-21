@@ -618,7 +618,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 	var s AnalysisSummary
 	var b AgenticHighlights
 	claimed := false
-	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	claim := func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
 			return err
 		}
@@ -628,6 +628,9 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		}
 		now := time.Now().UTC()
 		if p.Phase == "summary" {
+			if s.RunID != p.RunID || s.Status != "pending" {
+				return nil
+			}
 			if cloudDelivery != (s.CloudTaskID != "") || (cloudDelivery && s.CloudTaskCheckAt == nil) {
 				return nil
 			}
@@ -635,7 +638,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 			if err != nil {
 				return err
 			}
-			if s.RunID != p.RunID || s.Status != "pending" || s.Fingerprint != sfp {
+			if s.Fingerprint != sfp {
 				return nil
 			}
 			s.Status = "running"
@@ -706,18 +709,56 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		b.UpdatedAt = now
 		claimed = true
 		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
+	}
+	err := w.withTaskClaim(ctx, cloudDelivery, func(owner *Worker) error {
+		return owner.DB.WithContext(ctx).Transaction(claim)
 	})
 	if err != nil || !claimed {
-		return err
+		return sessionWorkResult(ctx, err)
 	}
+	// Owned uploads still need cleanup after archive.
+	if p.Phase == "cleanup" {
+		return w.runClaimedEnrichment(ctx, p, a, s, b)
+	}
+
+	// The locked row authorized this delivery. Subsequent outbound calls must
+	// recheck the exact phase using the pool after the claim connection returns.
+	current := func(probe context.Context) (bool, error) {
+		var row db.AnalysisResult
+		if err := w.DB.WithContext(probe).Select("analysis_summary, agentic_highlight_analysis").First(&row, a.ID).Error; err != nil {
+			return false, err
+		}
+		summary, agentic := decodeEnrichment(row)
+		if p.Phase == "summary" {
+			return summary.RunID == p.RunID && summary.Status == "running", nil
+		}
+		if agentic.RunID != p.RunID {
+			return false, nil
+		}
+		if p.Phase == "prepare" {
+			return agentic.Status == "preparing", nil
+		}
+		return agentic.Status == "running" && p.Index >= 0 && p.Index < len(agentic.Items) && agentic.Items[p.Index].Status == "running", nil
+	}
+	workCtx, done := w.bindSessionWorkContext(ctx, &sessionWorkGuard{
+		database:     w.DB,
+		sessionID:    p.SessionID,
+		profileID:    a.ProfileID,
+		stillCurrent: current,
+	})
+	defer done()
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).runClaimedEnrichment(workCtx, p, a, s, b))
+}
+
+func (w *Worker) runClaimedEnrichment(ctx context.Context, p enrichmentTask, a db.AnalysisResult, s AnalysisSummary, b AgenticHighlights) error {
 	defer w.reconcileEnrichment(context.WithoutCancel(ctx), p.SessionID)
 	switch p.Phase {
 	case "summary":
 		return w.generateAnalysisSummary(ctx, a, s, b)
 	case "prepare":
-		w.prepareAgenticHighlights(ctx, a, b)
+		return w.prepareAgenticHighlights(ctx, a, b)
 	case "highlight":
-		w.generateAgenticHighlight(ctx, a, b, p.Index)
+		return w.generateAgenticHighlight(ctx, a, b, p.Index)
 	case "cleanup":
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		err := w.GeminiClient.DeleteFile(cleanupCtx, b.FileName)
@@ -728,14 +769,17 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		}
 		saveCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer done()
-		w.saveAgenticState(saveCtx, a, b, false)
+		_, saveErr := w.saveAgenticState(saveCtx, a, b, false)
+		return saveErr
 	}
 	return nil
 }
 
-func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, checkSource bool) bool {
+// A superseded result is safe to acknowledge. A failed transaction must reach
+// the dispatcher even when the DB claim prevents another execution.
+func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, checkSource bool) (bool, error) {
 	saved := false
-	_ = w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current db.AnalysisResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, a.ID).Error; err != nil {
 			return err
@@ -788,9 +832,10 @@ func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b Ag
 		saved = err == nil
 		return err
 	})
-	return saved
+	return saved && err == nil, err
 }
-func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResult, b AgenticHighlights) {
+
+func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResult, b AgenticHighlights) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	start := time.Now()
@@ -809,7 +854,7 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 		}
 		_ = w.GeminiClient.DeleteFile(cleanup, b.FileName)
 	}()
-	fail := func() {
+	fail := func() error {
 		b.Status = "failed"
 		b.Error = "영상 준비에 실패했습니다."
 		now := time.Now().UTC()
@@ -820,13 +865,13 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 			b.Items[i].Error = b.Error
 		}
 		// Checked, so a source change becomes stale (and restarts) instead of failed.
-		w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+		_, err := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+		return err
 	}
 	if a.GeminiFileURI != "" && a.GeminiFileExpiresAt != nil && time.Now().Before(*a.GeminiFileExpiresAt) {
 		duration, exists, err := w.GeminiClient.FileVideoDuration(ctx, a.GeminiFileName)
 		if err != nil {
-			fail()
-			return
+			return fail()
 		}
 		if exists && duration > 0 {
 			b.FileURI = a.GeminiFileURI
@@ -838,25 +883,26 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 	if b.FileURI == "" {
 		source, err := w.findSourceVideo(ctx, a.ProfileID, a.SessionID)
 		if err != nil {
-			fail()
-			return
+			return fail()
 		}
 		path, err := createTempFile("agentic-highlights", ".mp4")
 		if err != nil {
-			fail()
-			return
+			return fail()
 		}
 		defer os.Remove(path)
 		if err = w.StorageClient.DownloadFile(ctx, source, path); err != nil {
-			fail()
-			return
+			return fail()
 		}
 		upload, err := w.GeminiClient.UploadVideoWithObserver(ctx, path, func(upload *gemini.UploadResult) error {
 			b.FileURI = upload.FileURI
 			b.FileName = upload.FileName
 			b.MIMEType = upload.MIMEType
 			b.OwnedUpload = true
-			if !w.saveAgenticState(context.WithoutCancel(ctx), a, b, true) {
+			saved, err := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+			if err != nil {
+				return err
+			}
+			if !saved {
 				return fmt.Errorf("upload ownership could not be persisted")
 			}
 			return nil
@@ -867,11 +913,12 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 			b.MIMEType = upload.MIMEType
 			b.Duration = upload.VideoDuration.Seconds()
 			b.OwnedUpload = b.FileName != ""
-			w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+			if _, saveErr := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true); saveErr != nil {
+				return saveErr
+			}
 		}
 		if err != nil || b.Duration <= 0 {
-			fail()
-			return
+			return fail()
 		}
 	}
 	for i := range b.Items {
@@ -887,11 +934,9 @@ func (w *Worker) prepareAgenticHighlights(ctx context.Context, a db.AnalysisResu
 	}
 	b.PreparationSeconds = time.Since(start).Seconds()
 	b.Status = "running"
-	if !w.saveAgenticState(context.WithoutCancel(ctx), a, b, true) && b.OwnedUpload {
-		cleanupCtx, c := context.WithTimeout(context.Background(), time.Minute)
-		defer c()
-		_ = w.GeminiClient.DeleteFile(cleanupCtx, b.FileName)
-	}
+	// The deferred ownership check cleans up uploads the database did not retain.
+	_, err := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+	return err
 }
 
 var leadingEnglishContinuityRegex = regexp.MustCompile(`(?i)^(?:continuous|interrupted|unclear)\s*[,:\-–—.]\s*`)
@@ -983,7 +1028,7 @@ func validateAgenticObservation(raw string, b AgenticHighlights, it AgenticHighl
 	}
 	return &out, nil
 }
-func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, index int) {
+func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResult, b AgenticHighlights, index int) error {
 	it := &b.Items[index]
 	response := w.GeminiClient.AnalyzeHighlightAgentic(ctx, b.FileURI, b.MIMEType, agenticHighlightPrompt(b, *it), b.Model)
 	usage := gemini.UsageFromComparisonWithThoughts(response.Usage, b.Model, response.ThoughtSummary)
@@ -1023,7 +1068,8 @@ func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResu
 		it.Result = result
 		it.LastSuccess = result
 	}
-	w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+	_, saveErr := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
+	return saveErr
 }
 
 func sanitizeSummaryContent(c *SummaryContent) {

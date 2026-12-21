@@ -206,7 +206,11 @@ export interface SessionAnalysisResponse {
   session_id: string;
   wod_description?: string;
   analysis?: AnalysisResult | null;
-  chunk_preparation?: { can_retry: boolean };
+  chunk_preparation?: {
+    can_retry: boolean;
+    retry_stage?: "chunk_preparation" | "merge";
+    merge_execution_backend?: "redis" | "cloud_run_jobs";
+  };
   chunks?: ChunkAnalysisResult[];
   feedback?: AnalysisFeedback[];
   movement_hints?: string[];

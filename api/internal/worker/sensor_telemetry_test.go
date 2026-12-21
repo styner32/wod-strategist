@@ -1,15 +1,18 @@
 package worker_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"time"
 
+	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -20,7 +23,7 @@ import (
 	"gorm.io/gorm"
 )
 
-var _ = Describe("SensorTelemetry", func() {
+var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 	var (
 		dbConn           *gorm.DB
 		w                *worker.Worker
@@ -29,20 +32,35 @@ var _ = Describe("SensorTelemetry", func() {
 		analysis         db.AnalysisResult
 	)
 
-	BeforeEach(func() {
+	BeforeAll(func() {
 		dbConn = worker.EnsureWorkerTestDB()
-		testhelpers.CleanupDB(dbConn)
-
-		birthYear := 1990
-		profile = testhelpers.CreateProfile(dbConn, &db.Profile{
-			BirthYear: &birthYear,
-		})
-
 		storageTransport = testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
 		w = worker.NewWorker(dbConn, storageClient, "test-bucket", nil, nil, zap.NewNop())
 	})
+	BeforeEach(func() {
+		testhelpers.CleanupDB(dbConn)
+		storageTransport.Reset()
+		birthYear := 1990
+		profile = testhelpers.CreateProfile(dbConn, &db.Profile{BirthYear: &birthYear})
+	})
+
+	deliver := func(task *asynq.Task, cloudID, retry string) {
+		GinkgoHelper()
+		if cloudID == "" {
+			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+			return
+		}
+		body, err := json.Marshal(worker.CloudTasksTaskEnvelope{Type: task.Type(), Payload: task.Payload()})
+		Expect(err).NotTo(HaveOccurred())
+		req := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body))
+		req.Header.Set("X-CloudTasks-TaskName", cloudID)
+		req.Header.Set("X-CloudTasks-TaskRetryCount", retry)
+		rec := httptest.NewRecorder()
+		w.NewHTTPTaskHandler().ServeHTTP(rec, req)
+		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+	}
 
 	DescribeTable("processes valid sensor telemetry, computes HR bonus, and transitions state to COMPLETED", func(cloudTaskID string) {
 		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
@@ -111,8 +129,7 @@ var _ = Describe("SensorTelemetry", func() {
 		}).Task()
 		Expect(err).NotTo(HaveOccurred())
 
-		err = w.HandleSensorTelemetryTask(context.Background(), task)
-		Expect(err).NotTo(HaveOccurred())
+		deliver(task, cloudTaskID, "1")
 		Expect(storageTransport.Verify()).To(Succeed())
 
 		// Verify row in DB is COMPLETED
@@ -127,7 +144,7 @@ var _ = Describe("SensorTelemetry", func() {
 				Expect(stored).To(HaveKeyWithValue(key, procData[key]))
 			}
 			Expect(stored["expected_size_bytes"]).To(BeNumerically("==", len(ndjsonContent)))
-			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+			deliver(task, cloudTaskID, "2")
 			Expect(storageTransport.Requests()).To(HaveLen(1))
 		}
 
@@ -153,7 +170,7 @@ var _ = Describe("SensorTelemetry", func() {
 			AnalysisResultID: row.ID, ProfileID: profile.ID, RequestID: requestID, Version: 1, CloudTaskID: deliveredID,
 		}).Task()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+		deliver(task, deliveredID, "1")
 		var after db.AnalysisResult
 		Expect(dbConn.First(&after, row.ID).Error).To(Succeed())
 		Expect(after.SensorState).To(Equal(state))
@@ -181,7 +198,11 @@ var _ = Describe("SensorTelemetry", func() {
 		}).Task()
 		Expect(err).NotTo(HaveOccurred())
 		storageTransport.New(testhelpers.GCSBaseURL).Get("/test-bucket/sensor.ndjson?generation=100").Reply(http.StatusForbidden)
-		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
+		deliver(task, cloudID, "0")
+		if cloudID != "" {
+			deliver(task, cloudID, "1")
+			Expect(storageTransport.Requests()).To(HaveLen(1))
+		}
 		Expect(storageTransport.Verify()).To(Succeed())
 		var after db.AnalysisResult
 		Expect(dbConn.First(&after, row.ID).Error).To(Succeed())

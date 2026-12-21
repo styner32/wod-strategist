@@ -989,7 +989,10 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					"Power Snatch": {"form": 80, "intensity": 80},
 					"Pull-up": {"form": 80, "intensity": 80}
 				},
-				"summary": "모든 관찰 구간의 진행 평가입니다."
+				"summary": "모든 관찰 구간의 진행 평가입니다.",
+				"observation_coverage": 1,
+				"observed_seconds": 90,
+				"unobserved_seconds": 0
 			}`))
 			progress, err := workoutprogress.Decode(result.WorkoutProgress)
 			Expect(err).NotTo(HaveOccurred())
@@ -1103,7 +1106,10 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 					"Power Snatch": {"form": 80},
 					"Pull-up": {"form": 80}
 				},
-				"summary": "모든 관찰 구간의 진행 평가입니다."
+				"summary": "모든 관찰 구간의 진행 평가입니다.",
+				"observation_coverage": 1,
+				"observed_seconds": 90,
+				"unobserved_seconds": 0
 			}`))
 			progress, err := workoutprogress.Decode(result.WorkoutProgress)
 			Expect(err).NotTo(HaveOccurred())

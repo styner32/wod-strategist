@@ -24,6 +24,7 @@ import (
 	"github.com/wod-strategist/api/internal/openai"
 	"github.com/wod-strategist/api/internal/storage"
 	"go.uber.org/zap"
+	"google.golang.org/api/run/v2"
 	"gorm.io/gorm"
 )
 
@@ -189,6 +190,9 @@ type QueueClient interface {
 // Worker holds all dependencies shared across task handlers.
 type Worker struct {
 	AgenticHighlightsEnabled bool
+	MergeJobEnabled          bool
+	MergeJobName             string
+	MergeJobClient           *run.Service
 
 	DB                             *gorm.DB
 	StorageClient                  *storage.Client

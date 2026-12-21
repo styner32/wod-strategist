@@ -12,11 +12,13 @@ type SessionAnalysisResultResponse struct {
 }
 
 type ChunkPreparationStatus struct {
-	Total           int  `json:"total"`
-	NativeReady     int  `json:"native_ready"`
-	CloudTasksReady int  `json:"cloud_tasks_ready"`
-	RedisReady      int  `json:"redis_ready"`
-	CanRetry        bool `json:"can_retry"`
+	Total                 int    `json:"total"`
+	NativeReady           int    `json:"native_ready"`
+	CloudTasksReady       int    `json:"cloud_tasks_ready"`
+	RedisReady            int    `json:"redis_ready"`
+	MergeExecutionBackend string `json:"merge_execution_backend,omitempty"`
+	CanRetry              bool   `json:"can_retry"`
+	RetryStage            string `json:"retry_stage,omitempty"`
 }
 
 type SessionAnalysisResponse struct {

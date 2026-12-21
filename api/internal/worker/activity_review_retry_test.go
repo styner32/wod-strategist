@@ -361,28 +361,33 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		if !hasFfmpeg() {
 			Skip("ffmpeg not found in PATH")
 		}
-		var retrySlotHeldDuringAI atomic.Int32
+		var calls, retrySlotHeldDuringAI atomic.Int32
+		bothWindowsStarted := make(chan struct{})
 		w = newTestWorker(roundTripInspector{
 			base: transport,
 			onRequest: func(req *http.Request) {
-				backoffMu.Lock()
-				inRetryPhase := len(observedBackoffs) > 0
-				backoffMu.Unlock()
-				if strings.Contains(req.URL.Path, ":generateContent") && inRetryPhase {
-					if w.MediaRunner.SlotInUse(media.LaneShared) > 0 {
-						retrySlotHeldDuringAI.Add(1)
-					}
+				if !strings.Contains(req.URL.Path, ":generateContent") {
+					return
+				}
+				n := calls.Add(1)
+				if n == 2 {
+					close(bothWindowsStarted)
+				}
+				if n >= 2 && w.MediaRunner.SlotInUse(media.LaneShared) > 0 {
+					retrySlotHeldDuringAI.Add(1)
 				}
 			},
 		})
-		w.activityReviewSleep = func(_ context.Context, d time.Duration) error {
-			// Wait briefly for the sibling window's initial FFmpeg extraction to finish so we can
-			// assert that no window holds sharedMediaSlot across its Gemini HTTP calls or retries.
-			Eventually(func() int { return w.MediaRunner.SlotInUse(media.LaneShared) }, 2*time.Second, 5*time.Millisecond).Should(Equal(0))
-			backoffMu.Lock()
-			observedBackoffs = append(observedBackoffs, d)
-			backoffMu.Unlock()
-			return nil
+		recordBackoff := w.activityReviewSleep
+		w.activityReviewSleep = func(ctx context.Context, d time.Duration) error {
+			// Wait for both initial extractions to reach the AI transport before
+			// retrying. A sibling can legitimately hold the slot until then.
+			select {
+			case <-bothWindowsStarted:
+				return recordBackoff(ctx, d)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		rows, mergedObject, refURI := seedTwoWindowSession()
 
@@ -464,7 +469,9 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		Expect(w.HandleActivityReviewTask(ctx, asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(retrySlotHeldDuringAI.Load()).To(BeZero(), "media CPU slot must be released before Gemini generateContent HTTP round-trip")

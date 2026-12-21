@@ -22,6 +22,9 @@ jest.mock("../src/history/components/HeartRateSummaryPanel", () => ({
   HeartRateBadge: () => null,
   HeartRateSummaryPanel: () => null,
 }));
+jest.mock("../src/history/components/SessionReviewWorkspace", () => ({
+  SessionReviewWorkspace: () => null,
+}));
 jest.mock("../src/api/history", () => ({
   historyApi: {
     list: jest.fn(),
@@ -29,6 +32,14 @@ jest.mock("../src/api/history", () => ({
     archive: jest.fn(),
     unarchive: jest.fn(),
     updateWODEffort: jest.fn(),
+    getAnalysis: jest.fn(),
+    getSessionAnalysis: jest.fn(),
+    getChunkAnalysis: async () => [],
+    getMovementSuggestions: async () => [],
+    listFeedback: async () => [],
+    getVideoDownloadUrl: async () => null,
+    getSensorTimeline: async () => ({ status: "unavailable" }),
+    retryChunkPreparation: jest.fn(),
   },
 }));
 
@@ -36,7 +47,7 @@ import { createElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { historyApi, type AnalysisResult } from "../src/api/history";
 import { HistoryListPage } from "../src/history/HistoryListPage";
-import { resolveInitialSessionTab } from "../src/history/SessionDetailPage";
+import { resolveInitialSessionTab, SessionDetailPage } from "../src/history/SessionDetailPage";
 
 const { act, create } = require("react-test-renderer");
 const wait = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -192,6 +203,28 @@ it("renders missing badges, deep-links, and inline Effort quick-save without nes
   await clickButton("9");
   await clickButton("Effort 저장");
   expect(historyApi.updateWODEffort).toHaveBeenCalledWith(row.session_id, 9);
+});
+
+it("offers a manual merge retry when the job failed before reporting its execution backend", async () => {
+  const analysis = buildResult({ session_id: "WOD-1", status: "FAILED" });
+  client.setQueryData(["stretches"], []);
+  client.setQueryData(["h10-memory", 1, analysis.session_id], null);
+  (historyApi.getAnalysis as jest.Mock).mockResolvedValue([analysis]);
+  (historyApi.getSessionAnalysis as jest.Mock).mockResolvedValue({
+    session_id: analysis.session_id,
+    analysis,
+    chunk_preparation: { can_retry: true, retry_stage: "merge" },
+  });
+  await act(async () => {
+    tree = create(createElement(QueryClientProvider, { client }, createElement(SessionDetailPage)));
+  });
+  await act(async () => {
+    await wait();
+  });
+  expect(historyApi.retryChunkPreparation).not.toHaveBeenCalled();
+  await clickButton("영상 병합 재시도");
+  expect(historyApi.retryChunkPreparation).toHaveBeenCalledTimes(1);
+  expect(historyApi.retryChunkPreparation).toHaveBeenCalledWith(analysis.session_id, analysis.profile_id);
 });
 
 it("resolves initial SessionDetailPage tab from ?tab= query parameter safely", () => {

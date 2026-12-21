@@ -180,19 +180,23 @@ func (w *Worker) publishRecordingMerged(ctx context.Context, run db.RecordingMed
 	if stagingGeneration <= 0 || run.LeaseToken == "" {
 		return nil, errors.New("merged publication has no verified staging lease")
 	}
+	object := fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
+	publishCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// Read outside the profile lock. The generation precondition protects
+	// the destination if it changes before the conditional copy.
+	previous, err := w.StorageClient.ObjectAttrs(publishCtx, object)
+	if err != nil && !errors.Is(err, gcs.ErrObjectNotExist) {
+		return nil, err
+	}
 	var attrs *gcs.ObjectAttrs
-	err := w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+	err = w.withSessionPublication(publishCtx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		var current db.RecordingMediaRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, run.ID).Error; err != nil {
 			return err
 		}
 		if current.Version != db.RecordingMediaVersion || current.State != "MERGING" || current.LeaseToken != run.LeaseToken || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) || current.ManifestHash != run.ManifestHash || current.MergedStagingObject != stagingObject || current.MergedStagingGeneration != stagingGeneration {
 			return db.ErrSessionWorkCancelled
-		}
-		object := fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
-		previous, err := w.StorageClient.ObjectAttrs(ctx, object)
-		if err != nil && !errors.Is(err, gcs.ErrObjectNotExist) {
-			return err
 		}
 		metadata := map[string]string{"media_run_id": strconv.FormatUint(uint64(run.ID), 10), "manifest_hash": run.ManifestHash, "staging_object": stagingObject, "staging_generation": strconv.FormatInt(stagingGeneration, 10)}
 		if previous != nil && previous.Metadata["media_run_id"] == metadata["media_run_id"] && previous.Metadata["manifest_hash"] == metadata["manifest_hash"] && previous.Metadata["staging_object"] == stagingObject && previous.Metadata["staging_generation"] == metadata["staging_generation"] {
@@ -203,10 +207,10 @@ func (w *Worker) publishRecordingMerged(ctx context.Context, run db.RecordingMed
 		if previous != nil {
 			expected = previous.Generation
 		}
-		publishCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		attrs, err = w.StorageClient.CopyObjectGeneration(publishCtx, stagingObject, stagingGeneration, object, expected, metadata)
-		return err
+		copyCtx := context.WithValue(publishCtx, sessionPublicationTransactionKey{}, tx)
+		var copyErr error
+		attrs, copyErr = w.StorageClient.CopyObjectGeneration(copyCtx, stagingObject, stagingGeneration, object, expected, metadata)
+		return copyErr
 	})
 	return attrs, err
 }

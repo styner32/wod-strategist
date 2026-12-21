@@ -280,7 +280,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 
 	It("keeps errors from inside the claim separate from checkout failures", func() {
 		cause := &pgconn.PgError{Code: "53300"}
-		err := w.withCloudTaskClaim(ctx, func(*Worker) error { return cause })
+		err := w.withTaskClaim(ctx, true, func(*Worker) error { return cause })
 		Expect(err).To(BeIdenticalTo(cause))
 	})
 

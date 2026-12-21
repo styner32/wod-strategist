@@ -6,40 +6,12 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
 const prepareChunkCheckDelay = 2 * time.Minute
-
-var errCloudTaskDBBusy = errors.New("cloud task could not acquire a database connection")
-
-// Bound only checkout. All reads and the lease transaction share the connection,
-// which GORM returns to the pool before any media work starts.
-func (w *Worker) withCloudTaskClaim(ctx context.Context, claim func(*Worker) error) error {
-	checkoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	acquired := false
-	err := w.DB.WithContext(checkoutCtx).Connection(func(conn *gorm.DB) error {
-		if err := checkoutCtx.Err(); err != nil {
-			return err
-		}
-		acquired = true
-		scoped := *w
-		scoped.DB = conn.WithContext(ctx)
-		return claim(&scoped)
-	})
-	if acquired || ctx.Err() != nil {
-		return err
-	}
-	var pgErr *pgconn.PgError
-	if errors.Is(checkoutCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &pgErr) && pgErr.Code == "53300") {
-		return errCloudTaskDBBusy
-	}
-	return err
-}
 
 // The preparation ID and dispatch version form a durable task name. A manual
 // retry advances the version, so an old delivery cannot claim the new attempt.

@@ -604,6 +604,9 @@ export function SessionDetailPage() {
   });
   const retryingThisSession = retryPreparation.variables?.sessionId === sessionId &&
     retryPreparation.variables?.profileId === profileId;
+  const retryLabel = sessionAnalysis?.chunk_preparation?.retry_stage === "merge"
+    ? "영상 병합"
+    : "영상 준비";
 
   const reprocessSensorMutation = useMutation({
     mutationFn: (target: { sessionId: string; profileId: number }) =>
@@ -1221,8 +1224,8 @@ export function SessionDetailPage() {
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/30 bg-warning/5 p-4 text-sm text-warning">
             <p role="alert">
               {retryingThisSession && retryPreparation.isError
-                ? "영상 준비 재시도를 요청하지 못했습니다."
-                : "운동 영상을 준비하는 중에 오류가 발생했습니다."}
+                ? `${retryLabel} 재시도를 요청하지 못했습니다.`
+                : `${retryLabel} 중에 오류가 발생했습니다.`}
             </p>
             <button
               type="button"
@@ -1230,7 +1233,7 @@ export function SessionDetailPage() {
               onClick={() => retryPreparation.mutate({ sessionId, profileId })}
               className="min-h-10 rounded-lg border border-current px-3 py-2 font-medium hover:bg-bg-tertiary disabled:opacity-50"
             >
-              {retryingThisSession && retryPreparation.isPending ? "요청 중…" : "영상 준비 재시도"}
+              {retryingThisSession && retryPreparation.isPending ? "요청 중…" : `${retryLabel} 재시도`}
             </button>
           </div>
         )}

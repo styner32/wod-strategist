@@ -39,3 +39,8 @@ enable_agentic_highlights = false
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 # Add media:prepare_chunk after migration 000068, queue provisioning and the API and both worker rollouts.
 cloud_tasks_enabled_types = ""
+
+# Set the short SHA pushed by make -C api update-image-worker to provision the job.
+# Enable new merges after the job and workers are ready. Keep the tag on rollback.
+merge_job_image_tag = ""
+merge_job_enabled   = false

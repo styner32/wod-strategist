@@ -2,7 +2,11 @@ package db
 
 import "time"
 
-const RecordingMediaVersion = 1
+const (
+	RecordingMediaVersion    = 1
+	MergeBackendRedis        = "redis"
+	MergeBackendCloudRunJobs = "cloud_run_jobs"
+)
 
 // RecordingMediaManifestEntry identifies immutable, server-admitted source bytes.
 // HTTP receipts encode these integers as strings to preserve JavaScript precision.
@@ -22,6 +26,9 @@ type RecordingMediaRun struct {
 	Payload                 JSONDocument
 	OutputProfile           JSONDocument
 	Intervals               JSONDocument
+	MergeBackend            string
+	MergeExecutionBackend   string
+	MergeJobSlot            int
 	MergedObject            string
 	MergedGeneration        int64
 	MergedBytes             int64

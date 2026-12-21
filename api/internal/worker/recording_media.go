@@ -37,6 +37,7 @@ const (
 )
 
 var errRecordingMediaStale = errors.New("recording media delivery is no longer current")
+var errRecordingLeaseExpired = errors.New("media attempt lease expired")
 
 type recordingMediaTask struct {
 	RunID           uint  `json:"run_id"`
@@ -119,6 +120,11 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 		return err
 	}
 	if run.State == "CANCELLED" || run.State == "COMPLETED" {
+		return nil
+	}
+	// The coordinator and its recovery sweep launch Jobs. API and HTTP
+	// worker kicks must never put a reserved merge on the Redis queue.
+	if run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs {
 		return nil
 	}
 	if run.State == "RECORDING" {
@@ -242,7 +248,6 @@ func (w *Worker) loadRecordingMediaRun(ctx context.Context, runID uint) (db.Reco
 
 func (w *Worker) claimRecordingMedia(ctx context.Context, run db.RecordingMediaRun, table string, id uint, version int64, expectedState string) (string, error) {
 	token := uuid.NewString()
-	now := time.Now().UTC()
 	err := w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		var current db.RecordingMediaRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND version = ?", run.ID, db.RecordingMediaVersion).First(&current).Error; err != nil {
@@ -251,15 +256,30 @@ func (w *Worker) claimRecordingMedia(ctx context.Context, run db.RecordingMediaR
 		if current.State == "CANCELLED" || current.State == "FAILED" || current.State == "COMPLETED" {
 			return errRecordingMediaStale
 		}
+		now := time.Now().UTC()
 		updates := map[string]any{"state": "RUNNING", "lease_token": token, "lease_expires_at": now.Add(recordingMediaLeaseDuration), "attempts": gorm.Expr("attempts + 1"), "updated_at": now}
+		claim := tx.Table(table).Where("id = ? AND dispatch_version = ? AND state = ? AND lease_token = '' AND attempts < ?", id, version, expectedState, recordingMediaMaxAttempts)
+		if table == "recording_media_runs" && current.MergeBackend == db.MergeBackendCloudRunJobs {
+			// A reserved Job uses next_attempt_at as its deadline to start.
+			claim = claim.Where("merge_job_slot > 0 AND next_attempt_at > ?", now)
+			updates["next_attempt_at"] = nil
+		} else {
+			claim = claim.Where("next_attempt_at IS NULL OR next_attempt_at <= ?", now)
+		}
 		switch table {
 		case "recording_media_runs":
+			if current.MergeBackend != run.MergeBackend {
+				return errRecordingMediaStale
+			}
 			updates["state"] = "MERGING"
+			updates["merge_execution_backend"] = db.MergeBackendRedis
+			if current.MergeBackend == db.MergeBackendCloudRunJobs {
+				updates["merge_execution_backend"] = db.MergeBackendCloudRunJobs
+			}
 		case "chunk_media_preparations":
 			updates["cloud_task_check_at"] = nil
 		}
-		result := tx.Table(table).Where("id = ? AND dispatch_version = ? AND state = ? AND lease_token = '' AND attempts < ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", id, version, expectedState, recordingMediaMaxAttempts, now).
-			Updates(updates)
+		result := claim.Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -301,7 +321,10 @@ func (w *Worker) recordingMediaContext(ctx context.Context, run db.RecordingMedi
 					cancel(err)
 					return
 				}
-				result := w.DB.WithContext(workCtx).Table(table).Where("id = ? AND lease_token = ?", id, token).Updates(map[string]any{"lease_expires_at": time.Now().UTC().Add(recordingMediaLeaseDuration), "updated_at": time.Now().UTC()})
+				now := time.Now().UTC()
+				result := w.DB.WithContext(workCtx).Table(table).
+					Where("id = ? AND lease_token = ? AND lease_expires_at > clock_timestamp()", id, token).
+					Updates(map[string]any{"lease_expires_at": now.Add(recordingMediaLeaseDuration), "updated_at": now})
 				if result.Error != nil {
 					cancel(result.Error)
 					return
@@ -320,8 +343,7 @@ func recordingMediaIgnored(err error) bool {
 	return errors.Is(err, errRecordingMediaStale) || errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(err, gorm.ErrRecordNotFound)
 }
 
-// The durable row owns media attempts. A failed Cloud Tasks preparation waits
-// for the owner to resume processing from the sealed recording.
+// Cloud preparations and merge Jobs wait for a manual retry after execution.
 func (w *Worker) failRecordingMedia(ctx context.Context, run db.RecordingMediaRun, table string, id uint, token, stage string, cause error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -344,7 +366,8 @@ func (w *Worker) failRecordingMedia(ctx context.Context, run db.RecordingMediaRu
 		state = "MERGING"
 	}
 	var next *time.Time
-	if row.UseCloudTasks || row.Attempts >= recordingMediaMaxAttempts || errors.Is(cause, asynq.SkipRetry) {
+	mergeJob := table == "recording_media_runs" && run.MergeBackend == db.MergeBackendCloudRunJobs
+	if mergeJob || row.UseCloudTasks || row.Attempts >= recordingMediaMaxAttempts || errors.Is(cause, asynq.SkipRetry) {
 		state = "FAILED"
 	} else {
 		delay := 30 * time.Second
@@ -359,7 +382,19 @@ func (w *Worker) failRecordingMedia(ctx context.Context, run db.RecordingMediaRu
 	}
 	parentFailed := false
 	err := w.DB.WithContext(cleanup).Transaction(func(tx *gorm.DB) error {
-		result := tx.Table(table).Where("id = ? AND lease_token = ?", id, token).Updates(map[string]any{"state": state, "lease_token": "", "lease_expires_at": nil, "next_attempt_at": next, "dispatch_version": gorm.Expr("dispatch_version + 1"), "safe_error": "영상 처리 중 오류가 발생했습니다.", "updated_at": time.Now().UTC()})
+		updates := map[string]any{
+			"state": state, "lease_token": "", "lease_expires_at": nil, "next_attempt_at": next,
+			"dispatch_version": gorm.Expr("dispatch_version + 1"), "updated_at": time.Now().UTC(),
+			"safe_error": "영상 처리 중 오류가 발생했습니다.",
+		}
+		if mergeJob {
+			updates["merge_job_slot"] = 0
+		}
+		attempt := tx.Table(table).Where("id = ? AND lease_token = ?", id, token)
+		if errors.Is(cause, errRecordingLeaseExpired) {
+			attempt = attempt.Where("lease_expires_at <= clock_timestamp()")
+		}
+		result := attempt.Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -402,7 +437,7 @@ func (w *Worker) executePrepareRecordingChunk(ctx context.Context, task *asynq.T
 	var run db.RecordingMediaRun
 	var prep db.ChunkMediaPreparation
 	var token string
-	claim := func(owner *Worker) error {
+	err = w.withTaskClaim(ctx, backend == "cloud_tasks", func(owner *Worker) error {
 		var err error
 		run, err = owner.loadRecordingMediaRun(ctx, p.RunID)
 		if recordingMediaIgnored(err) {
@@ -423,12 +458,7 @@ func (w *Worker) executePrepareRecordingChunk(ctx context.Context, task *asynq.T
 		}
 		token = lease
 		return err
-	}
-	if backend == "cloud_tasks" {
-		err = w.withCloudTaskClaim(ctx, claim)
-	} else {
-		err = claim(w)
-	}
+	})
 	if err != nil || token == "" {
 		return err
 	}
@@ -586,7 +616,8 @@ func recordingManifest(run db.RecordingMediaRun) ([]db.RecordingMediaManifestEnt
 }
 
 func (w *Worker) coordinateRecordingPreparation(ctx context.Context, run db.RecordingMediaRun) error {
-	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+	var launch bool
+	err := w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", run.ID).First(&run).Error; err != nil {
 			return err
 		}
@@ -666,22 +697,46 @@ func (w *Worker) coordinateRecordingPreparation(ctx context.Context, run db.Reco
 		updates := map[string]any{"output_profile": recordingJSON(target)}
 		if ready {
 			now := time.Now().UTC()
+			if run.MergeBackend == "" {
+				run.MergeBackend = db.MergeBackendRedis
+				if w.MergeJobEnabled {
+					run.MergeBackend = db.MergeBackendCloudRunJobs
+				}
+			}
+			launch = run.MergeBackend == db.MergeBackendCloudRunJobs
+			updates["merge_backend"] = run.MergeBackend
 			updates["state"] = "MERGING"
 			updates["attempts"] = 0
-			updates["dispatch_version"] = gorm.Expr("dispatch_version + 1")
+			run.DispatchVersion++
+			updates["dispatch_version"] = run.DispatchVersion
 			updates["next_attempt_at"] = &now
 		}
 		return tx.Model(&run).Updates(updates).Error
 	})
+	if err != nil || !launch {
+		return err
+	}
+	return w.dispatchMergeJob(ctx, run)
 }
 
 func (w *Worker) HandleMergeRecordingMediaTask(ctx context.Context, task *asynq.Task) error {
-	p, run, err := w.loadRecordingMediaTask(ctx, task)
+	p, err := parseRecordingMediaTask(task)
+	if err != nil {
+		return err
+	}
+	return w.executeRecordingMerge(ctx, p, db.MergeBackendRedis)
+}
+
+func (w *Worker) executeRecordingMerge(ctx context.Context, p recordingMediaTask, backend string) error {
+	run, err := w.loadRecordingMediaRun(ctx, p.RunID)
 	if err != nil {
 		if recordingMediaIgnored(err) {
 			return nil
 		}
 		return err
+	}
+	if (run.MergeBackend == db.MergeBackendCloudRunJobs) != (backend == db.MergeBackendCloudRunJobs) {
+		return nil
 	}
 	token, err := w.claimRecordingMedia(ctx, run, "recording_media_runs", run.ID, p.DispatchVersion, "MERGING")
 	if err != nil {
@@ -692,14 +747,17 @@ func (w *Worker) HandleMergeRecordingMediaTask(ctx context.Context, task *asynq.
 	}
 	run.LeaseToken = token
 	workCtx, done, err := w.recordingMediaContext(ctx, run, "recording_media_runs", run.ID, token)
-	if err != nil {
-		return w.failRecordingMedia(ctx, run, "recording_media_runs", run.ID, token, "merge", err)
-	}
 	defer done()
 	started := time.Now()
-	scoped := w.scopedSessionWorker(workCtx)
-	if err := scoped.mergeRecordingMedia(workCtx, run); err != nil {
-		return w.failRecordingMedia(workCtx, run, "recording_media_runs", run.ID, token, "merge", err)
+	if err == nil {
+		err = w.scopedSessionWorker(workCtx).mergeRecordingMedia(workCtx, run)
+	}
+	if err != nil {
+		saveErr := w.failRecordingMedia(ctx, run, "recording_media_runs", run.ID, token, "merge", err)
+		if backend == db.MergeBackendCloudRunJobs {
+			return errors.Join(err, saveErr)
+		}
+		return saveErr
 	}
 	var completed db.RecordingMediaRun
 	var uploadedBytes int64
@@ -707,7 +765,13 @@ func (w *Worker) HandleMergeRecordingMediaTask(ctx context.Context, task *asynq.
 		uploadedBytes = completed.MergedBytes
 	}
 	w.recordStageMetrics(run.SessionID, run.ProfileID, "media:merge", recordingConcatRecipe, 0, 0, uploadedBytes, time.Since(started))
-	w.logger.Info("Recording merge completed", zap.Uint("run_id", run.ID), zap.Bool("reused_staging", run.MergedStagingGeneration > 0), zap.Duration("elapsed", time.Since(started)))
+	w.logger.Info("Recording merge completed", zap.Uint("run_id", run.ID), zap.String("session_id", run.SessionID),
+		zap.String("execution_backend", backend), zap.Bool("reused_staging", run.MergedStagingGeneration > 0), zap.Duration("elapsed", time.Since(started)))
+	if backend == db.MergeBackendCloudRunJobs {
+		// MERGED is a durable outbox. The existing sweep dispatches the
+		// coordinator, so the isolated Job needs no Redis or AI clients.
+		return nil
+	}
 	return DispatchRecordingMedia(workCtx, w.DB, w.QueueClient, run.ID)
 }
 
@@ -727,6 +791,7 @@ func (w *Worker) mergeRecordingMedia(ctx context.Context, run db.RecordingMediaR
 			Where("merged_staging_object = ? AND merged_staging_generation = ?", run.MergedStagingObject, run.MergedStagingGeneration).
 			Updates(map[string]any{
 				"state": "MERGED", "merged_object": fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID),
+				"merge_job_slot":    0,
 				"merged_generation": attrs.Generation, "merged_bytes": attrs.Size,
 				"lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "safe_error": "",
 			})
@@ -1194,6 +1259,12 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 			}
 			continue
 		}
+		if run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs && run.LeaseToken == "" {
+			if err := w.dispatchMergeJob(ctx, run); err != nil && !recordingMediaIgnored(err) {
+				w.logger.Warn("Recording merge job dispatch failed", zap.Uint("run_id", run.ID), zap.Error(err))
+			}
+			continue
+		}
 		w.recoverRecordingPendingDeliveries(ctx, run)
 		if run.State == "FAILED" {
 			if err := w.persistRecordingMediaFailure(ctx, run.ID); err != nil {
@@ -1221,7 +1292,7 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 				} else if table == "recording_media_runs" {
 					stage = "merge"
 				}
-				_ = w.failRecordingMedia(ctx, run, table, row.ID, row.LeaseToken, stage, errors.New("media attempt lease expired"))
+				_ = w.failRecordingMedia(ctx, run, table, row.ID, row.LeaseToken, stage, errRecordingLeaseExpired)
 			}
 		}
 		if run.State == "ANALYZING" || (run.State == "READY_FOR_ANALYSIS" && run.AnalysisDispatched) {
@@ -1256,7 +1327,7 @@ func (w *Worker) recoverRecordingPendingDeliveries(ctx context.Context, run db.R
 			query = query.Where("NOT use_cloud_tasks")
 		}
 		if spec.table == "recording_media_runs" {
-			query = query.Where("id = ? AND state = ?", run.ID, "MERGING")
+			query = query.Where("id = ? AND state = ? AND merge_backend <> ?", run.ID, "MERGING", db.MergeBackendCloudRunJobs)
 		} else {
 			query = query.Where("run_id = ? AND state = ?", run.ID, "PENDING")
 		}

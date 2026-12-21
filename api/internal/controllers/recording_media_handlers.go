@@ -562,6 +562,9 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 					return fmt.Errorf("%w: recording manifest cannot change after sealing", errRecordingMediaConflict)
 				}
 				// Duplicate merge receipts must preserve a manual Cloud retry decision.
+				if run.State == "FAILED" && run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs {
+					return nil
+				}
 				if run.State == "FAILED" && run.FailedStage == "chunk_preparation" {
 					var failedCloudChunk bool
 					if err := tx.Raw(`SELECT EXISTS (
@@ -654,7 +657,8 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		Updates(reset).Error; err != nil {
 		return err
 	}
-	if run.FailedStage == "chunk_preparation" {
+	cloudMerge := run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs
+	if run.FailedStage == "chunk_preparation" || cloudMerge {
 		if err := tx.Model(&db.AnalysisResult{}).
 			Where("session_id = ? AND profile_id = ? AND status = 'FAILED'", run.SessionID, run.ProfileID).
 			Updates(map[string]any{"status": "PENDING", "output": ""}).Error; err != nil {
@@ -662,7 +666,9 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		}
 	}
 	run.State = "WAITING_PREPARATION"
-	if run.MergedGeneration == 0 && run.MergedStagingGeneration > 0 {
+	// A merge Job was reserved only after all inputs were ready. Resume that
+	// same backend even if it failed to start and produced no staging object.
+	if run.MergedGeneration == 0 && (run.MergedStagingGeneration > 0 || cloudMerge) {
 		run.State = "MERGING"
 	}
 	if run.MergedGeneration > 0 {
@@ -677,6 +683,15 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 	}
 	run.Attempts, run.NextAttemptAt = 0, &now
 	updates := map[string]any{"state": run.State, "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"), "safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now}
+	if run.FailedStage == "merge" {
+		if run.MergeBackend == "" {
+			// Failed before merge routing was introduced.
+			updates["merge_backend"] = db.MergeBackendRedis
+		}
+		updates["merge_job_slot"] = 0
+		updates["merge_execution_backend"] = ""
+		updates["failed_stage"] = ""
+	}
 	if run.FailedStage == "analysis" {
 		run.AnalysisDispatched = false
 		updates["analysis_dispatched"] = false

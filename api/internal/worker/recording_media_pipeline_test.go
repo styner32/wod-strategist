@@ -65,10 +65,13 @@ func recordingPipelineUploadedMedia(transport *testhelpers.MockTransport, object
 	return nil
 }
 
-var _ = Describe("Recording media small pipeline integration", Ordered, func() {
+var _ = Describe("Recording media small pipeline integration", Ordered, ContinueOnFailure, func() {
 	var database *gorm.DB
 	var queue *asynq.Client
 	var inspector *asynq.Inspector
+	var transport *testhelpers.MockTransport
+	var w, job *Worker
+	var onMergeDownload func(*http.Request)
 
 	BeforeAll(func() {
 		database = ensureWorkerTestDB()
@@ -76,28 +79,40 @@ var _ = Describe("Recording media small pipeline integration", Ordered, func() {
 		inspector = testhelpers.NewQueueInspector()
 		DeferCleanup(queue.Close)
 		DeferCleanup(inspector.Close)
+		transport = testhelpers.NewMockTransport()
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", roundTripInspector{
+			base: transport,
+			onRequest: func(req *http.Request) {
+				if onMergeDownload != nil {
+					onMergeDownload(req)
+				}
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		geminiClient, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
+			APIKey: "test-key", BaseURL: "https://generativelanguage.googleapis.com",
+			HTTPClient: &http.Client{Transport: transport},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		w = NewWorker(database, storageClient, "test-bucket", geminiClient, queue, zap.NewNop())
+		w.QueueInspector = inspector
+		w.MergeJobName = testMergeJobName
+		w.MergeJobClient = newMergeJobService(transport)
+		job = NewWorker(database, storageClient, "test-bucket", nil, nil, zap.NewNop())
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)
 		testhelpers.FlushRedis()
+		transport.Reset()
+		onMergeDownload = nil
 	})
 
-	It("prepares two one-second sources, publishes their verified merge, and queues prepared AI input only after chunk results are terminal", func() {
+	DescribeTable("prepares two one-second sources, publishes their verified merge, and queues prepared AI input only after chunk results are terminal", func(backend string) {
 		if !hasFfmpeg() {
 			Skip("ffmpeg is required for the two-second recording pipeline fixture")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		transport := testhelpers.NewMockTransport()
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
-		geminiClient, err := gemini.NewClientWithOptions(ctx, zap.NewNop(), gemini.Options{
-			APIKey: "test-key", BaseURL: "https://generativelanguage.googleapis.com",
-			HTTPClient: &http.Client{Transport: transport},
-		})
-		Expect(err).NotTo(HaveOccurred())
-		w := NewWorker(database, storageClient, "test-bucket", geminiClient, queue, zap.NewNop())
-		w.QueueInspector = inspector
 		profile := testhelpers.CreateProfile(database, &db.Profile{})
 		const sid = "WOD-20261103-01JRECORDINGPIPELINE000000"
 		payload := VideoAnalysisPayload{SessionID: sid, ProfileID: profile.ID, WorkoutType: WorkoutTypeWOD, MergeRequestedAt: time.Now().UTC()}
@@ -158,35 +173,65 @@ var _ = Describe("Recording media small pipeline integration", Ordered, func() {
 			"state": "WAITING_PREPARATION", "manifest": raw, "manifest_hash": hex.EncodeToString(digest[:]),
 		}).Error).To(Succeed())
 		coordinate := asynq.NewTask(TypeCoordinateRecordingMedia, recordingJSON(recordingMediaTask{RunID: run.ID}))
+		w.MergeJobEnabled = backend == db.MergeBackendCloudRunJobs
+		if w.MergeJobEnabled {
+			transport.New("https://run.googleapis.com").Post(testMergeJobPath).
+				Reply(http.StatusOK).JSON(map[string]string{"name": "operations/merge"})
+		}
 		Expect(w.HandleCoordinateRecordingMediaTask(ctx, coordinate)).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("MERGING"))
+		Expect(run.MergeBackend).To(Equal(backend))
 		var preparationCount int64
 		Expect(database.Model(&db.ChunkMediaPreparation{}).Where("run_id = ?", run.ID).Count(&preparationCount).Error).To(Succeed())
 		Expect(preparationCount).To(Equal(int64(2)), "compatible native preparations must not be encoded again")
 
-		token, err := w.claimRecordingMedia(ctx, run, "recording_media_runs", run.ID, run.DispatchVersion, "MERGING")
-		Expect(err).NotTo(HaveOccurred())
-		run.LeaseToken = token
-		staging := fmt.Sprintf("videos/%d/%s/derived/merge/%d/%s.mp4", profile.ID, sid, run.ID, token)
 		canonical := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, sid)
 		for i, prep := range preparations {
 			transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/%s?generation=%d", prep.OutputObject, prep.OutputGeneration)).Reply(http.StatusOK).Body(preparedBodies[i])
 		}
-		mockUploadAndAttrs(staging, 301, 4096)
 		transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + url.PathEscape(canonical)).
 			Reply(http.StatusNotFound).JSON(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
-		transport.New(testhelpers.GCSBaseURL).Post("/storage/v1/b/test-bucket/o/" + url.PathEscape(staging) +
-			"/rewriteTo/b/test-bucket/o/" + url.PathEscape(canonical) + "?sourceGeneration=301&ifGenerationMatch=0").
-			MatchBodyContains("media_run_id").MatchBodyContains(run.ManifestHash).Reply(http.StatusOK).
-			JSON(map[string]any{"done": true, "resource": attrs(canonical, 302, 4096), "objectSize": "4096", "totalBytesRewritten": "4096"})
-		mergeCtx, mergeDone, err := w.recordingMediaContext(ctx, run, "recording_media_runs", run.ID, token)
-		Expect(err).NotTo(HaveOccurred())
-		err = w.scopedSessionWorker(mergeCtx).mergeRecordingMedia(mergeCtx, run)
-		mergeDone()
-		Expect(err).NotTo(HaveOccurred())
+		// The first download exposes the committed lease that names the staging object.
+		onMergeDownload = func(req *http.Request) {
+			if req.URL.Path != "/test-bucket/"+preparations[0].OutputObject {
+				return
+			}
+			var current db.RecordingMediaRun
+			Expect(database.WithContext(req.Context()).First(&current, run.ID).Error).To(Succeed())
+			Expect(current.LeaseToken).NotTo(BeEmpty())
+			staging := fmt.Sprintf("videos/%d/%s/derived/merge/%d/%s.mp4", profile.ID, sid, run.ID, current.LeaseToken)
+			mockUploadAndAttrs(staging, 301, 4096)
+			transport.New(testhelpers.GCSBaseURL).Post("/storage/v1/b/test-bucket/o/" + url.PathEscape(staging) +
+				"/rewriteTo/b/test-bucket/o/" + url.PathEscape(canonical) + "?sourceGeneration=301&ifGenerationMatch=0").
+				MatchBodyContains("media_run_id").MatchBodyContains(run.ManifestHash).Reply(http.StatusOK).
+				JSON(map[string]any{"done": true, "resource": attrs(canonical, 302, 4096), "objectSize": "4096", "totalBytesRewritten": "4096"})
+		}
+		if backend == db.MergeBackendCloudRunJobs {
+			Expect(run.MergeJobSlot).To(Equal(1))
+			Expect(run.MergeExecutionBackend).To(BeEmpty())
+			pool, err := database.DB()
+			Expect(err).NotTo(HaveOccurred())
+			previousLimit := pool.Stats().MaxOpenConnections
+			DeferCleanup(pool.SetMaxOpenConns, previousLimit)
+			pool.SetMaxOpenConns(1)
+			Expect(job.RunMergeJob(ctx, run.ID, run.DispatchVersion)).To(Succeed())
+			afterPublish := len(transport.Requests())
+			Expect(job.RunMergeJob(ctx, run.ID, run.DispatchVersion)).To(Succeed())
+			Expect(transport.Requests()).To(HaveLen(afterPublish))
+			pool.SetMaxOpenConns(previousLimit)
+		} else {
+			pending, err := inspector.ListPendingTasks(RecordingSessionQueueName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(HaveLen(1))
+			Expect(pending[0].Type).To(Equal(TypeMergeRecordingMedia))
+			Expect(w.HandleMergeRecordingMediaTask(ctx, asynq.NewTask(pending[0].Type, pending[0].Payload))).To(Succeed())
+		}
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("MERGED"))
+		Expect(run.MergeExecutionBackend).To(Equal(backend))
+		Expect(run.MergeJobSlot).To(BeZero())
+		Expect(run.Attempts).To(Equal(1))
 		Expect(run.MergedGeneration).To(Equal(int64(302)))
 		var intervals []concatMediaInterval
 		Expect(json.Unmarshal(run.Intervals, &intervals)).To(Succeed())
@@ -196,6 +241,14 @@ var _ = Describe("Recording media small pipeline integration", Ordered, func() {
 		Expect(intervals[1].Start).To(BeNumerically("~", 1, 1.0/30000))
 		Expect(intervals[1].End).To(BeNumerically("~", 2, 1.0/30000))
 
+		if backend == db.MergeBackendCloudRunJobs {
+			w.recoverRecordingMedia(ctx)
+			pending, err := inspector.ListPendingTasks("default")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(HaveLen(1))
+			Expect(pending[0].Type).To(Equal(TypeCoordinateRecordingMedia))
+			coordinate = asynq.NewTask(pending[0].Type, pending[0].Payload)
+		}
 		Expect(w.HandleCoordinateRecordingMediaTask(ctx, coordinate)).To(Succeed())
 		var analysisPrep db.AnalysisVideoPreparation
 		Expect(database.Where("run_id = ?", run.ID).First(&analysisPrep).Error).To(Succeed())
@@ -248,5 +301,8 @@ var _ = Describe("Recording media small pipeline integration", Ordered, func() {
 		for _, request := range transport.Requests() {
 			Expect(request.URL).NotTo(ContainSubstring("generativelanguage.googleapis.com"))
 		}
-	})
+	},
+		Entry("Redis merge", "redis"),
+		Entry("Cloud Run Jobs merge with a single DB connection", "cloud_run_jobs"),
+	)
 })

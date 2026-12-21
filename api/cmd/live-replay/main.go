@@ -108,6 +108,7 @@ func commandIO(args []string, in io.Reader, out io.Writer) error {
 			WebURL:                      os.Getenv("LIVE_TEST_WEB_URL"),
 			ExpectedLightModel:          strings.TrimSpace(os.Getenv("LIVE_TEST_LIGHT_MODEL")),
 			ExpectedPrepareChunkBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_PREPARE_CHUNK_BACKEND")),
+			ExpectedMergeBackend:        strings.TrimSpace(os.Getenv("LIVE_TEST_MERGE_BACKEND")),
 			ExpectedSummaryBackend:      strings.TrimSpace(os.Getenv("LIVE_TEST_SUMMARY_BACKEND")),
 			ExpectedEnrichmentBackend:   strings.TrimSpace(os.Getenv("LIVE_TEST_ENRICHMENT_BACKEND")),
 			ExpectedHardSubBackend:      strings.TrimSpace(os.Getenv("LIVE_TEST_HARDSUB_BACKEND")),

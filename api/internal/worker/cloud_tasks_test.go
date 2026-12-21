@@ -77,6 +77,52 @@ func hasTaskIDOption(opts []asynq.Option) bool {
 	return false
 }
 
+var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() {
+	const sessionID = "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
+	var w *Worker
+
+	BeforeAll(func() {
+		w = &Worker{DB: ensureWorkerTestDB(), logger: zap.NewNop()}
+	})
+
+	DescribeTable("returns 503 before claiming work when both connections are busy", func(kind string, payload any) {
+		pool, err := w.DB.DB()
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(pool.SetMaxOpenConns, pool.Stats().MaxOpenConnections)
+		pool.SetMaxOpenConns(2)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for range 2 {
+			conn, err := pool.Conn(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+		}
+
+		body := recordingJSON(CloudTasksTaskEnvelope{
+			Type: kind, Payload: json.RawMessage(recordingJSON(payload)),
+		})
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/tasks", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		w.NewHTTPTaskHandler().ServeHTTP(rec, req)
+		Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(rec.Header().Get("Retry-After")).To(Equal("30"))
+		Expect(rec.Body.String()).To(MatchJSON(`{"status":"db_busy"}`))
+	},
+		Entry("activity review", TypeActivityReview, ActivityReviewPayload{
+			ProfileID: 10, SessionID: sessionID, Generation: 17, SourceVersion: "src",
+			Object: "videos/10/" + sessionID + "/merged.mp4", RunSeq: 1,
+		}),
+		Entry("sensor telemetry", TypeSensorTelemetry, SensorTelemetryPayload{
+			AnalysisResultID: 1, ProfileID: 10, Version: 1, RequestID: "req", CloudTaskID: "sensor-1",
+		}),
+		Entry("summary", TypeAnalysisSummary, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "summary"}),
+		Entry("prepare", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "prepare"}),
+		Entry("highlight", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "highlight"}),
+		Entry("cleanup", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "cleanup"}),
+		Entry("hardsub", TypeGenerateHardSub, HardSubPayload{ProfileID: 10, SessionID: sessionID, RunID: "hardsub-1"}),
+	)
+})
+
 var _ = Describe("sanitizeCloudTaskID", func() {
 	It("returns empty string for empty or whitespace input", func() {
 		Expect(sanitizeCloudTaskID("")).To(Equal(""))

@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -152,6 +153,41 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(s.Status).To(Equal("completed"))
 			Expect(s.ExecutionBackend).To(Equal("cloud_tasks"))
 			Expect(s.Result.Overview).To(Equal("completed via HTTP"))
+			Expect(s.CloudTaskCheckAt).To(BeNil())
+			Expect(transport.Requests()).To(HaveLen(2))
+		})
+
+		It("acknowledges a recorded summary failure without repeating the paid call on redelivery", func() {
+			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+			run, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, false)
+			Expect(err).NotTo(HaveOccurred())
+			summary("not json")
+
+			pool, err := conn.DB()
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(pool.SetMaxOpenConns, pool.Stats().MaxOpenConnections)
+			pool.SetMaxOpenConns(1)
+			body := enrichmentJSON(CloudTasksTaskEnvelope{
+				Type: TypeAnalysisSummary,
+				Payload: json.RawMessage(enrichmentJSON(enrichmentTask{
+					SessionID: sid,
+					RunID:     run,
+					Phase:     "summary",
+				})),
+			})
+			requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			for _, attempt := range []string{"1", "2"} {
+				req := httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/tasks", bytes.NewReader(body))
+				req.Header.Set(cloudTasksRetryHeader, attempt)
+				rec := httptest.NewRecorder()
+				w.NewHTTPTaskHandler().ServeHTTP(rec, req)
+				Expect(rec.Code).To(Equal(http.StatusOK))
+				Expect(rec.Header().Get("Retry-After")).To(BeEmpty())
+			}
+			s, _ := load()
+			Expect(s.Status).To(Equal("failed"))
+			Expect(s.RunID).To(Equal(run))
 			Expect(s.CloudTaskCheckAt).To(BeNil())
 			Expect(transport.Requests()).To(HaveLen(2))
 		})
@@ -443,6 +479,37 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(b.CleanupFailed).To(BeFalse())
 			Expect(b.FileName).To(BeEmpty())
 			expectNoRedis()
+		})
+		It("reports a cleanup publication error and skips the claimed deletion on redelivery", func() {
+			p := enrichmentTask{SessionID: sid, RunID: "cleanup-run", Phase: "cleanup"}
+			b := AgenticHighlights{
+				RunID: p.RunID, Status: "interrupted", FileName: "files/owned",
+				OwnedUpload: true, CleanupPending: true,
+				CloudDispatch: &agenticCloudDispatch{TaskID: p.cloudTaskID()},
+			}
+			Expect(conn.Model(&a).UpdateColumns(map[string]any{
+				"agentic_highlight_analysis": enrichmentJSON(b), "archived_at": time.Now(),
+			}).Error).To(Succeed())
+			transport.New(base).Delete("/v1beta/files/owned").Reply(http.StatusOK).BodyString("{}")
+
+			// The claim checks out its own connection. Only the worker's subsequent
+			// publication uses this read-only transaction.
+			readOnly := *w
+			readOnly.DB = conn.Begin(&sql.TxOptions{ReadOnly: true})
+			Expect(readOnly.DB.Error).NotTo(HaveOccurred())
+			defer readOnly.DB.Rollback()
+			body := enrichmentJSON(CloudTasksTaskEnvelope{
+				Type: TypeAnalysisEnrichment, Payload: json.RawMessage(enrichmentJSON(p)),
+			})
+			rec := httptest.NewRecorder()
+			readOnly.NewHTTPTaskHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body)))
+			Expect(rec.Code).To(Equal(http.StatusInternalServerError))
+			Expect(rec.Header().Get("Retry-After")).To(BeEmpty())
+			deliver(TypeAnalysisEnrichment, p.RunID, p.Phase, p.Index)
+			Expect(transport.Requests()).To(HaveLen(1))
+			_, current := load()
+			Expect(current.CleanupAttempts).To(Equal(1))
+			Expect(current.CleanupStartedAt).NotTo(BeNil())
 		})
 		It("ignores a stale lookup result after prepare has claimed and reserved the first highlight", func() {
 			create(http.StatusOK)

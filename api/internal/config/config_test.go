@@ -480,6 +480,9 @@ var _ = Describe("InitServer", func() {
 
 var _ = Describe("InitWorker", func() {
 	BeforeEach(func() {
+		setEnv("WORKER_MODE", "")
+		setEnv("MERGE_JOB_NAME", "")
+		setEnv("MERGE_JOB_ENABLED", "")
 		setEnv("DATABASE_URL", "postgresql://user:pass@localhost:5432/wod_dev?sslmode=disable")
 		setEnv("REDIS_URL", "localhost:6379")
 		setEnv("GCS_BUCKET_NAME", "uploads-bucket")
@@ -501,6 +504,82 @@ var _ = Describe("InitWorker", func() {
 
 		_, err := config.InitWorker()
 		Expect(err).To(MatchError("missing required environment variables: GEMINI_API_KEY"))
+	})
+
+	Context("Cloud Run merge Job", func() {
+		BeforeEach(func() {
+			setEnv("WORKER_MODE", " merge_job ")
+			setEnv("MERGE_RUN_ID", "23")
+			setEnv("MERGE_DISPATCH_VERSION", "4")
+			setEnv("DB_MAX_OPEN_CONNS", "")
+			setEnv("DB_MAX_IDLE_CONNS", "")
+			setEnv("REDIS_URL", "")
+			setEnv("GEMINI_API_KEY", "")
+		})
+
+		It("only configures the reserved merge with a single DB connection", func() {
+			setEnv("PORT", "unused")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "invalid")
+			setEnv("OPENAI_API_KEY", "unused")
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeMergeJob))
+			Expect(cfg.MergeRunID).To(Equal(uint(23)))
+			Expect(cfg.MergeDispatchVersion).To(Equal(int64(4)))
+			Expect(cfg.DBMaxOpenConns).To(Equal(1))
+			Expect(cfg.DBMaxIdleConns).To(Equal(1))
+			Expect(cfg.GCSBucketName).To(Equal("uploads-bucket"))
+			Expect(cfg.OpenAIAPIKey).To(BeEmpty())
+			Expect(cfg.CloudTasksEnabledTypes).To(BeEmpty())
+		})
+
+		DescribeTable("rejects invalid merge inputs before opening the DB", func(name, value string) {
+			setEnv(name, value)
+			_, err := config.InitWorker()
+			Expect(err).To(MatchError(ContainSubstring(name)))
+		},
+			Entry("missing run", "MERGE_RUN_ID", ""),
+			Entry("nonpositive run", "MERGE_RUN_ID", "0"),
+			Entry("invalid run", "MERGE_RUN_ID", "abc"),
+			Entry("missing version", "MERGE_DISPATCH_VERSION", ""),
+			Entry("negative version", "MERGE_DISPATCH_VERSION", "-1"),
+			Entry("overflowed version", "MERGE_DISPATCH_VERSION", "9223372036854775808"),
+			Entry("missing bucket", "GCS_BUCKET_NAME", ""),
+			Entry("missing DB", "DATABASE_URL", ""),
+			Entry("invalid DB", "DATABASE_URL", "sqlite:///tmp/wod"),
+			Entry("excess connections", "DB_MAX_OPEN_CONNS", "2"),
+			Entry("invalid idle limit", "DB_MAX_IDLE_CONNS", "0"),
+		)
+	})
+
+	Context("merge Job dispatch", func() {
+		const job = "projects/my-proj/locations/asia-northeast3/jobs/media-merge"
+		DescribeTable("configures only the Asynq producer", func(mode, flag, path, wantPath string, enabled bool) {
+			setEnv("WORKER_MODE", mode)
+			setEnv("MERGE_JOB_NAME", path)
+			setEnv("MERGE_JOB_ENABLED", flag)
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.MergeJobEnabled).To(Equal(enabled))
+			Expect(cfg.MergeJobName).To(Equal(wantPath))
+		},
+			Entry("disabled by default", "", "", "", "", false),
+			Entry("explicit opt-in", "asynq", "true", job, job, true),
+			Entry("draining existing runs", "asynq", "false", job, job, false),
+			Entry("HTTP worker", "http", "true", job, "", false),
+		)
+
+		DescribeTable("rejects invalid launch configuration", func(flag, path, key string) {
+			setEnv("MERGE_JOB_ENABLED", flag)
+			setEnv("MERGE_JOB_NAME", path)
+			_, err := config.InitWorker()
+			Expect(err).To(MatchError(ContainSubstring(key)))
+		},
+			Entry("missing job", "true", "", "MERGE_JOB_NAME"),
+			Entry("invalid job while draining", "false", "projects/p/locations/l/queues/q", "MERGE_JOB_NAME"),
+			Entry("job with query", "true", job+"?invalid", "MERGE_JOB_NAME"),
+			Entry("invalid flag", "enabled", job, "MERGE_JOB_ENABLED"),
+		)
 	})
 
 	Context("value validation", func() {

@@ -144,16 +144,22 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.profile_key = 'native') AS native_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'cloud_tasks') AS cloud_tasks_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'redis') AS redis_ready,
-		       r.state = 'FAILED' AND r.failed_stage = 'chunk_preparation' AND r.manifest_hash <> ''
-		           AND BOOL_OR(p.use_cloud_tasks AND p.state = 'FAILED') AS can_retry
+		       r.merge_execution_backend, r.failed_stage AS retry_stage,
+		       r.state = 'FAILED' AND r.manifest_hash <> '' AND (
+		           (r.failed_stage = 'chunk_preparation' AND BOOL_OR(p.use_cloud_tasks AND p.state = 'FAILED'))
+		           OR (r.failed_stage = 'merge' AND r.merge_backend = ?)
+		       ) AS can_retry
 		  FROM recording_media_runs r JOIN chunk_media_preparations p ON p.run_id = r.id
 		 WHERE r.profile_id = ? AND r.session_id = ? AND r.version = ?
-		 GROUP BY r.id`, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
+		 GROUP BY r.id`, db.MergeBackendCloudRunJobs, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
 	if err != nil || status.Total == 0 {
 		return nil, err
 	}
 	status.CanRetry = status.CanRetry && analysis.Status == "FAILED" &&
 		analysis.ArchivedAt == nil && analysis.AutomaticProcessingCancelledAt == nil
+	if !status.CanRetry {
+		status.RetryStage = ""
+	}
 	return &status, nil
 }
 

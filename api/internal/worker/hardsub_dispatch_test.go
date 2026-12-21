@@ -93,13 +93,17 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		w.NewHTTPTaskHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body)))
 		return rec.Code
 	}
-	media := func() {
+	addSubtitle := func() {
 		GinkgoHelper()
-		requireAdjacentMediaTools()
 		testhelpers.CreateChunkAnalysisResult(w.DB, &db.ChunkAnalysisResult{
 			SessionID: sid, ProfileID: profileID, Status: "COMPLETED", Output: "Keep moving.",
 			StartSecs: ptr(0.0), EndSecs: ptr(3.0),
 		})
+	}
+	media := func() {
+		GinkgoHelper()
+		requireAdjacentMediaTools()
+		addSubtitle()
 		source, err := os.ReadFile(createNarrationSource(false))
 		Expect(err).NotTo(HaveOccurred())
 		uri := fmt.Sprintf("gs://test-bucket/videos/%d/%s/merged.mp4", profileID, sid)
@@ -184,23 +188,62 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(err).To(MatchError(errHardSubSourceChanged))
 	})
 
-	It("records failure when uploading succeeds but publishing availability fails", func() {
+	It("acknowledges a recorded download failure and ignores a duplicate after manual retry", func() {
+		create(http.StatusOK)
+		addSubtitle()
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		Expect(err).NotTo(HaveOccurred())
+		body := delivery(id)
+		transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/videos/%d/%s/merged.mp4", profileID, sid)).
+			Reply(http.StatusNotFound).BodyString("missing")
+		Expect(dispatch(body)).To(Equal(http.StatusOK))
+		failed := load()
+		Expect(failed.Status).To(Equal("failed"))
+		Expect(failed.ExecutionBackend).To(Equal("cloud_tasks"))
+		Expect(failed.SafeError).To(Equal("GENERATION_FAILED"))
+		Expect(failed.NextCheckAt).To(BeNil())
+		Expect(dispatch(body)).To(Equal(http.StatusOK))
+		Expect(load()).To(Equal(failed))
+
+		create(http.StatusOK)
+		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retryID).NotTo(Equal(id))
+		Expect(dispatch(body)).To(Equal(http.StatusOK))
+		pending := load()
+		Expect(pending.RunID).To(Equal(retryID))
+		Expect(pending.Status).To(Equal("pending"))
+		Expect(transport.Requests()).To(HaveLen(3))
+		Expect(redis.tasks).To(BeEmpty())
+	})
+
+	It("acknowledges a publication failure when the analysis changes during upload", func() {
 		create(http.StatusOK)
 		media()
 		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
 		Expect(err).NotTo(HaveOccurred())
-		// Keep the fault local to this transaction, including on assertion failure.
-		conn := w.DB
-		w.DB = conn.Begin()
-		defer func() {
-			w.DB.Rollback()
-			w.DB = conn
-		}()
-		Expect(w.DB.Exec(`ALTER TABLE analysis_results ADD CONSTRAINT reject_video
-			CHECK (available_videos::text NOT LIKE '%hardsubbed%')`).Error).To(Succeed())
-		Expect(dispatch(delivery(id))).To(Equal(http.StatusInternalServerError))
+		original := w.StorageClient
+		defer func() { w.StorageClient = original }()
+		w.StorageClient, err = testhelpers.NewStorageClient(w.BucketName, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost {
+				err := w.DB.WithContext(req.Context()).Model(&db.AnalysisResult{}).
+					Where("session_id = ?", sid).UpdateColumn("output", "revised").Error
+				if err != nil {
+					return nil, err
+				}
+			}
+			return transport.RoundTrip(req)
+		}))
+		Expect(err).NotTo(HaveOccurred())
+		body := delivery(id)
+		Expect(dispatch(body)).To(Equal(http.StatusOK))
+		Expect(dispatch(body)).To(Equal(http.StatusOK))
 		Expect(adjacentUploadedVideos(transport.Requests())).To(HaveLen(1))
 		Expect(load().Status).To(Equal("failed"))
+		var analysis db.AnalysisResult
+		Expect(w.DB.Where("session_id = ?", sid).Take(&analysis).Error).To(Succeed())
+		Expect(analysis.Output).To(Equal("revised"))
+		Expect(analysis.AvailableVideos).To(ConsistOf("merged"))
 		Expect(redis.tasks).To(BeEmpty())
 	})
 

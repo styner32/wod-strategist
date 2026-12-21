@@ -27,6 +27,7 @@ type RunOptions struct {
 	APIBase, Token, Username, Password, WebURL   string
 	ExpectedLightModel                           string
 	ExpectedPrepareChunkBackend                  string
+	ExpectedMergeBackend                         string
 	ExpectedSummaryBackend                       string
 	ExpectedEnrichmentBackend                    string
 	ExpectedHardSubBackend                       string
@@ -57,10 +58,11 @@ type ChunkProgress struct {
 }
 
 type ChunkPreparationProgress struct {
-	Total           int `json:"total"`
-	NativeReady     int `json:"native_ready"`
-	CloudTasksReady int `json:"cloud_tasks_ready"`
-	RedisReady      int `json:"redis_ready"`
+	Total                 int    `json:"total"`
+	NativeReady           int    `json:"native_ready"`
+	CloudTasksReady       int    `json:"cloud_tasks_ready"`
+	RedisReady            int    `json:"redis_ready"`
+	MergeExecutionBackend string `json:"merge_execution_backend,omitempty"`
 }
 
 type SensorUploadIdentity struct {
@@ -182,6 +184,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if want := opts.ExpectedPrepareChunkBackend; want != "" && want != "cloud_tasks" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_PREPARE_CHUNK_BACKEND must be cloud_tasks or redis when set")
+	}
+	if want := opts.ExpectedMergeBackend; want != "" && want != "cloud_run_jobs" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_MERGE_BACKEND must be cloud_run_jobs or redis when set")
 	}
 	if opts.ExpectedSummaryBackend != "" && opts.ExpectedSummaryBackend != "cloud_tasks" && opts.ExpectedSummaryBackend != "redis" {
 		return fmt.Errorf("LIVE_TEST_SUMMARY_BACKEND must be cloud_tasks or redis when set")
@@ -348,7 +353,7 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	if err = r.stage("analysis", func() error { return r.waitAnalysis(ctx, raw) }); err != nil {
 		return err
 	}
-	if opts.ExpectedPrepareChunkBackend != "" {
+	if opts.ExpectedPrepareChunkBackend != "" || opts.ExpectedMergeBackend != "" {
 		if err = r.stage("chunk_preparation", func() error {
 			checkCtx, cancel := context.WithTimeout(ctx, analysisDeadline.Sub(opts.Now()))
 			defer cancel()
@@ -695,11 +700,20 @@ func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
 		return fmt.Errorf("session analysis is missing chunk_preparation")
 	}
 	r.report.ChunkPreparation = progress
+	if want := r.opts.ExpectedMergeBackend; want != "" {
+		if progress.MergeExecutionBackend != want {
+			return fmt.Errorf("expected merge execution backend %q, got %q", want, progress.MergeExecutionBackend)
+		}
+		fmt.Fprintf(r.out, "[merge] execution_backend=%q\n", progress.MergeExecutionBackend)
+	}
+	want := r.opts.ExpectedPrepareChunkBackend
+	if want == "" {
+		return nil
+	}
 	// Every receipt requires one native output. Merge can also require normalized copies.
 	if progress.NativeReady <= 0 || progress.NativeReady != len(r.receipts) || progress.Total < progress.NativeReady {
 		return fmt.Errorf("chunk preparation has %d native ready for %d receipts, %d total", progress.NativeReady, len(r.receipts), progress.Total)
 	}
-	want := r.opts.ExpectedPrepareChunkBackend
 	ready, other := progress.CloudTasksReady, progress.RedisReady
 	if want == "redis" {
 		ready, other = progress.RedisReady, progress.CloudTasksReady

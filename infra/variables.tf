@@ -177,3 +177,17 @@ variable "cloud_tasks_enabled_types" {
   type        = string
   default     = ""
 }
+
+variable "merge_job_image_tag" {
+  description = "Worker image tag to provision the media merge job. Use the short commit SHA and keep it set while draining job-owned runs."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "merge_job_enabled" {
+  description = "Route new recording merges to the provisioned Cloud Run job."
+  type        = bool
+  default     = false
+  nullable    = false
+}
