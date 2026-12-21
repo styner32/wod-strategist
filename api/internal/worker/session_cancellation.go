@@ -150,11 +150,10 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
 		return asynq.SkipRetry
 	}
-	isPoll := t.Type() == TypeRecordingPass2Poll
 	if p.MediaRunID > 0 {
-		return w.handleRecordingVideoAnalysisTask(ctx, p, isPoll)
+		return w.handleRecordingVideoAnalysisTask(ctx, p, t.Type())
 	}
-	if isPoll {
+	if t.Type() != TypeVideoAnalysis {
 		return asynq.SkipRetry
 	}
 

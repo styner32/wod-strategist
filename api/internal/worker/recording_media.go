@@ -22,9 +22,16 @@ import (
 )
 
 const (
-	RecordingPass2QueueName         = "video:pass2"
+	LegacyRecordingPass2QueueName   = "video:pass2"
+	RecordingPass2QueueName         = "video:stages"
 	TypeRecordingPass2Poll          = "video:pass2_poll"
-	recordingPass2State             = "PASS2_BATCH"
+	TypeRecordingPass2Segment       = "video:pass2_segment"
+	TypeRecordingFinalize           = "video:finalize"
+	recordingLegacyBatchState       = "PASS2_BATCH"
+	recordingSubmitState            = "PASS2_SUBMIT"
+	recordingPass2State             = "PASS2_POLL"
+	recordingSegmentsState          = "PASS2_SEGMENTS"
+	recordingFinalizeState          = "FINALIZING"
 	RecordingChunkQueueName         = "media:chunk"
 	RecordingSessionQueueName       = "media:session"
 	TypePrepareRecordingChunk       = "media:prepare_chunk"
@@ -1290,7 +1297,7 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 				_ = w.failRecordingMedia(ctx, run, table, row.ID, row.LeaseToken, stage, errRecordingLeaseExpired)
 			}
 		}
-		if run.State == recordingPass2State || run.State == "ANALYZING" || (run.State == "READY_FOR_ANALYSIS" && run.AnalysisDispatched) {
+		if recordingDelivery(run.State).kind != "" && (run.State != "READY_FOR_ANALYSIS" || run.AnalysisDispatched) {
 			if err := w.recoverRecordingVideoAnalysis(ctx, run); err != nil {
 				w.logger.Warn("Recording analysis recovery failed", zap.Uint("run_id", run.ID), zap.Error(err))
 			}

@@ -118,6 +118,47 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 		Expect(err).To(Or(MatchError(asynq.ErrQueueNotFound), MatchError(asynq.ErrTaskNotFound)))
 	})
 
+	DescribeTable("recovers an expired finalizer without another synthesis", func(published bool, expected string) {
+		run, prep, _ := preparedRun(recordingFinalizeState)
+		if published {
+			testhelpers.CreateAnalysisResult(database, &db.AnalysisResult{
+				SessionID: run.SessionID, ProfileID: run.ProfileID, Status: "COMPLETED", Output: "already published",
+			})
+		} else {
+			Expect(database.Model(&prep).Update("pass2_batch", recordingJSON(pass2BatchState{})).Error).To(Succeed())
+		}
+		Expect(database.Model(&run).Updates(map[string]any{
+			"lease_token": "lost-finalizer", "lease_expires_at": time.Now().Add(-time.Minute),
+		}).Error).To(Succeed())
+		Expect(database.First(&run, run.ID).Error).To(Succeed())
+		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
+		var current db.RecordingMediaRun
+		Expect(database.First(&current, run.ID).Error).To(Succeed())
+		Expect(current.State).To(Equal(expected))
+		Expect(current.LeaseToken).To(BeEmpty())
+		var history db.AnalysisResult
+		Expect(database.Where("session_id = ?", run.SessionID).First(&history).Error).To(Succeed())
+		Expect(history.Status).To(Equal(expected))
+		if published {
+			Expect(history.Output).To(Equal("already published"))
+		}
+	}, Entry("repairs a committed result", true, "COMPLETED"),
+		Entry("requires manual retry for an uncertain result", false, "FAILED"))
+
+	It("promotes a lost pre-split poll to the new queue with a fresh dispatch version", func() {
+		run, prep, _ := preparedRun(recordingLegacyBatchState)
+		Expect(database.Model(&prep).Update("pass2_batch", recordingJSON(pass2BatchState{})).Error).To(Succeed())
+		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
+		var current db.RecordingMediaRun
+		Expect(database.First(&current, run.ID).Error).To(Succeed())
+		Expect(current.State).To(Equal(recordingPass2State))
+		Expect(current.DispatchVersion).To(Equal(run.DispatchVersion + 1))
+		id := recordingAnalysisTaskID(run.ID, prep.ID, current.DispatchVersion)
+		info, err := inspector.GetTaskInfo(RecordingPass2QueueName, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Type).To(Equal(TypeRecordingPass2Poll))
+	})
+
 	It("publishes a history failure when missing AI deliveries exhaust their attempt budget", func() {
 		run, _, _ := preparedRun("ANALYZING")
 		run.AnalysisAttempts = recordingMediaMaxAttempts

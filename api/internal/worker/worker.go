@@ -124,6 +124,7 @@ type VideoAnalysisPayload struct {
 	RecordingChunkID      uint  `json:"recording_chunk_id,omitempty"`
 	SourceGeneration      int64 `json:"source_generation,omitempty"`
 	AnalysisPreparationID uint  `json:"analysis_preparation_id,omitempty"`
+	Pass2WindowIndex      *int  `json:"pass2_window_index,omitempty"`
 
 	SessionID         string
 	FilePath          string

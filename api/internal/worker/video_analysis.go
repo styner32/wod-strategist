@@ -147,10 +147,6 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPay
 		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
 	}
 
-	if prep != nil && len(prep.Pass2Batch) > 0 {
-		return w.handleVideoAnalysisTwoPass(ctx, p, prep)
-	}
-
 	profileID, err := w.resolveVideoAnalysisProfile(ctx, p.SessionID, p.ProfileID)
 	if err != nil {
 		w.logger.Error("Invalid video analysis profile",
@@ -513,6 +509,16 @@ func (w *Worker) ensureMergedPlaybackVideo(ctx context.Context, p VideoAnalysisP
 	return true
 }
 
+func videoAnalysisFailureMessage(err error) string {
+	if errors.Is(err, errVideoTooLong) {
+		return videoTooLongUserMessage
+	}
+	if err != nil && strings.Contains(err.Error(), "file too large") {
+		return "동영상 파일이 너무 큽니다 (1GB 초과). 더 짧은 영상으로 시도해주세요."
+	}
+	return "동영상 분석 중 오류가 발생했습니다. 다시 시도해주세요."
+}
+
 // handleVideoAnalysisTwoPass uses a two-pass approach:
 //  1. Upload video to Gemini Files API
 //  2. Index video with Flash model → find exercise segments
@@ -521,26 +527,18 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	started := time.Now()
 	apiCalls := 0
 	mergedAvailable := false
-	// Deferred error handler: write FAILED analysis result to DB on any error
-	// so the user always sees something in history instead of silent nothingness.
+	// Prepared recordings publish terminal failures with their run state.
+	// Legacy uploads have no run and still publish failures here.
 	defer func() {
-		var pending *pass2PollPending
-		if retErr != nil && !errors.As(retErr, &pending) {
+		if prep == nil && retErr != nil {
 			w.logger.Error("Video analysis failed",
 				zap.String("session_id", p.SessionID),
 				zap.Error(retErr))
 
-			userMsg := "동영상 분석 중 오류가 발생했습니다. 다시 시도해주세요."
-			if errors.Is(retErr, errVideoTooLong) {
-				userMsg = videoTooLongUserMessage
-			} else if strings.Contains(retErr.Error(), "file too large") {
-				userMsg = "동영상 파일이 너무 큽니다 (1GB 초과). 더 짧은 영상으로 시도해주세요."
-			}
-
 			failedResult := &db.AnalysisResult{
 				SessionID:    p.SessionID,
 				Status:       "FAILED",
-				Output:       userMsg,
+				Output:       videoAnalysisFailureMessage(retErr),
 				AnalysisType: db.AnalysisTypeWOD,
 			}
 			if mergedAvailable {
@@ -559,16 +557,6 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			}
 		}
 	}()
-
-	if prep != nil && len(prep.Pass2Batch) > 0 {
-		var plan pass2BatchState
-		if err := json.Unmarshal(prep.Pass2Batch, &plan); err != nil {
-			return fmt.Errorf("decode Pass 2 batch: %w", err)
-		}
-		mergedAvailable = plan.MergedAvailable
-		p.WorkoutType, p.WODDescription = plan.WorkoutType, plan.WODDescription
-		return w.continueRecordingPass2(ctx, p, prep, &plan)
-	}
 
 	localFilePath, err := createTempFile("analysis", ".mp4")
 	if err != nil {
@@ -866,14 +854,10 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 		NewWOD: newWOD, WODStart: wodStart, WODComplete: pass2.wodComplete,
 		Windows: windows, Gaps: pass2.gaps, SegmentCount: len(segments),
 	}
-	var checkpoint db.JSONDocument
 	if prep != nil {
-		if _, enabled := w.segmentBatchClient(); enabled {
-			return w.continueRecordingPass2(ctx, p, prep, plan)
-		}
-		checkpoint = prep.Pass2Checkpoint
+		return w.continueRecordingPass2(ctx, p, prep, plan, false)
 	}
-	observed, err := w.observePass2Windows(ctx, p, upload, windows, newWOD, checkpoint)
+	observed, err := w.observePass2Windows(ctx, p, upload, windows, newWOD, nil)
 	if err != nil {
 		return err
 	}

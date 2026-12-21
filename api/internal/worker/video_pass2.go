@@ -240,6 +240,22 @@ func (w *Worker) logPass2Window(item preparedPass2Window, total int, batch bool)
 		zap.Bool("batch", batch), zap.Int("tracking_references", len(req.Images)))
 }
 
+func (w *Worker) observePass2Segment(ctx context.Context, p VideoAnalysisPayload, item preparedPass2Window, total int) gemini.BatchSegmentResult {
+	req := item.request
+	w.logPass2Window(item, total, false)
+	text, usage, err := w.GeminiClient.AnalyzeSegmentWithModelAndImages(
+		gemini.WithSegmentFPS(ctx, req.FPS), req.FileURI, req.MIMEType,
+		req.Start, req.End, req.Prompt, item.model, req.Images,
+	)
+	if p.Pass2WindowIndex != nil {
+		id := recordingAnalysisTaskID(p.MediaRunID, p.AnalysisPreparationID, p.MediaDispatchVersion)
+		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "video:segment", segmentTaskID(id, item.index), usage)
+	} else {
+		w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment", usage)
+	}
+	return gemini.BatchSegmentResult{Analysis: text, Err: err}
+}
+
 func (w *Worker) runPass2Sync(ctx context.Context, p VideoAnalysisPayload, items []preparedPass2Window, results []gemini.BatchSegmentResult) error {
 	for group := range slices.Chunk(items, maxConcurrentSegmentAnalyses) {
 		if err := checkSessionWork(ctx); err != nil {
@@ -248,14 +264,7 @@ func (w *Worker) runPass2Sync(ctx context.Context, p VideoAnalysisPayload, items
 		var wg sync.WaitGroup
 		for _, item := range group {
 			wg.Go(func() {
-				req := item.request
-				w.logPass2Window(item, len(results), false)
-				text, usage, err := w.GeminiClient.AnalyzeSegmentWithModelAndImages(
-					gemini.WithSegmentFPS(ctx, req.FPS), req.FileURI, req.MIMEType,
-					req.Start, req.End, req.Prompt, item.model, req.Images,
-				)
-				w.saveTokenUsage(p.SessionID, p.ProfileID, "video:segment", usage)
-				results[item.index] = gemini.BatchSegmentResult{Analysis: text, Err: err}
+				results[item.index] = w.observePass2Segment(ctx, p, item, len(results))
 			})
 		}
 		wg.Wait()
