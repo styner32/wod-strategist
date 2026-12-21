@@ -242,7 +242,7 @@ function HistoryCard({
     });
   }, [isFocused, scrollViewRef, currentOffsetRef]);
 
-  const [downloading, setDownloading] = useState<string | null>(null); // 'merged' | 'hardsubbed' | 'encoded'
+  const [downloading, setDownloading] = useState<string | null>(null); // 'merged' | 'hardsubbed'
   const [retrying, setRetrying] = useState(false);
   const [shareVisible, setShareVisible] = useState(false);
   const [generatingHardsub, setGeneratingHardsub] = useState(false);
@@ -445,7 +445,7 @@ function HistoryCard({
     }
   };
 
-  const handleDownload = async (kind: "merged" | "hardsubbed" | "encoded") => {
+  const handleDownload = async (kind: "merged" | "hardsubbed") => {
     try {
       setDownloading(kind);
       const { download_url, filename } = await fetchVideoDownloadURL(
@@ -460,9 +460,7 @@ function HistoryCard({
       const kindLabel =
         kind === "hardsubbed"
           ? t("historyList.videoKindGuided")
-          : kind === "encoded"
-            ? t("historyList.videoKindEncoded")
-            : t("historyList.videoKindOriginal");
+          : t("historyList.videoKindOriginal");
       Alert.alert(
         t("historyList.downloadComplete"),
         t("historyList.videoSaved", { kind: kindLabel }),
@@ -595,17 +593,14 @@ function HistoryCard({
         ? Math.round(wodScore.overall)
         : null;
     const subScoreBars = scoreMetrics.filter((m) => m.key !== "overall");
-    const preferredVideoKind = availableVideos.includes("hardsubbed")
-      ? "hardsubbed"
-      : availableVideos.includes("merged")
-        ? "merged"
-        : "encoded";
+    const preferredVideoKind = availableVideos.includes("merged")
+      ? "merged"
+      : "hardsubbed";
     const canWatch =
       isCompleted &&
       item.analysis_type !== "injury_supplement" &&
       (availableVideos.includes("merged") ||
-        availableVideos.includes("hardsubbed") ||
-        availableVideos.includes("encoded"));
+        availableVideos.includes("hardsubbed"));
     const confirmTabBadge =
       inputStatus && inputStatus.exercise_interval_count > 0
         ? inputStatus.performance_missing
@@ -1212,26 +1207,6 @@ function HistoryCard({
                         )}
                       </TouchableOpacity>
                     )}
-                    {availableVideos.includes("encoded") && (
-                      <TouchableOpacity
-                        style={[styles.downloadBtn, styles.downloadBtnEncoded]}
-                        onPress={() => handleDownload("encoded")}
-                        disabled={downloading !== null}
-                      >
-                        {downloading === "encoded" ? (
-                          <ActivityIndicator size="small" color={T.inkSecondary} />
-                        ) : (
-                          <Text
-                            style={[
-                              styles.downloadBtnText,
-                              styles.downloadBtnEncodedText,
-                            ]}
-                          >
-                            {t("historyList.encodedBtn")}
-                          </Text>
-                        )}
-                      </TouchableOpacity>
-                    )}
                   </View>
                   {item.profile_id &&
                     !availableVideos.includes("hardsubbed") &&
@@ -1721,17 +1696,14 @@ function HistoryCard({
         {isCompleted &&
           item.analysis_type !== "injury_supplement" &&
           (availableVideos.includes("merged") ||
-            availableVideos.includes("hardsubbed") ||
-            availableVideos.includes("encoded")) && (
+            availableVideos.includes("hardsubbed")) && (
             <TouchableOpacity
               style={styles.watchBtn}
               onPress={() => {
-                // Prefer hardsubbed (has guidance overlay) > merged > encoded
-                const videoKind = availableVideos.includes("hardsubbed")
-                  ? "hardsubbed"
-                  : availableVideos.includes("merged")
-                    ? "merged"
-                    : "encoded";
+                // Prefer merged (original video + synchronized below-video feedback list) > hardsubbed
+                const videoKind = availableVideos.includes("merged")
+                  ? "merged"
+                  : "hardsubbed";
                 router.push({
                   pathname: "/workout/player",
                   params: {
@@ -1789,26 +1761,6 @@ function HistoryCard({
                       ]}
                     >
                       {t("historyList.guidedBtn")}
-                    </Text>
-                  )}
-                </TouchableOpacity>
-              )}
-              {availableVideos.includes("encoded") && (
-                <TouchableOpacity
-                  style={[styles.downloadBtn, styles.downloadBtnEncoded]}
-                  onPress={() => handleDownload("encoded")}
-                  disabled={downloading !== null}
-                >
-                  {downloading === "encoded" ? (
-                    <ActivityIndicator size="small" color={T.inkSecondary} />
-                  ) : (
-                    <Text
-                      style={[
-                        styles.downloadBtnText,
-                        styles.downloadBtnEncodedText,
-                      ]}
-                    >
-                      {t("historyList.encodedBtn")}
                     </Text>
                   )}
                 </TouchableOpacity>

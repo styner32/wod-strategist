@@ -543,7 +543,22 @@
     "observationTechniqueEvent": "Technique Event",
     "observationConfidence": "%{value}% confidence",
     "saveToGallery": "💾 Save to Gallery",
-    "cachedOffline": "Cached"
+    "cachedOffline": "Cached",
+    "realtimeObservedTitle": "Live Feedback & Observations",
+    "filterAll": "All",
+    "filterRealtime": "Live",
+    "filterObserved": "Observed",
+    "showEmptyRealtime": "Show empty",
+    "sourceRealtime": "Live",
+    "contextualBadge": "Contextual",
+    "captureAdviceLabel": "Camera",
+    "noRealtimeFeedback": "No live feedback",
+    "unmappedTime": "Unmapped time",
+    "outcomeGood": "Observed · Good",
+    "outcomeNeedsWork": "Observed · Needs work",
+    "outcomeFatigue": "Observed · Fatigue",
+    "nonOriginalSeekNotice": "Exact timestamp seek is available on the original video.",
+    "noFilteredItems": "No items to display."
   },
   "overlay": {
     "encoding": "Encoding... %{percent}%",

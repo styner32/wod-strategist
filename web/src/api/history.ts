@@ -1,3 +1,4 @@
+import type { CaptureAssessment, ContextualCoaching } from "../../../shared/activity";
 import type { WODTraining, WODTrainingLoad } from "../../../shared/wodTraining";
 import type { HeartRateSummary } from "../../../shared/heartRateSummary";
 import type { WorkoutShareContext } from "../../../shared/workoutShare";
@@ -183,6 +184,9 @@ export interface ChunkAnalysisResult {
   target_confidence?: number | null;
   target_cues?: string | Record<string, unknown> | null;
   motion_score?: number | null;
+  skip_reason?: string;
+  capture_assessment?: CaptureAssessment | null;
+  contextual_coaching?: ContextualCoaching | null;
   structured_inference?: StructuredChunkInference | null;
   updated_at?: string;
   created_at: string;
@@ -208,7 +212,8 @@ export interface SessionAnalysisResponse {
   analysis?: AnalysisResult | null;
   chunk_preparation?: {
     can_retry: boolean;
-    retry_stage?: "chunk_preparation" | "merge";
+    retry_pending?: boolean;
+    retry_stage?: "chunk_preparation" | "merge" | "analysis";
     merge_execution_backend?: "redis" | "cloud_run_jobs";
   };
   chunks?: ChunkAnalysisResult[];

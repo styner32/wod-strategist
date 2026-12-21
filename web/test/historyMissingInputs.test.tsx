@@ -44,8 +44,8 @@ jest.mock("../src/api/history", () => ({
 }));
 
 import { createElement } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { historyApi, type AnalysisResult } from "../src/api/history";
+import { environmentManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { historyApi, type AnalysisResult, type SessionAnalysisResponse } from "../src/api/history";
 import { HistoryListPage } from "../src/history/HistoryListPage";
 import { resolveInitialSessionTab, SessionDetailPage } from "../src/history/SessionDetailPage";
 
@@ -205,26 +205,92 @@ it("renders missing badges, deep-links, and inline Effort quick-save without nes
   expect(historyApi.updateWODEffort).toHaveBeenCalledWith(row.session_id, 9);
 });
 
-it("offers a manual merge retry when the job failed before reporting its execution backend", async () => {
-  const analysis = buildResult({ session_id: "WOD-1", status: "FAILED" });
+async function mountFailedSession(
+  preparation: SessionAnalysisResponse["chunk_preparation"],
+  overrides: Partial<AnalysisResult> = {},
+  flush = wait,
+) {
+  const analysis = buildResult({ session_id: "WOD-1", status: "FAILED", ...overrides });
   client.setQueryData(["stretches"], []);
   client.setQueryData(["h10-memory", 1, analysis.session_id], null);
   (historyApi.getAnalysis as jest.Mock).mockResolvedValue([analysis]);
   (historyApi.getSessionAnalysis as jest.Mock).mockResolvedValue({
     session_id: analysis.session_id,
     analysis,
-    chunk_preparation: { can_retry: true, retry_stage: "merge" },
+    chunk_preparation: preparation,
   });
   await act(async () => {
     tree = create(createElement(QueryClientProvider, { client }, createElement(SessionDetailPage)));
   });
   await act(async () => {
-    await wait();
+    await flush();
   });
+  return analysis;
+}
+
+it.each([
+  ["chunk_preparation", "영상 준비"],
+  ["merge", "영상 병합"],
+  ["analysis", "영상 분석"],
+] as const)("offers a manual %s retry without requiring the execution backend", async (stage, label) => {
+  const analysis = await mountFailedSession({ can_retry: true, retry_stage: stage });
   expect(historyApi.retryChunkPreparation).not.toHaveBeenCalled();
-  await clickButton("영상 병합 재시도");
+  await clickButton(`${label} 재시도`);
   expect(historyApi.retryChunkPreparation).toHaveBeenCalledTimes(1);
   expect(historyApi.retryChunkPreparation).toHaveBeenCalledWith(analysis.session_id, analysis.profile_id);
+});
+
+it("refreshes a failed analysis during batch cleanup and waits for a manual retry", async () => {
+  const wasServer = environmentManager.isServer();
+  environmentManager.setIsServer(() => false);
+  jest.useFakeTimers();
+  try {
+    const analysis = await mountFailedSession({ can_retry: false, retry_pending: true }, {}, () => jest.advanceTimersByTimeAsync(20));
+    expect(JSON.stringify(tree.toJSON())).toContain("이전 분석 작업을 정리하고 있습니다.");
+    expect(JSON.stringify(tree.toJSON())).not.toContain("영상 분석 재시도");
+    (historyApi.getSessionAnalysis as jest.Mock).mockResolvedValue({
+      session_id: analysis.session_id,
+      analysis,
+      chunk_preparation: { can_retry: true, retry_stage: "analysis" },
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(2100);
+    });
+    expect(JSON.stringify(tree.toJSON())).toContain("영상 분석 재시도");
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(60000);
+    });
+    expect(historyApi.getSessionAnalysis).toHaveBeenCalledTimes(2);
+    expect(historyApi.retryChunkPreparation).not.toHaveBeenCalled();
+  } finally {
+    environmentManager.setIsServer(() => wasServer);
+    jest.useRealTimers();
+  }
+});
+
+it("can refresh a failed cleanup status read without resubmitting the analysis", async () => {
+  const analysis = await mountFailedSession({ can_retry: false, retry_pending: true });
+  (historyApi.getSessionAnalysis as jest.Mock).mockRejectedValueOnce(new Error("offline"));
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ["session-analysis", analysis.session_id] });
+    await wait();
+  });
+  (historyApi.getSessionAnalysis as jest.Mock).mockResolvedValue({
+    session_id: analysis.session_id,
+    analysis,
+    chunk_preparation: { can_retry: true, retry_stage: "analysis" },
+  });
+  await clickButton("상태 다시 확인");
+  expect(JSON.stringify(tree.toJSON())).toContain("영상 분석 재시도");
+  expect(historyApi.retryChunkPreparation).not.toHaveBeenCalled();
+});
+
+it.each([
+  { archived_at: "2026-12-21T01:00:00Z" },
+  { automatic_processing_cancelled_at: "2026-12-21T01:00:00Z" },
+])("hides stale analysis retry actions for a stopped session (%j)", async (overrides) => {
+  await mountFailedSession({ can_retry: true, retry_stage: "analysis" }, overrides);
+  expect(JSON.stringify(tree.toJSON())).not.toContain("영상 분석 재시도");
 });
 
 it("resolves initial SessionDetailPage tab from ?tab= query parameter safely", () => {
