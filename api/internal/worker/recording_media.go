@@ -30,6 +30,8 @@ const (
 	recordingLegacyBatchState       = "PASS2_BATCH"
 	recordingSubmitState            = "PASS2_SUBMIT"
 	recordingPass2State             = "PASS2_POLL"
+	recordingCloudPollState         = "PASS2_CLOUD_POLL"
+	recordingCloudSubmitState       = "PASS2_CLOUD_SUBMIT"
 	recordingSegmentsState          = "PASS2_SEGMENTS"
 	recordingFinalizeState          = "FINALIZING"
 	RecordingChunkQueueName         = "media:chunk"
@@ -1061,7 +1063,7 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 		return err
 	}
 	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-		if err := w.enqueueRecordingAnalysis(payload, run, prep, nil); err != nil {
+		if err := w.enqueueRecordingAnalysis(ctx, payload, run, prep, nil); err != nil {
 			return err
 		}
 		return tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND state = ?", run.ID, "READY_FOR_ANALYSIS").Update("analysis_dispatched", true).Error

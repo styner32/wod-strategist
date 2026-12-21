@@ -108,7 +108,8 @@ func runWorker(cfg config.Worker) error {
 	// Recovery and in-flight enrichment runs outlive their producer flags.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" ||
 		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
-		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" {
+		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
+		cfg.CloudTasksPass2PollQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
@@ -121,6 +122,7 @@ func runWorker(cfg config.Worker) error {
 			EnrichmentQueuePath:   cfg.CloudTasksEnrichmentQueuePath,
 			HardSubQueuePath:      cfg.CloudTasksHardSubQueuePath,
 			PrepareChunkQueuePath: cfg.CloudTasksPrepareChunkQueuePath,
+			Pass2PollQueuePath:    cfg.CloudTasksPass2PollQueuePath,
 			TargetURL:             cfg.CloudTasksTargetURL,
 			ServiceAccount:        cfg.CloudTasksServiceAccount,
 			Logger:                logger.Log,
@@ -133,6 +135,7 @@ func runWorker(cfg config.Worker) error {
 			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
 			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
 			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
+			zap.String("pass2_poll_queue_path", cfg.CloudTasksPass2PollQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

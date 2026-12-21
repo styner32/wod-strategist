@@ -118,6 +118,25 @@ resource "google_cloud_tasks_queue" "media_prepare_chunk" {
   depends_on = [google_project_service.apis]
 }
 
+resource "google_cloud_tasks_queue" "pass2_poll" {
+  name     = "${var.app_name}-pass2-poll-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_cloud_run_v2_service" "worker_http" {
   name     = "${var.app_name}-worker-http-${var.environment}"
   location = var.region
@@ -207,6 +226,10 @@ resource "google_cloud_run_v2_service" "worker_http" {
       env {
         name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
         value = google_cloud_tasks_queue.media_prepare_chunk.id
+      }
+      env {
+        name  = "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"
+        value = google_cloud_tasks_queue.pass2_poll.id
       }
       env {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"

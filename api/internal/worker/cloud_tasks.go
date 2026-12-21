@@ -54,6 +54,7 @@ type CloudTasksConfig struct {
 	EnrichmentQueuePath   string
 	HardSubQueuePath      string
 	PrepareChunkQueuePath string
+	Pass2PollQueuePath    string
 	TargetURL             string
 	ServiceAccount        string
 	Logger                *zap.Logger
@@ -73,6 +74,7 @@ type RoutingQueueClient struct {
 	enrichmentQueuePath   string
 	hardSubQueuePath      string
 	prepareChunkQueuePath string
+	pass2PollQueuePath    string
 	serviceAccount        string
 	enqueueTimeout        time.Duration
 	logger                *zap.Logger
@@ -111,6 +113,7 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 		enrichmentQueuePath:   strings.TrimSpace(cfg.EnrichmentQueuePath),
 		hardSubQueuePath:      strings.TrimSpace(cfg.HardSubQueuePath),
 		prepareChunkQueuePath: strings.TrimSpace(cfg.PrepareChunkQueuePath),
+		pass2PollQueuePath:    strings.TrimSpace(cfg.Pass2PollQueuePath),
 		targetURL:             strings.TrimSpace(cfg.TargetURL),
 		serviceAccount:        strings.TrimSpace(cfg.ServiceAccount),
 		enqueueTimeout:        enqueueTimeout,
@@ -140,6 +143,8 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.hardSubQueuePath
 	case TypePrepareRecordingChunk:
 		return r.prepareChunkQueuePath
+	case TypeRecordingPass2Poll:
+		return r.pass2PollQueuePath
 	default:
 		return ""
 	}

@@ -828,21 +828,22 @@ var _ = Describe("RetryAnalysis", func() {
 		failedAnalysis := func() (db.RecordingMediaRun, db.AnalysisVideoPreparation) {
 			GinkgoHelper()
 			run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
-				ProfileID:             f.profile.ID,
-				SessionID:             f.sessionID,
-				Version:               1,
-				State:                 "FAILED",
-				FailedStage:           "analysis",
-				MergeBackend:          db.MergeBackendCloudRunJobs,
-				MergeExecutionBackend: db.MergeBackendCloudRunJobs,
-				MergedObject:          fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID),
-				MergedGeneration:      7,
-				ManifestHash:          "sealed",
-				Manifest:              db.JSONDocument(`[]`),
-				Payload:               db.JSONDocument(`{}`),
-				DispatchVersion:       4,
-				AnalysisDispatched:    true,
-				AnalysisAttempts:      3,
+				ProfileID:                 f.profile.ID,
+				SessionID:                 f.sessionID,
+				Version:                   1,
+				State:                     "FAILED",
+				FailedStage:               "analysis",
+				MergeBackend:              db.MergeBackendCloudRunJobs,
+				MergeExecutionBackend:     db.MergeBackendCloudRunJobs,
+				Pass2PollExecutionBackend: "cloud_tasks",
+				MergedObject:              fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID),
+				MergedGeneration:          7,
+				ManifestHash:              "sealed",
+				Manifest:                  db.JSONDocument(`[]`),
+				Payload:                   db.JSONDocument(`{}`),
+				DispatchVersion:           4,
+				AnalysisDispatched:        true,
+				AnalysisAttempts:          3,
 			})
 			testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{
 				RunID: run.ID, State: "READY", ExecutionBackend: "cloud_tasks",
@@ -896,7 +897,8 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(status.Analysis.Status).To(Equal("FAILED"))
 			Expect(status.ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
 				Total: 1, NativeReady: 1, CloudTasksReady: 1, MergeExecutionBackend: db.MergeBackendCloudRunJobs,
-				CanRetry: true, RetryStage: "analysis",
+				Pass2PollExecutionBackend: "cloud_tasks",
+				CanRetry:                  true, RetryStage: "analysis",
 			}))
 
 			response := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
@@ -905,6 +907,7 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
 			Expect(run.State).To(Equal("READY_FOR_ANALYSIS"))
 			Expect(run.MergeExecutionBackend).To(Equal(db.MergeBackendCloudRunJobs))
+			Expect(run.Pass2PollExecutionBackend).To(BeEmpty())
 			Expect(run.AnalysisDispatched).To(BeFalse())
 			Expect(run.AnalysisAttempts).To(BeZero())
 			Expect(run.DispatchVersion).To(Equal(int64(5)))
@@ -912,6 +915,7 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(prep.OutputGeneration).To(Equal(int64(9)))
 			status = f.analysis()
 			Expect(status.Analysis.Status).To(Equal("PENDING"))
+			Expect(status.ChunkPreparation.Pass2PollExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.CanRetry).To(BeFalse())
 			Expect(status.ChunkPreparation.RetryStage).To(BeEmpty())
 			Expect(f.transport.Requests()).To(BeEmpty())

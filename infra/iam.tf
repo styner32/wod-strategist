@@ -44,6 +44,7 @@ resource "google_cloud_tasks_queue_iam_member" "run_sa_task_lookup" {
     analysis_enrichment = google_cloud_tasks_queue.analysis_enrichment.name
     hardsub_generate    = google_cloud_tasks_queue.hardsub_generate.name
     media_prepare_chunk = google_cloud_tasks_queue.media_prepare_chunk.name
+    pass2_poll          = google_cloud_tasks_queue.pass2_poll.name
   }
   project  = var.project_id
   location = var.region

@@ -165,7 +165,7 @@ func (w *Worker) completeRecordingSegment(ctx context.Context, p VideoAnalysisPa
 		return fmt.Errorf("execute Pass 2 window %d: %v: %w", index, executionErr, asynq.SkipRetry)
 	}
 	if dispatch {
-		w.dispatchRecordingContinuation(p, run, prep, nil)
+		w.dispatchRecordingContinuation(ctx, p, run, prep, nil)
 	}
 	return nil
 }
@@ -206,7 +206,7 @@ func (w *Worker) recoverRecordingSegments(ctx context.Context, run db.RecordingM
 	if err := json.Unmarshal(run.Payload, &payload); err != nil {
 		return err
 	}
-	return w.enqueueRecordingAnalysis(payload, run, prep, nil)
+	return w.enqueueRecordingAnalysis(ctx, payload, run, prep, nil)
 }
 
 func (w *Worker) stopRecordingSegments(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation, plan *pass2BatchState) error {

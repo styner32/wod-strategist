@@ -720,6 +720,8 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		updates["analysis_dispatched"] = false
 		run.AnalysisAttempts = 0
 		updates["analysis_attempts"] = 0
+		updates["pass2_poll_check_at"] = nil
+		updates["pass2_poll_execution_backend"] = ""
 	}
 	return tx.Model(run).Updates(updates).Error
 }

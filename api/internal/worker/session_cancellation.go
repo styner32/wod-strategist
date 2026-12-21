@@ -151,7 +151,7 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 		return asynq.SkipRetry
 	}
 	if p.MediaRunID > 0 {
-		return w.handleRecordingVideoAnalysisTask(ctx, p, t.Type())
+		return w.handleRecordingVideoAnalysisTask(ctx, p, t.Type(), false)
 	}
 	if t.Type() != TypeVideoAnalysis {
 		return asynq.SkipRetry

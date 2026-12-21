@@ -230,6 +230,23 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		Entry("unexpected Redis merge", "cloud_run_jobs", "redis"),
 		Entry("unexpected Cloud Run Job", "redis", "cloud_run_jobs"),
 	)
+
+	DescribeTable("requires actual Pass 2 polling evidence when requested",
+		func(expected, actual string) {
+			run.opts.ExpectedPass2PollBackend = expected
+			progress := &ChunkPreparationProgress{
+				Total: 2, NativeReady: 2, CloudTasksReady: 2, Pass2PollExecutionBackend: actual,
+			}
+			transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
+				"session_id": runTestSessionID, "chunk_preparation": progress,
+			})
+			Expect(run.checkChunkPreparation(context.Background())).To(MatchError(ContainSubstring("Pass 2 poll execution backend")))
+			Expect(run.report.ChunkPreparation).To(Equal(progress))
+		},
+		Entry("no poll was executed", "cloud_tasks", ""),
+		Entry("unexpected Redis poll", "cloud_tasks", "redis"),
+		Entry("unexpected Cloud Tasks poll", "redis", "cloud_tasks"),
+	)
 })
 
 var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
@@ -573,6 +590,11 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		opts.ExpectedMergeBackend = "cloud_tasks"
 		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_MERGE_BACKEND")))
 	})
+	It("rejects invalid Pass 2 poll routing expectations before starting a session", func() {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedPass2PollBackend = "cloud_run_jobs"
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PASS2_POLL_BACKEND")))
+	})
 	It("rejects invalid summary routing expectations before starting a session", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedSummaryBackend = "cloud"
@@ -607,7 +629,7 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		})
 		Expect(err).To(MatchError(ContainSubstring("sensor processing timed out")))
 	})
-	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(hardSubBackend, lightModel, prepareChunkBackend, mergeBackend string) {
+	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(hardSubBackend, lightModel, prepareChunkBackend, mergeBackend, pass2PollBackend string) {
 		dir, manifest, merged := runTestFixture(true)
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
@@ -616,6 +638,7 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		opts.ExpectedLightModel = lightModel
 		opts.ExpectedPrepareChunkBackend = prepareChunkBackend
 		opts.ExpectedMergeBackend = mergeBackend
+		opts.ExpectedPass2PollBackend = pass2PollBackend
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
@@ -642,13 +665,14 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		afterMerge := beforeMerge
 		afterMerge.VideoMapping.Segments = []MappingSegment{{MediaStartMs: 0, MediaEndMs: 1000, CaptureStartMs: 0, CaptureEndMs: 1000}, {MediaStartMs: 1000, MediaEndMs: 2000, CaptureStartMs: 1000, CaptureEndMs: 2000}}
 		transport.New(runTestAPI).Get(prefix + "/sensor-timeline?profile_id=10").Reply(200).JSON(afterMerge)
-		if prepareChunkBackend != "" || mergeBackend != "" {
+		if prepareChunkBackend != "" || mergeBackend != "" || pass2PollBackend != "" {
 			transport.New(runTestAPI).Get(prefix+"/analysis").
 				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).JSON(map[string]any{
 				"session_id": runTestSessionID,
 				"chunk_preparation": map[string]any{
 					"total": 3, "native_ready": 2, "cloud_tasks_ready": 3, "redis_ready": 0,
-					"merge_execution_backend": mergeBackend,
+					"merge_execution_backend":      mergeBackend,
+					"pass2_poll_execution_backend": pass2PollBackend,
 				},
 			})
 		}
@@ -723,11 +747,12 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		}
 		Expect(string(report.Analysis.AnalysisSummary)).To(MatchJSON(string(finalSummary)))
 		Expect(report.MergedDurationSecs).To(BeNumerically("~", 2, 0.001))
-		if prepareChunkBackend == "" && mergeBackend == "" {
+		if prepareChunkBackend == "" && mergeBackend == "" && pass2PollBackend == "" {
 			Expect(string(data)).NotTo(ContainSubstring("chunk_preparation"))
 		} else {
 			Expect(report.ChunkPreparation).To(HaveValue(Equal(ChunkPreparationProgress{
 				Total: 3, NativeReady: 2, CloudTasksReady: 3, MergeExecutionBackend: mergeBackend,
+				Pass2PollExecutionBackend: pass2PollBackend,
 			})))
 		}
 		if hardSubBackend == "" {
@@ -798,13 +823,14 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 			map[string]any{"chunk_id": "2", "source_generation": "101"},
 		}))
 	},
-		Entry("default merge only", "", "", "", ""),
-		Entry("including Cloud Tasks hardsub", "cloud_tasks", "", "", ""),
-		Entry("checking ordinary and Agentic Helium usage together", "", "gemini-helium", "", ""),
-		Entry("including Cloud Tasks native and normalized chunks", "", "", "cloud_tasks", ""),
-		Entry("checking the Cloud Run merge independently", "", "", "", "cloud_run_jobs"),
-		Entry("checking a Redis merge after Cloud Tasks preparation", "", "", "cloud_tasks", "redis"),
-		Entry("checking Helium usage with Cloud Tasks chunk preparation, hardsub and Cloud Run merge", "cloud_tasks", "gemini-helium", "cloud_tasks", "cloud_run_jobs"),
+		Entry("default merge only", "", "", "", "", ""),
+		Entry("including Cloud Tasks hardsub", "cloud_tasks", "", "", "", ""),
+		Entry("checking ordinary and Agentic Helium usage together", "", "gemini-helium", "", "", ""),
+		Entry("including Cloud Tasks native and normalized chunks", "", "", "cloud_tasks", "", ""),
+		Entry("checking the Cloud Run merge independently", "", "", "", "cloud_run_jobs", ""),
+		Entry("checking Cloud Tasks polling independently", "", "", "", "", "cloud_tasks"),
+		Entry("checking a Redis merge and poll after Cloud Tasks preparation", "", "", "cloud_tasks", "redis", "redis"),
+		Entry("checking Helium usage with Cloud Tasks preparation, polling, hardsub and Cloud Run merge", "cloud_tasks", "gemini-helium", "cloud_tasks", "cloud_run_jobs", "cloud_tasks"),
 	)
 
 	DescribeTable("stops before uploading when profile access is rejected",

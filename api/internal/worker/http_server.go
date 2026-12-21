@@ -24,7 +24,10 @@ const (
 
 type cloudTaskNameKey struct{}
 
-var errCloudTaskDBBusy = errors.New("cloud task could not acquire a database connection")
+var (
+	errCloudTaskDBBusy = errors.New("cloud task could not acquire a database connection")
+	errCloudTaskNotDue = errors.New("cloud task delivered before its scheduled time")
+)
 
 // Limit connection checkout for HTTP deliveries. Keep reads and the claim on
 // this connection, then use the original worker for external I/O and publication.
@@ -64,6 +67,7 @@ func (w *Worker) NewHTTPTaskHandler() http.Handler {
 		TypeAnalysisEnrichment:    w.handleCloudEnrichmentTask,
 		TypeGenerateHardSub:       w.handleCloudHardSubTask,
 		TypePrepareRecordingChunk: w.handleCloudPrepareChunk,
+		TypeRecordingPass2Poll:    w.handleCloudPass2Poll,
 	})
 }
 
@@ -137,6 +141,9 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 		switch {
 		case errors.Is(err, asynq.SkipRetry):
 			outcome = "skipped"
+		case errors.Is(err, errCloudTaskNotDue):
+			rw.Header().Set("Retry-After", "10")
+			status, outcome = http.StatusServiceUnavailable, "not_due"
 		case errors.Is(err, errCloudTaskDBBusy):
 			rw.Header().Set("Retry-After", "30")
 			status, outcome = http.StatusServiceUnavailable, "db_busy"

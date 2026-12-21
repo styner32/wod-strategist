@@ -302,7 +302,7 @@ func (w *Worker) savePass2Batch(ctx context.Context, p VideoAnalysisPayload, pre
 			// including a crash between Create and the next scheduled delivery.
 			claim := tx.Model(&db.RecordingMediaRun{}).
 				Where("id = ? AND state = 'ANALYZING' AND dispatch_version = ?", p.MediaRunID, p.MediaDispatchVersion).
-				Update("state", recordingPass2State)
+				Update("state", w.nextRecordingStage("ANALYZING", recordingPass2State))
 			if claim.Error != nil {
 				return claim.Error
 			}
