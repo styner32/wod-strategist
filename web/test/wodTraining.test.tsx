@@ -7,7 +7,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { WODTrainingPanel } from "../src/history/components/WODTrainingPanel";
 import { SessionReanalysisPanel } from "../src/history/components/SessionReanalysisPanel";
 import { DEFAULT_SESSION_REANALYSIS_MODEL } from "../src/history/sessionReanalysisModel";
-import { formatStartTimestamp, isWodWorkout, parseStartTimestamp, suggestWODEffort } from "../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  formatStartTimestamp,
+  formatUnobservedSeconds,
+  isWodWorkout,
+  parseStartTimestamp,
+  suggestWODEffort,
+} from "../../shared/wodTraining";
 import { historyApi } from "../src/api/history";
 jest.mock("../src/api/history", () => ({
   historyApi: {
@@ -236,6 +243,36 @@ it("renders non-binding suggested Effort in WODTrainingPanel when effort is null
   await click(tree, "Effort 저장");
   expect(historyApi.updateWODEffort).toHaveBeenCalledWith("new", 8);
 
+  await act(() => tree.unmount());
+  client.clear();
+});
+
+it("formats observation coverage percentages and unobserved seconds accurately", () => {
+  expect(formatObservationCoveragePercent(1)).toBe("100%");
+  expect(formatObservationCoveragePercent(0.988)).toBe("98.8%");
+  expect(formatObservationCoveragePercent(0.9996)).toBe("99.9%");
+  expect(formatObservationCoveragePercent(0.0001)).toBe("0.1%");
+  expect(formatObservationCoveragePercent(0)).toBe("0%");
+  expect(formatObservationCoveragePercent(null)).toBeNull();
+  expect(formatObservationCoveragePercent(undefined)).toBeNull();
+  expect(formatObservationCoveragePercent(Number.NaN)).toBeNull();
+
+  expect(formatUnobservedSeconds(1.2)).toBe("1.2");
+  expect(formatUnobservedSeconds(12.0)).toBe("12");
+  expect(formatUnobservedSeconds(0)).toBeNull();
+  expect(formatUnobservedSeconds(-1)).toBeNull();
+  expect(formatUnobservedSeconds(null)).toBeNull();
+});
+
+it("displays observation confidence in WODTrainingPanel when present", async () => {
+  const partialScore = { ...score, observation_coverage: 0.988, observed_seconds: 98.8, unobserved_seconds: 1.2 };
+  (historyApi.getWODTraining as jest.Mock).mockResolvedValue({
+    ...training,
+    score: partialScore,
+  });
+  const { tree, client } = await mount(JSON.stringify(partialScore));
+  const text = JSON.stringify(tree.toJSON());
+  expect(text).toContain("관찰 확신도 98.8%");
   await act(() => tree.unmount());
   client.clear();
 });

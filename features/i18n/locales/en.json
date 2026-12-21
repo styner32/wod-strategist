@@ -512,6 +512,9 @@
     "scoreIntensity": "Intensity",
     "scoreForm": "Form",
     "scoreConsistency": "Consistency",
+    "observationConfidence": "Confidence %{percent}",
+    "observationConfidenceWithGap": "Confidence %{percent} · %{seconds}s unobserved",
+    "wodStartUnresolved": "Start unconfirmed",
     "keyScenes": "Key scenes",
     "jumpToScene": "View %{time}"
   },
@@ -1028,6 +1031,7 @@
     "title": "WOD training load",
     "start": "WOD start: %{time}",
     "intensity": "Intensity: %{score}",
+    "confidence": "Observation confidence: %{percent}",
     "unknown": "Not assessable",
     "effortHelp": "How hard did the workout feel? Effort 1 (very easy) to 10 (maximum effort)",
     "effortChoice": "Effort %{score}",

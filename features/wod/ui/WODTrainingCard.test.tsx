@@ -32,3 +32,8 @@ it("shows a withheld comparison for missing records and retains input on save fa
   fireEvent.press(view.getByLabelText('wodTraining.effortChoice{"score":5}'));fireEvent.press(view.getByText("wodTraining.save"));
   await waitFor(() => expect(view.getByText("wodTraining.failed")).toBeTruthy());
 });
+it("displays observation confidence when observation_coverage is present", () => {
+  const partialScore = { ...score, observation_coverage: 0.988, observed_seconds: 98.8, unobserved_seconds: 1.2 };
+  const view = render(<WODTrainingCard sessionId="new" profileId={1} scoreJSON={JSON.stringify(partialScore)} />);
+  expect(view.getByText('wodTraining.confidence{"percent":"98.8%"}')).toBeTruthy();
+});

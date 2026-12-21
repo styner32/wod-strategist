@@ -2,7 +2,11 @@ import { WODTrainingCard } from "./WODTrainingCard";
 import { WorkoutProgressCard } from "./WorkoutProgressCard";
 import { WorkoutShareSheet } from "./WorkoutShareSheet";
 import { withoutWorkoutEvidence } from "../../../shared/analysisEvidence";
-import { newWODScore } from "../../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  formatUnobservedSeconds,
+  newWODScore,
+} from "../../../shared/wodTraining";
 import { EnvironmentHistoryCard } from "../../environment/EnvironmentCard";
 import { ActivitySummaryCard } from "./ActivitySummaryCard";
 import { HeartRateSummaryCard } from "./HeartRateSummaryCard";
@@ -557,6 +561,12 @@ function HistoryCard({
     isCompleted && (summaryStatus === "pending" || summaryStatus === "running");
   const inputStatus = !item.archived_at ? item.input_status : undefined;
   const wodScore = isCompleted ? newWODScore(item.session_score) : undefined;
+  const observationConfidencePct = formatObservationCoveragePercent(
+    wodScore?.observation_coverage,
+  );
+  const unobservedSecondsLabel = formatUnobservedSeconds(
+    wodScore?.unobserved_seconds,
+  );
   const scoreMetrics = wodScore
     ? (
         [
@@ -614,6 +624,27 @@ function HistoryCard({
                   {t("historyList.aiEvaluationBadge")}
                 </Text>
               </View>
+              {observationConfidencePct && (
+                <View style={styles.contentLangBadge}>
+                  <Text style={styles.contentLangBadgeText}>
+                    {unobservedSecondsLabel
+                      ? t("historyList.observationConfidenceWithGap", {
+                          percent: observationConfidencePct,
+                          seconds: unobservedSecondsLabel,
+                        })
+                      : t("historyList.observationConfidence", {
+                          percent: observationConfidencePct,
+                        })}
+                  </Text>
+                </View>
+              )}
+              {wodScore?.wod_start?.status === "unresolved" && (
+                <View style={styles.contentLangBadge}>
+                  <Text style={styles.contentLangBadgeText}>
+                    {t("historyList.wodStartUnresolved")}
+                  </Text>
+                </View>
+              )}
               {showKoreanOriginBadge && (
                 <View
                   testID={`content-lang-badge-${item.session_id}`}

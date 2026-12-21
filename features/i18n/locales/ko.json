@@ -512,6 +512,9 @@
     "scoreIntensity": "강도",
     "scoreForm": "자세",
     "scoreConsistency": "일관성",
+    "observationConfidence": "관찰 확신도 %{percent}",
+    "observationConfidenceWithGap": "관찰 확신도 %{percent} · 미관찰 %{seconds}초",
+    "wodStartUnresolved": "시작 시점 미확정",
     "keyScenes": "대표 장면",
     "jumpToScene": "%{time} 장면 보기"
   },
@@ -1028,6 +1031,7 @@
     "title": "WOD 훈련 부하",
     "start": "본 WOD 시작: %{time}",
     "intensity": "Intensity: %{score}",
+    "confidence": "관찰 확신도: %{percent}",
     "unknown": "판단 불가",
     "effortHelp": "운동이 본인에게 얼마나 힘들었나요? Effort 1(매우 쉬움)~10(최대 노력)",
     "effortChoice": "Effort %{score}점",

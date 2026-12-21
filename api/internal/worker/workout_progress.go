@@ -388,11 +388,36 @@ func gapCoveredByObservedExercise(gap workoutprogress.Gap, intervals []workoutpr
 	return false
 }
 
-// Media outside [from, to] (pre-onset waiting, post-workout footage) and media
-// explicitly classified as non-exercise do not invalidate workout coverage.
-// Interior not_analyzed media (never classified or observed), budget-omitted
-// and failed windows remain incomplete.
-func progressCoverageComplete(progress workoutprogress.Progress, from, to float64) bool {
+type progressCoverageSummary struct {
+	Complete          bool
+	Coverage          float64
+	ObservedSeconds   float64
+	UnobservedSeconds float64
+	TotalSeconds      float64
+}
+
+func roundCoverageRatio(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	clamped := math.Max(0, math.Min(1, v))
+	return math.Round(clamped*10000) / 10000
+}
+
+func roundTenths(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Round(v*10) / 10
+}
+
+// computeProgressCoverage preserves the exact completeness classification while
+// also measuring the union of unobserved media gaps inside [from, to].
+func computeProgressCoverage(progress workoutprogress.Progress, from, to float64) progressCoverageSummary {
+	type span struct{ start, end float64 }
+	validSpan := activity.ValidInterval(from, to)
+	complete := true
+	var unobservedSpans []span
 	for _, gap := range progress.Unassessed {
 		switch {
 		case gap.Reason == "no_countable_evidence" || gap.Reason == "incomplete_cycle":
@@ -403,9 +428,56 @@ func progressCoverageComplete(progress workoutprogress.Progress, from, to float6
 		case gap.Clock == "media" && gap.Reason == skippedNonExerciseReason:
 		case gap.Clock == "media" && (gap.End <= from || gap.Start >= to):
 		default:
-			return false
+			complete = false
+			if gap.Clock == "media" && validSpan {
+				start := math.Max(gap.Start, from)
+				end := math.Min(gap.End, to)
+				if end > start {
+					unobservedSpans = append(unobservedSpans, span{start: start, end: end})
+				}
+			}
 		}
 	}
+	if !validSpan {
+		return progressCoverageSummary{Complete: complete}
+	}
+	var unobserved float64
+	if len(unobservedSpans) > 0 {
+		sort.Slice(unobservedSpans, func(i, j int) bool {
+			if unobservedSpans[i].start == unobservedSpans[j].start {
+				return unobservedSpans[i].end < unobservedSpans[j].end
+			}
+			return unobservedSpans[i].start < unobservedSpans[j].start
+		})
+		curStart, curEnd := unobservedSpans[0].start, unobservedSpans[0].end
+		for _, item := range unobservedSpans[1:] {
+			if item.start <= curEnd {
+				if item.end > curEnd {
+					curEnd = item.end
+				}
+				continue
+			}
+			unobserved += curEnd - curStart
+			curStart, curEnd = item.start, item.end
+		}
+		unobserved += curEnd - curStart
+	}
+	total := to - from
+	unobserved = math.Max(0, math.Min(total, unobserved))
+	observed := math.Max(0, total-unobserved)
+	return progressCoverageSummary{
+		Complete:          complete,
+		Coverage:          observed / total,
+		ObservedSeconds:   observed,
+		UnobservedSeconds: unobserved,
+		TotalSeconds:      total,
+	}
+}
 
-	return true
+// Media outside [from, to] (pre-onset waiting, post-workout footage) and media
+// explicitly classified as non-exercise do not invalidate workout coverage.
+// Interior not_analyzed media (never classified or observed), budget-omitted
+// and failed windows remain incomplete.
+func progressCoverageComplete(progress workoutprogress.Progress, from, to float64) bool {
+	return computeProgressCoverage(progress, from, to).Complete
 }

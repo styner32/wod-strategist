@@ -2,7 +2,13 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { historyApi } from "../../api/history";
 import type { HeartRateSummary } from "../../../../shared/heartRateSummary";
-import { newWODScore, parseStartTimestamp, suggestWODEffort, wodSeconds } from "../../../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  newWODScore,
+  parseStartTimestamp,
+  suggestWODEffort,
+  wodSeconds,
+} from "../../../../shared/wodTraining";
 import { historyPollInterval, historyPollingStopped, resetHistoryPolling } from "../historyPolling";
 
 export function WODTrainingPanel({ sessionId, profileId, scoreJSON, heartRate, currentTime, isOriginal, seek }: {
@@ -32,6 +38,7 @@ export function WODTrainingPanel({ sessionId, profileId, scoreJSON, heartRate, c
   const error = training.error || loads.error || save.error || create.error || apply.error || run.error;
   const parsedStart = parseStartTimestamp(startInput);
   const suggested = data?.effort == null ? suggestWODEffort(heartRate, scoreJSON, data?.score) : null;
+  const confidencePct = formatObservationCoveragePercent(data?.score?.observation_coverage);
   const button = "rounded border border-border px-3 py-2 text-sm disabled:opacity-40";
   return <section className="space-y-3 rounded-xl border border-border bg-bg-elevated p-4">
     <h3 className="font-semibold">WOD 훈련 부하</h3>
@@ -51,7 +58,7 @@ export function WODTrainingPanel({ sessionId, profileId, scoreJSON, heartRate, c
     {stopped && <button className={button} onClick={() => { resetHistoryPolling(client, ["session-reanalysis", sessionId]); void run.refetch(); }}>상태 확인 재개</button>}
     {apply.isError && runId != null && <button className={button} onClick={() => apply.mutate(runId)}>결과 적용 다시 시도</button>}
     {run.data && ["FAILED", "VIDEO_UNAVAILABLE", "CONTEXT_UNAVAILABLE"].includes(run.data.status) && <p role="alert">재평가 실패: {run.data.error}</p>}
-    <p>Intensity: {data?.score?.intensity ?? "판단 불가"} · 종합 점수: {data?.score?.overall ?? "판단 불가"}</p>
+    <p>Intensity: {data?.score?.intensity ?? "판단 불가"} · 종합 점수: {data?.score?.overall ?? "판단 불가"}{confidencePct ? ` · 관찰 확신도 ${confidencePct}` : ""}</p>
     <p>Effort는 운동이 본인에게 얼마나 힘들었는지 나타냅니다. 1(매우 쉬움)~10(최대 노력)</p>
     {suggested && (
       <p className="text-xs text-accent">

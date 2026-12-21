@@ -242,7 +242,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 		Expect([]float64{from, to}).To(Equal([]float64{10, 30}))
 		Expect(progressCoverageComplete(edges, from, to)).To(BeTrue())
 		score := validateWorkoutProgressScore(`{"form":80,"intensity":0,"consistency":90,"movements":{},"summary":"ok"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, edges)
-		Expect(score).To(MatchJSON(`{"overall":83,"form":80,"intensity":0,"consistency":90,"movements":{},"summary":"ok"}`))
+		Expect(score).To(MatchJSON(`{"overall":83,"form":80,"intensity":0,"consistency":90,"movements":{},"summary":"ok","observation_coverage":1,"observed_seconds":20,"unobserved_seconds":0}`))
 
 		later := in
 		later.ID, later.Start, later.End = "set-b", 40, 60
@@ -303,7 +303,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 			VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD},
 			insideCountOnly,
 		)
-		Expect(score).To(MatchJSON(`{"overall":84,"form":80,"intensity":85,"consistency":90,"movements":{},"summary":"observed WOD"}`))
+		Expect(score).To(MatchJSON(`{"overall":84,"form":80,"intensity":85,"consistency":90,"movements":{},"summary":"observed WOD","observation_coverage":1,"observed_seconds":60,"unobserved_seconds":0}`))
 
 		// Outside observed exercise intervals (or inside rest/unknown, or non-count-only gaps) must still fail coverage.
 		outsideUnsupported := workoutprogress.Build(
@@ -416,7 +416,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 		before, _ := json.Marshal(progress)
 		w := &Worker{GeminiClient: client}
 		result := w.assessWorkoutProgress(context.Background(), VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, progress, "", func(string, *gemini.TokenUsage) {})
-		Expect(result).To(MatchJSON(`{"overall":83,"form":80,"intensity":0,"consistency":90,"movements":{"Power Clean":{"form":80}},"summary":"점진적 가동범위 확장"}`))
+		Expect(result).To(MatchJSON(`{"overall":83,"form":80,"intensity":0,"consistency":90,"movements":{"Power Clean":{"form":80}},"summary":"점진적 가동범위 확장","observation_coverage":1,"observed_seconds":20,"unobserved_seconds":0}`))
 		after, _ := json.Marshal(progress)
 		Expect(after).To(Equal(before))
 		Expect(transport.Verify()).To(Succeed())
@@ -438,7 +438,7 @@ var _ = Describe("Independent workout progress helpers", func() {
 		in.ROMObservations = []workoutprogress.Observation{observation(11, 13, "same repetition depth")}
 		progress := workoutprogress.Build([]workoutprogress.Interval{in}, nil, "source")
 		result := validateWorkoutProgressScore(`{"overall":100,"form":80,"intensity":80,"consistency":90,"movements":{"Power Clean":{"form":80,"intensity":80}},"summary":"single observed cycle"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD}, progress)
-		Expect(result).To(MatchJSON(`{"overall":null,"form":80,"intensity":80,"consistency":null,"movements":{"Power Clean":{"form":80,"intensity":80}},"summary":"single observed cycle"}`))
+		Expect(result).To(MatchJSON(`{"overall":null,"form":80,"intensity":80,"consistency":null,"movements":{"Power Clean":{"form":80,"intensity":80}},"summary":"single observed cycle","observation_coverage":1,"observed_seconds":20,"unobserved_seconds":0}`))
 		Expect(hasComparableProgressObservations(progress)).To(BeFalse())
 		in.FormObservations = append(in.FormObservations, observation(25, 27, "late distinct position"))
 		other := interval()
@@ -448,6 +448,76 @@ var _ = Describe("Independent workout progress helpers", func() {
 		other.PaceObservations = []workoutprogress.Observation{}
 		progress = workoutprogress.Build([]workoutprogress.Interval{in, other}, nil, "source")
 		Expect(hasComparableProgressObservations(progress)).To(BeTrue()) // early/late remains usable with other movements present
+	})
+	It("computes continuous observation coverage without discarding scores on partial gaps", func() {
+		set := func(id string, from, to float64) workoutprogress.Interval {
+			return workoutprogress.Interval{
+				ID:               id,
+				Start:            from,
+				End:              to,
+				Activity:         "exercise",
+				Movement:         "Power Clean",
+				RepEvents:        []activity.Observation{{Start: from + 1, End: from + 3, Movement: "Power Clean", Unit: "reps", Complete: true, Evidence: "rep"}},
+				FormObservations: []workoutprogress.Observation{observation(from + 1, from + 3, "stable catch")},
+				PaceObservations: []workoutprogress.Observation{observation(from + 1, from + 3, "steady pace")},
+			}
+		}
+
+		// 100s span with 1.2s not_visible gap -> 98.8% confidence, scores retained for WOD and WARMUP
+		partial := workoutprogress.Build(
+			[]workoutprogress.Interval{set("a", 0, 50), set("b", 51.2, 100)},
+			[]workoutprogress.Gap{{Start: 50, End: 51.2, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		cov := computeProgressCoverage(partial, 0, 100)
+		Expect(cov.Complete).To(BeFalse())
+		Expect(cov.Coverage).To(BeNumerically("~", 0.988, 1e-9))
+		Expect(cov.ObservedSeconds).To(BeNumerically("~", 98.8, 1e-9))
+		Expect(cov.UnobservedSeconds).To(BeNumerically("~", 1.2, 1e-9))
+
+		wodScore := validateWorkoutProgressScore(`{"form":80,"intensity":70,"consistency":90,"observation_coverage":0.1,"observed_seconds":10,"unobserved_seconds":90,"movements":{"Power Clean":{"form":80,"intensity":70}},"summary":"98.8% 관찰"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD}, partial)
+		Expect(wodScore).To(MatchJSON(`{"overall":79,"form":80,"intensity":70,"consistency":90,"movements":{"Power Clean":{"form":80,"intensity":70}},"summary":"98.8% 관찰","observation_coverage":0.988,"observed_seconds":98.8,"unobserved_seconds":1.2}`))
+
+		warmupScore := validateWorkoutProgressScore(`{"form":80,"intensity":0,"consistency":90,"movements":{"Power Clean":{"form":80}},"summary":"98.8% 관찰"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWarmup}, partial)
+		Expect(warmupScore).To(MatchJSON(`{"overall":83,"form":80,"intensity":0,"consistency":90,"movements":{"Power Clean":{"form":80}},"summary":"98.8% 관찰","observation_coverage":0.988,"observed_seconds":98.8,"unobserved_seconds":1.2}`))
+
+		// Overlapping blocking gaps merge as union (15s, not 20s)
+		overlap := workoutprogress.Build(
+			[]workoutprogress.Interval{set("a", 0, 20), set("b", 35, 100)},
+			[]workoutprogress.Gap{
+				{Start: 20, End: 30, Clock: "media", Reason: "not_visible"},
+				{Start: 25, End: 35, Clock: "media", Reason: "occluded"},
+			},
+			"source",
+		)
+		overlapCov := computeProgressCoverage(overlap, 0, 100)
+		Expect(overlapCov.Complete).To(BeFalse())
+		Expect(overlapCov.UnobservedSeconds).To(BeNumerically("~", 15.0, 1e-9))
+		Expect(overlapCov.ObservedSeconds).To(BeNumerically("~", 85.0, 1e-9))
+		Expect(overlapCov.Coverage).To(BeNumerically("~", 0.85, 1e-9))
+
+		// skipped_non_exercise does not reduce coverage
+		skipped := workoutprogress.Build(
+			[]workoutprogress.Interval{set("a", 0, 40), set("b", 60, 100)},
+			[]workoutprogress.Gap{{Start: 40, End: 60, Clock: "media", Reason: skippedNonExerciseReason}},
+			"source",
+		)
+		skippedCov := computeProgressCoverage(skipped, 0, 100)
+		Expect(skippedCov.Complete).To(BeTrue())
+		Expect(skippedCov.Coverage).To(Equal(1.0))
+		Expect(skippedCov.UnobservedSeconds).To(Equal(0.0))
+
+		// 100% unobserved span still withholds intensity and consistency
+		fullyUnobserved := workoutprogress.Build(
+			[]workoutprogress.Interval{set("a", 0, 100)},
+			[]workoutprogress.Gap{{Start: 0, End: 100, Clock: "media", Reason: "not_visible"}},
+			"source",
+		)
+		emptyCov := computeProgressCoverage(fullyUnobserved, 0, 100)
+		Expect(emptyCov.Complete).To(BeFalse())
+		Expect(emptyCov.ObservedSeconds).To(Equal(0.0))
+		emptyScore := validateWorkoutProgressScore(`{"form":80,"intensity":70,"consistency":90,"movements":{},"summary":"미관찰"}`, VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD}, fullyUnobserved)
+		Expect(emptyScore).To(MatchJSON(`{"overall":null,"form":80,"intensity":null,"consistency":null,"movements":{},"summary":"미관찰","observation_coverage":0,"observed_seconds":0,"unobserved_seconds":100}`))
 	})
 	It("does not request an assessment when exercise facts are entirely unavailable", func() {
 		transport := testhelpers.NewMockTransport()

@@ -64,7 +64,11 @@ import {
   highlightTypeLabel,
   selectRepresentativeHighlights,
 } from "./sessionPresentation";
-import { newWODScore } from "../../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  formatUnobservedSeconds,
+  newWODScore,
+} from "../../../shared/wodTraining";
 import { sensorTimelinePollInterval, sensorTimelineQueryKey } from "./timelineUtils";
 import { useSignedVideoUrl } from "./useSignedVideoUrl";
 
@@ -1155,6 +1159,12 @@ export function SessionDetailPage() {
   });
   const isCompleted = analysis?.status?.toUpperCase() === "COMPLETED";
   const wodScore = isCompleted ? newWODScore(analysis?.session_score) : undefined;
+  const observationConfidencePct = formatObservationCoveragePercent(
+    wodScore?.observation_coverage,
+  );
+  const unobservedSecondsLabel = formatUnobservedSeconds(
+    wodScore?.unobserved_seconds,
+  );
   const leadCoaching = extractLeadCoaching(analysis);
   const representativeHighlights = isCompleted
     ? selectRepresentativeHighlights(highlights, 2)
@@ -1375,6 +1385,17 @@ export function SessionDetailPage() {
                 <span className="rounded-md border border-dashed border-accent/50 bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
                   AI 평가
                 </span>
+                {observationConfidencePct && (
+                  <span className="rounded-md border border-border bg-bg-secondary px-2 py-0.5 text-xs font-medium text-text-secondary">
+                    관찰 확신도 {observationConfidencePct}
+                    {unobservedSecondsLabel ? ` · 미관찰 ${unobservedSecondsLabel}초` : ""}
+                  </span>
+                )}
+                {wodScore?.wod_start?.status === "unresolved" && (
+                  <span className="rounded-md border border-warning/40 bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning">
+                    시작 시점 미확정
+                  </span>
+                )}
               </div>
 
               {wodScore && (

@@ -3,7 +3,13 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
 import { getWODTraining, getWODTrainingLoad, updateWODEffort } from "../api";
-import { newWODScore, wodSeconds, type WODTraining, type WODTrainingLoad } from "../../../shared/wodTraining";
+import {
+  formatObservationCoveragePercent,
+  newWODScore,
+  wodSeconds,
+  type WODTraining,
+  type WODTrainingLoad,
+} from "../../../shared/wodTraining";
 
 const T = TacticalTheme.light;
 
@@ -31,10 +37,12 @@ export function WODTrainingCard({ sessionId, profileId, scoreJSON }: { sessionId
     finally { setSaving(false); }
   };
   const comparison = loads?.comparison;
+  const confidencePct = formatObservationCoveragePercent(score.observation_coverage);
   return <View style={styles.card}>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)} style={styles.accordionHeader}><Text style={styles.title}>{t("wodTraining.title")} · {expanded ? "−" : "+"}</Text></Pressable>
     <Text style={styles.text}>{t("wodTraining.start", { time: wodSeconds(score.wod_start.seconds) })}</Text>
     <Text style={styles.text}>{t("wodTraining.intensity", { score: score.intensity ?? t("wodTraining.unknown") })}</Text>
+    {confidencePct && <Text style={styles.text}>{t("wodTraining.confidence", { percent: confidencePct })}</Text>}
     {expanded && <>
       <Text style={styles.text}>{t("wodTraining.effortHelp")}</Text>
       <View style={styles.row}>{Array.from({ length: 10 }, (_, i) => i + 1).map(n => {

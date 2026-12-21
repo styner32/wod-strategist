@@ -18,15 +18,18 @@ type Start struct {
 }
 
 type Score struct {
-	EvaluationVersion int                       `json:"evaluation_version"`
-	Overall           *int                      `json:"overall"`
-	Form              *int                      `json:"form"`
-	Intensity         *int                      `json:"intensity"`
-	Consistency       *int                      `json:"consistency"`
-	Movements         map[string]map[string]int `json:"movements"`
-	Summary           string                    `json:"summary"`
-	WODStart          Start                     `json:"wod_start"`
-	EvidenceStatus    string                    `json:"evidence_status"`
+	EvaluationVersion   int                       `json:"evaluation_version"`
+	Overall             *int                      `json:"overall"`
+	Form                *int                      `json:"form"`
+	Intensity           *int                      `json:"intensity"`
+	Consistency         *int                      `json:"consistency"`
+	Movements           map[string]map[string]int `json:"movements"`
+	Summary             string                    `json:"summary"`
+	WODStart            Start                     `json:"wod_start"`
+	EvidenceStatus      string                    `json:"evidence_status"`
+	ObservationCoverage *float64                  `json:"observation_coverage,omitempty"`
+	ObservedSeconds     *float64                  `json:"observed_seconds,omitempty"`
+	UnobservedSeconds   *float64                  `json:"unobserved_seconds,omitempty"`
 }
 
 func Decode(raw string) (Score, bool) {
@@ -51,9 +54,13 @@ func Normalize(s *Score, skill bool) {
 			*p = nil
 		}
 	}
-	if !ValidWindow(s.WODStart) {
-		s.Intensity = nil
-		s.Consistency = nil
+	if s.ObservationCoverage != nil && (math.IsNaN(*s.ObservationCoverage) || math.IsInf(*s.ObservationCoverage, 0) || *s.ObservationCoverage < 0 || *s.ObservationCoverage > 1) {
+		s.ObservationCoverage = nil
+	}
+	for _, p := range []**float64{&s.ObservedSeconds, &s.UnobservedSeconds} {
+		if *p != nil && (math.IsNaN(**p) || math.IsInf(**p, 0) || **p < 0) {
+			*p = nil
+		}
 	}
 	if s.Form != nil && s.Intensity != nil && s.Consistency != nil {
 		f, i, c := .5, .3, .2
