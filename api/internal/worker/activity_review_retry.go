@@ -317,6 +317,18 @@ func truncateActivityReviewRawSnippet(raw string, maxRunes int) string {
 	return trimmed
 }
 
+func truncateActivityReviewRawTail(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if maxRunes <= 0 || trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return ""
+	}
+	return "..." + string(runes[len(runes)-maxRunes:])
+}
+
 func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -1412,11 +1424,23 @@ func buildActivityReviewWindowPromptSplit(session db.Session, rows []db.ChunkAna
 		"\n\n## Review Window\n"+
 			"- Use absolute media seconds for all timestamps.\n"+
 			"- Context window: %.6f-%.6fs; primary ownership window: (%.6f, %.6f]s.\n"+
+			"- Every unassessed interval must have a non-empty reason and satisfy %.6f <= start_secs < end_secs <= %.6f (never identical endpoints).\n"+
+			"- Exception for isolated single black or blank transition frames: ignore a single isolated black/blank tile (do not list it in unassessed, and still count a repetition when surrounding frames confirm its start and completion). Continue recording all other unassessable evidence normally (consecutive black/unreadable frames, occlusion, off-frame/ambiguous target, or clipped incomplete_cycle spans).\n"+
 			"- Confirm cycle start and completion directly in context; never infer counts from prior totals or WOD targets.\n"+
 			"- If target or exercise is confirmed in part of the window while a sub-interval is occluded/off-frame/unreadable, keep target_state: \"identified\" and record only the unreadable sub-interval in unassessed; output \"unknown\" only if target is unidentifiable across the entire window.",
 		slot.WinStart, slot.WinEnd, slot.CoreStart, slot.CoreEnd,
+		slot.WinStart, slot.WinEnd,
 	)
 	return staticPrefix, dynamicSuffix
+}
+
+func activityReviewRetryPrompt(prompt string, err error) string {
+	var gap *activity.InvalidUnassessedIntervalError
+	if !errors.As(err, &gap) {
+		return prompt
+	}
+	return prompt + "\n- The previous response had an " + gap.Error() +
+		". Recheck the frames and return the full observation with valid intervals (ignore isolated single black frames; preserve all other unassessable spans)."
 }
 
 func parseAndOwnActivityReviewWindow(raw string, slot activityReviewWindowSlot, rows []db.ChunkAnalysisResult) ([]activity.ReviewedChunk, error) {
@@ -1623,11 +1647,15 @@ func (w *Worker) executeActivityReviewWindowWithRetry(
 				zap.Int("raw_len", len(raw)),
 				zap.String("raw_snippet", truncateActivityReviewRawSnippet(raw, activityReviewRawSnippetMaxRunes)),
 			)
+			if rawTail := truncateActivityReviewRawTail(raw, activityReviewRawSnippetMaxRunes); rawTail != "" {
+				fields = append(fields, zap.String("raw_tail", rawTail))
+			}
 		}
 		w.logger.Warn("activity review window attempt failed", fields...)
 		if delay == 0 {
 			return w.markActivityReviewWindowFailed(ctx, p, slot.Key, workerToken, stage, attemptErr.Error())
 		}
+		wi.prompt = activityReviewRetryPrompt(wi.prompt, attemptErr)
 		nextAt := time.Now().UTC().Add(delay)
 		if err := w.recordActivityReviewWindowBackoff(ctx, p, slot.Key, workerToken, stage, attemptErr.Error(), nextAt); err != nil {
 			if errors.Is(err, errActivityWindowLeaseLost) || errors.Is(err, errActivitySourceSuperseded) {
@@ -2566,7 +2594,7 @@ func (w *Worker) applyActivityReviewBatchResults(
 			if len(slot.ChunkIDs) > 0 {
 				firstChunkID = slot.ChunkIDs[0]
 			}
-			w.logger.Warn("activity review batch window attempt failed",
+			fields := []zap.Field{
 				zap.String("session_id", p.SessionID),
 				zap.String("window_key", windowKey),
 				zap.Uint("chunk_id", firstChunkID),
@@ -2576,7 +2604,12 @@ func (w *Worker) applyActivityReviewBatchResults(
 				zap.Bool("retryable", delay > 0),
 				zap.Int("raw_len", len(res.Analysis)),
 				zap.String("raw_snippet", truncateActivityReviewRawSnippet(res.Analysis, activityReviewRawSnippetMaxRunes)),
-				zap.Error(attemptErr))
+				zap.Error(attemptErr),
+			}
+			if rawTail := truncateActivityReviewRawTail(res.Analysis, activityReviewRawSnippetMaxRunes); rawTail != "" {
+				fields = append(fields, zap.String("raw_tail", rawTail))
+			}
+			w.logger.Warn("activity review batch window attempt failed", fields...)
 		}
 		if delay == 0 {
 			if err := w.markActivityReviewWindowFailed(ctx, p, windowKey, workerToken, stage, attemptErr.Error()); err != nil {

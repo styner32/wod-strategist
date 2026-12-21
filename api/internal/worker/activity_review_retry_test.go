@@ -68,6 +68,129 @@ func createTinyTestJPEGBytes() []byte {
 	return buf.Bytes()
 }
 
+var _ = Describe("activityReviewRetryPrompt", func() {
+	It("identifies the invalid span without copying model text into the fallback request", func() {
+		slot := activityReviewWindowSlot{WinStart: 0, WinEnd: 49.5, CoreStart: 9.833333, CoreEnd: 39.5}
+		prefix, suffix := buildActivityReviewWindowPromptSplit(db.Session{}, nil, slot, "", "")
+		_, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise", "events":[],
+			"unassessed":[{"start_secs":29.75, "end_secs":29.5, "reason":"private model text"}]
+		}`, slot, nil)
+		Expect(err).To(HaveOccurred())
+		retry := activityReviewRetryPrompt(prefix+suffix, err)
+		_, _, _, geminiPrompt := splitPreparedFrameGridPrompts(
+			[]FrameGridSheet{{FrameCount: 1, End: 250 * time.Millisecond}}, retry,
+			FrameGridOptions{DeveloperPrompt: prefix, FormatSecondsBadge: true},
+		)
+		Expect(geminiPrompt).To(HavePrefix(prefix + suffix))
+		Expect(geminiPrompt).To(ContainSubstring("unassessed[0] start_secs=29.75 end_secs=29.5"))
+		Expect(geminiPrompt).NotTo(ContainSubstring("private model text"))
+	})
+
+	It("leaves unrelated retries unchanged", func() {
+		Expect(activityReviewRetryPrompt("review", io.ErrUnexpectedEOF)).To(Equal("review"))
+	})
+})
+
+var _ = Describe("parseAndOwnActivityReviewWindow", func() {
+	It("ignores zero-duration single black frame markers without dropping window repetitions", func() {
+		start, boundary, end := 19.5, 29.5, 39.5
+		rows := []db.ChunkAnalysisResult{
+			{ID: 1, MediaStartSecs: &start, MediaEndSecs: &boundary},
+			{ID: 2, MediaStartSecs: &boundary, MediaEndSecs: &end},
+		}
+		slot := activityReviewWindowSlot{WinEnd: 49.5, CoreStart: start, CoreEnd: end, Indices: []int{0, 1}}
+		reviews, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise",
+			"events":[
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":20.25,"end_secs":22,"complete":true,"evidence":"floor pull to overhead lockout"},
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":29.75,"end_secs":31.25,"complete":true,"evidence":"floor pull to overhead lockout"}
+			],
+			"unassessed":[{"start_secs":29.5,"end_secs":29.5,"reason":"unreadable_frame"}]
+		}`, slot, rows)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reviews).To(HaveLen(2))
+		Expect(reviews[0].Observations.Events).To(HaveLen(1))
+		Expect(reviews[0].Observations.Events[0].End).To(Equal(22.0))
+		Expect(reviews[0].Observations.Unassessed).To(BeEmpty())
+		Expect(reviews[1].Observations.Events).To(HaveLen(1))
+		Expect(reviews[1].Observations.Events[0].End).To(Equal(31.25))
+		Expect(reviews[1].Observations.Unassessed).To(BeEmpty())
+	})
+
+	It("keeps a multi-frame unreadable span with its owner and excludes only overlapping reps", func() {
+		start, boundary, end := 19.5, 29.5, 39.5
+		rows := []db.ChunkAnalysisResult{
+			{ID: 1, MediaStartSecs: &start, MediaEndSecs: &boundary},
+			{ID: 2, MediaStartSecs: &boundary, MediaEndSecs: &end},
+		}
+		slot := activityReviewWindowSlot{WinEnd: 49.5, CoreStart: start, CoreEnd: end, Indices: []int{0, 1}}
+		reviews, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise",
+			"events":[
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":20.25,"end_secs":22,"complete":true,"evidence":"floor pull to overhead lockout"},
+				{"movement":"Clean & Jerk","unit":"reps","start_secs":28,"end_secs":30,"complete":true,"evidence":"claimed cycle across occluded frames"}
+			],
+			"unassessed":[{"start_secs":29.5,"end_secs":31.0,"reason":"occlusion"}]
+		}`, slot, rows)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reviews).To(HaveLen(2))
+		Expect(reviews[0].Observations.Events).To(HaveLen(1))
+		Expect(reviews[0].Observations.Events[0].End).To(Equal(22.0))
+		Expect(reviews[0].Observations.Unassessed).To(BeEmpty())
+		Expect(reviews[1].Observations.Events).To(BeEmpty())
+		Expect(reviews[1].Observations.Unassessed).To(Equal([]activity.Interval{
+			{Start: 29.5, End: 31.0, Reason: "occlusion"},
+		}))
+	})
+
+	It("rejects non-unreadable_frame zero-duration points and missing unassessed bounds", func() {
+		start, end := 19.5, 39.5
+		rows := []db.ChunkAnalysisResult{
+			{ID: 1, MediaStartSecs: &start, MediaEndSecs: &end},
+		}
+		slot := activityReviewWindowSlot{WinEnd: 49.5, CoreStart: start, CoreEnd: end, Indices: []int{0}}
+		_, err := parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"exercise",
+			"events":[{"movement":"Clean & Jerk","unit":"reps","start_secs":20.25,"end_secs":22,"complete":true,"evidence":"floor pull to overhead lockout"}],
+			"unassessed":[{"start_secs":21.0,"end_secs":21.0,"reason":"target_not_visible"}]
+		}`, slot, rows)
+		Expect(err).To(MatchError(ContainSubstring("invalid unassessed interval")))
+
+		_, err = parseAndOwnActivityReviewWindow(`{
+			"target_state":"identified", "activity_state":"rest",
+			"events":[],
+			"unassessed":[{"reason":"occlusion"}]
+		}`, slot, rows)
+		Expect(err).To(MatchError(ContainSubstring("missing_bounds=true")))
+	})
+
+	It("enables isolated black-frame filtering only in activity review options", func() {
+		w := &Worker{}
+		Expect(w.activityReviewFrameGridOptions().FilterIsolatedBlackFrames).To(BeTrue())
+		Expect((FrameGridOptions{}).FilterIsolatedBlackFrames).To(BeFalse())
+	})
+})
+
+var _ = Describe("isPass1ExplicitRest", func() {
+	It("returns false when an unassessed entry omits start_secs and end_secs", func() {
+		start, end := 0.0, 10.0
+		rows := []db.ChunkAnalysisResult{
+			{
+				ID:                   1,
+				Status:               "COMPLETED",
+				ObservedSignals:      "{}",
+				StartSecs:            &start,
+				EndSecs:              &end,
+				MediaStartSecs:       &start,
+				MediaEndSecs:         &end,
+				MovementObservations: db.NullableJSONDocument(`{"activity_state":"rest","target_state":"identified","events":[],"unassessed":[{"reason":"occlusion"}]}`),
+			},
+		}
+		Expect(isPass1ExplicitRest(rows, 0)).To(BeFalse())
+	})
+})
+
 var _ = Describe("Activity review per-window retry and media CPU slots", Ordered, ContinueOnFailure, func() {
 	var (
 		conn             *gorm.DB
@@ -924,6 +1047,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		Expect(warnEntries[0].ContextMap()["attempt"]).To(Equal(int64(1)))
 		Expect(warnEntries[0].ContextMap()["retryable"]).To(Equal(true))
 		Expect(warnEntries[0].ContextMap()["raw_snippet"]).To(Equal("not json at all"))
+		Expect(warnEntries[0].ContextMap()).NotTo(HaveKey("raw_tail"))
 		Expect(warnEntries[0].ContextMap()["error"]).To(ContainSubstring("malformed json"))
 
 		secondCtx := warnEntries[1].ContextMap()
@@ -933,6 +1057,10 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		Expect(utf8.ValidString(snippet)).To(BeTrue())
 		Expect(strings.HasSuffix(snippet, "...")).To(BeTrue())
 		Expect(utf8.RuneCountInString(snippet)).To(Equal(activityReviewRawSnippetMaxRunes + 3))
+		tail, _ := secondCtx["raw_tail"].(string)
+		Expect(utf8.ValidString(tail)).To(BeTrue())
+		Expect(strings.HasPrefix(tail, "...")).To(BeTrue())
+		Expect(utf8.RuneCountInString(tail)).To(Equal(activityReviewRawSnippetMaxRunes + 3))
 
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary

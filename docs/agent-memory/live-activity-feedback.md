@@ -142,6 +142,19 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
   `nominal <N>ms step; <M> isolated black transition frame(s) omitted` and
   instructs the model to rely on per-tile stamped timestamps rather than uniform
   step spacing.
+- Review prompts narrow the ignore exception strictly to isolated single
+  black/blank transition frames while preserving `incomplete_cycle`,
+  `occlusion`, `target_not_visible`, `ambiguous`, and consecutive unreadable
+  spans (`win_start <= start_secs < end_secs <= win_end`, non-empty reason).
+- `activity.Decode` requires explicit `start_secs` and `end_secs` on every raw
+  `unassessed` entry (`MissingBounds: true` when omitted) and ignores
+  zero-duration in-window point entries only when `reason == "unreadable_frame"`.
+  Reversed, out-of-window, reason-less, or other zero-duration entries return
+  `InvalidUnassessedIntervalError` (zero-based index, original times, window,
+  `missing_reason`, and optional `missing_bounds=true`). Parse failure logs
+  include both `raw_snippet` and `raw_tail` (when truncated). In-loop
+  synchronous retries include only those diagnostics from the failed response,
+  never its free text.
 - Own repetitions by completion in `(core_start, core_end]`; clip timed events
   to the core. Reviewed evidence replaces that core's provisional evidence. When aggregating totals in `activity.Build`, reviewed `clock == "media"` `reps` events are deduplicated across chunk boundaries if they overlap a previously counted same-movement (`CanonicalMovement`) rep by `>= 50%` of the shorter event duration (while preserving touching/minor-jitter reps, `seconds` events, and chunk-local `clock == "chunk"` provisional events).
 - Persist each window and resume successful windows on retry. Asynq has two
