@@ -217,7 +217,8 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 		return task
 	}
 
-	Context("Cloud Tasks video:pass2_poll and video:finalize", func() {
+	Context("Cloud Tasks recording analysis, video:pass2_poll and video:finalize", func() {
+		const analysisPath = "projects/test/locations/as/queues/video-analysis"
 		const queuePath = "projects/test/locations/as/queues/pass2-poll"
 		const finalizePath = "projects/test/locations/as/queues/video-finalize"
 		var redis QueueClient
@@ -227,7 +228,7 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 		route := func(types ...string) {
 			service := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {
 				Expect(r.Method).To(Equal(http.MethodPost))
-				Expect(r.URL.Path).To(BeElementOf("/v2/"+queuePath+"/tasks", "/v2/"+finalizePath+"/tasks"))
+				Expect(r.URL.Path).To(BeElementOf("/v2/"+analysisPath+"/tasks", "/v2/"+queuePath+"/tasks", "/v2/"+finalizePath+"/tasks"))
 				var create cloudtasks.CreateTaskRequest
 				Expect(json.NewDecoder(r.Body).Decode(&create)).To(Succeed())
 				requests = append(requests, create.Task)
@@ -235,7 +236,7 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 				_, _ = rw.Write([]byte("{}"))
 			})
 			w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-				Pass2PollQueuePath: queuePath, FinalizeQueuePath: finalizePath, EnabledTypes: types,
+				VideoAnalysisQueuePath: analysisPath, Pass2PollQueuePath: queuePath, FinalizeQueuePath: finalizePath, EnabledTypes: types,
 				TargetURL: "https://worker.run.app/tasks", ServiceAccount: "worker@example.com",
 			})
 		}
@@ -269,13 +270,18 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 			return body
 		}
 
-		post := func(body []byte) {
+		postWithContext := func(requestCtx context.Context, body []byte) {
 			GinkgoHelper()
-			req := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body))
+			req := httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/tasks", bytes.NewReader(body))
 			req.Header.Set(cloudTasksRetryHeader, "4")
 			rec := httptest.NewRecorder()
 			w.NewHTTPTaskHandler().ServeHTTP(rec, req)
 			Expect(rec.Code).To(Equal(http.StatusOK))
+		}
+
+		post := func(body []byte) {
+			GinkgoHelper()
+			postWithContext(ctx, body)
 		}
 
 		finalizeDelivery := func(index int) []byte {
@@ -298,6 +304,174 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 			Expect(err).NotTo(HaveOccurred())
 			return body
 		}
+
+		analysisDelivery := func(index int, state string) []byte {
+			GinkgoHelper()
+			Expect(requests).To(HaveLen(index + 1))
+			var current db.RecordingMediaRun
+			Expect(conn.First(&current, run.ID).Error).To(Succeed())
+			Expect(current.State).To(Equal(state))
+			Expect(current.AnalysisDispatched).To(BeTrue())
+			Expect(current.VideoAnalysisCheckAt).NotTo(BeNil())
+			Expect(current.LeaseToken).To(BeEmpty())
+			task := requests[index]
+			id := recordingAnalysisTaskID(run.ID, prep.ID, current.DispatchVersion)
+			Expect(task.Name).To(Equal(analysisPath + "/tasks/" + sanitizeCloudTaskID(id)))
+			Expect(task.DispatchDeadline).To(Equal("1200s"))
+			body, err := base64.StdEncoding.DecodeString(task.HttpRequest.Body)
+			Expect(err).NotTo(HaveOccurred())
+			var envelope CloudTasksTaskEnvelope
+			Expect(json.Unmarshal(body, &envelope)).To(Succeed())
+			Expect(envelope.Type).To(Equal(TypeVideoAnalysis))
+			return body
+		}
+
+		startAnalysis := func() []byte {
+			GinkgoHelper()
+			uri := fmt.Sprintf("gs://test-bucket/videos/%d/%s/chunk_0.mp4", run.ProfileID, sid)
+			chunk := testhelpers.CreateRecordingChunk(conn, &db.RecordingChunk{
+				RunID: run.ID, ProfileID: run.ProfileID, SessionID: sid, SourceURI: uri, AIDispatched: true,
+			})
+			Expect(conn.Model(&run).Updates(map[string]any{
+				"analysis_dispatched": false, "activity_dispatched": true,
+				"manifest":  recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}}),
+				"intervals": recordingJSON([]concatMediaInterval{{FilePath: uri, End: 20}}),
+			}).Error).To(Succeed())
+			var ready db.RecordingMediaRun
+			Expect(conn.First(&ready, run.ID).Error).To(Succeed())
+			// Two coordinators can observe the same undispatched run.
+			for range 2 {
+				Expect(w.coordinateRecordingAnalysis(ctx, ready)).To(Succeed())
+			}
+			return analysisDelivery(0, recordingCloudAnalysisState)
+		}
+
+		It("runs initial analysis once after DB admission retries, then polls and finalizes over HTTP", func() {
+			route(TypeVideoAnalysis, TypeRecordingPass2Poll, TypeRecordingFinalize)
+			body := startAnalysis()
+			Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+			var waiting db.RecordingMediaRun
+			Expect(conn.First(&waiting, run.ID).Error).To(Succeed())
+			Expect(waiting.VideoAnalysisExecutionBackend).To(BeEmpty())
+			Expect(waiting.AnalysisAttempts).To(BeZero())
+			mockBatchCreate(http.StatusOK, pending)
+			post(body)
+			post(body)
+			poll := delivery(1)
+			mockBatchResult()
+			post(poll)
+			finalize := finalizeDelivery(2)
+			mockFinalize()
+			post(finalize)
+			var completed db.RecordingMediaRun
+			Expect(conn.First(&completed, run.ID).Error).To(Succeed())
+			Expect(completed.State).To(Equal("COMPLETED"))
+			Expect(completed.VideoAnalysisExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(completed.VideoAnalysisCheckAt).To(BeNil())
+			Expect(completed.Pass2PollExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(completed.FinalizeExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(completed.AnalysisAttempts).To(Equal(1))
+		})
+
+		DescribeTable("pins deferred video:analysis submissions separately from polling", func(cloudPoll bool, state string) {
+			route(TypeVideoAnalysis)
+			if cloudPoll {
+				route(TypeVideoAnalysis, TypeRecordingPass2Poll)
+			}
+			body := startAnalysis()
+			short, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			postWithContext(short, body)
+			submit := analysisDelivery(1, state)
+			// Reverse both flags while the submission is waiting for delivery.
+			route()
+			if !cloudPoll {
+				route(TypeRecordingPass2Poll)
+			}
+			mockBatchCreate(http.StatusOK, pending)
+			post(submit)
+			post(submit)
+			if cloudPoll {
+				delivery(2)
+			} else {
+				Expect(requests).To(HaveLen(2))
+				scheduledPoll(run.DispatchVersion+2, 1)
+			}
+			var current db.RecordingMediaRun
+			Expect(conn.First(&current, run.ID).Error).To(Succeed())
+			Expect(current.VideoAnalysisExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(current.VideoAnalysisCheckAt).To(BeNil())
+			Expect(current.AnalysisAttempts).To(Equal(1))
+		},
+			Entry("cloud poll", true, recordingCloudSubmitCloudPollState),
+			Entry("Redis poll", false, recordingCloudSubmitRedisPollState),
+		)
+
+		It("keeps later waves on Cloud Tasks after a poll without repeating an uncertain submission", func() {
+			route(TypeVideoAnalysis, TypeRecordingPass2Poll)
+			body := startAnalysis()
+			mockBatchCreate(http.StatusOK, pending)
+			post(body)
+			poll := delivery(1)
+			// Replace the first wave with an unpaid job left for the next submission.
+			var saved db.AnalysisVideoPreparation
+			Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
+			plan, err := loadRecordingPass2(saved)
+			Expect(err).NotTo(HaveOccurred())
+			plan.Jobs[0].Name = ""
+			plan.Jobs[0].Deadline = time.Time{}
+			Expect(conn.Model(&saved).Update("pass2_batch", recordingJSON(plan)).Error).To(Succeed())
+			route()
+			post(poll)
+			submit := analysisDelivery(2, recordingCloudSubmitCloudPollState)
+			mockBatchCreate(http.StatusServiceUnavailable, unavailable)
+			post(submit)
+			post(submit)
+			var failed db.RecordingMediaRun
+			Expect(conn.First(&failed, run.ID).Error).To(Succeed())
+			Expect(failed.State).To(Equal("FAILED"))
+			Expect(failed.FailedStage).To(Equal("analysis"))
+			Expect(failed.AnalysisAttempts).To(Equal(1))
+			Expect(failed.VideoAnalysisCheckAt).To(BeNil())
+			Expect(requests).To(HaveLen(3))
+		})
+
+		It("requires manual retry after a rejected initial dispatch without queuing Redis", func() {
+			transport.Reset()
+			route(TypeVideoAnalysis)
+			responseCode = http.StatusForbidden
+			Expect(conn.Model(&run).Update("analysis_dispatched", false).Error).To(Succeed())
+			var p VideoAnalysisPayload
+			Expect(json.Unmarshal(first.Payload(), &p)).To(Succeed())
+			Expect(w.dispatchInitialRecordingAnalysis(ctx, p, run, prep)).To(Succeed())
+			var failed db.RecordingMediaRun
+			Expect(conn.First(&failed, run.ID).Error).To(Succeed())
+			Expect(failed.State).To(Equal("FAILED"))
+			Expect(failed.FailedStage).To(Equal("analysis"))
+			Expect(failed.AnalysisAttempts).To(BeZero())
+			Expect(failed.VideoAnalysisExecutionBackend).To(BeEmpty())
+			Expect(failed.VideoAnalysisCheckAt).To(BeNil())
+			Expect(requests).To(HaveLen(1))
+			_, err := inspector.GetTaskInfo("default", recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion))
+			Expect(err).To(Or(MatchError(asynq.ErrQueueNotFound), MatchError(asynq.ErrTaskNotFound)))
+		})
+
+		It("recovers an unreserved initial handoff on its original queue after rollback", func() {
+			route(TypeVideoAnalysis)
+			startAnalysis()
+			Expect(conn.Model(&run).Update("video_analysis_check_at", nil).Error).To(Succeed())
+			var current db.RecordingMediaRun
+			Expect(conn.First(&current, run.ID).Error).To(Succeed())
+			route()
+			for range 2 {
+				Expect(w.recoverRecordingVideoAnalysis(ctx, current)).To(Succeed())
+			}
+			body := analysisDelivery(1, recordingCloudAnalysisState)
+			Expect(requests[0].Name).To(Equal(requests[1].Name))
+			mockBatchCreate(http.StatusOK, pending)
+			post(body)
+			scheduledPoll(run.DispatchVersion+1, 1)
+		})
 
 		It("pins the cloud finalizer across rollback and ignores duplicate HTTP and Redis deliveries", func() {
 			route(TypeRecordingPass2Poll, TypeRecordingFinalize)
@@ -465,6 +639,7 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 			scheduledPoll(run.DispatchVersion+2, 1)
 			var current db.RecordingMediaRun
 			Expect(conn.First(&current, run.ID).Error).To(Succeed())
+			Expect(current.VideoAnalysisExecutionBackend).To(Equal("redis"))
 			Expect(current.Pass2PollExecutionBackend).To(Equal("redis"))
 			Expect(requests).To(BeEmpty())
 		})

@@ -16,8 +16,9 @@ import (
 	"google.golang.org/api/option"
 )
 
-var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll and video:finalize)", Ordered, ContinueOnFailure, func() {
+var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:analysis, video:pass2_poll and video:finalize)", Ordered, ContinueOnFailure, func() {
 	const (
+		analysisQueuePath = "projects/test/locations/as/queues/video-analysis"
 		queuePath         = "projects/test/locations/as/queues/pass2-poll"
 		finalizeQueuePath = "projects/test/locations/as/queues/finalize"
 		jobName           = "batches/recording-pass2"
@@ -36,9 +37,10 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll an
 		DeferCleanup(redis.Close)
 		// Producer routing is disabled after rollback. Existing deliveries still belong to Cloud Tasks.
 		router := NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			Pass2PollQueuePath: queuePath,
-			FinalizeQueuePath:  finalizeQueuePath,
-			TargetURL:          "https://worker.run.app/tasks",
+			VideoAnalysisQueuePath: analysisQueuePath,
+			Pass2PollQueuePath:     queuePath,
+			FinalizeQueuePath:      finalizeQueuePath,
+			TargetURL:              "https://worker.run.app/tasks",
 		})
 		w = NewWorker(ensureWorkerTestDB(), nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
 		w.QueueInspector = testhelpers.NewQueueInspector()
@@ -104,6 +106,78 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll an
 		Expect(w.DB.First(&current, run.ID).Error).To(Succeed())
 		return current
 	}
+
+	Context("initial video:analysis before any batch is saved", func() {
+		BeforeEach(func() {
+			Expect(w.DB.Model(&prep).UpdateColumn("pass2_batch", nil).Error).To(Succeed())
+			Expect(w.DB.Model(&run).Updates(map[string]any{
+				"state": recordingCloudAnalysisState, "analysis_attempts": 0, "next_attempt_at": nil,
+				"pass2_poll_check_at": nil, "video_analysis_check_at": time.Now().Add(-time.Minute),
+			}).Error).To(Succeed())
+		})
+
+		claim := func(expires time.Time) {
+			GinkgoHelper()
+			Expect(w.DB.Model(&run).Updates(map[string]any{
+				"lease_token": "initial-analysis", "lease_expires_at": expires,
+				"analysis_attempts": 1, "video_analysis_execution_backend": "cloud_tasks",
+			}).Error).To(Succeed())
+		}
+
+		It("skips lookup while the initial analysis lease is active", func() {
+			claim(time.Now().Add(time.Minute))
+			active := loadRun()
+			Expect(w.recoverRecordingVideoAnalysis(ctx, active)).To(Succeed())
+			current := loadRun()
+			Expect(current.State).To(Equal(recordingCloudAnalysisState))
+			Expect(current.LeaseToken).To(Equal(active.LeaseToken))
+			Expect(current.VideoAnalysisCheckAt).To(Equal(active.VideoAnalysisCheckAt))
+		})
+
+		DescribeTable("requires manual retry without restarting initial analysis", func(expired bool) {
+			if expired {
+				claim(time.Now().Add(-time.Minute))
+				Expect(w.DB.Model(&run).Update("video_analysis_check_at", time.Now().Add(time.Minute)).Error).To(Succeed())
+			} else {
+				mockLookup(analysisQueuePath, http.StatusNotFound)
+			}
+			before := loadRun()
+			Expect(w.recoverRecordingVideoAnalysis(ctx, before)).To(Succeed())
+			current := loadRun()
+			Expect(current.State).To(Equal("FAILED"))
+			Expect(current.FailedStage).To(Equal("analysis"))
+			Expect(current.LeaseToken).To(BeEmpty())
+			Expect(current.LeaseExpiresAt).To(BeNil())
+			Expect(current.VideoAnalysisCheckAt).To(BeNil())
+			Expect(current.VideoAnalysisExecutionBackend).To(Equal(before.VideoAnalysisExecutionBackend))
+			Expect(current.AnalysisAttempts).To(Equal(before.AnalysisAttempts))
+			Expect(current.DispatchVersion).To(Equal(before.DispatchVersion))
+			var history db.AnalysisResult
+			Expect(w.DB.Where("profile_id = ? AND session_id = ?", run.ProfileID, run.SessionID).First(&history).Error).To(Succeed())
+			Expect(history.Status).To(Equal("FAILED"))
+		},
+			Entry("after a claimed lease expires before the next check", true),
+			Entry("after an unclaimed task disappears", false),
+		)
+
+		DescribeTable("defers the next initial delivery lookup for two minutes", func(status int) {
+			mockLookup(analysisQueuePath, status)
+			earliest := time.Now().Truncate(time.Microsecond).Add(2 * time.Minute)
+			Expect(w.recoverRecordingVideoAnalysis(ctx, loadRun())).To(Succeed())
+			current := loadRun()
+			Expect(current.State).To(Equal(recordingCloudAnalysisState))
+			Expect(current.DispatchVersion).To(Equal(run.DispatchVersion))
+			Expect(current.AnalysisAttempts).To(BeZero())
+			Expect(current.VideoAnalysisExecutionBackend).To(BeEmpty())
+			Expect(current.VideoAnalysisCheckAt).To(HaveValue(BeTemporally(">=", earliest)))
+			Expect(current.VideoAnalysisCheckAt).To(HaveValue(BeTemporally("<=", time.Now().Add(2*time.Minute))))
+			Expect(w.recoverRecordingVideoAnalysis(ctx, current)).To(Succeed())
+			Expect(loadRun().VideoAnalysisCheckAt).To(Equal(current.VideoAnalysisCheckAt))
+		},
+			Entry("while delivery is pending", http.StatusOK),
+			Entry("when lookup is temporarily unavailable", http.StatusServiceUnavailable),
+		)
+	})
 
 	It("skips lookup until the delivery check is due", func() {
 		Expect(w.DB.Model(&run).Update("pass2_poll_check_at", time.Now().Add(time.Minute)).Error).To(Succeed())

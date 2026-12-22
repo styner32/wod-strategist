@@ -151,7 +151,7 @@ func (w *Worker) completeRecordingSegment(ctx context.Context, p VideoAnalysisPa
 			return nil
 		}
 		dispatch = true
-		run.State = w.nextRecordingStage(run.State, recordingFinalizeState)
+		run.State = w.nextRecordingStage(run, recordingFinalizeState)
 		run.DispatchVersion++
 		return tx.Model(&run).Updates(map[string]any{"state": run.State, "dispatch_version": run.DispatchVersion}).Error
 	})

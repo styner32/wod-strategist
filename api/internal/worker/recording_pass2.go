@@ -300,9 +300,10 @@ func (w *Worker) savePass2Batch(ctx context.Context, p VideoAnalysisPayload, pre
 		if len(prep.Pass2Batch) == 0 {
 			// Fence older handlers and recovery sweeps before the first paid POST,
 			// including a crash between Create and the next scheduled delivery.
+			poll := w.recordingPollStage("ANALYZING")
 			claim := tx.Model(&db.RecordingMediaRun{}).
-				Where("id = ? AND state = 'ANALYZING' AND dispatch_version = ?", p.MediaRunID, p.MediaDispatchVersion).
-				Update("state", w.nextRecordingStage("ANALYZING", recordingPass2State))
+				Where("id = ? AND state IN ? AND dispatch_version = ?", p.MediaRunID, []string{"ANALYZING", recordingCloudAnalysisState}, p.MediaDispatchVersion).
+				Updates(map[string]any{"state": poll, "video_analysis_check_at": nil})
 			if claim.Error != nil {
 				return claim.Error
 			}

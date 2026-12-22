@@ -15,33 +15,52 @@ import (
 
 const recordingCloudCheckDelay = 2 * time.Minute
 
-// Poll ownership is pinned for the lifetime of a plan. The finalizer gets
-// its own owner at handoff, whether the last result came from a poll or a segment.
-func (w *Worker) nextRecordingStage(current, next string) string {
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	if next == recordingFinalizeState && router.RoutesToCloudTasks(TypeRecordingFinalize) {
-		return recordingCloudFinalizeState
+// The first saved plan pins the poll backend for all future waves.
+func (w *Worker) recordingPollStage(state string) string {
+	switch state {
+	case "ANALYZING", recordingCloudAnalysisState:
+		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+		if router.RoutesToCloudTasks(TypeRecordingPass2Poll) {
+			return recordingCloudPollState
+		}
+	case recordingCloudPollState, recordingCloudSubmitState, recordingCloudSubmitCloudPollState:
+		return recordingCloudPollState
 	}
-	if next != recordingPass2State && next != recordingSubmitState {
-		return next
+	return recordingPass2State
+}
+
+func (w *Worker) nextRecordingStage(run db.RecordingMediaRun, next string) string {
+	switch next {
+	case recordingFinalizeState:
+		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+		if router.RoutesToCloudTasks(TypeRecordingFinalize) {
+			return recordingCloudFinalizeState
+		}
+	case recordingPass2State:
+		return w.recordingPollStage(run.State)
+	case recordingSubmitState:
+		// Additional submissions keep the initial analysis backend. Older
+		// plans with no execution marker always submit on Redis.
+		cloudPoll := w.recordingPollStage(run.State) == recordingCloudPollState
+		if run.VideoAnalysisExecutionBackend == "cloud_tasks" {
+			if cloudPoll {
+				return recordingCloudSubmitCloudPollState
+			}
+			return recordingCloudSubmitRedisPollState
+		}
+		if cloudPoll {
+			return recordingCloudSubmitState
+		}
 	}
-	cloud := current == recordingCloudPollState || current == recordingCloudSubmitState
-	if current == "ANALYZING" {
-		cloud = router.RoutesToCloudTasks(TypeRecordingPass2Poll)
-	}
-	if !cloud {
-		return next
-	}
-	if next == recordingSubmitState {
-		return recordingCloudSubmitState
-	}
-	return recordingCloudPollState
+	return next
 }
 
 // A non-empty column identifies a Cloud Tasks delivery. A nil timestamp
 // means the handoff was committed but CreateTask has not been reserved yet.
 func recordingCloudCheck(run db.RecordingMediaRun) (string, *time.Time) {
 	switch run.State {
+	case recordingCloudAnalysisState, recordingCloudSubmitRedisPollState, recordingCloudSubmitCloudPollState:
+		return "video_analysis_check_at", run.VideoAnalysisCheckAt
 	case recordingCloudPollState:
 		return "pass2_poll_check_at", run.Pass2PollCheckAt
 	case recordingCloudFinalizeState:
@@ -78,7 +97,7 @@ func (w *Worker) dispatchCloudRecordingAnalysis(ctx context.Context, run db.Reco
 		// A saved first batch can outlive the submitting worker's lease.
 		reserve = reserve.Where("lease_token = '' OR lease_expires_at <= ?", now)
 	} else {
-		// A finalizer with any prior claim may have issued a paid request.
+		// Initial analysis and finalization may have issued paid requests.
 		reserve = reserve.Where("lease_token = ''")
 	}
 	result := reserve.Updates(map[string]any{column: checkAt, "lease_token": "", "lease_expires_at": nil})
@@ -95,8 +114,15 @@ func (w *Worker) dispatchCloudRecordingAnalysis(ctx context.Context, run db.Reco
 	return w.failCloudRecordingAnalysis(ctx, run, p.AnalysisPreparationID)
 }
 
+// The caller already ruled out a live lease. Analysis moves to its poll
+// state as soon as a plan is durable, so a lost initial claim has no safe
+// checkpoint. Finalization similarly cannot repeat paid work automatically.
+func expiredCloudAnalysisClaim(run db.RecordingMediaRun) bool {
+	return run.LeaseToken != "" && (run.State == recordingCloudAnalysisState || run.State == recordingCloudFinalizeState)
+}
+
 func (w *Worker) recoverCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) error {
-	if run.State == recordingCloudFinalizeState && run.LeaseToken != "" {
+	if expiredCloudAnalysisClaim(run) {
 		return w.failCloudRecordingAnalysis(ctx, run, prep.ID)
 	}
 	column, checkAt := recordingCloudCheck(run)

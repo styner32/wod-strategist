@@ -118,7 +118,8 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPay
 		zap.Strings("injuries", p.Injuries),
 		zap.Int("retry_count", int(retryCount)))
 
-	if retryCount >= 3 {
+	// Recording deliveries check their own attempt budget at claim time.
+	if prep == nil && retryCount >= 3 {
 		w.logger.Error("Max retries reached for video analysis. Marking analysis as FAILED.",
 			zap.String("session_id", p.SessionID),
 			zap.String("file_path", p.FilePath))

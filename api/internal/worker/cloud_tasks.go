@@ -47,39 +47,41 @@ type CloudTasksTaskEnvelope struct {
 
 // CloudTasksConfig configures selective routing of asynq tasks to Google Cloud Tasks.
 type CloudTasksConfig struct {
-	EnabledTypes          []string
-	QueuePath             string
-	SensorQueuePath       string
-	SummaryQueuePath      string
-	EnrichmentQueuePath   string
-	HardSubQueuePath      string
-	PrepareChunkQueuePath string
-	Pass2PollQueuePath    string
-	FinalizeQueuePath     string
-	TargetURL             string
-	ServiceAccount        string
-	Logger                *zap.Logger
-	EnqueueTimeout        time.Duration
+	EnabledTypes           []string
+	QueuePath              string
+	SensorQueuePath        string
+	SummaryQueuePath       string
+	EnrichmentQueuePath    string
+	HardSubQueuePath       string
+	PrepareChunkQueuePath  string
+	Pass2PollQueuePath     string
+	FinalizeQueuePath      string
+	VideoAnalysisQueuePath string
+	TargetURL              string
+	ServiceAccount         string
+	Logger                 *zap.Logger
+	EnqueueTimeout         time.Duration
 }
 
 // RoutingQueueClient selectively dispatches configured task types to Google Cloud Tasks
 // and delegates non-enabled task types to the underlying Redis Asynq QueueClient.
 // Cloud Tasks-enabled task types never fall back to Redis Asynq.
 type RoutingQueueClient struct {
-	fallback              QueueClient
-	tasksService          *cloudtasks.Service
-	enabledTypes          map[string]bool
-	queuePath             string
-	sensorQueuePath       string
-	summaryQueuePath      string
-	enrichmentQueuePath   string
-	hardSubQueuePath      string
-	prepareChunkQueuePath string
-	pass2PollQueuePath    string
-	finalizeQueuePath     string
-	serviceAccount        string
-	enqueueTimeout        time.Duration
-	logger                *zap.Logger
+	fallback               QueueClient
+	tasksService           *cloudtasks.Service
+	enabledTypes           map[string]bool
+	queuePath              string
+	sensorQueuePath        string
+	summaryQueuePath       string
+	enrichmentQueuePath    string
+	hardSubQueuePath       string
+	prepareChunkQueuePath  string
+	pass2PollQueuePath     string
+	finalizeQueuePath      string
+	videoAnalysisQueuePath string
+	serviceAccount         string
+	enqueueTimeout         time.Duration
+	logger                 *zap.Logger
 
 	mu        sync.RWMutex
 	targetURL string
@@ -106,21 +108,22 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 	}
 
 	return &RoutingQueueClient{
-		fallback:              fallback,
-		tasksService:          tasksService,
-		enabledTypes:          enabled,
-		queuePath:             strings.TrimSpace(cfg.QueuePath),
-		sensorQueuePath:       strings.TrimSpace(cfg.SensorQueuePath),
-		summaryQueuePath:      strings.TrimSpace(cfg.SummaryQueuePath),
-		enrichmentQueuePath:   strings.TrimSpace(cfg.EnrichmentQueuePath),
-		hardSubQueuePath:      strings.TrimSpace(cfg.HardSubQueuePath),
-		prepareChunkQueuePath: strings.TrimSpace(cfg.PrepareChunkQueuePath),
-		pass2PollQueuePath:    strings.TrimSpace(cfg.Pass2PollQueuePath),
-		finalizeQueuePath:     strings.TrimSpace(cfg.FinalizeQueuePath),
-		targetURL:             strings.TrimSpace(cfg.TargetURL),
-		serviceAccount:        strings.TrimSpace(cfg.ServiceAccount),
-		enqueueTimeout:        enqueueTimeout,
-		logger:                logger,
+		fallback:               fallback,
+		tasksService:           tasksService,
+		enabledTypes:           enabled,
+		queuePath:              strings.TrimSpace(cfg.QueuePath),
+		sensorQueuePath:        strings.TrimSpace(cfg.SensorQueuePath),
+		summaryQueuePath:       strings.TrimSpace(cfg.SummaryQueuePath),
+		enrichmentQueuePath:    strings.TrimSpace(cfg.EnrichmentQueuePath),
+		hardSubQueuePath:       strings.TrimSpace(cfg.HardSubQueuePath),
+		prepareChunkQueuePath:  strings.TrimSpace(cfg.PrepareChunkQueuePath),
+		pass2PollQueuePath:     strings.TrimSpace(cfg.Pass2PollQueuePath),
+		finalizeQueuePath:      strings.TrimSpace(cfg.FinalizeQueuePath),
+		videoAnalysisQueuePath: strings.TrimSpace(cfg.VideoAnalysisQueuePath),
+		targetURL:              strings.TrimSpace(cfg.TargetURL),
+		serviceAccount:         strings.TrimSpace(cfg.ServiceAccount),
+		enqueueTimeout:         enqueueTimeout,
+		logger:                 logger,
 	}
 }
 
@@ -150,6 +153,8 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.pass2PollQueuePath
 	case TypeRecordingFinalize:
 		return r.finalizeQueuePath
+	case TypeVideoAnalysis:
+		return r.videoAnalysisQueuePath
 	default:
 		return ""
 	}
@@ -215,7 +220,9 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	if r == nil {
 		return nil, errors.New("routing queue client is nil")
 	}
-	if task == nil || !r.isEnabled(task.Type()) {
+	// Only a reserved recording v1 delivery can send video:analysis directly
+	// to Cloud Tasks. Generic producers include legacy hour-long analyses.
+	if task == nil || task.Type() == TypeVideoAnalysis || !r.isEnabled(task.Type()) {
 		// Redis summaries use TypeAnalysisEnrichment. Only HTTP accepts TypeAnalysisSummary.
 		if task != nil && task.Type() == TypeAnalysisSummary {
 			return nil, ErrCloudTasksConfigIncomplete

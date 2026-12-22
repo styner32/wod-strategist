@@ -67,6 +67,7 @@ func (w *Worker) NewHTTPTaskHandler() http.Handler {
 		TypeAnalysisEnrichment:    w.handleCloudEnrichmentTask,
 		TypeGenerateHardSub:       w.handleCloudHardSubTask,
 		TypePrepareRecordingChunk: w.handleCloudPrepareChunk,
+		TypeVideoAnalysis:         w.handleCloudRecordingAnalysis,
 		TypeRecordingPass2Poll:    w.handleCloudRecordingAnalysis,
 		TypeRecordingFinalize:     w.handleCloudRecordingAnalysis,
 	})

@@ -46,6 +46,7 @@ const (
 	CloudTasksTaskPrepareChunk       = "media:prepare_chunk"
 	CloudTasksTaskPass2Poll          = "video:pass2_poll"
 	CloudTasksTaskFinalize           = "video:finalize"
+	CloudTasksTaskVideoAnalysis      = "video:analysis"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -68,17 +69,18 @@ type Common struct {
 	GCSBucketName            string
 	AppEnv                   string
 
-	CloudTasksEnabledTypes          []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
-	CloudTasksQueuePath             string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
-	CloudTasksSensorQueuePath       string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
-	CloudTasksSummaryQueuePath      string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
-	CloudTasksEnrichmentQueuePath   string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
-	CloudTasksHardSubQueuePath      string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
-	CloudTasksPrepareChunkQueuePath string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
-	CloudTasksPass2PollQueuePath    string   // CLOUD_TASKS_PASS2_POLL_QUEUE_PATH — dedicated video:pass2_poll queue
-	CloudTasksFinalizeQueuePath     string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
-	CloudTasksTargetURL             string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
-	CloudTasksServiceAccount        string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
+	CloudTasksEnabledTypes           []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePath              string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
+	CloudTasksSensorQueuePath        string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
+	CloudTasksSummaryQueuePath       string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
+	CloudTasksEnrichmentQueuePath    string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
+	CloudTasksHardSubQueuePath       string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
+	CloudTasksPrepareChunkQueuePath  string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
+	CloudTasksPass2PollQueuePath     string   // CLOUD_TASKS_PASS2_POLL_QUEUE_PATH — dedicated video:pass2_poll queue
+	CloudTasksFinalizeQueuePath      string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
+	CloudTasksVideoAnalysisQueuePath string   // CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH — recording v1 analysis and batch submission
+	CloudTasksTargetURL              string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount         string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -149,17 +151,18 @@ func InitServer() (Server, error) {
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
 
-			CloudTasksEnabledTypes:          cloudTasksEnabledTypes,
-			CloudTasksQueuePath:             cloudTasksQueuePath,
-			CloudTasksSensorQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
-			CloudTasksSummaryQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
-			CloudTasksEnrichmentQueuePath:   strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
-			CloudTasksHardSubQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
-			CloudTasksPrepareChunkQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
-			CloudTasksPass2PollQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH")),
-			CloudTasksFinalizeQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
-			CloudTasksTargetURL:             cloudTasksTargetURL,
-			CloudTasksServiceAccount:        cloudTasksServiceAccount,
+			CloudTasksEnabledTypes:           cloudTasksEnabledTypes,
+			CloudTasksQueuePath:              cloudTasksQueuePath,
+			CloudTasksSensorQueuePath:        strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
+			CloudTasksSummaryQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
+			CloudTasksEnrichmentQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
+			CloudTasksHardSubQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
+			CloudTasksPrepareChunkQueuePath:  strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
+			CloudTasksPass2PollQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH")),
+			CloudTasksFinalizeQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
+			CloudTasksVideoAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH")),
+			CloudTasksTargetURL:              cloudTasksTargetURL,
+			CloudTasksServiceAccount:         cloudTasksServiceAccount,
 		},
 		JWTSigningSecret:         strings.TrimSpace(os.Getenv("JWT_SIGNING_SECRET")),
 		GeminiAPIKey:             strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -289,17 +292,18 @@ func InitWorker() (Worker, error) {
 			GCSBucketName:            strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
 			AppEnv:                   appEnv,
 
-			CloudTasksEnabledTypes:          cloudTasksEnabledTypes,
-			CloudTasksQueuePath:             cloudTasksQueuePath,
-			CloudTasksSensorQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
-			CloudTasksSummaryQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
-			CloudTasksEnrichmentQueuePath:   strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
-			CloudTasksHardSubQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
-			CloudTasksPrepareChunkQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
-			CloudTasksPass2PollQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH")),
-			CloudTasksFinalizeQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
-			CloudTasksTargetURL:             cloudTasksTargetURL,
-			CloudTasksServiceAccount:        cloudTasksServiceAccount,
+			CloudTasksEnabledTypes:           cloudTasksEnabledTypes,
+			CloudTasksQueuePath:              cloudTasksQueuePath,
+			CloudTasksSensorQueuePath:        strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH")),
+			CloudTasksSummaryQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH")),
+			CloudTasksEnrichmentQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH")),
+			CloudTasksHardSubQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
+			CloudTasksPrepareChunkQueuePath:  strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
+			CloudTasksPass2PollQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH")),
+			CloudTasksFinalizeQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
+			CloudTasksVideoAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH")),
+			CloudTasksTargetURL:              cloudTasksTargetURL,
+			CloudTasksServiceAccount:         cloudTasksServiceAccount,
 		},
 		Concurrency:                    concurrency,
 		GeminiAPIKey:                   strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -635,7 +639,7 @@ func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
 		CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
 		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
 		CloudTasksTaskGenerateHardSub, CloudTasksTaskPrepareChunk,
-		CloudTasksTaskPass2Poll, CloudTasksTaskFinalize,
+		CloudTasksTaskPass2Poll, CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
 	})
 }
 
@@ -707,6 +711,7 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		{CloudTasksTaskPrepareChunk, "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", cfg.CloudTasksPrepareChunkQueuePath},
 		{CloudTasksTaskPass2Poll, "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", cfg.CloudTasksPass2PollQueuePath},
 		{CloudTasksTaskFinalize, "CLOUD_TASKS_FINALIZE_QUEUE_PATH", cfg.CloudTasksFinalizeQueuePath},
+		{CloudTasksTaskVideoAnalysis, "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", cfg.CloudTasksVideoAnalysisQueuePath},
 	}
 	seen := make(map[string]string, len(queues))
 	for _, queue := range queues {
@@ -727,7 +732,8 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 	// Reserved runs can still publish follow-up deliveries after producer rollback.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSummaryQueuePath != "" ||
 		cfg.CloudTasksEnrichmentQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
-		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksFinalizeQueuePath != "" {
+		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksFinalizeQueuePath != "" ||
+		cfg.CloudTasksVideoAnalysisQueuePath != "" {
 		if cfg.CloudTasksServiceAccount == "" {
 			return fmt.Errorf("CLOUD_TASKS_SERVICE_ACCOUNT is required for OIDC dispatch")
 		}

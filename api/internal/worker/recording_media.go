@@ -22,31 +22,34 @@ import (
 )
 
 const (
-	LegacyRecordingPass2QueueName   = "video:pass2"
-	RecordingPass2QueueName         = "video:stages"
-	TypeRecordingPass2Poll          = "video:pass2_poll"
-	TypeRecordingPass2Segment       = "video:pass2_segment"
-	TypeRecordingFinalize           = "video:finalize"
-	recordingLegacyBatchState       = "PASS2_BATCH"
-	recordingSubmitState            = "PASS2_SUBMIT"
-	recordingPass2State             = "PASS2_POLL"
-	recordingCloudPollState         = "PASS2_CLOUD_POLL"
-	recordingCloudSubmitState       = "PASS2_CLOUD_SUBMIT"
-	recordingSegmentsState          = "PASS2_SEGMENTS"
-	recordingFinalizeState          = "FINALIZING"
-	recordingCloudFinalizeState     = "CLOUD_FINALIZING"
-	RecordingChunkQueueName         = "media:chunk"
-	RecordingSessionQueueName       = "media:session"
-	TypePrepareRecordingChunk       = "media:prepare_chunk"
-	TypeCoordinateRecordingMedia    = "media:coordinate"
-	TypeMergeRecordingMedia         = "media:merge"
-	TypePrepareAnalysisVideo        = "media:prepare_analysis"
-	recordingConcatRecipe           = "concat-v1"
-	RecordingAnalysisPreset         = "h264-720w30-crf28-aac64-v1"
-	recordingMediaLeaseDuration     = 2 * time.Minute
-	recordingMediaHeartbeatInterval = 30 * time.Second
-	recordingMediaMaxAttempts       = 3
-	prepareChunkTimeout             = 5 * time.Minute
+	LegacyRecordingPass2QueueName      = "video:pass2"
+	RecordingPass2QueueName            = "video:stages"
+	TypeRecordingPass2Poll             = "video:pass2_poll"
+	TypeRecordingPass2Segment          = "video:pass2_segment"
+	TypeRecordingFinalize              = "video:finalize"
+	recordingLegacyBatchState          = "PASS2_BATCH"
+	recordingCloudAnalysisState        = "CLOUD_ANALYZING"
+	recordingCloudSubmitRedisPollState = "CLOUD_SUBMIT_REDIS_POLL"
+	recordingCloudSubmitCloudPollState = "CLOUD_SUBMIT_CLOUD_POLL"
+	recordingSubmitState               = "PASS2_SUBMIT"
+	recordingPass2State                = "PASS2_POLL"
+	recordingCloudPollState            = "PASS2_CLOUD_POLL"
+	recordingCloudSubmitState          = "PASS2_CLOUD_SUBMIT"
+	recordingSegmentsState             = "PASS2_SEGMENTS"
+	recordingFinalizeState             = "FINALIZING"
+	recordingCloudFinalizeState        = "CLOUD_FINALIZING"
+	RecordingChunkQueueName            = "media:chunk"
+	RecordingSessionQueueName          = "media:session"
+	TypePrepareRecordingChunk          = "media:prepare_chunk"
+	TypeCoordinateRecordingMedia       = "media:coordinate"
+	TypeMergeRecordingMedia            = "media:merge"
+	TypePrepareAnalysisVideo           = "media:prepare_analysis"
+	recordingConcatRecipe              = "concat-v1"
+	RecordingAnalysisPreset            = "h264-720w30-crf28-aac64-v1"
+	recordingMediaLeaseDuration        = 2 * time.Minute
+	recordingMediaHeartbeatInterval    = 30 * time.Second
+	recordingMediaMaxAttempts          = 3
+	prepareChunkTimeout                = 5 * time.Minute
 )
 
 var errRecordingMediaStale = errors.New("recording media delivery is no longer current")
@@ -1063,12 +1066,7 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 	if err := w.DB.WithContext(ctx).Where("run_id = ? AND source_generation = ? AND preset_version = ? AND state = ?", run.ID, run.MergedGeneration, RecordingAnalysisPreset, "READY").First(&prep).Error; err != nil {
 		return err
 	}
-	return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
-		if err := w.enqueueRecordingAnalysis(ctx, payload, run, prep, nil); err != nil {
-			return err
-		}
-		return tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND state = ?", run.ID, "READY_FOR_ANALYSIS").Update("analysis_dispatched", true).Error
-	})
+	return w.dispatchInitialRecordingAnalysis(ctx, payload, run, prep)
 }
 
 func (w *Worker) HandlePrepareAnalysisVideoTask(ctx context.Context, task *asynq.Task) error {

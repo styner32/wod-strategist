@@ -829,24 +829,26 @@ var _ = Describe("RetryAnalysis", func() {
 			GinkgoHelper()
 			checkAt := time.Now().UTC().Add(time.Minute)
 			run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
-				ProfileID:                 f.profile.ID,
-				SessionID:                 f.sessionID,
-				Version:                   1,
-				State:                     "FAILED",
-				FailedStage:               "analysis",
-				MergeBackend:              db.MergeBackendCloudRunJobs,
-				MergeExecutionBackend:     db.MergeBackendCloudRunJobs,
-				Pass2PollExecutionBackend: "redis",
-				FinalizeExecutionBackend:  "cloud_tasks",
-				FinalizeCheckAt:           &checkAt,
-				MergedObject:              fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID),
-				MergedGeneration:          7,
-				ManifestHash:              "sealed",
-				Manifest:                  db.JSONDocument(`[]`),
-				Payload:                   db.JSONDocument(`{}`),
-				DispatchVersion:           4,
-				AnalysisDispatched:        true,
-				AnalysisAttempts:          3,
+				ProfileID:                     f.profile.ID,
+				SessionID:                     f.sessionID,
+				Version:                       1,
+				State:                         "FAILED",
+				FailedStage:                   "analysis",
+				MergeBackend:                  db.MergeBackendCloudRunJobs,
+				MergeExecutionBackend:         db.MergeBackendCloudRunJobs,
+				VideoAnalysisExecutionBackend: "cloud_tasks",
+				Pass2PollExecutionBackend:     "redis",
+				FinalizeExecutionBackend:      "cloud_tasks",
+				VideoAnalysisCheckAt:          &checkAt,
+				FinalizeCheckAt:               &checkAt,
+				MergedObject:                  fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID),
+				MergedGeneration:              7,
+				ManifestHash:                  "sealed",
+				Manifest:                      db.JSONDocument(`[]`),
+				Payload:                       db.JSONDocument(`{}`),
+				DispatchVersion:               4,
+				AnalysisDispatched:            true,
+				AnalysisAttempts:              3,
 			})
 			testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{
 				RunID: run.ID, State: "READY", ExecutionBackend: "cloud_tasks",
@@ -896,14 +898,16 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
 			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
 			Expect(run.State).To(Equal("FAILED"))
+			Expect(run.VideoAnalysisCheckAt).NotTo(BeNil())
 			Expect(run.FinalizeCheckAt).NotTo(BeNil())
 			status := f.analysis()
 			Expect(status.Analysis.Status).To(Equal("FAILED"))
 			Expect(status.ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
 				Total: 1, NativeReady: 1, CloudTasksReady: 1, MergeExecutionBackend: db.MergeBackendCloudRunJobs,
-				Pass2PollExecutionBackend: "redis",
-				FinalizeExecutionBackend:  "cloud_tasks",
-				CanRetry:                  true, RetryStage: "analysis",
+				VideoAnalysisExecutionBackend: "cloud_tasks",
+				Pass2PollExecutionBackend:     "redis",
+				FinalizeExecutionBackend:      "cloud_tasks",
+				CanRetry:                      true, RetryStage: "analysis",
 			}))
 
 			response := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
@@ -913,8 +917,10 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(dbConn.First(&retried, run.ID).Error).To(Succeed())
 			Expect(retried.State).To(Equal("READY_FOR_ANALYSIS"))
 			Expect(retried.MergeExecutionBackend).To(Equal(db.MergeBackendCloudRunJobs))
+			Expect(retried.VideoAnalysisExecutionBackend).To(BeEmpty())
 			Expect(retried.Pass2PollExecutionBackend).To(BeEmpty())
 			Expect(retried.FinalizeExecutionBackend).To(BeEmpty())
+			Expect(retried.VideoAnalysisCheckAt).To(BeNil())
 			Expect(retried.FinalizeCheckAt).To(BeNil())
 			Expect(retried.AnalysisDispatched).To(BeFalse())
 			Expect(retried.AnalysisAttempts).To(BeZero())
@@ -923,6 +929,7 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(prep.OutputGeneration).To(Equal(int64(9)))
 			status = f.analysis()
 			Expect(status.Analysis.Status).To(Equal("PENDING"))
+			Expect(status.ChunkPreparation.VideoAnalysisExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.Pass2PollExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.FinalizeExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.CanRetry).To(BeFalse())

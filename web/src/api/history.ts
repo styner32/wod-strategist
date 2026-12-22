@@ -215,6 +215,7 @@ export interface SessionAnalysisResponse {
     retry_pending?: boolean;
     retry_stage?: "chunk_preparation" | "merge" | "analysis";
     merge_execution_backend?: "redis" | "cloud_run_jobs";
+    video_analysis_execution_backend?: "redis" | "cloud_tasks";
     pass2_poll_execution_backend?: "redis" | "cloud_tasks";
     finalize_execution_backend?: "redis" | "cloud_tasks";
   };
