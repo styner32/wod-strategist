@@ -201,6 +201,14 @@ func (r *RoutingQueueClient) HasFallbackQueue() bool {
 	return r != nil && r.fallback != nil
 }
 
+const RedisQueueDisabledCode = "REDIS_QUEUE_DISABLED"
+
+// RedisQueueDisabled distinguishes a deliberate cutover from a missing client.
+func RedisQueueDisabled(queue QueueClient) bool {
+	router, ok := queue.(*RoutingQueueClient)
+	return ok && router != nil && !router.HasFallbackQueue()
+}
+
 // CloudTaskExists checks the named delivery, including after its producer flag is disabled.
 // taskID is the original Asynq task ID passed to Enqueue, before Cloud Tasks sanitization.
 func (r *RoutingQueueClient) CloudTaskExists(ctx context.Context, taskType, taskID string) (bool, error) {

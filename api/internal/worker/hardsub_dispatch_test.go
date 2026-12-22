@@ -276,7 +276,12 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		expire(id, "pending")
 		route()
 		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(id)).Reply(status).BodyString("{}")
-		Expect(w.recoverHardSubs(ctx)).To(Succeed())
+		err = w.recoverHardSubs(ctx)
+		if status == http.StatusForbidden {
+			Expect(err).To(HaveOccurred())
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
 		Expect(w.recoverHardSubs(ctx)).To(Succeed())
 		Expect(load().Status).To(Equal(want))
 		Expect(transport.Requests()).To(HaveLen(2))
@@ -285,6 +290,45 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Entry("found", http.StatusOK, "pending"),
 		Entry("permission error", http.StatusForbidden, "pending"),
 		Entry("missing", http.StatusNotFound, "failed"),
+	)
+
+	DescribeTable("retires a Redis encode only after cutover and accepts one explicit Cloud retry", func(status string) {
+		route()
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		Expect(err).NotTo(HaveOccurred())
+		run := load()
+		run.Status = status
+		if status == "running" {
+			run.ExecutionBackend = "redis"
+		}
+		Expect(saveHardSubProcessing(w.DB.Model(&db.AnalysisResult{}).Where("session_id = ?", sid), run)).To(Succeed())
+		Expect(w.recoverHardSubs(ctx)).To(Succeed())
+		Expect(load().Status).To(Equal(status))
+
+		w.QueueClient = NewRoutingQueueClient(nil, service, CloudTasksConfig{
+			EnabledTypes: []string{TypeGenerateHardSub}, HardSubQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+		})
+		Expect(w.recoverHardSubs(ctx)).To(Succeed())
+		failed := load()
+		Expect(failed.Status).To(Equal("failed"))
+		Expect(failed.SafeError).To(Equal(RedisQueueDisabledCode))
+		Expect(failed.NextCheckAt).To(BeNil())
+		Expect(transport.Requests()).To(BeEmpty())
+
+		create(http.StatusOK)
+		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retryID).NotTo(Equal(id))
+		Expect(w.HandleGenerateHardSubTask(ctx, redis.tasks[0])).To(Succeed())
+		Expect(w.recoverHardSubs(ctx)).To(Succeed())
+		retry := load()
+		Expect(retry.RunID).To(Equal(retryID))
+		Expect(retry.Status).To(Equal("pending"))
+		Expect(retry.QueueBackend).To(Equal("cloud_tasks"))
+		Expect(transport.Requests()).To(HaveLen(1))
+	},
+		Entry("pending", "pending"),
+		Entry("running", "running"),
 	)
 
 	It("expires an interrupted encode without replaying it", func() {

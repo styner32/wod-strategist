@@ -61,3 +61,7 @@ cloud_tasks_enabled_types = ""
 merge_job_image_tag          = ""
 merge_job_enabled            = false
 prepare_analysis_job_enabled = false
+
+# Disable after deploying the Cloud-only API, HTTP worker and both media Jobs.
+# The Redis worker scales to zero and recovery closes unfinished Redis work.
+enable_redis_fallback = true

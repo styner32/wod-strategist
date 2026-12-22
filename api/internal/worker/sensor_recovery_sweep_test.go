@@ -55,11 +55,35 @@ var _ = Describe("SensorRecoveryManager.runRecovery", Ordered, ContinueOnFailure
 		Expect(conn.First(&updated, row.ID).Error).To(Succeed())
 		Expect(updated.SensorState).To(Equal(db.SensorStateFailed))
 		Expect(string(updated.SensorProcessing)).To(ContainSubstring("CLOUD_TASK_LEASE_EXPIRED"))
-		var unchanged int64
+		var retired int64
 		Expect(conn.Model(&db.AnalysisResult{}).
-			Where("sensor_state = ? AND sensor_next_attempt_at = ?", db.SensorStatePending, past).
-			Count(&unchanged).Error).To(Succeed())
-		Expect(unchanged).To(Equal(int64(100)))
+			Where("sensor_state = ? AND sensor_next_attempt_at IS NULL", db.SensorStateFailed).
+			Where("sensor_processing->>'last_error_code' = ?", RedisQueueDisabledCode).
+			Count(&retired).Error).To(Succeed())
+		Expect(retired).To(Equal(int64(100)))
+	})
+
+	It("revokes a live Redis lease while preserving the uploaded object for manual processing", func() {
+		future := time.Now().UTC().Add(time.Hour)
+		row := testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{
+			ProfileID: profileID, SensorVersion: 3, SensorState: db.SensorStateRunning,
+			SensorNextAttemptAt: &future,
+			SensorProcessing: db.JSONDocument(`{
+				"request_id":"upload-1", "object_name":"sensor.ndjson", "target_generation":"123",
+				"lease_token":"lease", "lease_started_at":"2026-12-01T00:00:00Z", "attempts":5,
+				"retry_not_before":"2030-01-01T00:00:00Z", "last_error_msg":"previous failure"
+			}`),
+		})
+		Expect(manager.runRecovery(context.Background())).To(Succeed())
+		var updated db.AnalysisResult
+		Expect(conn.First(&updated, row.ID).Error).To(Succeed())
+		Expect(updated.SensorState).To(Equal(db.SensorStateFailed))
+		Expect(updated.SensorNextAttemptAt).To(BeNil())
+		Expect(updated.SensorVersion).To(Equal(int64(3)))
+		Expect(string(updated.SensorProcessing)).To(MatchJSON(`{
+			"request_id":"upload-1", "object_name":"sensor.ndjson", "target_generation":"123",
+			"attempts":5, "last_error_code":"REDIS_QUEUE_DISABLED"
+		}`))
 	})
 
 	DescribeTable("keeps uploads changed between the scan and the row lock", func(version int64, extension time.Duration) {

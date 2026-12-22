@@ -89,10 +89,10 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		Expect(rec.Code).To(Equal(http.StatusMethodNotAllowed))
 	})
 
-	It("reconciles all five domains without Redis or QueueInspector and derives TargetURL", func() {
+	It("reconciles the Cloud domains without Redis or QueueInspector and derives TargetURL", func() {
 		past := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
 
-		// 1. Sensor: overdue Cloud Tasks row -> 404 -> FAILED; legacy Redis row untouched.
+		// 1. Both a missing Cloud task and a retired Redis task are retryable failures.
 		sensorRow := testhelpers.CreateAnalysisResult(w.DB, &db.AnalysisResult{
 			ProfileID: profileID, SessionID: "WOD-20261223-01JREC0SENSORCLOUD000000",
 			Status: "COMPLETED", AnalysisType: db.AnalysisTypeWOD,
@@ -105,7 +105,6 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			SensorVersion: 1, SensorState: db.SensorStatePending, SensorNextAttemptAt: &past,
 			SensorProcessing: db.JSONDocument(`{"request_id":"req-legacy"}`),
 		})
-		legacyUpdatedAt := legacySensor.UpdatedAt
 		transport.New(api).Get("/v2/" + sensorQueue + "/tasks/" + sanitizeCloudTaskID("sensor-lost-1")).
 			Reply(http.StatusNotFound).BodyString("{}")
 
@@ -172,8 +171,8 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		Expect(gotSensor.SensorState).To(Equal(db.SensorStateFailed))
 		Expect(string(gotSensor.SensorProcessing)).To(ContainSubstring("CLOUD_TASK_NOT_FOUND"))
 		Expect(w.DB.First(&gotLegacy, legacySensor.ID).Error).To(Succeed())
-		Expect(gotLegacy.SensorState).To(Equal(db.SensorStatePending))
-		Expect(gotLegacy.UpdatedAt).To(Equal(legacyUpdatedAt))
+		Expect(gotLegacy.SensorState).To(Equal(db.SensorStateFailed))
+		Expect(string(gotLegacy.SensorProcessing)).To(ContainSubstring(RedisQueueDisabledCode))
 
 		// Recording coordinate assertion (derived TargetURL used on cold start)
 		var coordCreateFound bool
@@ -303,11 +302,11 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		Expect(releaseDeadline).To(BeTemporally("<=", deadline))
 	})
 
-	It("leaves Redis-owned segments for their owner when no inspector is available", func() {
+	DescribeTable("fails Redis-owned analysis and fences stale deliveries when the queue is disabled", func(state string) {
 		run := testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
 			ProfileID: profileID, SessionID: "WOD-20261223-01JREC0SEGMENTS00000000",
-			Version: db.RecordingMediaVersion, State: recordingSegmentsState,
-			MergedGeneration: 10,
+			Version: db.RecordingMediaVersion, State: state,
+			MergedGeneration: 10, CoordinateUseCloudTasks: true, AnalysisAttempts: 1,
 		})
 		testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
 			RunID: run.ID, SourceGeneration: 10, PresetVersion: RecordingAnalysisPreset, State: "READY",
@@ -316,14 +315,41 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 		var current db.RecordingMediaRun
 		Expect(w.DB.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal(recordingSegmentsState))
+		Expect(current.State).To(Equal("FAILED"))
+		Expect(current.FailedStage).To(Equal("redis"))
+		Expect(current.DispatchVersion).To(Equal(run.DispatchVersion + 1))
 		Expect(transport.Requests()).To(BeEmpty())
+	},
+		Entry("segments", recordingSegmentsState),
+		Entry("an expired Redis attempt waiting for redispatch", "READY_FOR_ANALYSIS"),
+	)
+
+	It("reports a forbidden hardsub lookup while retaining the pending delivery", func() {
+		due := time.Now().UTC().Add(-time.Minute)
+		row := testhelpers.CreateAnalysisResult(w.DB, &db.AnalysisResult{
+			ProfileID: profileID, Status: "COMPLETED",
+			HardSubProcessing: enrichmentJSON(HardSubProcessing{
+				RunID: "blocked", Status: "pending", QueueBackend: "cloud_tasks", NextCheckAt: &due,
+			}),
+		})
+		transport.New(api).Get("/v2/" + hardSubQueue + "/tasks/" + sanitizeCloudTaskID("blocked")).
+			Reply(http.StatusForbidden).BodyString(`{"error":{"code":403,"message":"denied"}}`)
+		rec := postRecover(w.NewHTTPTaskHandler())
+		Expect(rec.Code).To(Equal(http.StatusInternalServerError), rec.Body.String())
+		var resp RecoverySweepResult
+		Expect(json.Unmarshal(rec.Body.Bytes(), &resp)).To(Succeed())
+		Expect(resp.FailedDomains).To(Equal([]string{"hardsub"}))
+		var got db.AnalysisResult
+		Expect(w.DB.First(&got, row.ID).Error).To(Succeed())
+		var hs HardSubProcessing
+		Expect(json.Unmarshal(got.HardSubProcessing, &hs)).To(Succeed())
+		Expect(hs.Status).To(Equal("pending"))
+		Expect(hs.NextCheckAt).To(HaveValue(BeTemporally(">", time.Now())))
 	})
 
-	It("skips legacy Redis pending hardsub, injury, and recording rows without failing the sweep", func() {
+	It("fails Redis hardsub, injury, and recording rows once without starting replacements", func() {
 		past := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
 
-		// Legacy Redis pending hardsub & injury rows are skipped when QueueInspector is nil.
 		redisHardSubRaw, err := json.Marshal(HardSubProcessing{
 			RunID: "hardsub-redis-1", Status: "pending", QueueBackend: "redis", NextCheckAt: &past,
 		})
@@ -351,13 +377,12 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			Status: "COMPLETED", AnalysisType: db.AnalysisTypeWOD,
 			InjuryProcessing: db.JSONDocument(redisInjuryRaw),
 		})
-		// Legacy Redis-owned recording run and chunk prep are also skipped cleanly inside the sweep.
 		legacyRun := testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
 			ProfileID: profileID, SessionID: "WOD-20261223-01JREC0LEGACYRUN000000",
 			Version: db.RecordingMediaVersion, State: "WAITING_PREPARATION",
 			CoordinateUseCloudTasks: false, NextAttemptAt: &past,
 		})
-		testhelpers.CreateChunkMediaPreparation(w.DB, &db.ChunkMediaPreparation{
+		prep := testhelpers.CreateChunkMediaPreparation(w.DB, &db.ChunkMediaPreparation{
 			RunID: legacyRun.ID, State: "PENDING", UseCloudTasks: false, NextAttemptAt: &past,
 		})
 
@@ -366,16 +391,27 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 
 		var gotHS, gotHSRun, gotInj db.AnalysisResult
 		Expect(w.DB.First(&gotHS, redisHardSub.ID).Error).To(Succeed())
-		Expect(string(gotHS.HardSubProcessing)).To(ContainSubstring(`"status":"pending"`))
+		var hsState, hsRunState HardSubProcessing
+		Expect(json.Unmarshal(gotHS.HardSubProcessing, &hsState)).To(Succeed())
+		Expect(hsState.Status).To(Equal("failed"))
+		Expect(hsState.SafeError).To(Equal(RedisQueueDisabledCode))
 		Expect(w.DB.First(&gotHSRun, runningHardSub.ID).Error).To(Succeed())
-		Expect(string(gotHSRun.HardSubProcessing)).To(ContainSubstring("GENERATION_TIMEOUT"))
+		Expect(json.Unmarshal(gotHSRun.HardSubProcessing, &hsRunState)).To(Succeed())
+		Expect(hsRunState.SafeError).To(Equal(RedisQueueDisabledCode))
 		Expect(w.DB.First(&gotInj, redisInjury.ID).Error).To(Succeed())
-		Expect(string(gotInj.InjuryProcessing)).To(ContainSubstring(`"status":"pending"`))
+		var injState InjuryProcessing
+		Expect(json.Unmarshal(gotInj.InjuryProcessing, &injState)).To(Succeed())
+		Expect(injState.Status).To(Equal("failed"))
+		Expect(injState.SafeError).To(Equal(RedisQueueDisabledCode))
+		Expect(postRecover(w.NewHTTPTaskHandler()).Code).To(Equal(http.StatusOK))
+		var retired db.RecordingMediaRun
+		Expect(w.DB.First(&retired, legacyRun.ID).Error).To(Succeed())
+		Expect(retired.State).To(Equal("FAILED"))
+		Expect(retired.DispatchVersion).To(Equal(legacyRun.DispatchVersion + 1))
+		var failedPrep db.ChunkMediaPreparation
+		Expect(w.DB.First(&failedPrep, prep.ID).Error).To(Succeed())
+		Expect(failedPrep.State).To(Equal("FAILED"))
 		Expect(transport.Requests()).To(BeEmpty())
-
-		// Outside a sweep, DispatchRecordingMedia must still fail explicitly on Redis-owned work.
-		err = DispatchRecordingMedia(context.Background(), w.DB, router, legacyRun.ID)
-		Expect(err).To(MatchError(ErrRedisQueueDisabled))
 	})
 
 	It("persists definite enrichment rejection saves outside a sweep even after caller cancellation", func() {
@@ -422,7 +458,9 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		cancel()
 		var gotSummary db.AnalysisResult
 		Expect(w.DB.First(&gotSummary, summaryRow.ID).Error).To(Succeed())
-		Expect(string(gotSummary.AnalysisSummary)).To(ContainSubstring(`"status":"failed"`))
+		var sumState AnalysisSummary
+		Expect(json.Unmarshal(gotSummary.AnalysisSummary, &sumState)).To(Succeed())
+		Expect(sumState.Status).To(Equal("failed"))
 
 		canceledCtx, cancel = context.WithCancel(context.Background())
 		defer cancel()
@@ -431,7 +469,9 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		})
 		var gotAgentic db.AnalysisResult
 		Expect(w.DB.First(&gotAgentic, agenticRow.ID).Error).To(Succeed())
-		Expect(string(gotAgentic.AgenticHighlightAnalysis)).To(ContainSubstring(`"status":"failed"`))
+		var agtState AgenticHighlights
+		Expect(json.Unmarshal(gotAgentic.AgenticHighlightAnalysis, &agtState)).To(Succeed())
+		Expect(agtState.Status).To(Equal("failed"))
 	})
 
 	Context("when a sensor lookup stalls", func() {
@@ -488,7 +528,7 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			Expect(rec.Code).To(Equal(http.StatusInternalServerError), rec.Body.String())
 			var result RecoverySweepResult
 			Expect(json.Unmarshal(rec.Body.Bytes(), &result)).To(Succeed())
-			Expect(result.FailedDomains).To(Equal([]string{"sensor", "recording_media", "enrichment", "hardsub", "injury"}))
+			Expect(result.FailedDomains).To(Equal([]string{"sensor", "recording_media", "enrichment", "hardsub", "injury", "legacy_redis"}))
 		})
 	})
 

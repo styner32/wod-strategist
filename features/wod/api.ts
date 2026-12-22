@@ -85,6 +85,11 @@ export async function apiClient<T = any>(
     );
     err.status = res.status;
     err.body = errorText;
+    try {
+      err.code = JSON.parse(errorText)?.error_code;
+    } catch {
+      // Some endpoints and proxies return plain text errors.
+    }
     throw err;
   }
 
@@ -100,6 +105,15 @@ export async function apiClient<T = any>(
 // ==========================================
 // API Endpoints
 // ==========================================
+
+export async function fetchLegacyProcessingEnabled(): Promise<boolean> {
+  const response = await apiClient<{ legacy_processing_enabled: boolean }>("/processing-capabilities");
+  return response.legacy_processing_enabled === true;
+}
+
+export function isFeaturePaused(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === "FEATURE_PAUSED";
+}
 
 export interface UploadResult {
   taskId: string;

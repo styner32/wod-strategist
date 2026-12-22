@@ -56,8 +56,11 @@ func (w *Worker) checkCloudSegment(ctx context.Context, run db.RecordingMediaRun
 	if exists || err != nil {
 		next = time.Now().UTC().Add(recordingCloudCheckDelay)
 	}
-	_, err = w.updateSegmentCheck(ctx, run, prepID, index, checkAt, next)
-	return err
+	_, updateErr := w.updateSegmentCheck(ctx, run, prepID, index, checkAt, next)
+	if isPermanentCloudTaskLookupError(err) {
+		return errors.Join(err, updateErr)
+	}
+	return updateErr
 }
 
 // A zero previous time reserves a new window. A zero next time means a

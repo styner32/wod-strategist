@@ -231,7 +231,12 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		}
 		expire()
 		lookup(terminalStatus)
-		Expect(w.recoverCloudChunkAnalysis(ctx)).To(Succeed())
+		err := w.recoverCloudChunkAnalysis(ctx)
+		if terminalStatus == http.StatusForbidden {
+			Expect(err).To(MatchError(ContainSubstring("403")))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
 		kick()
 		Expect(load().AICheckAt).To(BeNil())
 		Expect(load().AIExecutionBackend).To(BeEmpty())
@@ -571,6 +576,19 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Entry("on completion", true),
 		Entry("on failure", false),
 	)
+
+	It("rejects a Redis delivery that arrives after its parent retired", func() {
+		Expect(w.DB.Model(&chunk).Update("ai_use_cloud_tasks", false).Error).To(Succeed())
+		Expect(w.DB.Model(&db.RecordingMediaRun{}).Where("id = ?", chunk.RunID).
+			Updates(map[string]any{"state": "FAILED", "failed_stage": "redis"}).Error).To(Succeed())
+		payload, err := recordingChunkInput(chunk)
+		Expect(err).NotTo(HaveOccurred())
+		task := asynq.NewTask(TypeChunkAnalysisWithSession, recordingJSON(payload))
+		Expect(w.HandleChunkAnalysisWithSessionTask(ctx, task)).To(Succeed())
+		Expect(load().AIExecutionBackend).To(BeEmpty())
+		Expect(results()).To(BeEmpty())
+		Expect(transport.Requests()).To(BeEmpty())
+	})
 
 	It("keeps a Redis-owned chunk on Asynq after cloud routing is enabled", func() {
 		chunk.AIUseCloudTasks = false

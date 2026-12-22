@@ -62,6 +62,7 @@ func SetupRouter(appEnv string, allowedOrigins []string,
 		protected.DELETE("/auth/account", authCtl.DeleteAccount)
 	}
 
+	protected.GET("/processing-capabilities", ctl.GetProcessingCapabilities)
 	protected.POST("/upload-url", ctl.CreateUploadURL)
 	protected.POST("/upload-complete", ctl.CompleteUpload)
 	protected.POST("/upload", ctl.Upload)

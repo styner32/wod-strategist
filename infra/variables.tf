@@ -200,7 +200,7 @@ variable "prepare_analysis_job_enabled" {
 }
 
 variable "enable_redis_fallback" {
-  description = "Inject REDIS_URL into api and worker_http. Set to false only after all 14 Cloud Tasks types and both media Jobs are enabled."
+  description = "Run the Redis worker pool and inject REDIS_URL into api and worker_http. Disabling retires unfinished Redis work and requires all Cloud Tasks types and both media Jobs."
   type        = bool
   default     = true
   nullable    = false

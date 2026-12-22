@@ -383,6 +383,46 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(err).NotTo(HaveOccurred())
 			Expect(scheduled).To(BeEmpty())
 		}
+		It("retires a Redis run before a manual retry and transfers only owned upload cleanup to Cloud Tasks", func() {
+			w.QueueClient.(*RoutingQueueClient).fallback = nil
+			now := time.Now().UTC()
+			legacy := AgenticHighlights{
+				RunID: "redis-run", Status: "running", UpdatedAt: now, ExecutionBackend: "redis",
+				Fingerprint: agenticFingerprint(a), FileName: "files/owned", OwnedUpload: true,
+				Items: []AgenticHighlight{{Status: "completed"}, {Status: "running", StartedAt: &now}},
+			}
+			Expect(conn.Model(&a).UpdateColumns(map[string]any{
+				"analysis_summary": enrichmentJSON(AnalysisSummary{
+					RunID: "redis-summary", Status: "running", Fingerprint: summaryFingerprint(a, "wod"),
+				}),
+				"agentic_highlight_analysis": enrichmentJSON(legacy),
+			}).Error).To(Succeed())
+			create(http.StatusOK)
+			_, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, true)
+			Expect(err).To(MatchError(ErrEnrichmentCleanupPending))
+			s, b := load()
+			Expect(s.Status).To(Equal("failed"))
+			Expect(b.Status).To(Equal("failed"))
+			Expect(b.Items[0].Status).To(Equal("completed"))
+			Expect(b.Items[1].Status).To(Equal("failed"))
+			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-redis-run-cleanup-0"))
+			saved, err := w.saveAgenticState(ctx, a, legacy, true)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(saved).To(BeFalse())
+			transport.New(base).Delete("/v1beta/files/owned").Reply(http.StatusOK).BodyString("{}")
+			deliver(TypeAnalysisEnrichment, legacy.RunID, "cleanup", 0)
+			_, b = load()
+			Expect(b.CleanupPending).To(BeFalse())
+			Expect(b.OwnedUpload).To(BeFalse())
+			create(http.StatusOK)
+			retry, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, true)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(retry).NotTo(Equal(legacy.RunID))
+			s, b = load()
+			Expect(s.Status).To(Equal("failed"))
+			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-" + retry + "-prepare-0"))
+			expectNoRedis()
+		})
 		It("pins the run across rollback and delivers each reserved phase once before the final summary", func() {
 			create(http.StatusOK)
 			run := start()

@@ -48,7 +48,11 @@ jest.mock("expo-file-system", () => ({
 }));
 
 const mockProcessWorkoutVideo = jest.fn();
+const mockFetchLegacyProcessingEnabled = jest.fn();
+jest.mock("@/features/i18n", () => ({ t: (key: string) => key }));
 jest.mock("@/features/wod/api", () => ({
+  fetchLegacyProcessingEnabled: () => mockFetchLegacyProcessingEnabled(),
+  isFeaturePaused: (error: { code?: string }) => error?.code === "FEATURE_PAUSED",
   processWorkoutVideo: (...args: any[]) => mockProcessWorkoutVideo(...args),
 }));
 
@@ -88,6 +92,7 @@ describe("useVideoQueue", () => {
     // Reset store between tests
     useVideoQueue.setState({ items: [] });
     jest.clearAllMocks();
+    mockFetchLegacyProcessingEnabled.mockResolvedValue(true);
     mockFileDelete.mockClear();
     mockFileMove.mockReset().mockResolvedValue(undefined);
     mockFileCopy.mockReset().mockResolvedValue(undefined);
@@ -206,6 +211,19 @@ describe("useVideoQueue", () => {
   });
 
   describe("startUpload", () => {
+    it.each(["ENCODED", "UPLOADED"] as const)("preserves %s files and skips paused uploads", async status => {
+      mockFetchLegacyProcessingEnabled.mockResolvedValue(false);
+      const item: VideoItem = {
+        ...defaultMetadata, id: "paused", status, progress: 1, createdAt: Date.now(), gallerySaved: false,
+        rawUri: "file:///raw/video.mp4", compressedUri: "file:///compressed/video.mp4",
+      };
+      useVideoQueue.setState({ items: [item] });
+      getStore().startUpload(item.id);
+      await waitFor(() => expect(getItems()[0]).toMatchObject({ ...item, error: "upload.unavailable" }));
+      expect(mockProcessWorkoutVideo).not.toHaveBeenCalled();
+      expect(mockFileDelete).not.toHaveBeenCalled();
+    });
+
     it("should transition ENCODED → UPLOADING → UPLOADED", async () => {
       const item: VideoItem = {
         id: "test_upload_1",

@@ -220,7 +220,8 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
   }
 
   scaling {
-    manual_instance_count = 1
+    # Stop Redis consumers when HTTP recovery retires their persisted work.
+    manual_instance_count = var.enable_redis_fallback ? 1 : 0
   }
 
   template {

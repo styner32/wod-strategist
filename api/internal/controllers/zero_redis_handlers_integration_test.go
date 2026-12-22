@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -21,6 +22,39 @@ import (
 	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 )
+
+var _ = Describe("GET /api/v1/processing-capabilities", func() {
+	const path = "/api/v1/processing-capabilities"
+
+	BeforeEach(func() { resetControllerTestState() })
+
+	It("requires authentication", func() {
+		router := newTestRouter(controllers.Config{})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		Expect(rec.Code).To(Equal(http.StatusUnauthorized))
+	})
+
+	DescribeTable("reports whether direct upload and legacy processing are available", func(enabled bool) {
+		var fallback worker.QueueClient
+		if enabled {
+			client := testhelpers.NewQueueClient()
+			DeferCleanup(client.Close)
+			fallback = client
+		}
+		router := newTestRouter(controllers.Config{
+			QueueClient: worker.NewRoutingQueueClient(fallback, nil, worker.CloudTasksConfig{}),
+		})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodGet, path, ""))
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		Expect(rec.Header().Get("Cache-Control")).To(Equal("no-store"))
+		Expect(decodeMapBody(rec)["legacy_processing_enabled"]).To(Equal(enabled))
+	},
+		Entry("with Redis", true),
+		Entry("without Redis", false),
+	)
+})
 
 var _ = Describe("Zero-Redis controller guards", func() {
 	const (
@@ -69,6 +103,7 @@ var _ = Describe("Zero-Redis controller guards", func() {
 			SessionID:       zeroRedisSessionID,
 			ProfileID:       profile.ID,
 			Status:          "COMPLETED",
+			FilePath:        "gs://test-bucket/completed.mp4",
 			ExerciseType:    "Air Squat",
 			Output:          "original chunk output",
 			ObservedSignals: `{"movement":"Air Squat"}`,
@@ -217,8 +252,10 @@ var _ = Describe("Zero-Redis controller guards", func() {
 			},
 		},
 		{
-			name:             "POST /sessions/:id/chunks/:cid/reanalyses",
-			path:             func() string { return fmt.Sprintf("/api/v1/sessions/%s/chunks/%d/reanalyses", zeroRedisSessionID, chunk.ID) },
+			name: "POST /sessions/:id/chunks/:cid/reanalyses",
+			path: func() string {
+				return fmt.Sprintf("/api/v1/sessions/%s/chunks/%d/reanalyses", zeroRedisSessionID, chunk.ID)
+			},
 			wrongOwnerStatus: http.StatusNotFound,
 			makeRequest: func(user *db.User) *http.Request {
 				path := fmt.Sprintf("/api/v1/sessions/%s/chunks/%d/reanalyses", zeroRedisSessionID, chunk.ID)
@@ -273,7 +310,7 @@ var _ = Describe("Zero-Redis controller guards", func() {
 			rec = httptest.NewRecorder()
 			router.ServeHTTP(rec, ep.makeRequest(&owner))
 			Expect(rec.Code).To(Equal(http.StatusConflict), ep.name+": "+rec.Body.String())
-			Expect(decodeMapBody(rec)["error_code"]).To(Equal("SESSION_PROCESSING_CANCELLED"), ep.name)
+			Expect(decodeMapBody(rec)["error_code"]).To(Equal("SESSION_ARCHIVED"), ep.name)
 			Expect(dbConn.Model(&analysis).UpdateColumn("archived_at", nil).Error).To(Succeed())
 
 			By(ep.name + " returns 409 FEATURE_PAUSED on active session with no side effects")
@@ -313,8 +350,136 @@ var _ = Describe("Zero-Redis controller guards", func() {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodGet, path, "", &owner))
 			Expect(rec.Code).To(Equal(http.StatusOK), path+": "+rec.Body.String())
+			if path == fmt.Sprintf("/api/v1/sessions/%s/reanalyses", zeroRedisSessionID) {
+				var response controllers.ListSessionReanalysesResponse
+				Expect(json.Unmarshal(rec.Body.Bytes(), &response)).To(Succeed())
+				Expect(response.Readiness.CanCreate).To(BeFalse())
+				Expect(response.Readiness.BlockedReason).To(ContainSubstring("paused"))
+			}
 		}
 	})
+
+	It("moves a failed Redis analysis onto Cloud coordination exactly once on manual retry", func() {
+		run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
+			ProfileID: profile.ID, SessionID: zeroRedisSessionID, ManifestHash: "sealed",
+			Version: db.RecordingMediaVersion, State: "FAILED", FailedStage: "analysis",
+			MergedObject: "merged.mp4", MergedGeneration: 22, DispatchVersion: 2,
+			AnalysisDispatched: true, AnalysisAttempts: 1, VideoAnalysisExecutionBackend: "redis",
+		})
+		testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceGeneration: run.MergedGeneration, SourceObject: run.MergedObject,
+			State: "READY", PresetVersion: worker.RecordingAnalysisPreset, OutputGeneration: 33, OutputObject: "prepared.mp4",
+		})
+		Expect(dbConn.Model(&analysis).UpdateColumn("status", "FAILED").Error).To(Succeed())
+		transport.New("https://cloudtasks.googleapis.com").Post(coordEndpoint).Reply(http.StatusOK).BodyString("{}")
+		body := fmt.Sprintf(`{"session_id":%q,"profile_id":%d}`, zeroRedisSessionID, profile.ID)
+		for range 2 {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodPost, "/api/v1/retry-analysis", body, &owner))
+			Expect(rec.Code).To(Equal(http.StatusAccepted), rec.Body.String())
+		}
+		var got db.RecordingMediaRun
+		Expect(dbConn.First(&got, run.ID).Error).To(Succeed())
+		Expect(got.State).To(Equal("READY_FOR_ANALYSIS"))
+		Expect(got.CoordinateUseCloudTasks).To(BeTrue())
+		Expect(got.CoordinateSeq).To(Equal(int64(1)))
+		Expect(got.AnalysisDispatched).To(BeFalse())
+		Expect(got.AnalysisAttempts).To(BeZero())
+		Expect(got.VideoAnalysisExecutionBackend).To(BeEmpty())
+		Expect(transport.Requests()).To(HaveLen(1))
+	})
+
+	It("keeps a retired run blocked through batch cleanup and only replays missing receipts", func() {
+		run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
+			ProfileID: profile.ID, SessionID: zeroRedisSessionID, ManifestHash: "sealed",
+			Version: db.RecordingMediaVersion, State: "FAILED", FailedStage: "redis",
+			MergedObject: "merged.mp4", MergedGeneration: 22, DispatchVersion: 2,
+		})
+		completed := testhelpers.CreateRecordingChunk(dbConn, &db.RecordingChunk{
+			RunID: run.ID, SourceURI: chunk.FilePath, AIDispatched: true, AIExecutionBackend: "redis",
+		})
+		lost := testhelpers.CreateRecordingChunk(dbConn, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{RunID: run.ID, ChunkID: completed.ID, State: "READY"})
+		prep := testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceGeneration: run.MergedGeneration, SourceObject: run.MergedObject,
+			State: "READY", PresetVersion: worker.RecordingAnalysisPreset, OutputGeneration: 33, OutputObject: "prepared.mp4",
+			Pass2Cleanup: db.NullableJSONDocument(`[{"Jobs":[]}]`),
+		})
+		Expect(dbConn.Model(&analysis).UpdateColumn("status", "FAILED").Error).To(Succeed())
+		body := fmt.Sprintf(`{"session_id":%q,"profile_id":%d}`, zeroRedisSessionID, profile.ID)
+		retry := func() int {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodPost, "/api/v1/retry-analysis", body, &owner))
+			return rec.Code
+		}
+		status := func() *controllers.ChunkPreparationStatus {
+			GinkgoHelper()
+			rec := httptest.NewRecorder()
+			path := fmt.Sprintf("/api/v1/sessions/%s/analysis?profile_id=%d", zeroRedisSessionID, profile.ID)
+			router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodGet, path, "", &owner))
+			Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+			var response controllers.SessionAnalysisResponse
+			Expect(json.Unmarshal(rec.Body.Bytes(), &response)).To(Succeed())
+			Expect(response.ChunkPreparation).NotTo(BeNil())
+			return response.ChunkPreparation
+		}
+		Expect(status().RetryPending).To(BeTrue())
+		Expect(retry()).To(Equal(http.StatusConflict))
+		Expect(dbConn.Model(&prep).UpdateColumn("pass2_cleanup", nil).Error).To(Succeed())
+		Expect(status().CanRetry).To(BeTrue())
+		Expect(transport.Requests()).To(BeEmpty())
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/projects/test/locations/as/queues/chunk-analysis/tasks").
+			Reply(http.StatusOK).BodyString("{}")
+		transport.New("https://cloudtasks.googleapis.com").Post(coordEndpoint).Reply(http.StatusOK).BodyString("{}")
+		Expect(retry()).To(Equal(http.StatusAccepted))
+		Expect(transport.Verify()).To(Succeed())
+		Expect(len(transport.Requests())).To(Equal(2))
+		var saved, restarted db.RecordingChunk
+		Expect(dbConn.First(&saved, completed.ID).Error).To(Succeed())
+		Expect(saved.AIExecutionBackend).To(Equal("redis"))
+		Expect(saved.AIDispatchVersion).To(Equal(completed.AIDispatchVersion))
+		Expect(dbConn.First(&restarted, lost.ID).Error).To(Succeed())
+		Expect(restarted.AIUseCloudTasks).To(BeTrue())
+		Expect(restarted.AICheckAt).NotTo(BeNil())
+		Expect(restarted.AIDispatchVersion).To(Equal(lost.AIDispatchVersion + 1))
+	})
+
+	DescribeTable("reassigns a retired Redis video preparation only on explicit retry", func(size int64, backend, endpoint string) {
+		run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
+			ProfileID: profile.ID, SessionID: zeroRedisSessionID, ManifestHash: "sealed",
+			Version: db.RecordingMediaVersion, State: "FAILED", FailedStage: "redis",
+			MergedObject: "merged.mp4", MergedGeneration: 22, MergedBytes: size,
+		})
+		prep := testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceGeneration: run.MergedGeneration, SourceObject: run.MergedObject,
+			State: "FAILED", Backend: db.MergeBackendRedis, PresetVersion: worker.RecordingAnalysisPreset,
+			Attempts: 2, DispatchVersion: 3, ExecutionBackend: "redis",
+		})
+		Expect(dbConn.Model(&analysis).UpdateColumn("status", "FAILED").Error).To(Succeed())
+		body := fmt.Sprintf(`{"session_id":%q,"profile_id":%d}`, zeroRedisSessionID, profile.ID)
+		post := func(path string) {
+			GinkgoHelper()
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodPost, path, body, &owner))
+			Expect(rec.Code).To(Equal(http.StatusAccepted), rec.Body.String())
+		}
+		post("/api/v1/merge-chunks")
+		Expect(transport.Requests()).To(BeEmpty())
+		transport.New("https://cloudtasks.googleapis.com").Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+		post("/api/v1/retry-analysis")
+		Expect(transport.Verify()).To(Succeed())
+		Expect(len(transport.Requests())).To(Equal(1))
+		var updated db.AnalysisVideoPreparation
+		Expect(dbConn.First(&updated, prep.ID).Error).To(Succeed())
+		Expect(updated.State).To(Equal("PENDING"))
+		Expect(updated.Backend).To(Equal(backend))
+		Expect(updated.ExecutionBackend).To(BeEmpty())
+		Expect(updated.Attempts).To(BeZero())
+		Expect(updated.DispatchVersion).To(Equal(prep.DispatchVersion + 1))
+	},
+		Entry("small video", int64(1000<<20), "cloud_tasks", "/v2/projects/test/locations/as/queues/prepare-analysis/tasks"),
+		Entry("oversized video", int64(1000<<20)+1, db.MergeBackendCloudRunJobs, coordEndpoint),
+	)
 
 	It("keeps recording v1 POST /retry-analysis working via Cloud Tasks without Redis", func() {
 		run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{

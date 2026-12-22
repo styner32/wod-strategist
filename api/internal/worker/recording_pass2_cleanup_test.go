@@ -57,8 +57,8 @@ var _ = Describe("cleanupStoppedPass2Batches", Ordered, ContinueOnFailure, func(
 		ctx := context.Background()
 		mockJob("batches/live", "JOB_STATE_RUNNING")
 		transport.New(testGeminiBaseURL).Post("/v1beta/batches/live:cancel").Reply(http.StatusOK).BodyString("{}")
-		w.cleanupStoppedPass2Batches(ctx)
-		w.cleanupStoppedPass2Batches(ctx)
+		Expect(w.cleanupStoppedPass2Batches(ctx)).To(Succeed())
+		Expect(w.cleanupStoppedPass2Batches(ctx)).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(2))
 		var pending db.AnalysisVideoPreparation
 		Expect(conn.First(&pending, prep.ID).Error).To(Succeed())
@@ -75,6 +75,15 @@ var _ = Describe("cleanupStoppedPass2Batches", Ordered, ContinueOnFailure, func(
 		Expect([]byte(updated.Pass2Checkpoint)).To(MatchJSON([]byte(prep.Pass2Checkpoint)))
 	})
 
+	It("reports a failed poll and retains the stopped job for the next sweep", func() {
+		transport.New(testGeminiBaseURL).Get("/v1beta/batches/live").
+			Reply(http.StatusForbidden).BodyString(`{"error":{"code":403,"message":"denied"}}`)
+		Expect(w.cleanupStoppedPass2Batches(context.Background())).To(MatchError(ContainSubstring("poll stopped Pass 2 job")))
+		var pending db.AnalysisVideoPreparation
+		Expect(conn.First(&pending, prep.ID).Error).To(Succeed())
+		Expect(string(pending.Pass2Cleanup)).To(ContainSubstring("batches/live"))
+	})
+
 	It("cancels siblings despite a failed cancel and leaves a new run's batch intact", func() {
 		ctx := context.Background()
 		var state pass2BatchState
@@ -86,7 +95,7 @@ var _ = Describe("cleanupStoppedPass2Batches", Ordered, ContinueOnFailure, func(
 		transport.New(testGeminiBaseURL).Post("/v1beta/batches/sibling:cancel").Reply(http.StatusOK).BodyString("{}")
 		transport.New(testGeminiBaseURL).Post("/v1beta/batches/live:cancel").
 			Reply(http.StatusServiceUnavailable).BodyString(`{"error":{"code":503,"message":"busy"}}`)
-		w.cleanupStoppedPass2Batches(ctx)
+		Expect(w.cleanupStoppedPass2Batches(ctx)).To(MatchError(ContainSubstring("cancel stopped Pass 2 job")))
 		Expect(transport.Verify()).To(Succeed())
 		var stopped db.AnalysisVideoPreparation
 		Expect(conn.First(&stopped, prep.ID).Error).To(Succeed())

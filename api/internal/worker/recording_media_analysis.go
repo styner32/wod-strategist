@@ -57,11 +57,17 @@ func recordingDelivery(state string) recordingAnalysisDelivery {
 	}
 }
 
+// An expired Redis analysis may return to READY_FOR_ANALYSIS with the original
+// attempt count. Only manual retry resets that ownership evidence.
+func freshRecordingAnalysis(run db.RecordingMediaRun) bool {
+	return run.VideoAnalysisExecutionBackend == "" && run.AnalysisAttempts == 0
+}
+
 // Commit the initial cloud handoff before making the remote request. A second
 // coordinator with a stale snapshot cannot switch owners or issue another task.
 func (w *Worker) dispatchInitialRecordingAnalysis(ctx context.Context, p VideoAnalysisPayload, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) error {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	cloud := run.VideoAnalysisExecutionBackend == "" && run.AnalysisAttempts == 0 && router.RoutesToCloudTasks(TypeVideoAnalysis)
+	cloud := freshRecordingAnalysis(run) && router.RoutesToCloudTasks(TypeVideoAnalysis)
 	if cloud {
 		run.State = recordingCloudAnalysisState
 	}

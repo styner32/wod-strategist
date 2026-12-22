@@ -150,10 +150,14 @@ func (w *Worker) recoverCloudRecordingAnalysis(ctx context.Context, run db.Recor
 	if !exists && err == nil {
 		return w.failCloudRecordingAnalysis(ctx, run, prep.ID)
 	}
-	return w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+	updateErr := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
 		Where("id = ? AND state = ? AND dispatch_version = ?", run.ID, run.State, run.DispatchVersion).
 		Where(map[string]any{column: *checkAt}).
 		UpdateColumn(column, time.Now().UTC().Add(recordingCloudCheckDelay)).Error
+	if isPermanentCloudTaskLookupError(err) {
+		return errors.Join(err, updateErr)
+	}
+	return updateErr
 }
 
 func (w *Worker) failCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, prepID uint) error {

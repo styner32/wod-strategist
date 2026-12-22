@@ -91,6 +91,19 @@ it("saves effort and refreshes the 7/28-day comparison", async () => {
   expect(historyApi.getWODTrainingLoad).toHaveBeenCalledTimes(2);
   await act(() => tree.unmount());client.clear();
 });
+it("allows effort changes but hides both WOD reanalysis actions when creation is paused", async () => {
+  (historyApi.listSessionReanalyses as jest.Mock).mockResolvedValue({
+    runs: [], readiness: { can_create: false, blocked_reason: "재분석 일시 중지" },
+  });
+  const { tree, client } = await mount();
+  const labels = tree.root.findAllByType("button").map((node: any) => node.children.join(""));
+  expect(labels).toContain("Effort 저장");
+  expect(labels).not.toContain("시작 수정 후 재평가");
+  expect(labels).not.toContain("자동 추정 복원");
+  expect(JSON.stringify(tree.toJSON())).toContain("재분석 일시 중지");
+  await act(() => tree.unmount());
+  client.clear();
+});
 it("corrects from the original player and automatically applies the completed candidate once", async () => {
   (historyApi.createSessionReanalysis as jest.Mock).mockResolvedValue({ run_id: 17 });
   (historyApi.getSessionReanalysis as jest.Mock).mockResolvedValue({ id: 17, status: "COMPLETED" });

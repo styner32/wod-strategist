@@ -13,7 +13,7 @@ import (
 )
 
 // Pin the queue to the run in the outbox transaction. Existing pending rows
-// without a Cloud Task ID stay with the original Redis enrichment handler.
+// without a Cloud Task ID belong to Redis until it is disabled.
 func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *SummaryContent) AnalysisSummary {
 	s := AnalysisSummary{
 		Status: "pending", RunID: uuid.NewString(), Fingerprint: fingerprint,
@@ -26,8 +26,8 @@ func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *
 	return s
 }
 
-// Both outboxes reserve one CreateTask before releasing the row lock. After
-// an ambiguous result or a crash, only look up the reserved name. A definite
+// Each publisher reserves one CreateTask under its own row lock. After an
+// ambiguous result or a crash, only look up the reserved name. A definite
 // rejection or missing task ends the delivery; RPC errors also fail the sweep.
 func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id string, p enrichmentTask, lookup bool) (bool, error) {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)

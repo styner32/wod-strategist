@@ -216,7 +216,12 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Expect(conn.Model(&prep).Update("cloud_task_check_at", past).Error).To(Succeed())
 		ctTransport.New("https://cloudtasks.googleapis.com").Get(testPrepareAnalysisQueuePath + "/" + taskID).
 			Reply(lookupCode).BodyString("{}")
-		Expect(w.recoverCloudPrepareAnalysis(ctx)).To(Succeed())
+		err := w.recoverCloudPrepareAnalysis(ctx)
+		if lookupCode == http.StatusForbidden {
+			Expect(err).To(MatchError(ContainSubstring("403")))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
 		Expect(ctTransport.Verify()).To(Succeed())
 
 		Expect(conn.First(&prep, prep.ID).Error).To(Succeed())

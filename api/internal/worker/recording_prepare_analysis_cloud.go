@@ -22,7 +22,7 @@ const (
 	prepareAnalysisCheckDelay   = 2 * time.Minute
 )
 
-func selectPrepareAnalysisBackend(mergedBytes int64, queue QueueClient, jobEnabled bool) string {
+func SelectPrepareAnalysisBackend(mergedBytes int64, queue QueueClient, jobEnabled bool) string {
 	if mergedBytes > maxAnalysisVideoSizeBytes {
 		if jobEnabled {
 			return db.MergeBackendCloudRunJobs
@@ -185,6 +185,9 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 			continue
+		}
+		if lookupErr != nil {
+			errs = append(errs, fmt.Errorf("lookup %s: %w", id, lookupErr))
 		}
 		parentFailed, err := failCloudPrepareAnalysisDelivery(w.DB.WithContext(ctx), p, prep.CloudTaskCheckAt)
 		if err != nil {

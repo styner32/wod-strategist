@@ -344,7 +344,12 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		Expect(w.DB.Model(&prep).Update("cloud_task_check_at", time.Now().Add(-time.Second)).Error).To(Succeed())
 		route(transport)
 		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(taskID)).Reply(status).BodyString("{}")
-		w.recoverRecordingMedia(ctx)
+		err := w.recoverRecordingMediaOnce(ctx)
+		if status == http.StatusForbidden {
+			Expect(err).To(MatchError(ContainSubstring("403")))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
 		w.recoverRecordingMedia(ctx)
 		Expect(load().State).To(Equal(want))
 		Expect(transport.Requests()).To(HaveLen(2))

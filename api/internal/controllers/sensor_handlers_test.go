@@ -342,6 +342,26 @@ var _ = Describe("Sensor Handlers", func() {
 			Expect(resp.State).To(Equal(db.SensorStateNone))
 			Expect(resp.Version).To(Equal("0"))
 		})
+
+		It("allows manual processing even if a retired Redis task was on its last attempt", func() {
+			testhelpers.CreateAnalysisResultWithSession(dbConn, &db.AnalysisResult{
+				SessionID: validSessionID, ProfileID: profile.ID, Status: "COMPLETED",
+				SensorVersion: 1, SensorState: db.SensorStateFailed,
+				SensorProcessing: db.JSONDocument(`{
+					"request_id":"upload-1", "object_name":"sensor.ndjson", "target_generation":"123",
+					"attempts":5, "last_error_code":"REDIS_QUEUE_DISABLED"
+				}`),
+			})
+			path := fmt.Sprintf("/api/v1/sessions/%s/sensor-status?profile_id=%d", validSessionID, profile.ID)
+			req := newAuthorizedJSONRequest(http.MethodGet, path, "", &user)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			Expect(w.Code).To(Equal(http.StatusOK))
+			var resp controllers.SensorStatusResponse
+			Expect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())
+			Expect(resp.LastErrorCode).To(HaveValue(Equal(worker.RedisQueueDisabledCode)))
+			Expect(resp.Retryable).To(BeTrue())
+		})
 	})
 
 	Context("POST /api/v1/sessions/:session_id/sensor-complete", func() {

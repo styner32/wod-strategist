@@ -35,18 +35,69 @@ func (p enrichmentTask) cleanupDelay() time.Duration {
 	return time.Duration(p.Index) * time.Minute
 }
 
+func (p enrichmentTask) matchesAgentic(b AgenticHighlights) bool {
+	if p.RunID != b.RunID {
+		return false
+	}
+	switch p.Phase {
+	case "prepare":
+		return b.Status == "pending"
+	case "highlight":
+		return b.Status == "running" && p.Index >= 0 && p.Index < len(b.Items) && b.Items[p.Index].Status == "pending"
+	case "cleanup":
+		return b.CleanupPending && !activeEnrichment(b.Status) && p.Index == b.CleanupAttempts && b.CleanupStartedAt == nil
+	}
+	return false
+}
+
+func (d agenticCloudDispatch) due(p enrichmentTask, now time.Time) bool {
+	return d.TaskID != p.cloudTaskID() || !now.Before(d.CheckAt)
+}
+
 func (d *agenticCloudDispatch) reserve(p enrichmentTask, now time.Time) *agenticDelivery {
-	id := p.cloudTaskID()
-	lookup := d.TaskID == id
-	if lookup && now.Before(d.CheckAt) {
+	if !d.due(p, now) {
 		return nil
 	}
+	id := p.cloudTaskID()
+	lookup := d.TaskID == id
 	d.TaskID = id
 	d.CheckAt = now.Add(2 * time.Minute)
 	if !lookup {
 		d.CheckAt = d.CheckAt.Add(p.cleanupDelay())
 	}
 	return &agenticDelivery{task: p, lookup: lookup}
+}
+
+// A summary RPC may have consumed the sweep deadline or let another publisher
+// advance this run. Reserve only after that RPC and recheck the phase under lock.
+func (w *Worker) dispatchCloudAgentic(ctx context.Context, p enrichmentTask) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var delivery *agenticDelivery
+	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var a db.AnalysisResult
+		if err := tx.Select("id, archived_at, output, highlight_segments, agentic_highlight_analysis").
+			Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
+			return err
+		}
+		_, b := decodeEnrichment(a)
+		if b.CloudDispatch == nil || !p.matchesAgentic(b) {
+			return nil
+		}
+		if p.Phase != "cleanup" && (a.ArchivedAt != nil || b.Fingerprint != agenticFingerprint(a)) {
+			return nil
+		}
+		delivery = b.CloudDispatch.reserve(p, time.Now().UTC())
+		if delivery == nil {
+			return nil
+		}
+		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
+	})
+	if err != nil || delivery == nil {
+		return err
+	}
+	return w.publishCloudAgentic(ctx, *delivery)
 }
 
 func (w *Worker) publishCloudAgentic(ctx context.Context, delivery agenticDelivery) error {

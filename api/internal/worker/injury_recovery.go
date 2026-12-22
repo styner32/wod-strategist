@@ -30,31 +30,35 @@ func (w *Worker) RunInjuryRecovery(ctx context.Context) {
 
 func (w *Worker) recoverInjuryAnalyses(ctx context.Context) error {
 	// Keep the active-state predicate in sync with idx_analysis_results_injury_open (migration 82).
-	// Skip uninspectable legacy Redis pending rows when QueueInspector is absent.
+	redisDisabled := RedisQueueDisabled(recordingBaseQueue(w.QueueClient))
 	query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
 		Select("id, archived_at, injury_processing").
 		Where("injury_processing->>'status' IN ('pending', 'running')").
-		Where("(injury_processing->>'next_check_at')::timestamptz <= ?", time.Now()).
-		Where("archived_at IS NOT NULL OR injury_processing->>'status' = 'running' OR ? OR injury_processing->>'queue_backend' = 'cloud_tasks'", w.QueueInspector != nil)
+		Where("(injury_processing->>'next_check_at')::timestamptz <= ? OR (? AND COALESCE(injury_processing->>'queue_backend', '') IN ('', 'redis'))", time.Now(), redisDisabled).
+		Where("archived_at IS NOT NULL OR injury_processing->>'status' = 'running' OR ? OR injury_processing->>'queue_backend' = 'cloud_tasks'", redisDisabled || w.QueueInspector != nil)
 	return scanRecoveryPages(ctx, query, func(a db.AnalysisResult) uint { return a.ID }, func(analysis db.AnalysisResult) error {
 		var run InjuryProcessing
 		if err := json.Unmarshal(analysis.InjuryProcessing, &run); err != nil {
 			w.logger.Warn("Skipping unreadable injury_processing state", zap.Uint("analysis_id", analysis.ID), zap.Error(err))
 			return nil
 		}
+		var lookupErr error
 		run.NextCheckAt = nil
 		switch {
 		case analysis.ArchivedAt != nil:
 			run.Status, run.SafeError = "failed", "SESSION_ARCHIVED"
+		case redisDisabled && (run.QueueBackend == "" || run.QueueBackend == "redis"):
+			run.Status, run.SafeError = "failed", RedisQueueDisabledCode
 		case run.Status == "pending":
-			exists, err := w.injuryTaskExists(ctx, run)
-			if err != nil {
-				w.logger.Warn("Injury task lookup failed", zap.String("run_id", run.RunID), zap.Error(err))
+			var exists bool
+			exists, lookupErr = w.injuryTaskExists(ctx, run)
+			if lookupErr != nil {
+				w.logger.Warn("Injury task lookup failed", zap.String("run_id", run.RunID), zap.Error(lookupErr))
 			}
 			switch {
-			case run.QueueBackend == "cloud_tasks" && isPermanentCloudTaskLookupError(err):
+			case run.QueueBackend == "cloud_tasks" && isPermanentCloudTaskLookupError(lookupErr):
 				run.Status, run.SafeError = "failed", "DELIVERY_LOOKUP_FAILED"
-			case exists || err != nil:
+			case exists || lookupErr != nil:
 				next := time.Now().UTC().Add(injuryCheckDelay).Truncate(time.Microsecond)
 				run.NextCheckAt = &next
 			default:
@@ -66,7 +70,7 @@ func (w *Worker) recoverInjuryAnalyses(ctx context.Context) error {
 		// Queue lookup runs outside the transaction; a claim, retry, or completion wins.
 		saveQuery := w.DB.WithContext(ctx).Model(&analysis).
 			Where("injury_processing = ?", analysis.InjuryProcessing)
-		return saveInjuryProcessing(saveQuery, run)
+		return errors.Join(lookupErr, saveInjuryProcessing(saveQuery, run))
 	})
 }
 

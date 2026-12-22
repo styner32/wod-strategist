@@ -58,6 +58,7 @@ type AnalysisSummary struct {
 	Result           *SummaryContent `json:"result,omitempty"`
 	LastSuccess      *SummaryContent `json:"last_success,omitempty"`
 	Error            string          `json:"error,omitempty"`
+	ErrorCode        string          `json:"error_code,omitempty"`
 	AgenticRunID     string          `json:"agentic_run_id,omitempty"`
 	Succeeded        int             `json:"succeeded"`
 	Failed           int             `json:"failed"`
@@ -105,6 +106,7 @@ type AgenticHighlights struct {
 	Resolution       string             `json:"resolution"`
 	PromptVersion    string             `json:"prompt_version"`
 	Error            string             `json:"error,omitempty"`
+	ErrorCode        string             `json:"error_code,omitempty"`
 	// Kept in DB for shared upload and crash cleanup, stripped from public DTO.
 	FileURI            string                `json:"file_uri,omitempty"`
 	FileName           string                `json:"file_name,omitempty"`
@@ -162,12 +164,57 @@ func decodeEnrichment(a db.AnalysisResult) (AnalysisSummary, AgenticHighlights) 
 	return s, b
 }
 
+// Redis-owned generation cannot be resumed safely on another transport. Only
+// deletion of an owned upload can move to Cloud Tasks without an explicit retry.
+func (w *Worker) retireRedisEnrichment(s *AnalysisSummary, b *AgenticHighlights, now time.Time) {
+	if !RedisQueueDisabled(recordingBaseQueue(w.QueueClient)) {
+		return
+	}
+	if s.CloudTaskID == "" && (activeEnrichment(s.Status) || s.Status == "stale") {
+		s.Status, s.UpdatedAt, s.ErrorCode = "failed", now, RedisQueueDisabledCode
+		s.Error = "기존 작업 큐가 종료되었습니다. 요약을 다시 생성해 주세요."
+	}
+	if b.CloudDispatch != nil {
+		return
+	}
+	if activeEnrichment(b.Status) || b.Status == "stale" {
+		b.Status, b.UpdatedAt, b.CompletedAt = "failed", now, &now
+		b.ErrorCode = RedisQueueDisabledCode
+		b.Error = "기존 작업 큐가 종료되었습니다. 추가 분석을 다시 실행해 주세요."
+		for i := range b.Items {
+			item := &b.Items[i]
+			if activeEnrichment(item.Status) || item.Status == "stale" {
+				item.Status, item.Error, item.CompletedAt = "failed", b.Error, &now
+			}
+		}
+		b.CleanupPending = b.OwnedUpload
+	}
+	if b.CleanupPending {
+		b.CloudDispatch = &agenticCloudDispatch{}
+	}
+}
+
+// Enrichment state is not an analysis change, so it keeps updated_at.
+func saveEnrichmentChanges(tx *gorm.DB, a *db.AnalysisResult, oldS, oldB db.JSONDocument, s AnalysisSummary, b AgenticHighlights) error {
+	updates := map[string]any{}
+	if raw := enrichmentJSON(s); !bytes.Equal(raw, oldS) {
+		updates["analysis_summary"] = raw
+	}
+	if raw := enrichmentJSON(b); !bytes.Equal(raw, oldB) {
+		updates["agentic_highlight_analysis"] = raw
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	return tx.Model(a).UpdateColumns(updates).Error
+}
+
 // ScheduleAnalysisEnrichment writes an outbox in the existing row first, then
 // publishes it. Queue outages are recoverable; GET never calls this function.
 // Only explicit force starts another run for an already attempted source.
 func (w *Worker) ScheduleAnalysisEnrichment(ctx context.Context, sessionID string, agentic, force bool) (string, error) {
 	id, err := w.scheduleEnrichment(ctx, sessionID, agentic, force)
-	if err == nil {
+	if err == nil || errors.Is(err, ErrEnrichmentCleanupPending) {
 		w.PublishEnrichmentOutbox(ctx, sessionID)
 	}
 	return id, err
@@ -177,6 +224,7 @@ func (w *Worker) ScheduleAnalysisEnrichment(ctx context.Context, sessionID strin
 // run, so a reconcile restart never finds nothing to do.
 func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agentic, force bool) (string, error) {
 	var id string
+	var cleanupPending bool
 	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var a db.AnalysisResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ? AND status = ?", sessionID, "COMPLETED").First(&a).Error; err != nil {
@@ -189,14 +237,21 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 			return db.ErrSessionWorkCancelled
 		}
 		s, b := decodeEnrichment(a)
+		oldS, oldB := enrichmentJSON(s), enrichmentJSON(b)
+		now := time.Now().UTC()
+		w.retireRedisEnrichment(&s, &b, now)
+		if agentic && w.AgenticHighlightsEnabled && force && b.CleanupPending && !activeEnrichment(b.Status) {
+			// Commit the retirement and cleanup outbox even if the rerun must wait.
+			cleanupPending = true
+			return saveEnrichmentChanges(tx, &a, oldS, oldB, s, b)
+		}
 		_, sfp, err := summarySource(tx, a)
 		if err != nil {
 			return err
 		}
 		afp := agenticFingerprint(a)
-		now := time.Now().UTC()
-		updates := map[string]any{}
-		if !activeEnrichment(s.Status) && (s.Fingerprint != sfp || s.Status == "" || s.Status == "stale" || (s.Status == "interrupted" && force) || (!agentic && force)) {
+		startSummary := s.Fingerprint != sfp || s.Status == "" || s.Status == "stale" || (s.Status == "interrupted" && force)
+		if !activeEnrichment(s.Status) && ((!agentic && force) || (startSummary && s.ErrorCode != RedisQueueDisabledCode)) {
 			s = w.pendingSummary(sfp, "base", now, s.LastSuccess)
 			if !agentic && force && b.Fingerprint == afp && !activeEnrichment(b.Status) {
 				for _, it := range b.Items {
@@ -211,8 +266,6 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 					s.AgenticRunID = b.RunID
 				}
 			}
-
-			updates["analysis_summary"] = enrichmentJSON(s)
 		}
 		id = s.RunID
 		if agentic && w.AgenticHighlightsEnabled {
@@ -220,11 +273,8 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 				id = b.RunID
 			} else if b.CleanupPending {
 				// Replacing the state now would lose the upload still to be deleted.
-				if force {
-					return ErrEnrichmentCleanupPending
-				}
 				id = b.RunID
-			} else if b.Fingerprint != afp || b.RunID == "" || b.Status == "stale" || force {
+			} else if force || (b.ErrorCode != RedisQueueDisabledCode && (b.Fingerprint != afp || b.RunID == "" || b.Status == "stale")) {
 				var highlights []HighlightSegment
 				decodeErr := json.Unmarshal([]byte(a.HighlightSegments), &highlights)
 				previous := b
@@ -270,18 +320,16 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 					b.Status = "failed"
 					b.Error = "저장된 하이라이트를 읽을 수 없습니다."
 				}
-				updates["agentic_highlight_analysis"] = enrichmentJSON(b)
 				id = b.RunID
 			} else {
 				id = b.RunID
 			}
 		}
-		if len(updates) > 0 {
-			// Enrichment state is not an analysis change, so it keeps updated_at.
-			return tx.Model(&a).UpdateColumns(updates).Error
-		}
-		return nil
+		return saveEnrichmentChanges(tx, &a, oldS, oldB, s, b)
 	})
+	if err == nil && cleanupPending {
+		return "", ErrEnrichmentCleanupPending
+	}
 	return id, err
 }
 
@@ -293,7 +341,7 @@ func (w *Worker) enqueueRedisEnrichment(ctx context.Context, p enrichmentTask) e
 		return nil
 	}
 	queue := recordingBaseQueue(w.QueueClient)
-	if router, ok := queue.(*RoutingQueueClient); ok && !router.HasFallbackQueue() {
+	if RedisQueueDisabled(queue) {
 		return nil
 	}
 	ctx, done := context.WithTimeout(ctx, 5*time.Second)
@@ -307,27 +355,11 @@ func (w *Worker) enqueueRedisEnrichment(ctx context.Context, p enrichmentTask) e
 		if p.Phase != "cleanup" && a.ArchivedAt != nil {
 			return db.ErrSessionWorkCancelled
 		}
-		if p.Phase != "summary" && b.CloudDispatch != nil {
-			return nil
-		}
-		switch p.Phase {
-		case "summary":
+		if p.Phase == "summary" {
 			if s.RunID != p.RunID || s.Status != "pending" || s.CloudTaskID != "" {
 				return nil
 			}
-		case "prepare":
-			if b.RunID != p.RunID || b.Status != "pending" {
-				return nil
-			}
-		case "highlight":
-			if b.RunID != p.RunID || b.Status != "running" || p.Index < 0 || p.Index >= len(b.Items) || b.Items[p.Index].Status != "pending" {
-				return nil
-			}
-		case "cleanup":
-			if b.RunID != p.RunID || !b.CleanupPending || activeEnrichment(b.Status) || p.Index != b.CleanupAttempts || b.CleanupStartedAt != nil {
-				return nil
-			}
-		default:
+		} else if b.CloudDispatch != nil || !p.matchesAgentic(b) {
 			return nil
 		}
 		raw, _ := json.Marshal(p)
@@ -431,7 +463,7 @@ func (w *Worker) PublishEnrichmentOutbox(ctx context.Context, sessionID string) 
 
 func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) (bool, error) {
 	var redisTasks []enrichmentTask
-	var cloudAgentic *agenticDelivery
+	var cloudAgentic *enrichmentTask
 	var cloudSummary AnalysisSummary
 	restart := false
 	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -442,22 +474,22 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		s, b := decodeEnrichment(a)
 		oldS, oldB := enrichmentJSON(s), enrichmentJSON(b)
 		now := time.Now().UTC()
+		w.retireRedisEnrichment(&s, &b, now)
 		scheduleAgentic := func(phase string, index int) {
 			p := enrichmentTask{SessionID: sessionID, RunID: b.RunID, Phase: phase, Index: index}
 			if b.CloudDispatch == nil {
 				redisTasks = append(redisTasks, p)
 				return
 			}
-			cloudAgentic = b.CloudDispatch.reserve(p, now)
+			if b.CloudDispatch.due(p, now) {
+				cloudAgentic = &p
+			}
 		}
 		if a.ArchivedAt != nil {
 			if b.cleanupReady(now) {
 				scheduleAgentic("cleanup", b.CleanupAttempts)
 			}
-			if raw := enrichmentJSON(b); !bytes.Equal(raw, oldB) {
-				return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", raw).Error
-			}
-			return nil
+			return saveEnrichmentChanges(tx, &a, oldS, oldB, s, b)
 		}
 		_, sfp, err := summarySource(tx, a)
 		if err != nil {
@@ -557,7 +589,7 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 				// Wait for the base summary to settle so its late response cannot overwrite enrichment.
 				if activeEnrichment(s.Status) {
 					b.Status = "running"
-				} else if s.CloudTaskID != "" && (s.Status == "failed" || s.Status == "interrupted") {
+				} else if (s.CloudTaskID != "" || s.ErrorCode == RedisQueueDisabledCode) && (s.Status == "failed" || s.Status == "interrupted") {
 					// Keep the failed run available for explicit regeneration, even
 					// if the last highlight finishes after the failure.
 					s.AgenticRunID = b.RunID
@@ -602,17 +634,7 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 				s.CloudTaskCheckAt = &nextCheck
 			}
 		}
-		updates := map[string]any{}
-		if raw := enrichmentJSON(s); !bytes.Equal(raw, oldS) {
-			updates["analysis_summary"] = raw
-		}
-		if raw := enrichmentJSON(b); !bytes.Equal(raw, oldB) {
-			updates["agentic_highlight_analysis"] = raw
-		}
-		if len(updates) == 0 {
-			return nil
-		}
-		return tx.Model(&a).UpdateColumns(updates).Error
+		return saveEnrichmentChanges(tx, &a, oldS, oldB, s, b)
 	})
 	if err != nil {
 		if w.logger != nil {
@@ -624,7 +646,7 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		err = w.publishCloudSummary(ctx, sessionID, cloudSummary)
 	}
 	if cloudAgentic != nil {
-		err = errors.Join(err, w.publishCloudAgentic(ctx, *cloudAgentic))
+		err = errors.Join(err, w.dispatchCloudAgentic(ctx, *cloudAgentic))
 	}
 	for _, task := range redisTasks {
 		err = errors.Join(err, w.enqueueRedisEnrichment(ctx, task))
@@ -827,7 +849,7 @@ func (w *Worker) saveAgenticState(ctx context.Context, a db.AnalysisResult, b Ag
 			saved = err == nil
 			return err
 		}
-		if current.ArchivedAt != nil || old.Status == "interrupted" {
+		if current.ArchivedAt != nil || old.Status == "interrupted" || old.ErrorCode == RedisQueueDisabledCode {
 			return nil
 		}
 		if checkSource && old.Fingerprint != agenticFingerprint(current) {

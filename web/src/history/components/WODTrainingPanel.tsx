@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { historyApi } from "../../api/history";
+import { isFeaturePaused } from "../../api/client";
 import type { HeartRateSummary } from "../../../../shared/heartRateSummary";
 import {
   formatObservationCoveragePercent,
@@ -20,6 +21,13 @@ export function WODTrainingPanel({ sessionId, profileId, scoreJSON, heartRate, c
   const [startInput, setStartInput] = useState("");
   const [effort, setEffort] = useState<number>();
   const eligible = !!newWODScore(scoreJSON);
+  const { data: readiness } = useQuery({
+    queryKey: ["session-reanalyses", sessionId],
+    queryFn: () => historyApi.listSessionReanalyses(sessionId),
+    select: response => response.readiness,
+    enabled: eligible,
+    retry: false,
+  });
   const training = useQuery({ queryKey: ["wod-training", sessionId, profileId], queryFn: () => historyApi.getWODTraining(sessionId), enabled: eligible });
   const loads = useQuery({ queryKey: ["wod-training-load", profileId], queryFn: () => historyApi.getWODTrainingLoad(profileId), enabled: eligible });
   const run = useQuery({ queryKey: ["session-reanalysis", sessionId, runId], queryFn: () => historyApi.getSessionReanalysis(sessionId, runId!), enabled: eligible && runId != null, retry: false,
@@ -35,6 +43,7 @@ export function WODTrainingPanel({ sessionId, profileId, scoreJSON, heartRate, c
   const start = data?.wod_start;
   const comparison = loads.data?.comparison;
   const waiting = runId != null && (!run.data || run.data.status === "RUNNING" || run.data.status === "QUEUED" || run.data.status === "COMPLETED");
+  const canReevaluate = readiness?.can_create && !isFeaturePaused(create.error);
   const error = training.error || loads.error || save.error || create.error || apply.error || run.error;
   const parsedStart = parseStartTimestamp(startInput);
   const suggested = data?.effort == null ? suggestWODEffort(heartRate, scoreJSON, data?.score) : null;
@@ -46,14 +55,15 @@ export function WODTrainingPanel({ sessionId, profileId, scoreJSON, heartRate, c
     {start?.seconds != null && <button className={button} disabled={!isOriginal} onClick={() => seek(start.seconds!)}>시작 영상으로 이동</button>}
     {start?.seconds != null && start.end_seconds != null && <div className="relative h-3 rounded bg-accent/20" role="img" aria-label={`시작 ${wodSeconds(start.seconds)}, 마지막 수행 ${wodSeconds(start.end_seconds)}`}><span className="absolute inset-y-0 w-1 bg-accent" style={{ left: `${start.seconds / start.end_seconds * 100}%` }} /></div>}
     <p className="text-xs text-text-secondary">{start?.evidence} 시작 전 대기는 제외하고, WOD 도중 휴식은 포함합니다.</p>
-    <div className="flex flex-wrap items-center gap-2">
+    {canReevaluate && <div className="flex flex-wrap items-center gap-2">
       <label>시작(MM:SS 또는 초) <input aria-label="WOD 시작 초" placeholder="예: 02:15 또는 135" className="w-36 rounded border border-border bg-bg-base p-2" type="text" value={startInput} onChange={e => setStartInput(e.target.value)} /></label>
       <button className={button} disabled={!isOriginal || waiting} onClick={() => setStartInput(currentTime.toFixed(1))}>현재 영상 위치 지정</button>
       <button className={button} disabled={waiting || create.isPending || parsedStart == null} onClick={() => { if (parsedStart != null) { apply.reset(); create.mutate(parsedStart); } }}>시작 수정 후 재평가</button>
       <button className={button} disabled={waiting || create.isPending} onClick={() => { apply.reset(); create.mutate(null); }}>자동 추정 복원</button>
-    </div>
+    </div>}
+    {!waiting && readiness?.blocked_reason && <p role="status">{readiness.blocked_reason}</p>}
     {waiting && <p>시작 시점을 반영해 전체 WOD를 재평가하고 있습니다.</p>}
-    {run.data?.status === "CANCELLED" && <p role="status" className="text-text-secondary">중단됨 — 새 재평가를 직접 실행할 수 있습니다.</p>}
+    {run.data?.status === "CANCELLED" && <p role="status" className="text-text-secondary">재평가가 중단되었습니다.</p>}
     {runId != null && <button className={button} disabled={apply.isPending} onClick={() => { localStorage.removeItem(key); setRunId(undefined); apply.reset(); }}>자동 적용 대기 취소</button>}
     {stopped && <button className={button} onClick={() => { resetHistoryPolling(client, ["session-reanalysis", sessionId]); void run.refetch(); }}>상태 확인 재개</button>}
     {apply.isError && runId != null && <button className={button} onClick={() => apply.mutate(runId)}>결과 적용 다시 시도</button>}

@@ -132,11 +132,7 @@ func enqueueRecordingMedia(queue QueueClient, kind string, payload recordingMedi
 // Repeating it is safe; recovery also calls it after a queue outage or restart.
 func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueClient, runID uint) error {
 	queue = recordingBaseQueue(queue)
-	hasFallback := true
-	if router, ok := queue.(*RoutingQueueClient); ok {
-		hasFallback = router.HasFallbackQueue()
-	}
-	skipRedis := ctx.Value(recoverySweepKey{}) != nil && !hasFallback
+	skipRedis := RedisQueueDisabled(queue)
 	var run db.RecordingMediaRun
 	if err := database.WithContext(ctx).Where("id = ? AND version = ?", runID, db.RecordingMediaVersion).First(&run).Error; err != nil {
 		return err
@@ -724,7 +720,7 @@ func (w *Worker) HandleCoordinateRecordingMediaTask(ctx context.Context, task *a
 		}
 		return err
 	}
-	if run.CoordinateUseCloudTasks {
+	if run.CoordinateUseCloudTasks || run.FailedStage == "redis" {
 		return nil
 	}
 	guarded, done, err := w.withSessionWorkContext(ctx, run.SessionID, run.ProfileID, false, nil)
@@ -826,7 +822,7 @@ func (w *Worker) coordinateRecordingPreparation(ctx context.Context, run db.Reco
 				prep = db.ChunkMediaPreparation{
 					RunID: run.ID, ChunkID: entry.ChunkID, SourceGeneration: entry.SourceGeneration,
 					RecipeVersion: recordingConcatRecipe, ProfileKey: key, ResolvedProfile: recordingJSON(target),
-					State: "PENDING", NextAttemptAt: &now, UseCloudTasks: native.UseCloudTasks,
+					State: "PENDING", NextAttemptAt: &now, UseCloudTasks: native.UseCloudTasks || RedisQueueDisabled(recordingBaseQueue(w.QueueClient)),
 				}
 				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&prep).Error; err != nil {
 					return err
@@ -1112,6 +1108,12 @@ func (w *Worker) recordingChunkAITerminal(ctx context.Context, run db.RecordingM
 				return false, false, nil
 			}
 			cloudFailed = cloudFailed || !chunk.Completed
+		} else if !chunk.Completed && RedisQueueDisabled(recordingBaseQueue(w.QueueClient)) {
+			// An old Cloud coordinator may arrive before the retirement sweep.
+			// Only the manual retry can unblock paid work for these receipts.
+			if run.FailedStage != "duration" {
+				return false, false, nil
+			}
 		} else if !chunk.Completed && !chunk.Failed {
 			pending = append(pending, chunk.SourceURI)
 		}
@@ -1225,7 +1227,7 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 				return nil
 			}
 			now := time.Now().UTC()
-			backend := selectPrepareAnalysisBackend(current.MergedBytes, w.QueueClient, w.PrepareAnalysisJobEnabled)
+			backend := SelectPrepareAnalysisBackend(current.MergedBytes, w.QueueClient, w.PrepareAnalysisJobEnabled)
 			prep = db.AnalysisVideoPreparation{
 				RunID: run.ID, Backend: backend, SourceObject: current.MergedObject,
 				SourceGeneration: current.MergedGeneration, PresetVersion: RecordingAnalysisPreset,
@@ -1521,25 +1523,31 @@ func (w *Worker) recoverRecordingMediaOnce(ctx context.Context) error {
 func (w *Worker) recoverRecordingRuns(ctx context.Context) error {
 	// A reserved Job can wait for its start deadline or lease expiry. Its
 	// independent chunk retries still need dispatch even while both slots are full.
+	now := time.Now().UTC()
 	query := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).Where(`version = ? AND (
 		state NOT IN ('LEGACY','RECORDING','MERGING','COMPLETED','CANCELLED','FAILED')
 		OR (state = 'MERGING' AND (
 			merge_backend <> ?
-			OR (lease_token = '' AND (next_attempt_at IS NULL OR next_attempt_at <= NOW()))
-			OR lease_expires_at <= NOW()
+			OR (lease_token = '' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+			OR lease_expires_at <= ?
 		))
 		OR (state IN ('RECORDING','MERGING') AND (
 			EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND c.ai_dispatched = FALSE)
 			OR EXISTS (SELECT 1 FROM chunk_media_preparations p WHERE p.run_id = recording_media_runs.id AND p.state IN ('PENDING','RUNNING'))
 		))
-		OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND activity_dispatched = FALSE AND (
+		OR (? AND state = 'RECORDING' AND EXISTS (
+			SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND NOT c.ai_use_cloud_tasks
+			AND NOT EXISTS (SELECT 1 FROM chunk_analysis_results a WHERE a.session_id = c.session_id
+				AND a.profile_id = c.profile_id AND a.file_path = c.source_uri AND a.status IN ('COMPLETED','FAILED'))
+		))
+		OR (state = 'FAILED' AND failed_stage NOT IN ('chunk_analysis','redis') AND merged_generation > 0 AND activity_dispatched = FALSE AND (
 			failed_stage = 'duration'
 			OR NOT EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND `+db.FailedCloudChunkAnalysisSQL+`)
 		))
 		OR (state = 'FAILED' AND jsonb_array_length(manifest) > 0 AND NOT EXISTS (
 			SELECT 1 FROM analysis_results a WHERE a.profile_id = recording_media_runs.profile_id AND a.session_id = recording_media_runs.session_id AND a.status IN ('FAILED','COMPLETED')
 		))
-	)`, db.RecordingMediaVersion, db.MergeBackendCloudRunJobs)
+	)`, db.RecordingMediaVersion, db.MergeBackendCloudRunJobs, now, now, RedisQueueDisabled(recordingBaseQueue(w.QueueClient)))
 	return scanRecoveryPages(ctx, query, func(run db.RecordingMediaRun) uint { return run.ID }, func(run db.RecordingMediaRun) error {
 		if err := w.recoverRecordingRun(ctx, run); err != nil {
 			return fmt.Errorf("run %d: %w", run.ID, err)
@@ -1561,6 +1569,12 @@ func (w *Worker) recordingRecoveryAllowed(ctx context.Context, run db.RecordingM
 func (w *Worker) recoverRecordingRun(ctx context.Context, run db.RecordingMediaRun) error {
 	if allowed, err := w.recordingRecoveryAllowed(ctx, run); !allowed {
 		return err
+	}
+	if RedisQueueDisabled(recordingBaseQueue(w.QueueClient)) {
+		stopped, err := w.retireRedisRecording(ctx, run)
+		if err != nil || stopped {
+			return err
+		}
 	}
 
 	// A deferred Job or failed queue lookup must not stop independent deliveries.

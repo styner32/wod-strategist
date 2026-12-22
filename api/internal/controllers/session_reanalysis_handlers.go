@@ -595,6 +595,8 @@ func (ctl *Controller) loadSessionReanalysisReadiness(ctx context.Context, sessi
 	}
 
 	switch {
+	case worker.RedisQueueDisabled(ctl.queueClient):
+		readiness.BlockedReason = "whole-workout re-analysis is temporarily paused"
 	case readiness.ActiveSessionRunID != nil:
 		readiness.BlockedReason = "a whole-workout re-analysis is already active"
 	case readiness.ActiveChunkRuns > 0:

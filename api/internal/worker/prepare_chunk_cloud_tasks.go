@@ -81,6 +81,7 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 		return err
 	}
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	var lookupFailures []error
 	for _, prep := range due {
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareRecordingChunk, p)
@@ -89,6 +90,9 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 		cancel()
 		if lookupErr != nil {
 			w.logger.Warn("Recording chunk delivery lookup failed", zap.String("task_id", id), zap.Error(lookupErr))
+			if isPermanentCloudTaskLookupError(lookupErr) {
+				lookupFailures = append(lookupFailures, lookupErr)
+			}
 		}
 
 		// A worker claim, another lookup or a new attempt wins over this check.
@@ -103,5 +107,5 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return errors.Join(lookupFailures...)
 }

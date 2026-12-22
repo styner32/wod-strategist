@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -113,9 +114,9 @@ func (w *Worker) cleanupStoppedPass2Batches(ctx context.Context) error {
 		return fmt.Errorf("empty cleanup for preparation %d", stopped.ID)
 	}
 	plan := &pending[0]
-	results, confirmed := w.confirmStoppedPass2Jobs(ctx, plan.Jobs)
-	if !confirmed {
-		return ctx.Err()
+	results, confirmed, err := w.confirmStoppedPass2Jobs(ctx, plan.Jobs)
+	if err != nil || !confirmed {
+		return errors.Join(err, ctx.Err())
 	}
 	updates := map[string]any{
 		"pass2_cleanup":   gorm.Expr("NULLIF(pass2_cleanup - 0, '[]'::jsonb)"),
@@ -156,10 +157,11 @@ func (w *Worker) cleanupStoppedPass2Batches(ctx context.Context) error {
 
 // A successful Cancel only acknowledges the request. Keep the cleanup lease
 // until GET confirms every named job is terminal or no longer exists.
-func (w *Worker) confirmStoppedPass2Jobs(ctx context.Context, jobs []pass2Job) ([]*gemini.BatchJobStatus, bool) {
+func (w *Worker) confirmStoppedPass2Jobs(ctx context.Context, jobs []pass2Job) ([]*gemini.BatchJobStatus, bool, error) {
 	// At most maxConcurrentPass2Batches jobs have names. Give siblings the
 	// same time budget even when one remote request stalls.
 	confirmed := make([]bool, len(jobs))
+	failures := make([]error, len(jobs))
 	results := make([]*gemini.BatchJobStatus, len(jobs))
 	var wg sync.WaitGroup
 	for i, job := range jobs {
@@ -172,6 +174,7 @@ func (w *Worker) confirmStoppedPass2Jobs(ctx context.Context, jobs []pass2Job) (
 			if err != nil {
 				confirmed[i] = isTerminalBatchCancelError(err)
 				if !confirmed[i] {
+					failures[i] = fmt.Errorf("poll stopped Pass 2 job %s: %w", job.Name, err)
 					w.logger.Warn("Could not verify stopped Pass 2 job", zap.String("job_name", job.Name), zap.Error(err))
 				}
 				return
@@ -181,13 +184,13 @@ func (w *Worker) confirmStoppedPass2Jobs(ctx context.Context, jobs []pass2Job) (
 				confirmed[i] = true
 				return
 			}
-			if !job.CancelAccepted {
-				w.cancelPass2Job(ctx, job.Name)
+			if !job.CancelAccepted && !w.cancelPass2Job(ctx, job.Name) {
+				failures[i] = fmt.Errorf("cancel stopped Pass 2 job %s", job.Name)
 			}
 		})
 	}
 	wg.Wait()
-	return results, !slices.Contains(confirmed, false)
+	return results, !slices.Contains(confirmed, false), errors.Join(failures...)
 }
 
 func (w *Worker) cancelPass2Job(ctx context.Context, name string) bool {

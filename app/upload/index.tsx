@@ -3,12 +3,15 @@ import { Fonts, TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
 import {
   createSession,
+  fetchLegacyProcessingEnabled,
   fetchMovementGroups,
   getUploadUrl,
+  isFeaturePaused,
   notifyUploadComplete,
   uploadToGcs,
   type MovementGroup,
 } from "@/features/wod/api";
+import { useLegacyProcessing } from "@/features/wod/useLegacyProcessing";
 import { useProfileId } from "@/store/useProfileStore";
 import * as ImagePicker from "expo-image-picker";
 import { router } from "expo-router";
@@ -48,6 +51,8 @@ function getCategoryIcon(category: string): string {
 export default function UploadScreen() {
   useLocale();
   const profileId = useProfileId();
+  const canUpload = useLegacyProcessing();
+  const [paused, setPaused] = useState(false);
   const [selectedVideo, setSelectedVideo] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -62,11 +67,12 @@ export default function UploadScreen() {
   const [activeFilter, setActiveFilter] = useState(ALL_FILTER);
 
   useEffect(() => {
+    if (!canUpload) return;
     fetchMovementGroups()
       .then(setMovementGroups)
       .catch((e) => console.error("Failed to load movement groups", e))
       .finally(() => setLoading(false));
-  }, []);
+  }, [canUpload]);
 
   const categoryTabs = useMemo(() => {
     const cats = movementGroups.map((g) => g.category);
@@ -156,7 +162,7 @@ export default function UploadScreen() {
   };
 
   const handleUpload = async () => {
-    if (!selectedVideo) return;
+    if (!canUpload || paused || uploading || !selectedVideo) return;
 
     if (!profileId) {
       Alert.alert(t("upload.profileRequired"), t("upload.profileRequiredDesc"));
@@ -167,6 +173,11 @@ export default function UploadScreen() {
     setProgress(0);
 
     try {
+      // The server may have disabled direct uploads while a file was being selected.
+      if (!(await fetchLegacyProcessingEnabled())) {
+        setPaused(true);
+        return;
+      }
       const idempotencyKey =
         uploadIdempotencyKeyRef.current ?? (uploadIdempotencyKeyRef.current = ulid());
       const created = await createSession({
@@ -208,6 +219,10 @@ export default function UploadScreen() {
       setSelectedVideo(null);
       setFileName(null);
     } catch (e: any) {
+      if (isFeaturePaused(e)) {
+        setPaused(true);
+        return;
+      }
       console.error("Upload error:", e?.message);
       const detail = String(e?.message ?? "");
       const msg = detail.startsWith("Network")
@@ -219,6 +234,19 @@ export default function UploadScreen() {
       setProgress(0);
     }
   };
+
+  if (!canUpload || paused) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn} accessibilityRole="button">
+          <IconSymbol name="chevron.left" size={22} color={T.ink} />
+        </TouchableOpacity>
+        {canUpload === undefined
+          ? <ActivityIndicator color={T.electricBlue} />
+          : <Text style={styles.emptyText}>{t("upload.unavailable")}</Text>}
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.container}>

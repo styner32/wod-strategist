@@ -172,7 +172,24 @@ func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return asynq.SkipRetry
 	}
 
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
+	// A Redis worker can finish after the cutover or after a manual Cloud
+	// retry. Check ownership on claim and again inside result publication.
+	var current func(context.Context) (bool, error)
+	if p.RecordingChunkID != 0 || p.MediaRunID != 0 {
+		current = func(checkCtx context.Context) (bool, error) {
+			conn := w.DB
+			if tx, ok := checkCtx.Value(sessionPublicationTransactionKey{}).(*gorm.DB); ok {
+				conn = tx
+			}
+			var count int64
+			err := recordingChunkIdentity(conn.WithContext(checkCtx), p).
+				Where("NOT ai_use_cloud_tasks").
+				Where("EXISTS (SELECT 1 FROM recording_media_runs WHERE id = ? AND failed_stage <> 'redis')", p.MediaRunID).
+				Count(&count).Error
+			return count == 1, err
+		}
+	}
+	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, current)
 	if err != nil {
 		return sessionWorkResult(workCtx, err)
 	}

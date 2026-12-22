@@ -5,6 +5,7 @@ import { RecognitionReviewPanel } from "../src/history/components/RecognitionRev
 import { recognitionReviewInputSeconds, recognitionReviewSelection } from "../src/history/recognitionReview";
 import { historyApi, type RecognitionEvaluation, type RecognitionRecordEvaluation, type RecognitionReviewRun } from "../src/api/history";
 import type { PerformanceRecord } from "../../shared/workoutProgress";
+import { api, ApiError } from "../src/api/client";
 jest.mock("../src/api/history", () => ({ historyApi: {
   getRecognitionEvaluation: jest.fn(), createRecognitionReview: jest.fn(), listRecognitionReviews: jest.fn(), getRecognitionReview: jest.fn(),
 } }));
@@ -20,6 +21,7 @@ const run: RecognitionReviewRun = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  jest.spyOn(api, "get").mockResolvedValue({ legacy_processing_enabled: true });
   Object.defineProperty(global, "crypto", { configurable: true, value: { randomUUID: jest.fn(() => "request-id") } });
   (historyApi.getRecognitionEvaluation as jest.Mock).mockResolvedValue(evaluation);
   (historyApi.listRecognitionReviews as jest.Mock).mockResolvedValue({ runs: [] });
@@ -190,6 +192,28 @@ it("ignores a request completing after the source changes", async () => {
   await act(async () => tree.update(render({ sourceUpdatedAt: "second" }))); await flush();
   await act(async () => finish({ run_id: 99, status: "QUEUED" })); await flush();
   expect(historyApi.getRecognitionReview).not.toHaveBeenCalledWith("session", 99); await cleanup();
+});
+
+it("keeps existing reports and comparisons available during a processing pause", async () => {
+  jest.spyOn(api, "get").mockResolvedValue({ legacy_processing_enabled: false });
+  (historyApi.listRecognitionReviews as jest.Mock).mockResolvedValue({ runs: [run] });
+  const { tree, cleanup } = await mount();
+  expect(text(tree)).toContain("영상 오류 진단 요청이 일시 중지");
+  expect(text(tree)).toContain("확정 2구간");
+  expect(text(tree)).toContain("Power Clean을 Deadlift로 분류");
+  expect(button(tree, "선택 구간 오류 진단")).toBeUndefined();
+  await cleanup();
+});
+
+it("treats a paused response as terminal without suggesting a retry or refreshing unrelated data", async () => {
+  (historyApi.createRecognitionReview as jest.Mock).mockRejectedValue(new ApiError("paused", 409, "FEATURE_PAUSED"));
+  const { tree, cleanup } = await mount();
+  await click(tree, "선택 구간 오류 진단");
+  expect(text(tree)).toContain("영상 오류 진단 요청이 일시 중지");
+  expect(button(tree, "선택 구간 오류 진단")).toBeUndefined();
+  expect(historyApi.getRecognitionEvaluation).toHaveBeenCalledTimes(1);
+  expect(historyApi.listRecognitionReviews).toHaveBeenCalledTimes(1);
+  await cleanup();
 });
 
 it("refreshes the comparison after a stale confirmation conflict without resubmitting", async () => {

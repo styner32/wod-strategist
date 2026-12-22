@@ -91,19 +91,22 @@ type RecordingChunk struct {
 	UpdatedAt          time.Time
 }
 
-// FailedCloudChunkAnalysisSQL applies to recording_chunks AS c. A saved
-// completion takes precedence over any older failure for the same source.
+// A completed observation wins over older failures for the same receipt.
+const missingCompletedChunkSQL = `NOT EXISTS (
+		SELECT 1 FROM chunk_analysis_results a
+		WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
+		  AND a.file_path = c.source_uri AND a.status = 'COMPLETED'
+	)`
+
+const IncompleteRedisChunkAnalysisSQL = `NOT c.ai_use_cloud_tasks AND ` + missingCompletedChunkSQL
+
 const FailedCloudChunkAnalysisSQL = `c.ai_use_cloud_tasks AND c.ai_dispatched AND c.ai_check_at IS NULL
 	AND EXISTS (
 		SELECT 1 FROM chunk_analysis_results a
 		WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
 		  AND a.file_path = c.source_uri AND a.status = 'FAILED'
 	)
-	AND NOT EXISTS (
-		SELECT 1 FROM chunk_analysis_results a
-		WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
-		  AND a.file_path = c.source_uri AND a.status = 'COMPLETED'
-	)`
+	AND ` + missingCompletedChunkSQL
 
 type ChunkMediaPreparation struct {
 	ID               uint `gorm:"primaryKey"`

@@ -204,7 +204,7 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 
 ## Phase 3D 이후 Redis 제거 계획
 
-**2026-12-22 결정** — 현재 이관은 `injury:analysis`까지로 마무리한다. 아래 단계는 후속 작업 계획이다. 이번 변경은 버그 수정과 계획 정리까지다. 나머지 5종은 추후 신규 실행을 중지하고, Redis를 제거한 뒤 필요한 기능부터 재설계한다.
+**2026-12-23** — 현재 이관 범위는 `injury:analysis`까지다. Zero Redis 모드에서는 미이관 5종과 직접 업로드의 신규 실행을 중지한다. 기존 큐 소진 대기는 생략하며 지원 기능은 기록 화면에서 수동으로 재개한다.
 
 ### 1. 3C·3D 배포 확인
 
@@ -212,8 +212,11 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 
 ### 2. Step 1: 복구 루프 5종 분리 (`worker_http` + Cloud Scheduler) — 배포·검증 완료
 
-- `RunRecoverySweep`은 센서·녹화 미디어·enrichment·하드섭·부상 분석을 순차 처리한다. 전체 45초 중 남은 시간을 매번 남은 도메인 수로 나눈다. 앞 단계가 일찍 끝나면 다음 단계에서 그만큼 더 쓸 수 있다.
-- 녹화 미디어·enrichment·하드섭·부상 분석은 ID 순으로 50건씩 조회한다. Redis 큐나 `QueueInspector`가 없으면 센서·하드섭·부상 분석의 Redis 소유 `pending` 행과 `DispatchRecordingMedia`의 Redis 소유 단계는 복구 스윕에서 건너뛰고, 실행 중 타임아웃·보관 세션·Cloud Tasks 소유 행은 계속 복구한다. 업로드 만료 처리 시 잠금 후 버전과 만료 시각을 다시 확인한다.
+- `RunRecoverySweep`은 센서·녹화 미디어·Enrichment·하드섭·부상 분석·미이관 Redis 실행 정리를 순차 처리한다. 전체 45초에서 남은 시간을 남은 도메인 수로 나눈다. 녹화 미디어·Enrichment·하드섭·부상 분석은 ID 순으로 50건씩 조회한다.
+- Redis fallback을 끈 경우에만 기존 Redis 실행을 종료한다. 센서·하드섭·부상 분석·요약·추가 분석은 `REDIS_QUEUE_DISABLED`를 저장한다. 이전에 성공한 결과와 원본 입력은 재사용한다. 추가 분석의 소유 업로드는 Cloud Tasks로 정리하며, 요약과 추가 분석의 새 작업은 각각 발행 직전에 예약한다.
+- 촬영 중인 v1 세션은 문제가 된 입력만 실패 처리하고 나머지 영수증을 계속 받는다. 접수 완료 후 Redis 작업으로 막힌 녹화는 `FAILED`와 `failed_stage=redis`를 기록한다. 기존 Cloud 영상 준비와 병합 Job은 완료까지 유지한다. 웹에서 재시도하면 `POST /retry-analysis`가 미완료 입력과 조정 작업을 Cloud로 옮긴다. Pass 2 배치가 정리되기 전에는 재개 요청을 거절한다. 같은 병합 요청을 반복해도 유료 작업을 시작하지 않는다.
+- 미이관 청크 재분석·세션 재분석·인식 리뷰에서 `QUEUED`와 `RUNNING` 실행은 실패 처리해 기록 보관을 허용한다. 해당 기능은 재구현 후에 재개할 수 있다. 활동 리뷰는 이전 큐를 식별할 필드가 없어 기존 시간 제한, 실행 잠금과 Cloud Tasks 조회로 수동 재개 가능 여부를 판정한다.
+
 - `POST /internal/recover`는 동일 인스턴스에서 실행이 겹치면 `200 already_running`, 2초 내 DB 연결을 확보하지 못하면 `503 db_busy`와 `Retry-After: 30`을 반환한다. 복구 중 오류나 시간 초과가 발생하면 `500` 응답의 `failed_domains`와 로그를 확인한다. 미처리 작업은 다음 분에 다시 검사한다.
 - `infra/apis.tf`, `infra/scheduler.tf`: `cloudscheduler.googleapis.com` 및 `worker_recovery` (1분 주기, `attempt_deadline=60s`, `retry_count=0`, `run_sa` OIDC). dev에서 `200 ok` 확인 완료.
 
@@ -224,18 +227,17 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
   - 직접 업로드: `/upload`, `/upload-complete`, 구형(비 v1) `/retry-analysis`
   - 수동 5종: `/sessions/:session_id/chunks/:chunk_id/reanalyses`, `/sessions/:session_id/chunks/batch-reanalyses`, `/sessions/:session_id/reanalyses`, `/sessions/:session_id/recognition-reviews`, `/verify-highlights`, `/generate-highlight`
 - **웹 UI**: 데스크톱·모바일 내비게이션과 빈 기록 화면의 `/upload` 링크를 제거하고, `/upload` 라우트는 Polar H10 모바일 앱 촬영 안내 카드로 교체했다. 스트레칭 미디어가 쓰는 `web/src/api/upload.ts`(`uploadToGCS`)는 유지한다.
-- **Terraform 토글**: `infra/variables.tf`의 `enable_redis_fallback`(기본 `true`)으로 `api`와 `worker_http`의 `REDIS_URL` 주입을 제어한다. `worker` 풀과 Memorystore 리소스는 Step 3에서 제거한다.
-- **dev 배포 순서**:
-  1. `update-image-api` + `update-image-worker`
-  2. `deploy-api` + `deploy-worker-http` (아직 `enable_redis_fallback = true` 유지)
-  3. `infra/terraform.tfvars`에 `enable_redis_fallback = false` 추가 후 `terraform -chdir=infra apply`
-  4. `api` / `worker_http` 시작 로그(`without Redis (Cloud Tasks only)`) 및 `POST /internal/recover` `200 ok` 확인
-  5. 사용자가 직접 `make test-live` 실행 후 `token_usages`·Cloud Logging 감사
-  6. 이상 없으면 Step 3에서 Redis DB 5 확인 후 워커 풀 및 Memorystore 제거
+- 모바일과 웹은 인증된 `GET /api/v1/processing-capabilities`로 생성 가능 여부를 확인한다. 모바일 직접 업로드는 세션 생성과 GCS 전송 전에 차단한다. 웹 재분석 일괄 요청은 `FEATURE_PAUSED` 응답에서 중단한다.
 
-### 2. 후속 5종의 신규 실행 중지
+#### dev 배포 순서
 
-이 단계의 API와 화면 변경은 후속 배포에서 적용한다. 인증과 소유권 확인 뒤 DB 실행 행을 만들거나 외부 요청을 보내기 전에 생성을 거절한다. 구버전 클라이언트에는 재시도 대상에서 제외할 전용 4xx 코드(제안 `409 FEATURE_PAUSED`)를 반환한다. 조회·다운로드·기존 결과 열람은 유지한다.
+1. 검증한 커밋에서 `make -C api update-image-api update-image-worker`로 이미지를 게시한다. `infra/terraform.tfvars`의 `merge_job_image_tag`를 실제로 게시한 worker 태그로 지정한다. 두 영상 Job은 이 태그를 공유한다. `2b4c367`은 `prepare_analysis_job` 모드 도입 이전 커밋이다.
+2. Redis를 사용하는 기존 환경에서 `make -C api deploy-worker deploy-worker-http deploy-api`로 서버를 먼저 배포한다. 웹은 `make -C api deploy-web`으로 배포하고 모바일 앱을 갱신한다.
+3. 모든 14개 타입과 두 Job을 활성화하고 `enable_redis_fallback = false`로 `terraform -chdir=infra plan`을 확인한다. `terraform -chdir=infra apply`를 실행하면 API·HTTP 워커에서 Redis 주소가 빠지고 기존 워커 풀은 0개로 축소된다. 신규 촬영 전에 풀의 실행 인스턴스 수와 두 Job의 이미지 태그를 확인한다.
+4. `api`와 `worker_http`의 `without Redis (Cloud Tasks only)` 로그, `POST /internal/recover` 결과와 기존 실행의 DB 실패 상태를 확인한다. 조회 권한 오류와 배치 정리 오류는 `failed_domains`에 기록된다. 실패 건을 수동 재개한 후 성공한 청크의 실행 버전과 비용이 유지되는지 확인한다.
+5. 사용자가 직접 `make test-live`를 실행한 뒤 `token_usages`와 Cloud Logging을 확인한다. 검증이 끝나면 다음 단계에서 워커 풀과 Memorystore를 제거한다.
+
+### 미이관 5종의 재구현 기준
 
 | 기능 | 차단할 POST 경로 (`/api/v1` 하위)와 호출부 | Redis 제거 후 재구현 기준 |
 | --- | --- | --- |

@@ -377,7 +377,7 @@ func (w *Worker) kickPostMergeRecordingCoordinator(ctx context.Context, runID ui
 			SELECT 1 FROM recording_media_runs
 			WHERE id = ? AND version = ?
 			  AND (state IN ('MERGED', 'PREPARING_ANALYSIS', 'READY_FOR_ANALYSIS')
-			       OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND NOT activity_dispatched
+			       OR (state = 'FAILED' AND failed_stage NOT IN ('chunk_analysis','redis') AND merged_generation > 0 AND NOT activity_dispatched
 			           AND (failed_stage = 'duration'
 			                OR NOT EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND `+db.FailedCloudChunkAnalysisSQL+`))))
 		)`, runID, db.RecordingMediaVersion).Scan(&shouldKick).Error
@@ -436,6 +436,7 @@ func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
 		return err
 	}
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	var lookupFailures []error
 	for _, chunk := range due {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -458,10 +459,13 @@ func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
 				}
 				continue
 			}
+			if lookupErr != nil {
+				lookupFailures = append(lookupFailures, fmt.Errorf("lookup chunk %d: %w", chunk.ID, lookupErr))
+			}
 		}
 		if err := finishCloudChunkAnalysis(ctx, w.DB, chunk, true); err != nil {
 			return err
 		}
 	}
-	return nil
+	return errors.Join(lookupFailures...)
 }

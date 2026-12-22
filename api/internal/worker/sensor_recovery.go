@@ -61,9 +61,27 @@ func (m *SensorRecoveryManager) runRecovery(ctx context.Context) error {
 		return errors.Join(err1, ctx.Err())
 	}
 
-	// 2. Scan and requeue overdue PENDING or expired RUNNING tasks
-	err2 := m.requeueOverdueTasks(ctx)
-	return errors.Join(err1, err2)
+	// Keep Redis retirement separate from the Cloud lookup budget and batch.
+	var retireErr error
+	if RedisQueueDisabled(m.queueClient) {
+		retireErr = m.failRedisTasks(ctx)
+	}
+	return errors.Join(err1, retireErr, m.requeueOverdueTasks(ctx))
+}
+
+func (m *SensorRecoveryManager) failRedisTasks(ctx context.Context) error {
+	// Lock and retire in one statement so a concurrent manual Cloud reservation
+	// always wins. Preserve the upload metadata needed by sensor-reprocess.
+	conn := m.db.WithContext(ctx)
+	legacy := conn.Model(&db.AnalysisResult{}).Select("id").
+		Where("archived_at IS NULL AND automatic_processing_cancelled_at IS NULL").
+		Where("sensor_state IN ('PENDING', 'RUNNING') AND COALESCE(sensor_processing->>'cloud_task_id', '') = ''").
+		Order("id").Limit(100).Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
+	return conn.Model(&db.AnalysisResult{}).Where("id IN (?)", legacy).UpdateColumns(map[string]any{
+		"sensor_state":           db.SensorStateFailed,
+		"sensor_processing":      gorm.Expr(`jsonb_set(sensor_processing - 'lease_token' - 'lease_started_at' - 'retry_not_before' - 'last_error_msg', '{last_error_code}', to_jsonb(?::text))`, RedisQueueDisabledCode),
+		"sensor_next_attempt_at": nil,
+	}).Error
 }
 
 func (m *SensorRecoveryManager) expireOverdueUploads(ctx context.Context) error {
@@ -131,10 +149,7 @@ type overdueSensorTask struct {
 func (m *SensorRecoveryManager) requeueOverdueTasks(ctx context.Context) error {
 	now := time.Now().UTC()
 	// Exclude undeliverable legacy rows before they consume the entire batch.
-	includeRedis := m.queueClient != nil
-	if router, ok := m.queueClient.(*RoutingQueueClient); ok {
-		includeRedis = router.HasFallbackQueue()
-	}
+	includeRedis := m.queueClient != nil && !RedisQueueDisabled(m.queueClient)
 
 	var overdue []overdueSensorTask
 	// Find candidate IDs (PENDING overdue, or RUNNING expired)

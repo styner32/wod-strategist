@@ -164,6 +164,62 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		return run
 	}
 
+	It("fails a missing Redis observation once without repeatedly waking the Cloud coordinator", func() {
+		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
+		Expect(err).NotTo(HaveOccurred())
+		oldQueue, oldInspector := w.QueueClient, w.QueueInspector
+		DeferCleanup(func() { w.QueueClient, w.QueueInspector = oldQueue, oldInspector })
+		w.QueueInspector = nil
+		w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+			EnabledTypes:        []string{TypeCoordinateRecordingMedia, TypeVideoAnalysis, TypeChunkAnalysisWithSession},
+			CoordinateQueuePath: coordQueue, VideoAnalysisQueuePath: analysisQueue, ChunkAnalysisQueuePath: chunkAIQueue,
+			TargetURL: "https://worker.run.app/tasks",
+		})
+		run, chunk, _ := newSealedRun("READY_FOR_ANALYSIS", true)
+		Expect(w.DB.Model(&run).Updates(map[string]any{
+			"coordinate_dirty": false, "merged_generation": 15, "merged_object": "merged.mp4",
+			"intervals":  recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 10}}),
+			"updated_at": time.Now().UTC().Add(-2 * time.Minute),
+		}).Error).To(Succeed())
+		testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceGeneration: 15, SourceObject: "merged.mp4",
+			State: "READY", PresetVersion: RecordingAnalysisPreset, OutputGeneration: 33, OutputObject: "prepared.mp4",
+		})
+		for range 2 {
+			Expect(w.RunRecoverySweep(ctx).Status).To(Equal("ok"))
+			latest := loadRun(run.ID)
+			Expect(latest.State).To(Equal("FAILED"))
+			Expect(latest.FailedStage).To(Equal("redis"))
+			Expect(latest.CoordinateDirty).To(BeFalse())
+			Expect(latest.DispatchVersion).To(Equal(run.DispatchVersion + 1))
+		}
+		var history db.AnalysisResult
+		Expect(w.DB.Where("session_id = ?", run.SessionID).First(&history).Error).To(Succeed())
+		Expect(history.Status).To(Equal("FAILED"))
+		Expect(history.Output).To(Equal(redisRecordingFailure))
+		var observation db.ChunkAnalysisResult
+		Expect(w.DB.Where("session_id = ? AND file_path = ?", run.SessionID, chunk.SourceURI).First(&observation).Error).To(Succeed())
+		Expect(observation.Status).To(Equal("FAILED"))
+		Expect(transport.Requests()).To(BeEmpty())
+	})
+
+	It("closes a lost Redis delivery during capture without sealing the run", func() {
+		w.QueueClient = NewRoutingQueueClient(nil, nil, CloudTasksConfig{})
+		run := testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
+			Version: db.RecordingMediaVersion, State: "RECORDING",
+		})
+		chunk := testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{
+			RunID: run.ID, AIType: TypeChunkAnalysisWithSession, AIDispatched: true,
+		})
+		Expect(w.recoverRecordingRuns(ctx)).To(Succeed())
+		Expect(loadRun(run.ID).State).To(Equal("RECORDING"))
+		var observation db.ChunkAnalysisResult
+		Expect(w.DB.Where("session_id = ? AND file_path = ?", run.SessionID, chunk.SourceURI).First(&observation).Error).To(Succeed())
+		Expect(observation.Status).To(Equal("FAILED"))
+		Expect(w.recoverRecordingRuns(ctx)).To(Succeed())
+		Expect(transport.Requests()).To(BeEmpty())
+	})
+
 	It("does not poll a failed Cloud observation while analysis input is preparing", func() {
 		run, chunk, _ := newSealedRun("PREPARING_ANALYSIS", true)
 		Expect(w.DB.Model(&run).Updates(map[string]any{

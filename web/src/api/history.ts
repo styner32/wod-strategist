@@ -214,7 +214,7 @@ export interface SessionAnalysisResponse {
   chunk_preparation?: {
     can_retry: boolean;
     retry_pending?: boolean;
-    retry_stage?: "chunk_preparation" | "chunk_analysis" | "merge" | "analysis_preparation" | "analysis";
+    retry_stage?: "chunk_preparation" | "chunk_analysis" | "merge" | "analysis_preparation" | "analysis" | "redis";
     ai_cloud_tasks?: number;
     ai_redis?: number;
     coordinate_execution_backend?: "redis" | "cloud_tasks";

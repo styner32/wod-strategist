@@ -10,6 +10,7 @@ import {
 } from '../../../../shared/wodTraining';
 import { historyPollInterval, historyPollingStopped, resetHistoryPolling } from '../historyPolling';
 import { historyStatusLabel } from '../historyArchive';
+import { isFeaturePaused } from '../../api/client';
 import {
   historyApi,
   type AnalysisResult,
@@ -184,8 +185,9 @@ export function SessionReanalysisPanel({
   };
 
   const readiness = listResponse?.readiness;
+  const creationEnabled = readiness?.can_create === true && !isFeaturePaused(createMutation.error);
   const canCreate = chunkBatchReady
-    && readiness?.can_create === true
+    && creationEnabled
     && !createMutation.isPending
     && !hasInvalidStartInput;
   const blockedReason = chunkBatchBlockedReason
@@ -193,6 +195,7 @@ export function SessionReanalysisPanel({
     ?? (!listLoading && !listResponse ? 'Whole-workout re-analysis is unavailable.' : undefined);
 
   const requestReanalysis = () => {
+    if (!canCreate) return;
     const confirmed = window.confirm(
       '수정된 WOD 설명 및 인상착의 힌트로 전체 운동 영상을 다시 분석하시겠습니까? 별도의 AI 분석 작업이 실행되며 완료 후 후보 결과를 메인 세션에 적용할 수 있습니다.',
     );
@@ -210,6 +213,7 @@ export function SessionReanalysisPanel({
           <h2 id="session-reanalysis-heading" className="text-lg font-semibold text-text-primary">
             Whole-workout re-analysis (전체 세션 재분석)
           </h2>
+          {creationEnabled && <>
           <p className="mt-1 text-xs leading-relaxed text-text-muted">
             WOD 설명이 누락되었거나 동작/주요 인물이 잘못 인식된 경우, WOD 설명과 인상착의를 수정한 후 서버에 보관된 전체 영상으로 재분석할 수 있습니다.
             완료된 후보(Candidate)는 하단 버튼을 통해 메인 세션에 즉시 적용(Apply)할 수 있습니다.
@@ -327,6 +331,7 @@ export function SessionReanalysisPanel({
               </div>
             )}
           </div>
+          </>}
         </div>
         <button
           type="button"

@@ -47,7 +47,7 @@ func needsRecordingCoordination(run db.RecordingMediaRun, now time.Time) bool {
 			run.MergeJobSlot == 0 &&
 			(run.NextAttemptAt == nil || !run.NextAttemptAt.After(now))
 	case "FAILED":
-		return run.FailedStage != "chunk_analysis" && run.MergedGeneration > 0 && !run.ActivityDispatched
+		return run.FailedStage != "chunk_analysis" && run.FailedStage != "redis" && run.MergedGeneration > 0 && !run.ActivityDispatched
 	default:
 		return false
 	}
@@ -63,7 +63,7 @@ func markPostMergeCloudCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
 	return tx.Model(&db.RecordingMediaRun{}).
 		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks", runID, db.RecordingMediaVersion).
 		Where(`state IN ('MERGED','PREPARING_ANALYSIS','READY_FOR_ANALYSIS')
-			OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND NOT activity_dispatched)`).
+			OR (state = 'FAILED' AND failed_stage NOT IN ('chunk_analysis','redis') AND merged_generation > 0 AND NOT activity_dispatched)`).
 		Updates(map[string]any{"coordinate_dirty": true, "updated_at": time.Now().UTC()}).Error
 }
 
@@ -91,7 +91,7 @@ func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, qu
 		      state IN ('WAITING_PREPARATION', 'MERGED', 'PREPARING_ANALYSIS')
 		      OR (state = 'READY_FOR_ANALYSIS' AND NOT analysis_dispatched)
 		      OR (state = 'MERGING' AND merge_backend = ? AND lease_token = '' AND merge_job_slot = 0 AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-		      OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND NOT activity_dispatched
+		      OR (state = 'FAILED' AND failed_stage NOT IN ('chunk_analysis','redis') AND merged_generation > 0 AND NOT activity_dispatched
 		          AND (failed_stage = 'duration'
 		               OR NOT EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND `+db.FailedCloudChunkAnalysisSQL+`)))
 		  )

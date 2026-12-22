@@ -5,7 +5,8 @@ import { Video } from "react-native-compressor";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import { processWorkoutVideo } from "@/features/wod/api";
+import { t } from "@/features/i18n";
+import { fetchLegacyProcessingEnabled, isFeaturePaused, processWorkoutVideo } from "@/features/wod/api";
 import type { WorkoutType } from "@/features/wod/workoutType";
 
 // ==========================================
@@ -218,9 +219,7 @@ export const useVideoQueue = create<VideoQueueState>()(persist((set, get) => ({
 
     get()._updateItem(id, { status: "UPLOADING", progress: 0, error: undefined });
 
-    // Re-read the item to get the freshest state
-    const freshItem = get().items.find((i) => i.id === id)!;
-    _runUpload(id, freshItem, get, gen);
+    _runUpload(id, item, get, gen);
   },
 
   cancelUpload: (id) => {
@@ -430,7 +429,16 @@ async function _runUpload(
       return;
     }
 
-    console.log("☁️ [UPLOAD] Calling processWorkoutVideo...");
+    const enabled = await fetchLegacyProcessingEnabled().catch(() => false);
+    if (isStale() || !get().items.some(current => current.id === id)) return;
+    if (!enabled) {
+      get()._updateItem(id, {
+        status: item.status,
+        progress: item.progress,
+        error: t("upload.unavailable"),
+      });
+      return;
+    }
 
     await processWorkoutVideo(item.compressedUri, item.sessionId, {
       onProgress: (p) => {
@@ -465,12 +473,12 @@ async function _runUpload(
       return;
     }
 
-    // On upload failure, revert to ENCODED so user can try again
     const errorMsg = e instanceof Error ? e.message : String(e);
     console.error("❌ [UPLOAD] Upload failed:", id, errorMsg);
     get()._updateItem(id, {
-      status: "ENCODED",
-      error: `Upload failed: ${errorMsg}`,
+      status: item.status,
+      progress: item.progress,
+      error: isFeaturePaused(e) ? t("upload.unavailable") : `${t("upload.uploadFailed")} ${errorMsg}`,
     });
   }
 }

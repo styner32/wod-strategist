@@ -271,6 +271,13 @@ resource "google_cloud_tasks_queue" "injury_analysis" {
 }
 
 locals {
+  cloud_only_task_types = toset([
+    "activity:review", "sensor:telemetry", "analysis:summary", "analysis:enrichment",
+    "hardsub:generate", "injury:analysis", "media:prepare_chunk", "media:prepare_analysis",
+    "video:pass2_poll", "video:pass2_segment", "video:finalize", "video:analysis",
+    "chunk:analysis-with-session", "media:coordinate",
+  ])
+  enabled_task_types = toset([for name in split(",", var.cloud_tasks_enabled_types) : trimspace(name) if trimspace(name) != ""])
   cloud_tasks_queue_env = [
     { name = "CLOUD_TASKS_ENABLED_TYPES", value = var.cloud_tasks_enabled_types },
     { name = "CLOUD_TASKS_QUEUE_PATH", value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}" },
@@ -296,6 +303,10 @@ resource "google_cloud_run_v2_service" "worker_http" {
   ingress  = "INGRESS_TRAFFIC_ALL"
 
   lifecycle {
+    precondition {
+      condition     = var.enable_redis_fallback || (var.merge_job_enabled && var.prepare_analysis_job_enabled && local.enabled_task_types == local.cloud_only_task_types)
+      error_message = "To disable Redis, enable both media Jobs and configure cloud_tasks_enabled_types with all 14 supported task types."
+    }
     precondition {
       condition     = !var.merge_job_enabled || local.merge_job_provisioned
       error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."

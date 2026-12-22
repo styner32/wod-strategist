@@ -2,11 +2,17 @@ const API_BASE = '/api/v1';
 
 class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
+}
+
+export function isFeaturePaused(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'FEATURE_PAUSED';
 }
 
 async function request<T>(
@@ -39,12 +45,13 @@ async function request<T>(
     throw new ApiError(
       body.error || '아이디 또는 비밀번호가 올바르지 않습니다.',
       401,
+      body.error_code,
     );
   }
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: 'Unknown error' }));
-    throw new ApiError(body.error || `Request failed: ${res.status}`, res.status);
+    throw new ApiError(body.error || `Request failed: ${res.status}`, res.status, body.error_code);
   }
 
   // Handle 204 No Content

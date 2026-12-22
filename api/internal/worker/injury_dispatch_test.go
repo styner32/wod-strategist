@@ -396,7 +396,12 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		expire(runID, "pending")
 		route()
 		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(runID)).Reply(status).BodyString("{}")
-		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
+		err = w.recoverInjuryAnalyses(ctx)
+		if status == http.StatusForbidden || status == http.StatusServiceUnavailable {
+			Expect(err).To(HaveOccurred())
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
 		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
 		state := load()
 		Expect(state.Status).To(Equal(want))
@@ -409,6 +414,43 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Entry("transient lookup failure", http.StatusServiceUnavailable, "pending", ""),
 		Entry("permission denied", http.StatusForbidden, "failed", "DELIVERY_LOOKUP_FAILED"),
 		Entry("missing", http.StatusNotFound, "failed", "DELIVERY_MISSING"),
+	)
+
+	DescribeTable("retires Redis work without invoking Gemini and preserves the input for manual Cloud resume", func(status string) {
+		expires := time.Now().UTC().Add(2 * time.Hour)
+		seedCompleted(&expires, InjuryProcessing{
+			RunID: "redis-run", Status: status, QueueBackend: "redis", NextCheckAt: &expires,
+			FilePath: filePath, Injuries: []string{"Knee"}, SourceGeneration: 123,
+		})
+		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
+		Expect(load().Status).To(Equal(status))
+		w.QueueClient = NewRoutingQueueClient(nil, service, CloudTasksConfig{
+			EnabledTypes: []string{TypeInjuryAnalysis}, InjuryAnalysisQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+		})
+		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
+		failed := load()
+		Expect(failed.Status).To(Equal("failed"))
+		Expect(failed.SafeError).To(Equal(RedisQueueDisabledCode))
+		Expect(failed.NextCheckAt).To(BeNil())
+		Expect(transport.Requests()).To(BeEmpty())
+
+		transport.New(api).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
+		id, err := ResumeInjuryAnalysis(ctx, w.DB, w.QueueClient, profileID, sid, "redis-run")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(id).NotTo(Equal("redis-run"))
+		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
+		retry := load()
+		Expect(retry.RunID).To(Equal(id))
+		Expect(retry.Status).To(Equal("pending"))
+		Expect(retry.QueueBackend).To(Equal("cloud_tasks"))
+		Expect(retry.FilePath).To(Equal(filePath))
+		Expect(retry.Injuries).To(Equal([]string{"Knee"}))
+		Expect(retry.SourceGeneration).To(Equal(int64(123)))
+		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(geminiTransport.Requests()).To(BeEmpty())
+	},
+		Entry("pending", "pending"),
+		Entry("running", "running"),
 	)
 
 	It("times out running analyses and closes archived rows without queue lookups", func() {

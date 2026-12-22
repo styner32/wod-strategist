@@ -8,6 +8,7 @@ import {
   type AnalysisResult,
 } from "@/features/wod/history";
 import { resolveHistoryTitle } from "@/features/wod/historyPresentation";
+import { useLegacyProcessing } from "@/features/wod/useLegacyProcessing";
 import { useProfileId } from "@/store/useProfileStore";
 import { useVideoQueue } from "@/store/useVideoQueue";
 import { router } from "expo-router";
@@ -23,6 +24,7 @@ export default function TrainScreen() {
   useLocale();
   const profileId = useProfileId();
   const queueCount = useVideoQueue((s) => s.items.length);
+  const canUpload = useLegacyProcessing();
   const [recentSessions, setRecentSessions] = useState<AnalysisResult[]>([]);
 
   const loadRecent = useCallback(async () => {
@@ -97,7 +99,7 @@ export default function TrainScreen() {
             <Text style={styles.chevron}>›</Text>
           </TacticalPressable>
 
-          <TacticalPressable
+          {canUpload && <TacticalPressable
             testID="train-upload-card"
             haptic
             style={styles.card}
@@ -115,7 +117,7 @@ export default function TrainScreen() {
               <Text style={styles.cardDesc}>{t("train.analyseFormDesc")}</Text>
             </View>
             <Text style={styles.chevron}>›</Text>
-          </TacticalPressable>
+          </TacticalPressable>}
         </View>
 
         {/* Queue Section */}

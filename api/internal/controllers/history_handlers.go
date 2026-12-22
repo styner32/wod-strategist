@@ -647,7 +647,7 @@ func writeSessionProcessingConflict(c *gin.Context, err error) bool {
 // Call only after auth, ownership, and session archive/cancellation checks,
 // and before creating DB run rows or issuing storage/queue requests.
 func (ctl *Controller) requireRedisQueue(c *gin.Context, message string) bool {
-	if router, ok := ctl.queueClient.(*worker.RoutingQueueClient); ok && !router.HasFallbackQueue() {
+	if worker.RedisQueueDisabled(ctl.queueClient) {
 		c.JSON(http.StatusConflict, gin.H{
 			"error":      message,
 			"error_code": "FEATURE_PAUSED",

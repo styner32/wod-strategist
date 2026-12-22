@@ -27,7 +27,7 @@ interface Props {
   runsLoading: boolean;
   creatingRun: boolean;
   reanalysisError?: string;
-  onCreateRun: () => void;
+  onCreateRun?: () => void;
   onCorrect: () => void;
   onUndoCorrection?: () => void;
   onUseCandidate: (correction: FeedbackCorrection, runId: number) => void;
@@ -384,19 +384,19 @@ export function ChunkInspector({
           >
             {feedback ? 'Edit correction' : 'Correct result'}
           </button>
-          <button
+          {onCreateRun && <button
             type="button"
             onClick={onCreateRun}
             disabled={creatingRun || hasActiveRun}
             className="rounded-lg bg-accent px-3 py-2 text-sm font-medium text-white hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-bg-elevated disabled:cursor-not-allowed disabled:opacity-50"
           >
             {creatingRun ? 'Queueing…' : hasActiveRun ? 'Re-analysis running…' : 'Re-analyze chunk'}
-          </button>
+          </button>}
         </div>
       </div>
-      <p className="mt-2 text-xs text-text-muted">
+      {onCreateRun && <p className="mt-2 text-xs text-text-muted">
         Re-analysis runs the current AI analyzer and may incur usage cost. It does not change the original result.
-      </p>
+      </p>}
 
       {(creatingRun || hasActiveRun) && (
         <p aria-live="polite" className="mt-3 rounded-lg border border-warning/20 bg-warning/5 px-3 py-2 text-sm text-warning">

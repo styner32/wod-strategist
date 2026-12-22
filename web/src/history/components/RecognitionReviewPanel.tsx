@@ -5,6 +5,8 @@ import { describeUnassessedReason, normalizePerformanceOutcome, type Performance
 import { historyApi, type CreateRecognitionReviewRequest, type RecognitionReviewFinding, type RecognitionReviewStatus } from "../../api/history";
 import { historyPollInterval, historyPollingStopped, resetHistoryPolling } from "../historyPolling";
 import { recognitionReviewSelection } from "../recognitionReview";
+import { isFeaturePaused } from "../../api/client";
+import { useLegacyProcessing } from "../useLegacyProcessing";
 
 function formatConfirmedRecordLabel(rec: PerformanceRecord): string {
   const outcome = normalizePerformanceOutcome(rec.outcome);
@@ -41,6 +43,7 @@ export function RecognitionReviewPanel(props: Props) {
 
 function RecognitionReviewContent({ sessionId, profileId, sourceUpdatedAt, currentTime, duration, isOriginal, seek }: Props) {
   const client = useQueryClient();
+  const legacyProcessing = useLegacyProcessing();
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [startInput, setStartInput] = useState("00:00");
   const [endInput, setEndInput] = useState("");
@@ -114,7 +117,7 @@ function RecognitionReviewContent({ sessionId, profileId, sourceUpdatedAt, curre
     }
   };
   const submit = async () => {
-    if (!evaluation || !selection.valid || beyondDuration || !selection.records.length || selection.records.length > 100 || pending.current || hasActiveRun) return;
+    if (!legacyProcessing.enabled || !evaluation || !selection.valid || beyondDuration || !selection.records.length || selection.records.length > 100 || pending.current || hasActiveRun) return;
     const submittedFingerprint = evaluation.fingerprint;
     const payload = {
       record_ids: selection.records.map(row => row.record.id).sort((a, b) => a - b),
@@ -136,7 +139,9 @@ function RecognitionReviewContent({ sessionId, profileId, sourceUpdatedAt, curre
       await client.invalidateQueries({ queryKey: listKey });
     } catch (e) {
       if (!mounted.current || currentFingerprint.current !== submittedFingerprint) return;
-      if ((e as { status?: number })?.status === 409) {
+      if (isFeaturePaused(e)) {
+        legacyProcessing.markPaused();
+      } else if ((e as { status?: number })?.status === 409) {
         setError("분석 또는 확정 기록이 변경되었거나 다른 진단이 진행 중입니다. 최신 상태를 확인해 주세요.");
         await Promise.all([evaluationQuery.refetch(), listQuery.refetch()]);
       } else {
@@ -154,7 +159,8 @@ function RecognitionReviewContent({ sessionId, profileId, sourceUpdatedAt, curre
     <div className="space-y-1">
       <h3 className="font-semibold text-text-primary">영상 분석 평가</h3>
       <p className="text-xs text-text-secondary">직접 확정한 구간을 기준으로 기존 인식을 비교합니다. 미확정 구간을 포함한 영상 전체의 정확도는 아닙니다.</p>
-      <p className="text-xs text-text-muted">기록 비교에는 AI를 호출하지 않습니다. 영상 오류 진단은 아래 버튼으로 직접 실행합니다.</p>
+      {legacyProcessing.enabled && <p className="text-xs text-text-muted">기록 비교에는 AI를 호출하지 않습니다. 영상 오류 진단은 아래 버튼으로 직접 실행합니다.</p>}
+      {legacyProcessing.paused && <p role="status" className="text-sm text-warning">새 영상 오류 진단 요청이 일시 중지되었습니다.</p>}
     </div>
     {evaluationQuery.isLoading && <p role="status">확정 기록을 비교하고 있습니다.</p>}
     {evaluationQuery.isError && <div role="alert"><p>영상 분석 평가를 불러오지 못했습니다.</p><button className={button} onClick={() => void evaluationQuery.refetch()}>평가 다시 불러오기</button></div>}
@@ -164,9 +170,9 @@ function RecognitionReviewContent({ sessionId, profileId, sourceUpdatedAt, curre
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs">
           <caption className="sr-only">확정 기록과 기존 인식 비교</caption>
-          <thead><tr className="border-b border-border text-text-secondary"><th className="p-2">선택</th><th className="p-2">확정 구간</th><th className="p-2">기존 인식</th><th className="p-2">사용자 확정</th><th className="p-2">운동명</th><th className="p-2">횟수 차이</th><th className="p-2">관찰 근거</th></tr></thead>
+          <thead><tr className="border-b border-border text-text-secondary">{legacyProcessing.enabled && <th className="p-2">선택</th>}<th className="p-2">확정 구간</th><th className="p-2">기존 인식</th><th className="p-2">사용자 확정</th><th className="p-2">운동명</th><th className="p-2">횟수 차이</th><th className="p-2">관찰 근거</th></tr></thead>
           <tbody>{rows.map(row => <tr key={row.record.id} className="border-b border-border/50 align-top text-text-primary">
-            <td className="p-2"><input type="checkbox" aria-label={`진단 기록 ${row.record.id} 선택`} checked={selectedIds.includes(row.record.id)} onChange={event => setSelectedIds(ids => event.target.checked ? [...new Set([...ids, row.record.id])] : ids.filter(id => id !== row.record.id))} /></td>
+            {legacyProcessing.enabled && <td className="p-2"><input type="checkbox" aria-label={`진단 기록 ${row.record.id} 선택`} checked={selectedIds.includes(row.record.id)} onChange={event => setSelectedIds(ids => event.target.checked ? [...new Set([...ids, row.record.id])] : ids.filter(id => id !== row.record.id))} /></td>}
             <td className="whitespace-nowrap p-2"><button className="text-accent disabled:text-text-muted" disabled={!isOriginal} onClick={() => seek(row.record.start_secs)}>{formatStartTimestamp(row.record.start_secs)}–{formatStartTimestamp(row.record.end_secs)}</button></td>
             <td className="min-w-32 p-2">{row.predicted_movements.length ? row.predicted_movements.map(item => {
               const movement = item.movement || "운동명 확인 불가";
@@ -179,6 +185,8 @@ function RecognitionReviewContent({ sessionId, profileId, sourceUpdatedAt, curre
           </tr>)}</tbody>
         </table>
       </div>
+    </>}
+    {hasRows && legacyProcessing.enabled && <>
       <div className="flex flex-wrap gap-2">
         <button className={button} onClick={() => setSelectedIds(rows.map(row => row.record.id))}>전체 선택</button>
         <button className={button} onClick={() => setSelectedIds(rows.filter(row => row.status !== "matched").map(row => row.record.id))}>불일치·근거 부족 선택</button>

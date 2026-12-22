@@ -8,6 +8,8 @@ import type { AnalysisResult, HighlightResult } from "../history";
 
 const mockFetchHighlightResults = jest.fn();
 const mockGenerateHighlight = jest.fn();
+const mockFetchLegacyProcessingEnabled = jest.fn();
+const mockRetryAnalysis = jest.fn();
 let mockFocused = true;
 
 jest.mock("@/features/i18n", () => ({
@@ -27,6 +29,8 @@ jest.mock("@/store/useMergeStatus", () => ({
   }),
 }));
 jest.mock("../api", () => ({
+  fetchLegacyProcessingEnabled: () => mockFetchLegacyProcessingEnabled(),
+  isFeaturePaused: (error: { code?: string }) => error?.code === "FEATURE_PAUSED",
   fetchHighlightResults: (...args: unknown[]) => mockFetchHighlightResults(...args),
   generateHighlight: (...args: unknown[]) => mockGenerateHighlight(...args),
   fetchRelatedWods: jest.fn().mockResolvedValue({ related: [] }),
@@ -35,7 +39,7 @@ jest.mock("../api", () => ({
   fetchVideoDownloadURL: jest.fn(),
   generateHardSub: jest.fn(),
   mergeChunks: jest.fn(),
-  retryAnalysis: jest.fn(),
+  retryAnalysis: (...args: unknown[]) => mockRetryAnalysis(...args),
 }));
 jest.mock("expo-router", () => ({ router: { setParams: jest.fn() } }));
 jest.mock("expo-router/react-navigation", () => ({ useIsFocused: () => mockFocused }));
@@ -126,6 +130,8 @@ describe("HistoryList highlight request lifecycle", () => {
     AppState.currentState = "active";
     mockFetchHighlightResults.mockReset().mockResolvedValue([]);
     mockGenerateHighlight.mockReset().mockResolvedValue({ task_id: "task-1" });
+    mockFetchLegacyProcessingEnabled.mockResolvedValue(true);
+    mockRetryAnalysis.mockReset().mockResolvedValue({});
     alertSpy = jest.spyOn(Alert, "alert").mockImplementation(() => {});
     appStateListeners = new Set();
     jest.spyOn(AppState, "addEventListener").mockImplementation((_event, listener) => {
@@ -147,6 +153,25 @@ describe("HistoryList highlight request lifecycle", () => {
       appStateListeners.forEach((listener) => listener(state));
     });
   }
+
+  it("preserves existing highlights but hides generation when paused", async () => {
+    mockFetchLegacyProcessingEnabled.mockResolvedValue(false);
+    mockFetchHighlightResults.mockResolvedValue([highlight("COMPLETED")]);
+    const view = await showHistory();
+    expect(view.getByText("Highlight Reel")).toBeTruthy();
+    expect(view.queryByText("historyList.regenerate")).toBeNull();
+    expect(mockGenerateHighlight).not.toHaveBeenCalled();
+  });
+
+  it("keeps manual recording retries until the specific session reports a paused legacy retry", async () => {
+    mockFetchLegacyProcessingEnabled.mockResolvedValue(false);
+    mockRetryAnalysis.mockRejectedValueOnce({ code: "FEATURE_PAUSED" });
+    const view = render(<HistoryList data={[{ ...item, status: "FAILED" }]} loading={false} />);
+    await act(async () => { fireEvent.press(view.getByText("historyList.retryAnalysis")); });
+    expect(mockRetryAnalysis).toHaveBeenCalledWith(item.session_id, item.profile_id);
+    expect(view.getByText("historyList.retryPaused")).toBeTruthy();
+    expect(view.queryByText("historyList.retryAnalysis")).toBeNull();
+  });
 
   it("aborts an unfinished create on unmount and ignores its late success", async () => {
     const create = deferred<unknown>();

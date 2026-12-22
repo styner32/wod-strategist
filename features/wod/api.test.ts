@@ -3,6 +3,7 @@ import { setupServer } from "msw/node";
 import {
   createSession,
   fetchMovements,
+  fetchLegacyProcessingEnabled,
   fetchInjuries,
   getUploadUrl,
   uploadToGcs,
@@ -13,6 +14,8 @@ import {
   processWorkoutVideo,
   processWorkoutChunk,
   is4xxError,
+  isFeaturePaused,
+  retryAnalysis,
   getErrorStatusCode,
   parseWorkoutImage,
   parseAppearanceImage,
@@ -65,6 +68,22 @@ afterEach(() => {
 afterAll(() => server.close());
 
 describe("API Client Methods", () => {
+  it.each([true, false])("reads direct upload availability from the authenticated API (%s)", async enabled => {
+    server.use(http.get(`${API_BASE_URL}/processing-capabilities`, () =>
+      HttpResponse.json({ legacy_processing_enabled: enabled }),
+    ));
+    await expect(fetchLegacyProcessingEnabled()).resolves.toBe(enabled);
+  });
+
+  it("distinguishes paused analysis retries from other 409 conflicts", async () => {
+    server.use(http.post(`${API_BASE_URL}/retry-analysis`, () =>
+      HttpResponse.json({ error_code: "FEATURE_PAUSED", error: "paused" }, { status: 409 }),
+    ));
+    const error = await retryAnalysis("legacy", 1).catch(error => error);
+    expect(isFeaturePaused(error)).toBe(true);
+    expect(isFeaturePaused({ status: 409, code: "SESSION_PROCESSING_CANCELLED" })).toBe(false);
+  });
+
   describe("notifyChunkUploadComplete live observation contract", () => {
     it.each([
       { start: 0, end: 10, version: 1 },
