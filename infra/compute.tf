@@ -192,12 +192,20 @@ resource "google_cloud_run_v2_service" "api" {
         value = google_cloud_tasks_queue.pass2_poll.id
       }
       env {
+        name  = "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.pass2_segment.id
+      }
+      env {
         name  = "CLOUD_TASKS_FINALIZE_QUEUE_PATH"
         value = google_cloud_tasks_queue.video_finalize.id
       }
       env {
         name  = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"
         value = google_cloud_tasks_queue.video_analysis.id
+      }
+      env {
+        name  = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"
+        value = google_cloud_tasks_queue.chunk_analysis.id
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"
@@ -391,12 +399,20 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         value = google_cloud_tasks_queue.pass2_poll.id
       }
       env {
+        name  = "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"
+        value = google_cloud_tasks_queue.pass2_segment.id
+      }
+      env {
         name  = "CLOUD_TASKS_FINALIZE_QUEUE_PATH"
         value = google_cloud_tasks_queue.video_finalize.id
       }
       env {
         name  = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"
         value = google_cloud_tasks_queue.video_analysis.id
+      }
+      env {
+        name  = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"
+        value = google_cloud_tasks_queue.chunk_analysis.id
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"

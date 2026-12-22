@@ -55,8 +55,10 @@ type CloudTasksConfig struct {
 	HardSubQueuePath       string
 	PrepareChunkQueuePath  string
 	Pass2PollQueuePath     string
+	Pass2SegmentQueuePath  string
 	FinalizeQueuePath      string
 	VideoAnalysisQueuePath string
+	ChunkAnalysisQueuePath string
 	TargetURL              string
 	ServiceAccount         string
 	Logger                 *zap.Logger
@@ -77,8 +79,10 @@ type RoutingQueueClient struct {
 	hardSubQueuePath       string
 	prepareChunkQueuePath  string
 	pass2PollQueuePath     string
+	pass2SegmentQueuePath  string
 	finalizeQueuePath      string
 	videoAnalysisQueuePath string
+	chunkAnalysisQueuePath string
 	serviceAccount         string
 	enqueueTimeout         time.Duration
 	logger                 *zap.Logger
@@ -118,8 +122,10 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 		hardSubQueuePath:       strings.TrimSpace(cfg.HardSubQueuePath),
 		prepareChunkQueuePath:  strings.TrimSpace(cfg.PrepareChunkQueuePath),
 		pass2PollQueuePath:     strings.TrimSpace(cfg.Pass2PollQueuePath),
+		pass2SegmentQueuePath:  strings.TrimSpace(cfg.Pass2SegmentQueuePath),
 		finalizeQueuePath:      strings.TrimSpace(cfg.FinalizeQueuePath),
 		videoAnalysisQueuePath: strings.TrimSpace(cfg.VideoAnalysisQueuePath),
+		chunkAnalysisQueuePath: strings.TrimSpace(cfg.ChunkAnalysisQueuePath),
 		targetURL:              strings.TrimSpace(cfg.TargetURL),
 		serviceAccount:         strings.TrimSpace(cfg.ServiceAccount),
 		enqueueTimeout:         enqueueTimeout,
@@ -151,10 +157,14 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.prepareChunkQueuePath
 	case TypeRecordingPass2Poll:
 		return r.pass2PollQueuePath
+	case TypeRecordingPass2Segment:
+		return r.pass2SegmentQueuePath
 	case TypeRecordingFinalize:
 		return r.finalizeQueuePath
 	case TypeVideoAnalysis:
 		return r.videoAnalysisQueuePath
+	case TypeChunkAnalysisWithSession:
+		return r.chunkAnalysisQueuePath
 	default:
 		return ""
 	}
@@ -220,9 +230,7 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	if r == nil {
 		return nil, errors.New("routing queue client is nil")
 	}
-	// Only a reserved recording v1 delivery can send video:analysis directly
-	// to Cloud Tasks. Generic producers include legacy hour-long analyses.
-	if task == nil || task.Type() == TypeVideoAnalysis || !r.isEnabled(task.Type()) {
+	if task == nil || !r.isEnabled(task.Type()) {
 		// Redis summaries use TypeAnalysisEnrichment. Only HTTP accepts TypeAnalysisSummary.
 		if task != nil && task.Type() == TypeAnalysisSummary {
 			return nil, ErrCloudTasksConfigIncomplete
@@ -230,7 +238,14 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 		return r.enqueueFallback(task, opts...)
 	}
 
-	return r.enqueueCloudTask(task, opts...)
+	// Only reserved recording v1 deliveries send these tasks directly to
+	// Cloud Tasks. Legacy uploads and existing Redis plans keep their owner.
+	switch task.Type() {
+	case TypeVideoAnalysis, TypeRecordingPass2Segment, TypeChunkAnalysisWithSession:
+		return r.enqueueFallback(task, opts...)
+	default:
+		return r.enqueueCloudTask(task, opts...)
+	}
 }
 
 // An outbox can pin a run to Cloud Tasks before its producer flag is disabled.

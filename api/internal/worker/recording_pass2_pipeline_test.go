@@ -217,9 +217,10 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 		return task
 	}
 
-	Context("Cloud Tasks recording analysis, video:pass2_poll and video:finalize", func() {
+	Context("Cloud Tasks recording analysis, video:pass2_poll, video:pass2_segment and video:finalize", func() {
 		const analysisPath = "projects/test/locations/as/queues/video-analysis"
 		const queuePath = "projects/test/locations/as/queues/pass2-poll"
+		const segmentPath = "projects/test/locations/as/queues/pass2-segment"
 		const finalizePath = "projects/test/locations/as/queues/video-finalize"
 		var redis QueueClient
 		var requests []*cloudtasks.Task
@@ -228,7 +229,10 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 		route := func(types ...string) {
 			service := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {
 				Expect(r.Method).To(Equal(http.MethodPost))
-				Expect(r.URL.Path).To(BeElementOf("/v2/"+analysisPath+"/tasks", "/v2/"+queuePath+"/tasks", "/v2/"+finalizePath+"/tasks"))
+				Expect(r.URL.Path).To(BeElementOf(
+					"/v2/"+analysisPath+"/tasks", "/v2/"+queuePath+"/tasks",
+					"/v2/"+segmentPath+"/tasks", "/v2/"+finalizePath+"/tasks",
+				))
 				var create cloudtasks.CreateTaskRequest
 				Expect(json.NewDecoder(r.Body).Decode(&create)).To(Succeed())
 				requests = append(requests, create.Task)
@@ -236,7 +240,8 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 				_, _ = rw.Write([]byte("{}"))
 			})
 			w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-				VideoAnalysisQueuePath: analysisPath, Pass2PollQueuePath: queuePath, FinalizeQueuePath: finalizePath, EnabledTypes: types,
+				VideoAnalysisQueuePath: analysisPath, Pass2PollQueuePath: queuePath,
+				Pass2SegmentQueuePath: segmentPath, FinalizeQueuePath: finalizePath, EnabledTypes: types,
 				TargetURL: "https://worker.run.app/tasks", ServiceAccount: "worker@example.com",
 			})
 		}
@@ -471,6 +476,90 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 			mockBatchCreate(http.StatusOK, pending)
 			post(body)
 			scheduledPoll(run.DispatchVersion+1, 1)
+		})
+
+		DescribeTable("runs a pinned cloud segment and finalizes exactly once", func(batchEnabled bool, pollBackend string) {
+			w.GeminiBatchEnabled = batchEnabled
+			route(TypeVideoAnalysis, TypeRecordingPass2Poll, TypeRecordingPass2Segment, TypeRecordingFinalize)
+			initial := startAnalysis()
+			if batchEnabled {
+				mockBatchCreate(http.StatusOK, pending)
+			}
+			post(initial)
+			segmentIndex := 1
+			if batchEnabled {
+				transport.New(testGeminiBaseURL).Get("/v1beta/batches/recording-pass2").
+					Reply(http.StatusOK).BodyString(`{"name":"batches/recording-pass2","metadata":{"state":"JOB_STATE_FAILED"}}`)
+				poll := delivery(1)
+				post(poll)
+				post(poll)
+				segmentIndex++
+			}
+
+			var waiting db.RecordingMediaRun
+			Expect(conn.First(&waiting, run.ID).Error).To(Succeed())
+			Expect(waiting.State).To(Equal(recordingCloudSegmentsState))
+			Expect(waiting.Pass2SegmentExecutionBackend).To(BeEmpty())
+			Expect(waiting.LeaseToken).To(BeEmpty())
+			Expect(requests).To(HaveLen(segmentIndex + 1))
+			task := requests[segmentIndex]
+			id := segmentTaskID(recordingAnalysisTaskID(run.ID, prep.ID, waiting.DispatchVersion), 0)
+			Expect(task.Name).To(Equal(segmentPath + "/tasks/" + sanitizeCloudTaskID(id)))
+			Expect(task.DispatchDeadline).To(Equal("600s"))
+			body, err := base64.StdEncoding.DecodeString(task.HttpRequest.Body)
+			Expect(err).NotTo(HaveOccurred())
+			var envelope CloudTasksTaskEnvelope
+			Expect(json.Unmarshal(body, &envelope)).To(Succeed())
+			Expect(envelope.Type).To(Equal(TypeRecordingPass2Segment))
+			Expect(envelope.MaxRetry).To(BeZero())
+
+			// Removing the segment producer cannot transfer this window to Redis.
+			route(TypeRecordingFinalize)
+			Expect(w.HandleVideoAnalysisTask(ctx, asynq.NewTask(envelope.Type, envelope.Payload))).To(Succeed())
+			mockGeminiGenerateContent(transport, gemini.ModelHelium, observation).MatchBodyContains(fileURI)
+			post(body)
+			post(body)
+			finalize := finalizeDelivery(segmentIndex + 1)
+			var saved db.AnalysisVideoPreparation
+			Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
+			texts, err := pass2CheckpointTexts(saved.Pass2Checkpoint)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(texts).To(ContainElement(observation))
+
+			mockFinalize()
+			post(finalize)
+			post(finalize)
+			Expect(requests).To(HaveLen(segmentIndex + 2))
+			var completed db.RecordingMediaRun
+			Expect(conn.First(&completed, run.ID).Error).To(Succeed())
+			Expect(completed.State).To(Equal("COMPLETED"))
+			Expect(completed.AnalysisAttempts).To(Equal(1))
+			Expect(completed.Pass2PollExecutionBackend).To(Equal(pollBackend))
+			Expect(completed.Pass2SegmentExecutionBackend).To(Equal("cloud_tasks"))
+			Expect(completed.FinalizeExecutionBackend).To(Equal("cloud_tasks"))
+		},
+			Entry("after a terminal batch failure", true, "cloud_tasks"),
+			Entry("when batching is disabled", false, ""),
+		)
+
+		It("keeps a lost Redis segment on Redis after enabling the cloud producer", func() {
+			w.GeminiBatchEnabled = false
+			route()
+			Expect(w.HandleVideoAnalysisTask(ctx, first)).To(Succeed())
+			task := takePending(TypeRecordingPass2Segment, recordingSegmentsState, recordingSegmentTimeout)
+			route(TypeRecordingPass2Segment)
+			post(recordingJSON(CloudTasksTaskEnvelope{Type: task.Type(), Payload: task.Payload()}))
+			var waiting db.RecordingMediaRun
+			Expect(conn.First(&waiting, run.ID).Error).To(Succeed())
+			Expect(waiting.Pass2SegmentExecutionBackend).To(BeEmpty())
+			Expect(w.recoverRecordingVideoAnalysis(ctx, waiting)).To(Succeed())
+			deliverSegment()
+			deliverFinalize()
+			Expect(requests).To(BeEmpty())
+			var completed db.RecordingMediaRun
+			Expect(conn.First(&completed, run.ID).Error).To(Succeed())
+			Expect(completed.State).To(Equal("COMPLETED"))
+			Expect(completed.Pass2SegmentExecutionBackend).To(Equal("redis"))
 		})
 
 		It("pins the cloud finalizer across rollback and ignores duplicate HTTP and Redis deliveries", func() {

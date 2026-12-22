@@ -176,6 +176,16 @@ func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
+	if p.RecordingChunkID != 0 || p.MediaRunID != 0 {
+		// A Redis enqueue survives rollback of the dispatch transaction.
+		// A matching Redis receipt proves ownership even if its marker was lost.
+		result := recordingChunkIdentity(w.DB.WithContext(workCtx), p).
+			Where("NOT ai_use_cloud_tasks").
+			UpdateColumns(map[string]any{"ai_dispatched": true, "ai_execution_backend": "redis"})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+	}
 	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisWithSessionTask(workCtx, t))
 }
 

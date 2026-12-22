@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -13,6 +14,8 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
+	"google.golang.org/api/cloudtasks/v2"
+	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
 
@@ -85,6 +88,143 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		Expect(conn.Model(&prep).Update("pass2_batch", recordingJSON(plan)).Error).To(Succeed())
 		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
 	}
+
+	Context("Cloud Tasks window reservations", func() {
+		const queuePath = "projects/test/locations/as/queues/pass2-segment"
+		const endpoint = "https://cloudtasks.googleapis.com"
+		const tasks = "/v2/" + queuePath + "/tasks"
+		BeforeEach(func() {
+			service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
+			Expect(err).NotTo(HaveOccurred())
+			original := w
+			DeferCleanup(func() { w = original })
+			// Existing cloud plans must drain with routing disabled and no Redis inspector.
+			router := NewRoutingQueueClient(w.QueueClient, service, CloudTasksConfig{
+				Pass2SegmentQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+			})
+			w = NewWorker(conn, nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
+			run.State = recordingCloudSegmentsState
+			Expect(conn.Model(&run).Update("state", run.State).Error).To(Succeed())
+		})
+		taskName := func(index int) string {
+			return sanitizeCloudTaskID(segmentTaskID(recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion), index))
+		}
+		loadPlan := func() *pass2BatchState {
+			GinkgoHelper()
+			var saved db.AnalysisVideoPreparation
+			Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
+			current, err := loadRecordingPass2(saved)
+			Expect(err).NotTo(HaveOccurred())
+			return current
+		}
+
+		It("reserves each window once across concurrent recovery and an uncertain CreateTask response", func() {
+			Expect(conn.Model(&prep).Update("pass2_batch", recordingJSON(plan)).Error).To(Succeed())
+			for index, status := range []int{http.StatusGatewayTimeout, http.StatusOK} {
+				transport.New(endpoint).Post(tasks).MatchBodyContains(taskName(index)).Reply(status).BodyString("{}")
+			}
+			done := make(chan error, 2)
+			for range 2 {
+				go func() { done <- w.recoverRecordingVideoAnalysis(ctx, run) }()
+			}
+			for range 2 {
+				Eventually(done, 5*time.Second).Should(Receive(BeNil()))
+			}
+			Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
+			current := loadPlan()
+			Expect(current.SegmentCheckAt).To(HaveLen(2))
+			Expect(current.StartedSegments).To(BeEmpty())
+			for index := range 2 {
+				Expect(current.SegmentCheckAt[index]).To(BeTemporally(">", time.Now()))
+			}
+		})
+
+		It("defers checks for existing and uncertain deliveries and ignores a stale negative lookup", func() {
+			past := time.Now().UTC().Add(-time.Minute)
+			plan.SegmentCheckAt = map[int]time.Time{0: past, 1: past}
+			for index, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+				transport.New(endpoint).Get(tasks + "/" + taskName(index)).Reply(status).BodyString("{}")
+			}
+			recoverPlan()
+			current := loadPlan()
+			for index := range 2 {
+				Expect(current.SegmentCheckAt[index]).To(BeTemporally(">", time.Now()))
+			}
+			_, err := w.updateSegmentCheck(ctx, run, prep.ID, 0, past, time.Time{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(loadPlan().SegmentCheckAt).To(Equal(current.SegmentCheckAt))
+		})
+
+		It("refills only the freed slot and ignores a late missing response after claim", func() {
+			// More pending windows than fit in a single wave.
+			for index := len(plan.Windows); index <= maxConcurrentSegmentAnalyses; index++ {
+				plan.Windows = append(plan.Windows, pass2Window{
+					Seg: Segment{Type: "Squat"}, ClipStart: time.Duration(index) * time.Second,
+					ClipEnd: time.Duration(index+1) * time.Second,
+				})
+				plan.Keys = append(plan.Keys, fmt.Sprintf("window-%d", index))
+				plan.Sync = append(plan.Sync, index)
+			}
+			for index := range maxConcurrentSegmentAnalyses {
+				transport.New(endpoint).Post(tasks).MatchBodyContains(taskName(index)).Reply(http.StatusOK).BodyString("{}")
+			}
+			recoverPlan()
+			reserved := loadPlan()
+			Expect(reserved.SegmentCheckAt).To(HaveLen(maxConcurrentSegmentAnalyses))
+			payload.Pass2WindowIndex = ptr(1)
+			Expect(db.WithSessionAutomaticWork(ctx, conn, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+				var latest db.AnalysisVideoPreparation
+				if err := tx.First(&latest, prep.ID).Error; err != nil {
+					return err
+				}
+				return claimRecordingSegment(tx, payload, run, &latest)
+			})).To(Succeed())
+			_, err := w.updateSegmentCheck(ctx, run, prep.ID, 1, reserved.SegmentCheckAt[1], time.Time{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(loadPlan().StopSegments).To(BeFalse())
+			transport.New(endpoint).Post(tasks).MatchBodyContains(taskName(maxConcurrentSegmentAnalyses)).Reply(http.StatusOK).BodyString("{}")
+			Expect(w.completeRecordingSegment(ctx, payload, gemini.BatchSegmentResult{Analysis: "second"}, nil)).To(Succeed())
+			refilled := loadPlan()
+			Expect(refilled.SegmentCheckAt).To(HaveLen(maxConcurrentSegmentAnalyses))
+			Expect(refilled.SegmentCheckAt).NotTo(HaveKey(1))
+			Expect(refilled.SegmentCheckAt).To(HaveKey(maxConcurrentSegmentAnalyses))
+			Expect(refilled.SegmentCheckAt[0]).To(Equal(reserved.SegmentCheckAt[0]))
+		})
+
+		It("blocks new claims for a missing delivery while a sibling finishes and keeps its checkpoint", func() {
+			plan.SegmentCheckAt = map[int]time.Time{0: time.Now().UTC().Add(-time.Minute)}
+			plan.StartedSegments = map[int]time.Time{1: time.Now().UTC()}
+			transport.New(endpoint).Get(tasks + "/" + taskName(0)).Reply(http.StatusNotFound).BodyString("{}")
+			recoverPlan()
+			Expect(loadPlan().StopSegments).To(BeTrue())
+			payload.Pass2WindowIndex = ptr(0)
+			Expect(w.handleCloudRecordingAnalysis(ctx, asynq.NewTask(TypeRecordingPass2Segment, recordingJSON(payload)))).To(Succeed())
+			payload.Pass2WindowIndex = ptr(1)
+			Expect(w.completeRecordingSegment(ctx, payload, gemini.BatchSegmentResult{Analysis: "kept"}, nil)).To(Succeed())
+			var failed db.RecordingMediaRun
+			Expect(conn.First(&failed, run.ID).Error).To(Succeed())
+			Expect(failed.State).To(Equal("FAILED"))
+			var saved db.AnalysisVideoPreparation
+			Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
+			Expect(saved.Pass2Batch).To(BeEmpty())
+			texts, err := pass2CheckpointTexts(saved.Pass2Checkpoint)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(texts).To(HaveKeyWithValue(plan.Keys[1], "kept"))
+		})
+
+		It("rejects an unreserved window and stops after a definitive dispatch error", func() {
+			Expect(conn.Model(&prep).Update("pass2_batch", recordingJSON(plan)).Error).To(Succeed())
+			payload.Pass2WindowIndex = ptr(0)
+			Expect(w.handleCloudRecordingAnalysis(ctx, asynq.NewTask(TypeRecordingPass2Segment, recordingJSON(payload)))).To(Succeed())
+			Expect(loadPlan().StartedSegments).To(BeEmpty())
+			transport.New(endpoint).Post(tasks).MatchBodyContains(taskName(0)).Reply(http.StatusForbidden).BodyString("{}")
+			Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
+			var current db.RecordingMediaRun
+			Expect(conn.First(&current, run.ID).Error).To(Succeed())
+			Expect(current.State).To(Equal("FAILED"))
+			Expect(current.Pass2SegmentExecutionBackend).To(BeEmpty())
+		})
+	})
 
 	It("recovers lost deliveries and queues one finalizer after out-of-order and duplicate results", func() {
 		recoverPlan()

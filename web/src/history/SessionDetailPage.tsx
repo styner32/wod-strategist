@@ -627,6 +627,7 @@ export function SessionDetailPage() {
   const preparation = sessionAnalysis?.chunk_preparation;
   const retryLabel = {
     chunk_preparation: "영상 준비",
+    chunk_analysis: "청크 분석",
     merge: "영상 병합",
     analysis: "영상 분석",
   }[preparation?.retry_stage ?? "chunk_preparation"];

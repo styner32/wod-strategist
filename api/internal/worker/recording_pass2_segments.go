@@ -26,6 +26,11 @@ func (plan *pass2BatchState) segmentWave() []int {
 	return plan.Sync[:min(len(plan.Sync), maxConcurrentSegmentAnalyses)]
 }
 
+func (plan *pass2BatchState) canClaimSegment(index int) bool {
+	_, started := plan.StartedSegments[index]
+	return !started && !plan.StopSegments && len(plan.Jobs) == 0 && slices.Contains(plan.segmentWave(), index)
+}
+
 // A failed sibling must not delete the shared upload or enable manual retry
 // while another worker can still return a paid observation.
 func (plan *pass2BatchState) hasLiveSegment() bool {
@@ -39,17 +44,27 @@ func (plan *pass2BatchState) hasLiveSegment() bool {
 
 // The session and run are already locked. Each window has its own claim, so
 // workers can do paid work in parallel without holding a DB connection.
-func claimRecordingSegment(tx *gorm.DB, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation) error {
+func claimRecordingSegment(tx *gorm.DB, p VideoAnalysisPayload, run db.RecordingMediaRun, prep *db.AnalysisVideoPreparation) error {
 	plan, err := loadRecordingPass2(*prep)
 	if err != nil {
 		return err
 	}
 	index := *p.Pass2WindowIndex
-	if plan.StopSegments || len(plan.Jobs) > 0 || !slices.Contains(plan.segmentWave(), index) {
+	if !plan.canClaimSegment(index) {
 		return errRecordingMediaStale
 	}
-	if _, started := plan.StartedSegments[index]; started {
-		return errRecordingMediaStale
+	backend := "redis"
+	if run.State == recordingCloudSegmentsState {
+		if plan.SegmentCheckAt[index].IsZero() {
+			return errRecordingMediaStale
+		}
+		delete(plan.SegmentCheckAt, index)
+		backend = "cloud_tasks"
+	}
+	if run.Pass2SegmentExecutionBackend == "" {
+		if err := tx.Model(&run).UpdateColumn("pass2_segment_execution_backend", backend).Error; err != nil {
+			return err
+		}
 	}
 	if plan.StartedSegments == nil {
 		plan.StartedSegments = make(map[int]time.Time)
@@ -63,14 +78,16 @@ func (w *Worker) executeRecordingSegment(ctx context.Context, p VideoAnalysisPay
 	current := func(checkCtx context.Context) (bool, error) {
 		var n int64
 		err := w.DB.WithContext(checkCtx).Model(&db.RecordingMediaRun{}).
-			Where("id = ? AND state = ? AND dispatch_version = ?", run.ID, recordingSegmentsState, run.DispatchVersion).
+			Where("id = ? AND state = ? AND dispatch_version = ?", run.ID, run.State, run.DispatchVersion).
 			Count(&n).Error
 		return n == 1, err
 	}
-	workCtx, cancel, err := w.withSessionWorkContext(ctx, run.SessionID, run.ProfileID, false, current)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
+	// Claim already checked the automatic session fence. Recheck before the
+	// paid call using the pool, after releasing the claim connection.
+	workCtx, cancel := w.bindSessionWorkContext(ctx, &sessionWorkGuard{
+		database: w.DB, sessionID: run.SessionID, profileID: run.ProfileID,
+		automatic: true, stillCurrent: current,
+	})
 	defer cancel()
 	plan, err := loadRecordingPass2(prep)
 	if err != nil {
@@ -111,7 +128,7 @@ func (w *Worker) completeRecordingSegment(ctx context.Context, p VideoAnalysisPa
 	dispatch := false
 	err := db.WithSessionAutomaticWork(persistCtx, w.DB, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ? AND state = ? AND dispatch_version = ?", p.MediaRunID, recordingSegmentsState, p.MediaDispatchVersion).
+			Where("id = ? AND state IN ? AND dispatch_version = ?", p.MediaRunID, []string{recordingSegmentsState, recordingCloudSegmentsState}, p.MediaDispatchVersion).
 			First(&run).Error; err != nil {
 			return err
 		}
@@ -189,6 +206,17 @@ func (w *Worker) recoverRecordingSegments(ctx context.Context, run db.RecordingM
 			}
 			continue
 		}
+		if run.State == recordingCloudSegmentsState {
+			checkAt := plan.SegmentCheckAt[index]
+			if checkAt.IsZero() {
+				missing = true
+			} else if !checkAt.After(time.Now()) {
+				if err := w.checkCloudSegment(ctx, run, prep.ID, index, checkAt, segmentTaskID(id, index)); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		info, err := w.QueueInspector.GetTaskInfo(RecordingPass2QueueName, segmentTaskID(id, index))
 		if err != nil && !errors.Is(err, asynq.ErrTaskNotFound) && !errors.Is(err, asynq.ErrQueueNotFound) {
 			return err
@@ -215,7 +243,7 @@ func (w *Worker) stopRecordingSegments(ctx context.Context, run db.RecordingMedi
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, run.ID).Error; err != nil {
 			return err
 		}
-		if current.State != recordingSegmentsState || current.DispatchVersion != run.DispatchVersion {
+		if current.State != run.State || current.DispatchVersion != run.DispatchVersion {
 			return nil
 		}
 		var latest db.AnalysisVideoPreparation
@@ -227,10 +255,15 @@ func (w *Worker) stopRecordingSegments(ctx context.Context, run db.RecordingMedi
 		if !bytes.Equal(latest.Pass2Batch, prep.Pass2Batch) {
 			return nil
 		}
-		if plan != nil && plan.hasLiveSegment() {
-			plan.StopSegments = true
-			return tx.Model(&prep).UpdateColumn("pass2_batch", recordingJSON(plan)).Error
-		}
-		return w.failRecordingAnalysisTx(ctx, tx, current, prep.ID, nil)
+		return w.stopRecordingSegmentsTx(ctx, tx, current, prep.ID, plan)
 	})
+}
+
+func (w *Worker) stopRecordingSegmentsTx(ctx context.Context, tx *gorm.DB, run db.RecordingMediaRun, prepID uint, plan *pass2BatchState) error {
+	if plan != nil && plan.hasLiveSegment() {
+		plan.StopSegments = true
+		return tx.Model(&db.AnalysisVideoPreparation{}).Where("id = ?", prepID).
+			UpdateColumn("pass2_batch", recordingJSON(plan)).Error
+	}
+	return w.failRecordingAnalysisTx(ctx, tx, run, prepID, nil)
 }

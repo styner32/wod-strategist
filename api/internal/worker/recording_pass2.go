@@ -41,6 +41,7 @@ type pass2BatchState struct {
 	UnknownMovement      []int
 	Jobs                 []pass2Job
 	Sync                 []int             // Windows still waiting for an individual observation.
+	SegmentCheckAt       map[int]time.Time `json:",omitempty"`
 	StartedSegments      map[int]time.Time `json:",omitempty"`
 	StopSegments         bool              `json:",omitempty"`
 	Reused               int
@@ -63,7 +64,7 @@ type pass2Job struct {
 }
 
 // A handoff is successful work. The caller releases the lease and reserves
-// the next delivery before contacting Asynq.
+// the next delivery before contacting the queue.
 type pass2Handoff struct {
 	state string
 	at    *time.Time

@@ -143,8 +143,10 @@ type VideoAnalysisPayload struct {
 
 // VideoAnalysisWithSessionPayload is used when session_id is available (when user has selected a session to upload)
 type VideoAnalysisWithSessionPayload struct {
-	RecordingChunkID uint  `json:"recording_chunk_id,omitempty"`
-	SourceGeneration int64 `json:"source_generation,omitempty"`
+	MediaRunID           uint  `json:"media_run_id,omitempty"`
+	MediaDispatchVersion int64 `json:"media_dispatch_version,omitempty"`
+	RecordingChunkID     uint  `json:"recording_chunk_id,omitempty"`
+	SourceGeneration     int64 `json:"source_generation,omitempty"`
 
 	SessionID         string
 	FilePath          string

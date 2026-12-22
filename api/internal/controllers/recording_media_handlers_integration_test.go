@@ -32,10 +32,18 @@ type recordingMediaFixture struct {
 
 const chunkQueuePath = "projects/test/locations/as/queues/media-prepare-chunk"
 const chunkTaskEndpoint = "/v2/" + chunkQueuePath + "/tasks"
+const chunkAIQueuePath = "projects/test/locations/as/queues/chunk-analysis"
+const chunkAIEndpoint = "/v2/" + chunkAIQueuePath + "/tasks"
 
 func (f recordingMediaFixture) admitWithCloudDelivery(order, status int) controllers.RecordingMediaChunkReceipt {
 	GinkgoHelper()
 	f.transport.New("https://cloudtasks.googleapis.com").Post(chunkTaskEndpoint).Reply(status).BodyString("{}")
+	return f.admit(order, fmt.Sprint(100+order), order == 1)
+}
+
+func (f recordingMediaFixture) admitWithCloudAI(order int) controllers.RecordingMediaChunkReceipt {
+	GinkgoHelper()
+	f.transport.New("https://cloudtasks.googleapis.com").Post(chunkAIEndpoint).Reply(http.StatusOK).BodyString("{}")
 	return f.admit(order, fmt.Sprint(100+order), order == 1)
 }
 
@@ -48,7 +56,8 @@ func (f *recordingMediaFixture) useChunkQueue(enabled ...string) {
 	redis := testhelpers.NewQueueClient()
 	DeferCleanup(redis.Close)
 	queue := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
-		EnabledTypes: enabled, PrepareChunkQueuePath: chunkQueuePath, TargetURL: "https://worker.run.app/tasks",
+		EnabledTypes: enabled, PrepareChunkQueuePath: chunkQueuePath, ChunkAnalysisQueuePath: chunkAIQueuePath,
+		TargetURL: "https://worker.run.app/tasks",
 	})
 	f.router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, BucketName: "test-bucket", QueueClient: queue})
 }
@@ -182,6 +191,35 @@ var _ = Describe("ChunkComplete", func() {
 			Expect(ai).To(HaveEach(HaveField("Type", worker.TypeChunkAnalysisWithSession)))
 			Expect(f.analysis().ChunkPreparation.CanRetry).To(BeFalse())
 			Expect(f.transport.Verify()).To(Succeed())
+		})
+
+		It("pins chunk AI independently of preparation and preserves the original delivery after rollback", func() {
+			f.useChunkQueue(worker.TypeChunkAnalysisWithSession)
+			receipt := f.admitWithCloudAI(1)
+			f.useChunkQueue()
+			duplicate := f.post("/api/v1/chunk-complete", f.chunkBody(1))
+			Expect(duplicate.Code).To(Equal(http.StatusAccepted), duplicate.Body.String())
+			var again controllers.RecordingMediaChunkReceipt
+			Expect(json.Unmarshal(duplicate.Body.Bytes(), &again)).To(Succeed())
+			Expect(again).To(Equal(receipt))
+
+			var chunk db.RecordingChunk
+			Expect(dbConn.First(&chunk, receipt.ChunkID).Error).To(Succeed())
+			Expect(chunk.AIUseCloudTasks).To(BeTrue())
+			Expect(chunk.AIDispatched).To(BeTrue())
+			Expect(chunk.AIDispatchVersion).To(Equal(int64(1)))
+			Expect(chunk.AICheckAt).NotTo(BeNil())
+			Expect(chunk.AIExecutionBackend).To(BeEmpty())
+			Expect(f.analysis().ChunkPreparation.AICloudTasks).To(BeZero())
+			preparations, err := inspector.ListPendingTasks(worker.RecordingChunkQueueName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(preparations).To(HaveLen(1))
+			Expect(preparations[0].Type).To(Equal(worker.TypePrepareRecordingChunk))
+			ai, err := inspector.ListPendingTasks("default")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ai).To(BeEmpty())
+			Expect(f.transport.Verify()).To(Succeed())
+			Expect(f.transport.Requests()).To(HaveLen(len(f.transport.Expectations)))
 		})
 
 		It("returns a precise immutable receipt and dispatches preparation and AI once", func() {
@@ -729,6 +767,117 @@ var _ = Describe("RetryAnalysis", func() {
 	})
 
 	Context("recording media checkpoints", func() {
+		Context("failed Cloud chunk analysis after merge", func() {
+			var (
+				run     db.RecordingMediaRun
+				chunks  []db.RecordingChunk
+				merged  map[string]any
+				retry   map[string]any
+				failure db.ChunkAnalysisResult
+			)
+
+			BeforeEach(func() {
+				f.seedFreshSession()
+				f.useChunkQueue(worker.TypeChunkAnalysisWithSession)
+				first := f.admitWithCloudAI(1)
+				second := f.admitWithCloudAI(2)
+				f.useChunkQueue()
+				third := f.admit(3, "103", false)
+				merged = f.mergeBody(first, second, third)
+				retry = map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID}
+				Expect(f.post("/api/v1/merge-chunks", merged).Code).To(Equal(http.StatusAccepted))
+
+				run = db.RecordingMediaRun{}
+				Expect(dbConn.First(&run, first.MediaRunID).Error).To(Succeed())
+				Expect(dbConn.Model(&run).Updates(map[string]any{
+					"state": "FAILED", "failed_stage": "chunk_analysis",
+					"merged_object":     fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID),
+					"merged_generation": 7, "merge_execution_backend": db.MergeBackendCloudRunJobs,
+				}).Error).To(Succeed())
+				testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
+					RunID: run.ID, State: "READY", PresetVersion: worker.RecordingAnalysisPreset,
+					SourceObject: run.MergedObject, SourceGeneration: 7, OutputObject: run.MergedObject, OutputGeneration: 7,
+				})
+				testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+					ProfileID: f.profile.ID, SessionID: f.sessionID, Status: "FAILED",
+				})
+				Expect(dbConn.Where("run_id = ?", run.ID).Order("capture_order").Find(&chunks).Error).To(Succeed())
+				Expect(chunks).To(HaveLen(3))
+				saveResult := func(chunk db.RecordingChunk, backend, status string) db.ChunkAnalysisResult {
+					GinkgoHelper()
+					Expect(dbConn.Model(&chunk).Updates(map[string]any{
+						"ai_execution_backend": backend, "ai_check_at": nil,
+					}).Error).To(Succeed())
+					return testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+						ProfileID: f.profile.ID, SessionID: f.sessionID, FilePath: chunk.SourceURI, Status: status,
+					})
+				}
+				failure = saveResult(chunks[0], "cloud_tasks", "FAILED")
+				saveResult(chunks[1], "cloud_tasks", "COMPLETED")
+				saveResult(chunks[2], "redis", "FAILED")
+				// A normalized copy is a second preparation, not a second AI claim.
+				testhelpers.CreateChunkMediaPreparation(dbConn, &db.ChunkMediaPreparation{
+					ChunkID: chunks[0].ID, ProfileKey: "normalized",
+				})
+				Expect(dbConn.Model(&db.ChunkMediaPreparation{}).Where("run_id = ?", run.ID).
+					Updates(map[string]any{"state": "READY", "execution_backend": "redis", "output_generation": 101}).Error).To(Succeed())
+			})
+
+			It("rearms only the failed cloud observation once, even after the producer is disabled", func() {
+				for _, body := range []map[string]any{merged, retry} {
+					Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+				}
+				Expect(f.analysis().ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
+					Total: 4, NativeReady: 3, RedisReady: 4, AICloudTasks: 2, AIRedis: 1,
+					MergeExecutionBackend: db.MergeBackendCloudRunJobs, CanRetry: true, RetryStage: "chunk_analysis",
+				}))
+				f.transport.New("https://cloudtasks.googleapis.com").Post(chunkAIEndpoint).
+					MatchBodyContains(fmt.Sprintf("recording_%d_chunk-ai_%d_v2", run.ID, chunks[0].ID)).
+					Reply(http.StatusOK).BodyString("{}")
+				for range 2 {
+					resp := f.post("/api/v1/retry-analysis", retry)
+					Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
+				}
+				var retried db.RecordingMediaRun
+				Expect(dbConn.First(&retried, run.ID).Error).To(Succeed())
+				Expect(retried.State).To(Equal("READY_FOR_ANALYSIS"))
+				Expect(retried.MergedGeneration).To(Equal(int64(7)))
+				Expect(retried.DispatchVersion).To(Equal(run.DispatchVersion + 1))
+				Expect(retried.AnalysisDispatched).To(BeFalse())
+				Expect(retried.FailedStage).To(BeEmpty())
+				var after []db.RecordingChunk
+				Expect(dbConn.Where("run_id = ?", run.ID).Order("capture_order").Find(&after).Error).To(Succeed())
+				Expect(after).To(HaveLen(3))
+				Expect(after[0].AIDispatchVersion).To(Equal(int64(2)))
+				Expect(after[0].AIUseCloudTasks).To(BeTrue())
+				Expect(after[0].AIExecutionBackend).To(BeEmpty())
+				Expect(after[0].AICheckAt).NotTo(BeNil())
+				Expect(after[1:]).To(HaveEach(HaveField("AIDispatchVersion", int64(1))))
+				Expect(dbConn.First(&failure, failure.ID).Error).To(Succeed())
+				Expect(failure.Status).To(Equal("FAILED"))
+				status := f.analysis()
+				Expect(status.Analysis.Status).To(Equal("PENDING"))
+				Expect(status.ChunkPreparation.AICloudTasks).To(Equal(1))
+				Expect(status.ChunkPreparation.AIRedis).To(Equal(1))
+				Expect(status.ChunkPreparation.CanRetry).To(BeFalse())
+				Expect(f.transport.Verify()).To(Succeed())
+				Expect(f.transport.Requests()).To(HaveLen(len(f.transport.Expectations)))
+			})
+
+			It("rejects a stale retry when only a Redis failure remains", func() {
+				Expect(dbConn.Model(&failure).Update("status", "COMPLETED").Error).To(Succeed())
+				Expect(f.analysis().ChunkPreparation.CanRetry).To(BeFalse())
+				Expect(f.post("/api/v1/retry-analysis", retry).Code).To(Equal(http.StatusConflict))
+				var current db.RecordingMediaRun
+				Expect(dbConn.First(&current, run.ID).Error).To(Succeed())
+				Expect(current.State).To(Equal("FAILED"))
+				Expect(current.DispatchVersion).To(Equal(run.DispatchVersion))
+				Expect(f.analysis().Analysis.Status).To(Equal("FAILED"))
+				Expect(f.transport.Verify()).To(Succeed())
+				Expect(f.transport.Requests()).To(HaveLen(len(f.transport.Expectations)))
+			})
+		})
+
 		It("rearms a sealed failed Cloud chunk once after rollback, preserving ready outputs and fencing pending siblings", func() {
 			f.seedFreshSession()
 			f.useChunkQueue(worker.TypePrepareRecordingChunk)
@@ -838,6 +987,7 @@ var _ = Describe("RetryAnalysis", func() {
 				MergeExecutionBackend:         db.MergeBackendCloudRunJobs,
 				VideoAnalysisExecutionBackend: "cloud_tasks",
 				Pass2PollExecutionBackend:     "redis",
+				Pass2SegmentExecutionBackend:  "cloud_tasks",
 				FinalizeExecutionBackend:      "cloud_tasks",
 				VideoAnalysisCheckAt:          &checkAt,
 				FinalizeCheckAt:               &checkAt,
@@ -906,6 +1056,7 @@ var _ = Describe("RetryAnalysis", func() {
 				Total: 1, NativeReady: 1, CloudTasksReady: 1, MergeExecutionBackend: db.MergeBackendCloudRunJobs,
 				VideoAnalysisExecutionBackend: "cloud_tasks",
 				Pass2PollExecutionBackend:     "redis",
+				Pass2SegmentExecutionBackend:  "cloud_tasks",
 				FinalizeExecutionBackend:      "cloud_tasks",
 				CanRetry:                      true, RetryStage: "analysis",
 			}))
@@ -919,6 +1070,7 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(retried.MergeExecutionBackend).To(Equal(db.MergeBackendCloudRunJobs))
 			Expect(retried.VideoAnalysisExecutionBackend).To(BeEmpty())
 			Expect(retried.Pass2PollExecutionBackend).To(BeEmpty())
+			Expect(retried.Pass2SegmentExecutionBackend).To(BeEmpty())
 			Expect(retried.FinalizeExecutionBackend).To(BeEmpty())
 			Expect(retried.VideoAnalysisCheckAt).To(BeNil())
 			Expect(retried.FinalizeCheckAt).To(BeNil())
@@ -931,6 +1083,7 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(status.Analysis.Status).To(Equal("PENDING"))
 			Expect(status.ChunkPreparation.VideoAnalysisExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.Pass2PollExecutionBackend).To(BeEmpty())
+			Expect(status.ChunkPreparation.Pass2SegmentExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.FinalizeExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.CanRetry).To(BeFalse())
 			Expect(status.ChunkPreparation.RetryStage).To(BeEmpty())

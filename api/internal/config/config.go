@@ -45,8 +45,10 @@ const (
 	CloudTasksTaskGenerateHardSub    = "hardsub:generate"
 	CloudTasksTaskPrepareChunk       = "media:prepare_chunk"
 	CloudTasksTaskPass2Poll          = "video:pass2_poll"
+	CloudTasksTaskPass2Segment       = "video:pass2_segment"
 	CloudTasksTaskFinalize           = "video:finalize"
 	CloudTasksTaskVideoAnalysis      = "video:analysis"
+	CloudTasksTaskChunkAnalysis      = "chunk:analysis-with-session"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -77,8 +79,10 @@ type Common struct {
 	CloudTasksHardSubQueuePath       string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
 	CloudTasksPrepareChunkQueuePath  string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
 	CloudTasksPass2PollQueuePath     string   // CLOUD_TASKS_PASS2_POLL_QUEUE_PATH — dedicated video:pass2_poll queue
+	CloudTasksPass2SegmentQueuePath  string   // CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH — dedicated video:pass2_segment queue
 	CloudTasksFinalizeQueuePath      string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
 	CloudTasksVideoAnalysisQueuePath string   // CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH — recording v1 analysis and batch submission
+	CloudTasksChunkAnalysisQueuePath string   // CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH — recording v1 live chunk analysis
 	CloudTasksTargetURL              string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
 	CloudTasksServiceAccount         string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
@@ -159,8 +163,10 @@ func InitServer() (Server, error) {
 			CloudTasksHardSubQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
 			CloudTasksPrepareChunkQueuePath:  strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
 			CloudTasksPass2PollQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH")),
+			CloudTasksPass2SegmentQueuePath:  strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH")),
 			CloudTasksFinalizeQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
 			CloudTasksVideoAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH")),
+			CloudTasksChunkAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH")),
 			CloudTasksTargetURL:              cloudTasksTargetURL,
 			CloudTasksServiceAccount:         cloudTasksServiceAccount,
 		},
@@ -300,8 +306,10 @@ func InitWorker() (Worker, error) {
 			CloudTasksHardSubQueuePath:       strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH")),
 			CloudTasksPrepareChunkQueuePath:  strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH")),
 			CloudTasksPass2PollQueuePath:     strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH")),
+			CloudTasksPass2SegmentQueuePath:  strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH")),
 			CloudTasksFinalizeQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
 			CloudTasksVideoAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH")),
+			CloudTasksChunkAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH")),
 			CloudTasksTargetURL:              cloudTasksTargetURL,
 			CloudTasksServiceAccount:         cloudTasksServiceAccount,
 		},
@@ -639,7 +647,8 @@ func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
 		CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
 		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
 		CloudTasksTaskGenerateHardSub, CloudTasksTaskPrepareChunk,
-		CloudTasksTaskPass2Poll, CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
+		CloudTasksTaskPass2Poll, CloudTasksTaskPass2Segment,
+		CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis, CloudTasksTaskChunkAnalysis,
 	})
 }
 
@@ -710,8 +719,10 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		{CloudTasksTaskGenerateHardSub, "CLOUD_TASKS_HARDSUB_QUEUE_PATH", cfg.CloudTasksHardSubQueuePath},
 		{CloudTasksTaskPrepareChunk, "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", cfg.CloudTasksPrepareChunkQueuePath},
 		{CloudTasksTaskPass2Poll, "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", cfg.CloudTasksPass2PollQueuePath},
+		{CloudTasksTaskPass2Segment, "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", cfg.CloudTasksPass2SegmentQueuePath},
 		{CloudTasksTaskFinalize, "CLOUD_TASKS_FINALIZE_QUEUE_PATH", cfg.CloudTasksFinalizeQueuePath},
 		{CloudTasksTaskVideoAnalysis, "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", cfg.CloudTasksVideoAnalysisQueuePath},
+		{CloudTasksTaskChunkAnalysis, "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", cfg.CloudTasksChunkAnalysisQueuePath},
 	}
 	seen := make(map[string]string, len(queues))
 	for _, queue := range queues {
@@ -732,8 +743,9 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 	// Reserved runs can still publish follow-up deliveries after producer rollback.
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSummaryQueuePath != "" ||
 		cfg.CloudTasksEnrichmentQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
-		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksFinalizeQueuePath != "" ||
-		cfg.CloudTasksVideoAnalysisQueuePath != "" {
+		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
+		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
+		cfg.CloudTasksChunkAnalysisQueuePath != "" {
 		if cfg.CloudTasksServiceAccount == "" {
 			return fmt.Errorf("CLOUD_TASKS_SERVICE_ACCOUNT is required for OIDC dispatch")
 		}

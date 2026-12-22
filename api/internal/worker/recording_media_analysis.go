@@ -46,6 +46,8 @@ func recordingDelivery(state string) recordingAnalysisDelivery {
 		return recordingAnalysisDelivery{kind: TypeRecordingPass2Poll, timeout: recordingPollTimeout}
 	case recordingSegmentsState:
 		return recordingAnalysisDelivery{TypeRecordingPass2Segment, RecordingPass2QueueName, recordingSegmentTimeout}
+	case recordingCloudSegmentsState:
+		return recordingAnalysisDelivery{kind: TypeRecordingPass2Segment, timeout: recordingSegmentTimeout}
 	case recordingFinalizeState:
 		return recordingAnalysisDelivery{TypeRecordingFinalize, RecordingPass2QueueName, recordingFinalizeTimeout}
 	case recordingCloudFinalizeState:
@@ -97,13 +99,16 @@ func (w *Worker) enqueueRecordingAnalysis(ctx context.Context, p VideoAnalysisPa
 	if column, _ := recordingCloudCheck(run); column != "" {
 		return w.dispatchCloudRecordingAnalysis(ctx, run, p, id, due)
 	}
-	if run.State == recordingSegmentsState {
+	if delivery.kind == TypeRecordingPass2Segment {
 		plan, err := loadRecordingPass2(prep)
 		if err != nil {
 			return err
 		}
 		if plan.StopSegments {
 			return nil
+		}
+		if run.State == recordingCloudSegmentsState {
+			return w.dispatchCloudSegments(ctx, run, p, plan, id)
 		}
 		for _, index := range plan.segmentWave() {
 			if _, started := plan.StartedSegments[index]; started {
@@ -199,8 +204,8 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 			return errRecordingMediaStale
 		}
 		column, checkAt := recordingCloudCheck(run)
-		cloudOwned := column != ""
-		if cloud != cloudOwned || (cloud && checkAt == nil) {
+		cloudOwned := column != "" || run.State == recordingCloudSegmentsState
+		if cloud != cloudOwned || (column != "" && checkAt == nil) {
 			return errRecordingMediaStale
 		}
 		if run.LeaseToken != "" && run.LeaseExpiresAt != nil && run.LeaseExpiresAt.After(time.Now()) {
@@ -215,8 +220,8 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 		if prep.OutputGeneration != p.SourceGeneration || p.FilePath != "gs://"+w.BucketName+"/"+prep.OutputObject {
 			return fmt.Errorf("recording analysis source does not match prepared generation: %w", asynq.SkipRetry)
 		}
-		if run.State == recordingSegmentsState {
-			if err := claimRecordingSegment(tx, p, &prep); err != nil {
+		if kind == TypeRecordingPass2Segment {
+			if err := claimRecordingSegment(tx, p, run, &prep); err != nil {
 				return err
 			}
 			claimed = true
@@ -292,7 +297,7 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 	if !claimed {
 		return nil
 	}
-	if run.State == recordingSegmentsState {
+	if kind == TypeRecordingPass2Segment {
 		return w.executeRecordingSegment(ctx, p, run, prep)
 	}
 	workCtx, done, err := w.recordingMediaContext(ctx, run, "recording_media_runs", run.ID, token)
@@ -407,7 +412,7 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 	if checkAt != nil && checkAt.After(time.Now()) && !expiredCloudAnalysisClaim(run) {
 		return nil
 	}
-	if w.QueueInspector == nil && column == "" {
+	if w.QueueInspector == nil && column == "" && run.State != recordingCloudSegmentsState {
 		return errors.New("analysis recovery requires a queue inspector")
 	}
 	var prep db.AnalysisVideoPreparation
@@ -417,7 +422,7 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 	if column != "" {
 		return w.recoverCloudRecordingAnalysis(ctx, run, prep)
 	}
-	if run.State == recordingSegmentsState {
+	if run.State == recordingSegmentsState || run.State == recordingCloudSegmentsState {
 		return w.recoverRecordingSegments(ctx, run, prep)
 	}
 	delivery := recordingDelivery(run.State)

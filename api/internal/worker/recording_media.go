@@ -36,6 +36,7 @@ const (
 	recordingCloudPollState            = "PASS2_CLOUD_POLL"
 	recordingCloudSubmitState          = "PASS2_CLOUD_SUBMIT"
 	recordingSegmentsState             = "PASS2_SEGMENTS"
+	recordingCloudSegmentsState        = "PASS2_CLOUD_SEGMENTS"
 	recordingFinalizeState             = "FINALIZING"
 	recordingCloudFinalizeState        = "CLOUD_FINALIZING"
 	RecordingChunkQueueName            = "media:chunk"
@@ -160,6 +161,7 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 		}
 	}
 	var cloudChunks []recordingMediaTask
+	var cloudAnalysis []db.RecordingChunk
 	err := db.WithSessionAutomaticWork(ctx, database, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		if run.State != "FAILED" {
 			var chunks []db.RecordingChunk
@@ -167,6 +169,10 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 				return err
 			}
 			for _, chunk := range chunks {
+				if chunk.AIUseCloudTasks {
+					cloudAnalysis = append(cloudAnalysis, chunk)
+					continue
+				}
 				var payload VideoAnalysisPayload
 				if err := json.Unmarshal(chunk.AIPayload, &payload); err != nil {
 					return err
@@ -213,7 +219,7 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 				return err
 			}
 		}
-		if run.State == "WAITING_PREPARATION" || run.State == "MERGED" || run.State == "PREPARING_ANALYSIS" || run.State == "READY_FOR_ANALYSIS" || (run.State == "FAILED" && run.MergedGeneration > 0 && !run.ActivityDispatched) {
+		if run.State == "WAITING_PREPARATION" || run.State == "MERGED" || run.State == "PREPARING_ANALYSIS" || run.State == "READY_FOR_ANALYSIS" || (run.State == "FAILED" && run.FailedStage != "chunk_analysis" && run.MergedGeneration > 0 && !run.ActivityDispatched) {
 			return enqueueRecordingMedia(queue, TypeCoordinateRecordingMedia, recordingMediaTask{RunID: run.ID, DispatchVersion: run.DispatchVersion})
 		}
 		return nil
@@ -223,12 +229,19 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 	}
 	// Never hold the profile lock during a Cloud Tasks request. Reserve each
 	// delivery just before sending, so a cancelled kick leaves the rest due.
-	for _, payload := range cloudChunks {
-		if err := dispatchCloudChunk(ctx, database, queue, payload); err != nil {
-			return err
+	var dispatchErr error
+	for _, chunk := range cloudAnalysis {
+		if err := dispatchCloudChunkAnalysis(ctx, database, queue, chunk); err != nil {
+			dispatchErr = err
+			break
 		}
 	}
-	return nil
+	for _, payload := range cloudChunks {
+		if err := dispatchCloudChunk(ctx, database, queue, payload); err != nil {
+			return errors.Join(dispatchErr, err)
+		}
+	}
+	return dispatchErr
 }
 
 func parseRecordingMediaTask(task *asynq.Task) (recordingMediaTask, error) {
@@ -933,46 +946,67 @@ func (w *Worker) downloadRecordingMergeChunk(ctx context.Context, runID uint, en
 	return "", videoFrameSignature{}, errors.New("prepared recording chunk is unavailable")
 }
 
-func (w *Worker) recordingChunkAITerminal(ctx context.Context, run db.RecordingMediaRun, payload VideoAnalysisPayload) (bool, error) {
+// Check all admitted sources together. Only Redis-owned chunks can be
+// resolved through Asynq's archive or its 35-minute orphan grace period.
+func (w *Worker) recordingChunkAITerminal(ctx context.Context, run db.RecordingMediaRun, payload VideoAnalysisPayload) (terminal, cloudFailed bool, err error) {
 	manifest, err := recordingManifest(run)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	uris := make([]string, 0, len(manifest))
-	for _, entry := range manifest {
-		var chunk db.RecordingChunk
-		if err := w.DB.WithContext(ctx).Where("id = ? AND run_id = ?", entry.ChunkID, run.ID).First(&chunk).Error; err != nil {
-			return false, err
-		}
-		uris = append(uris, chunk.SourceURI)
+	var chunks []struct {
+		ID               uint
+		SourceURI        string
+		SourceGeneration int64
+		Cloud            bool
+		Outstanding      bool
+		Completed        bool
+		Failed           bool
 	}
-	var terminal []db.ChunkAnalysisResult
-	if err := w.DB.WithContext(ctx).Where("profile_id = ? AND session_id = ? AND file_path IN ? AND status IN ?", run.ProfileID, run.SessionID, uris, []string{"COMPLETED", "FAILED"}).Find(&terminal).Error; err != nil {
-		return false, err
+	err = w.DB.WithContext(ctx).Raw(`
+		SELECT c.id, c.source_uri, c.source_generation, c.ai_use_cloud_tasks AS cloud,
+		       NOT c.ai_dispatched OR c.ai_check_at IS NOT NULL AS outstanding,
+		       COALESCE(BOOL_OR(a.status = 'COMPLETED'), false) AS completed,
+		       COALESCE(BOOL_OR(a.status = 'FAILED'), false) AS failed
+		FROM recording_chunks c
+		LEFT JOIN chunk_analysis_results a ON a.profile_id = c.profile_id
+		    AND a.session_id = c.session_id AND a.file_path = c.source_uri
+		WHERE c.run_id = ? AND c.profile_id = ? AND c.session_id = ?
+		GROUP BY c.id ORDER BY c.capture_order`, run.ID, run.ProfileID, run.SessionID).Scan(&chunks).Error
+	if err != nil {
+		return false, false, err
 	}
-	seen := map[string]bool{}
-	for _, row := range terminal {
-		seen[row.FilePath] = true
+	if len(chunks) != len(manifest) {
+		return false, false, errRecordingMediaStale
 	}
 	var pending []string
-	for _, uri := range uris {
-		if !seen[uri] {
-			pending = append(pending, uri)
+	for i, chunk := range chunks {
+		if chunk.ID != manifest[i].ChunkID || chunk.SourceGeneration != manifest[i].SourceGeneration {
+			return false, false, errRecordingMediaStale
+		}
+		if chunk.Cloud {
+			// A manual retry keeps the old FAILED row until the new
+			// observation is published. Wait for its own delivery to finish.
+			if chunk.Outstanding || (!chunk.Completed && !chunk.Failed) {
+				return false, false, nil
+			}
+			cloudFailed = cloudFailed || !chunk.Completed
+		} else if !chunk.Completed && !chunk.Failed {
+			pending = append(pending, chunk.SourceURI)
 		}
 	}
 	if len(pending) == 0 {
-		return true, nil
+		return true, cloudFailed, nil
 	}
 	if payload.MergeRequestedAt.IsZero() {
 		payload.MergeRequestedAt = run.CreatedAt
 	}
 	if err := w.resolvePendingChunks(ctx, payload, pending); err != nil {
 		if strings.HasPrefix(err.Error(), "waiting for chunk analysis to complete:") {
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, cloudFailed, nil
 }
 
 func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun) error {
@@ -1002,7 +1036,7 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 		if err := w.persistRecordingMediaFailure(ctx, run.ID); err != nil {
 			return err
 		}
-		terminal, err := w.recordingChunkAITerminal(ctx, run, payload)
+		terminal, _, err := w.recordingChunkAITerminal(ctx, run, payload)
 		if err != nil {
 			return err
 		}
@@ -1019,11 +1053,23 @@ func (w *Worker) coordinateRecordingAnalysis(ctx context.Context, run db.Recordi
 			return tx.Model(&db.RecordingMediaRun{}).Where("id = ? AND state = ? AND failed_stage = ?", run.ID, "FAILED", "duration").Update("activity_dispatched", true).Error
 		})
 	}
-	terminal, err := w.recordingChunkAITerminal(ctx, run, payload)
+	terminal, cloudFailed, err := w.recordingChunkAITerminal(ctx, run, payload)
 	if err != nil {
 		return err
 	}
-	if terminal && !run.ActivityDispatched {
+	// Preserve the merged video and let input preparation finish first.
+	// A retry can then reuse both artifacts and request only failed chunks.
+	if cloudFailed && run.State == "READY_FOR_ANALYSIS" {
+		return w.withSessionPublication(ctx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
+			return tx.Model(&db.RecordingMediaRun{}).
+				Where("id = ? AND state = ? AND dispatch_version = ? AND NOT analysis_dispatched", run.ID, run.State, run.DispatchVersion).
+				Updates(map[string]any{
+					"state": "FAILED", "failed_stage": "chunk_analysis", "next_attempt_at": nil,
+					"safe_error": "일부 청크 분석에 실패했습니다. 실패한 청크를 다시 분석해 주세요.",
+				}).Error
+		})
+	}
+	if terminal && !cloudFailed && !run.ActivityDispatched {
 		if err := w.persistConcatMediaIntervals(ctx, run.SessionID, run.ProfileID, intervals); err != nil {
 			return err
 		}
@@ -1234,6 +1280,9 @@ func (w *Worker) RunRecordingMediaRecovery(ctx context.Context) {
 
 func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 	w.cleanupStoppedPass2Batches(ctx)
+	if err := w.recoverCloudChunkAnalysis(ctx); err != nil {
+		w.logger.Warn("Recording chunk AI recovery failed", zap.Error(err))
+	}
 	if err := w.recoverCloudChunks(ctx); err != nil {
 		w.logger.Warn("Recording chunk delivery check failed", zap.Error(err))
 	}
@@ -1244,7 +1293,7 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 			EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND c.ai_dispatched = FALSE)
 			OR EXISTS (SELECT 1 FROM chunk_media_preparations p WHERE p.run_id = recording_media_runs.id AND p.state IN ('PENDING','RUNNING'))
 		))
-		OR (state = 'FAILED' AND merged_generation > 0 AND activity_dispatched = FALSE)
+		OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND activity_dispatched = FALSE)
 		OR (state = 'FAILED' AND jsonb_array_length(manifest) > 0 AND NOT EXISTS (
 			SELECT 1 FROM analysis_results a WHERE a.profile_id = recording_media_runs.profile_id AND a.session_id = recording_media_runs.session_id AND a.status IN ('FAILED','COMPLETED')
 		))

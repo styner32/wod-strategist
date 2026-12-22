@@ -31,6 +31,11 @@ func (w *Worker) recordingPollStage(state string) string {
 
 func (w *Worker) nextRecordingStage(run db.RecordingMediaRun, next string) string {
 	switch next {
+	case recordingSegmentsState:
+		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+		if router.RoutesToCloudTasks(TypeRecordingPass2Segment) {
+			return recordingCloudSegmentsState
+		}
 	case recordingFinalizeState:
 		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 		if router.RoutesToCloudTasks(TypeRecordingFinalize) {
@@ -55,7 +60,8 @@ func (w *Worker) nextRecordingStage(run db.RecordingMediaRun, next string) strin
 	return next
 }
 
-// A non-empty column identifies a Cloud Tasks delivery. A nil timestamp
+// Single-task stages reserve one delivery on the run. Parallel segments
+// store their check times per window in the plan instead. A nil timestamp
 // means the handoff was committed but CreateTask has not been reserved yet.
 func recordingCloudCheck(run db.RecordingMediaRun) (string, *time.Time) {
 	switch run.State {

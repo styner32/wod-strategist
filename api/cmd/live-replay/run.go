@@ -27,9 +27,11 @@ type RunOptions struct {
 	APIBase, Token, Username, Password, WebURL   string
 	ExpectedLightModel                           string
 	ExpectedPrepareChunkBackend                  string
+	ExpectedChunkAnalysisBackend                 string
 	ExpectedMergeBackend                         string
 	ExpectedVideoAnalysisBackend                 string
 	ExpectedPass2PollBackend                     string
+	ExpectedPass2SegmentBackend                  string
 	ExpectedFinalizeBackend                      string
 	ExpectedSummaryBackend                       string
 	ExpectedEnrichmentBackend                    string
@@ -65,9 +67,12 @@ type ChunkPreparationProgress struct {
 	NativeReady                   int    `json:"native_ready"`
 	CloudTasksReady               int    `json:"cloud_tasks_ready"`
 	RedisReady                    int    `json:"redis_ready"`
+	AICloudTasks                  int    `json:"ai_cloud_tasks"`
+	AIRedis                       int    `json:"ai_redis"`
 	MergeExecutionBackend         string `json:"merge_execution_backend,omitempty"`
 	VideoAnalysisExecutionBackend string `json:"video_analysis_execution_backend,omitempty"`
 	Pass2PollExecutionBackend     string `json:"pass2_poll_execution_backend,omitempty"`
+	Pass2SegmentExecutionBackend  string `json:"pass2_segment_execution_backend,omitempty"`
 	FinalizeExecutionBackend      string `json:"finalize_execution_backend,omitempty"`
 }
 
@@ -196,6 +201,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	if want := opts.ExpectedPrepareChunkBackend; want != "" && want != "cloud_tasks" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_PREPARE_CHUNK_BACKEND must be cloud_tasks or redis when set")
 	}
+	if want := opts.ExpectedChunkAnalysisBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_CHUNK_ANALYSIS_BACKEND must be cloud_tasks or redis when set")
+	}
 	if want := opts.ExpectedMergeBackend; want != "" && want != "cloud_run_jobs" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_MERGE_BACKEND must be cloud_run_jobs or redis when set")
 	}
@@ -204,6 +212,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if want := opts.ExpectedPass2PollBackend; want != "" && want != "cloud_tasks" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_PASS2_POLL_BACKEND must be cloud_tasks or redis when set")
+	}
+	if want := opts.ExpectedPass2SegmentBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_PASS2_SEGMENT_BACKEND must be cloud_tasks or redis when set")
 	}
 	if want := opts.ExpectedFinalizeBackend; want != "" && want != "cloud_tasks" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_FINALIZE_BACKEND must be cloud_tasks or redis when set")
@@ -373,8 +384,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	if err = r.stage("analysis", func() error { return r.waitAnalysis(ctx, raw) }); err != nil {
 		return err
 	}
-	if opts.ExpectedPrepareChunkBackend != "" || opts.ExpectedMergeBackend != "" ||
-		opts.ExpectedVideoAnalysisBackend != "" || opts.ExpectedPass2PollBackend != "" || opts.ExpectedFinalizeBackend != "" {
+	if opts.ExpectedPrepareChunkBackend != "" || opts.ExpectedChunkAnalysisBackend != "" || opts.ExpectedMergeBackend != "" ||
+		opts.ExpectedVideoAnalysisBackend != "" || opts.ExpectedPass2PollBackend != "" ||
+		opts.ExpectedPass2SegmentBackend != "" || opts.ExpectedFinalizeBackend != "" {
 		if err = r.stage("chunk_preparation", func() error {
 			checkCtx, cancel := context.WithTimeout(ctx, analysisDeadline.Sub(opts.Now()))
 			defer cancel()
@@ -721,6 +733,17 @@ func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
 		return fmt.Errorf("session analysis is missing chunk_preparation")
 	}
 	r.report.ChunkPreparation = progress
+	if want := r.opts.ExpectedChunkAnalysisBackend; want != "" {
+		claimed, other := progress.AICloudTasks, progress.AIRedis
+		if want == "redis" {
+			claimed, other = progress.AIRedis, progress.AICloudTasks
+		}
+		if claimed == 0 || claimed != len(r.receipts) || other != 0 {
+			return fmt.Errorf("expected all %d chunk analyses claimed on %q, got cloud_tasks=%d redis=%d",
+				len(r.receipts), want, progress.AICloudTasks, progress.AIRedis)
+		}
+		fmt.Fprintf(r.out, "[chunk:analysis-with-session] claimed=%d execution_backend=%q\n", claimed, want)
+	}
 	if want := r.opts.ExpectedMergeBackend; want != "" {
 		if progress.MergeExecutionBackend != want {
 			return fmt.Errorf("expected merge execution backend %q, got %q", want, progress.MergeExecutionBackend)
@@ -738,6 +761,12 @@ func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
 			return fmt.Errorf("expected Pass 2 poll execution backend %q, got %q", want, progress.Pass2PollExecutionBackend)
 		}
 		fmt.Fprintf(r.out, "[video:pass2_poll] execution_backend=%q\n", progress.Pass2PollExecutionBackend)
+	}
+	if want := r.opts.ExpectedPass2SegmentBackend; want != "" {
+		if progress.Pass2SegmentExecutionBackend != want {
+			return fmt.Errorf("expected Pass 2 segment execution backend %q, got %q", want, progress.Pass2SegmentExecutionBackend)
+		}
+		fmt.Fprintf(r.out, "[video:pass2_segment] execution_backend=%q\n", progress.Pass2SegmentExecutionBackend)
 	}
 	if want := r.opts.ExpectedFinalizeBackend; want != "" {
 		if progress.FinalizeExecutionBackend != want {

@@ -73,9 +73,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		w.logger.Error("Max retries reached for chunk analysis with session. Marking chunk as FAILED.",
 			zap.String("session_id", p.SessionID),
 			zap.String("file_path", p.FilePath))
-		return w.markChunkAsFailed(ctx, p.SessionID, p.FilePath,
-			p.ProfileID, p.StartSecs, p.EndSecs,
-			p.HeartRateBPM, p.WorkoutConfidence)
+		return w.markChunkAsFailed(ctx, p)
 	}
 
 	localFilePath, err := createTempFile("chunk", ".mp4")
@@ -121,7 +119,11 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 
 	// Save token usage regardless of analysis outcome.
 	if usage != nil {
-		w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
+		requestKey := ""
+		if p.MediaDispatchVersion > 0 {
+			requestKey = chunkAnalysisTaskID(p)
+		}
+		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "chunk:analysis", requestKey, usage)
 	}
 
 	if err != nil {
@@ -208,21 +210,26 @@ func isChunkValidationError(err error) bool {
 		errors.Is(err, video_analysis.ErrInvalidSessionProfile)
 }
 
-func (w *Worker) markChunkAsFailed(ctx context.Context, sessionID string, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) error {
+func failedChunkAnalysisResult(p VideoAnalysisWithSessionPayload, message string) *db.ChunkAnalysisResult {
 	chunkFailed := &db.ChunkAnalysisResult{
-		SessionID:         sessionID,
-		FilePath:          filePath,
+		SessionID:         p.SessionID,
+		ProfileID:         p.ProfileID,
+		FilePath:          p.FilePath,
 		Status:            "FAILED",
-		Output:            "Chunk analysis failed after max retries.",
-		HeartRateBPM:      heartRateBPM,
-		WorkoutConfidence: workoutConfidence,
+		Output:            message,
+		HeartRateBPM:      p.HeartRateBPM,
+		WorkoutConfidence: p.WorkoutConfidence,
 	}
-	chunkFailed.ProfileID = profileID
-	if startSecs > 0 || endSecs > 0 {
-		chunkFailed.StartSecs = &startSecs
-		chunkFailed.EndSecs = &endSecs
+	if p.StartSecs > 0 || p.EndSecs > 0 {
+		chunkFailed.StartSecs = &p.StartSecs
+		chunkFailed.EndSecs = &p.EndSecs
 	}
-	w.failedLiveObservations(chunkFailed)
+	failedLiveObservations(chunkFailed)
+	return chunkFailed
+}
+
+func (w *Worker) markChunkAsFailed(ctx context.Context, p VideoAnalysisWithSessionPayload) error {
+	chunkFailed := failedChunkAnalysisResult(p, "Chunk analysis failed after max retries.")
 	if err := w.persistChunkAnalysisResult(ctx, chunkFailed); err != nil {
 		return fmt.Errorf("failed to record failed chunk analysis result: %w", err)
 	}

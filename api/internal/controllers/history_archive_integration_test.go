@@ -170,8 +170,17 @@ var _ = Describe("POST /api/v1/history/:id/archive", func() {
 		Expect(dbConn.Model(&reviewRun).Update("status", "COMPLETED").Error).To(Succeed())
 		expectRejected("running activity summary review")
 
-		// 3. Once all active worker tasks finish (idle UPLOADING / stale / provisional allowed), archive succeeds and is idempotent.
 		Expect(dbConn.Model(&session).Update("activity_summary", db.NullableJSONDocument(`{"review_state":"provisional"}`)).Error).To(Succeed())
+		run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
+			ProfileID: profile.ID, SessionID: session.SessionID, Version: db.RecordingMediaVersion, State: "FAILED",
+		})
+		receipt := testhelpers.CreateRecordingChunk(dbConn, &db.RecordingChunk{
+			RunID: run.ID, AIUseCloudTasks: true, AIDispatched: true, AICheckAt: &nextAttempt,
+		})
+		expectRejected("pending Cloud Tasks chunk analysis after media failure")
+		Expect(dbConn.Model(&receipt).Update("ai_check_at", nil).Error).To(Succeed())
+
+		// 3. Once all active worker tasks finish (idle UPLOADING / stale / provisional allowed), archive succeeds and is idempotent.
 		response := historyArchiveRequest(router, user, http.MethodPost, path, "")
 		Expect(response.Code).To(Equal(http.StatusOK), response.Body.String())
 		Expect(decodeMapBody(response)["history_revision"]).To(Equal("2"))

@@ -61,15 +61,17 @@ func (w *Worker) withTaskClaim(ctx context.Context, cloud bool, claim func(*Work
 // Keep handlers available so queued tasks can finish during a producer rollback.
 func (w *Worker) NewHTTPTaskHandler() http.Handler {
 	return w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
-		TypeActivityReview:        w.handleCloudActivityReviewTask,
-		TypeSensorTelemetry:       w.handleCloudSensorTelemetryTask,
-		TypeAnalysisSummary:       w.HandleAnalysisEnrichmentTask,
-		TypeAnalysisEnrichment:    w.handleCloudEnrichmentTask,
-		TypeGenerateHardSub:       w.handleCloudHardSubTask,
-		TypePrepareRecordingChunk: w.handleCloudPrepareChunk,
-		TypeVideoAnalysis:         w.handleCloudRecordingAnalysis,
-		TypeRecordingPass2Poll:    w.handleCloudRecordingAnalysis,
-		TypeRecordingFinalize:     w.handleCloudRecordingAnalysis,
+		TypeActivityReview:           w.handleCloudActivityReviewTask,
+		TypeSensorTelemetry:          w.handleCloudSensorTelemetryTask,
+		TypeAnalysisSummary:          w.HandleAnalysisEnrichmentTask,
+		TypeAnalysisEnrichment:       w.handleCloudEnrichmentTask,
+		TypeGenerateHardSub:          w.handleCloudHardSubTask,
+		TypePrepareRecordingChunk:    w.handleCloudPrepareChunk,
+		TypeChunkAnalysisWithSession: w.handleCloudChunkAnalysis,
+		TypeVideoAnalysis:            w.handleCloudRecordingAnalysis,
+		TypeRecordingPass2Poll:       w.handleCloudRecordingAnalysis,
+		TypeRecordingPass2Segment:    w.handleCloudRecordingAnalysis,
+		TypeRecordingFinalize:        w.handleCloudRecordingAnalysis,
 	})
 }
 

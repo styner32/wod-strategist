@@ -32,6 +32,7 @@ type RecordingMediaRun struct {
 	VideoAnalysisCheckAt          *time.Time
 	Pass2PollExecutionBackend     string
 	Pass2PollCheckAt              *time.Time
+	Pass2SegmentExecutionBackend  string
 	FinalizeExecutionBackend      string
 	FinalizeCheckAt               *time.Time
 	MergeJobSlot                  int
@@ -55,28 +56,46 @@ type RecordingMediaRun struct {
 }
 
 type RecordingChunk struct {
-	ID               uint `gorm:"primaryKey"`
-	RunID            uint
-	ProfileID        uint
-	SessionID        string
-	ClientChunkID    string
-	CaptureOrder     int
-	SourceURI        string
-	SourceObject     string
-	SourceGeneration int64
-	SourceBytes      int64
-	CaptureStartSecs float64
-	CaptureEndSecs   float64
-	SourceProfile    JSONDocument
-	SourceTimeline   JSONDocument
-	LeadingTrimSecs  float64
-	ProbeReady       bool
-	AIType           string       `gorm:"column:ai_type"`
-	AIPayload        JSONDocument `gorm:"column:ai_payload"`
-	AIDispatched     bool         `gorm:"column:ai_dispatched"`
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ID                 uint `gorm:"primaryKey"`
+	RunID              uint
+	ProfileID          uint
+	SessionID          string
+	ClientChunkID      string
+	CaptureOrder       int
+	SourceURI          string
+	SourceObject       string
+	SourceGeneration   int64
+	SourceBytes        int64
+	CaptureStartSecs   float64
+	CaptureEndSecs     float64
+	SourceProfile      JSONDocument
+	SourceTimeline     JSONDocument
+	LeadingTrimSecs    float64
+	ProbeReady         bool
+	AIType             string       `gorm:"column:ai_type"`
+	AIPayload          JSONDocument `gorm:"column:ai_payload"`
+	AIDispatched       bool         `gorm:"column:ai_dispatched"`
+	AIUseCloudTasks    bool         `gorm:"column:ai_use_cloud_tasks"`
+	AIExecutionBackend string       `gorm:"column:ai_execution_backend"`
+	AIDispatchVersion  int64        `gorm:"column:ai_dispatch_version"`
+	AICheckAt          *time.Time   `gorm:"column:ai_check_at"`
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
+
+// FailedCloudChunkAnalysisSQL applies to recording_chunks AS c. A saved
+// completion takes precedence over any older failure for the same source.
+const FailedCloudChunkAnalysisSQL = `c.ai_use_cloud_tasks AND c.ai_dispatched AND c.ai_check_at IS NULL
+	AND EXISTS (
+		SELECT 1 FROM chunk_analysis_results a
+		WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
+		  AND a.file_path = c.source_uri AND a.status = 'FAILED'
+	)
+	AND NOT EXISTS (
+		SELECT 1 FROM chunk_analysis_results a
+		WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
+		  AND a.file_path = c.source_uri AND a.status = 'COMPLETED'
+	)`
 
 type ChunkMediaPreparation struct {
 	ID               uint `gorm:"primaryKey"`

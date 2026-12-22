@@ -477,7 +477,12 @@ func hasActiveSessionProcessing(tx *gorm.DB, row *db.AnalysisResult) (bool, erro
 		return true, nil
 	}
 	var activeMedia int64
-	if err := tx.Model(&db.RecordingMediaRun{}).Where("profile_id = ? AND session_id = ? AND version = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')", row.ProfileID, row.SessionID, db.RecordingMediaVersion).Limit(1).Count(&activeMedia).Error; err != nil {
+	// A preparation failure can leave a previously accepted AI delivery in flight.
+	if err := tx.Table("recording_media_runs r").
+		Where("r.profile_id = ? AND r.session_id = ? AND r.version = ?", row.ProfileID, row.SessionID, db.RecordingMediaVersion).
+		Where(`r.state NOT IN ('COMPLETED','CANCELLED') AND (r.state <> 'FAILED' OR EXISTS (
+			SELECT 1 FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_use_cloud_tasks AND c.ai_check_at IS NOT NULL
+		))`).Limit(1).Count(&activeMedia).Error; err != nil {
 		return false, err
 	}
 	if activeMedia > 0 {

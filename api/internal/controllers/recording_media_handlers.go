@@ -242,7 +242,15 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 		return nil, nil, fmt.Errorf("%w: a physical upload cannot represent multiple chunks", errRecordingMediaConflict)
 	}
 
-	chunk = db.RecordingChunk{RunID: run.ID, ProfileID: req.ProfileID, SessionID: req.SessionID, ClientChunkID: req.ClientChunkID, CaptureOrder: req.CaptureOrder, SourceURI: req.GCSURI, SourceObject: object, SourceGeneration: attrs.Generation, SourceBytes: attrs.Size, CaptureStartSecs: req.StartSecs, CaptureEndSecs: req.EndSecs}
+	router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
+	chunk = db.RecordingChunk{
+		RunID: run.ID, ProfileID: req.ProfileID, SessionID: req.SessionID,
+		ClientChunkID: req.ClientChunkID, CaptureOrder: req.CaptureOrder,
+		SourceURI: req.GCSURI, SourceObject: object, SourceGeneration: attrs.Generation, SourceBytes: attrs.Size,
+		CaptureStartSecs: req.StartSecs, CaptureEndSecs: req.EndSecs,
+		AIUseCloudTasks:   router.RoutesToCloudTasks(worker.TypeChunkAnalysisWithSession),
+		AIDispatchVersion: 1,
+	}
 	if err := tx.Create(&chunk).Error; err != nil {
 		return nil, nil, err
 	}
@@ -280,7 +288,6 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 		return nil, nil, err
 	}
 	now := time.Now().UTC()
-	router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
 	prep := db.ChunkMediaPreparation{
 		RunID: run.ID, ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration,
 		RecipeVersion: "concat-v1", ProfileKey: "native", State: "PENDING", NextAttemptAt: &now,
@@ -578,9 +585,8 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 					}
 				}
 			}
-			// The previous analysis may have reached Gemini even if its Create
-			// response was lost. Only retry-analysis can authorize a new attempt.
-			if !manualRetry && run.State == "FAILED" && run.FailedStage == "analysis" {
+			// Only retry-analysis may authorize another paid analysis attempt.
+			if !manualRetry && run.State == "FAILED" && (run.FailedStage == "analysis" || run.FailedStage == "chunk_analysis") {
 				return nil
 			}
 			return rearmRecordingMediaRunTx(tx, &run)
@@ -644,7 +650,8 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 	if run.State != "FAILED" {
 		return nil
 	}
-	if run.FailedStage == "analysis" {
+	chunkAnalysis := run.FailedStage == "chunk_analysis"
+	if run.FailedStage == "analysis" || chunkAnalysis {
 		// Recheck eligibility under the same run lock as rearm. A stale page or
 		// a direct API request must not bypass a still-running paid batch.
 		var ready bool
@@ -658,11 +665,14 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		)`, worker.RecordingAnalysisPreset, run.ID).Scan(&ready).Error; err != nil {
 			return err
 		}
-		if !ready {
+		if !ready || (chunkAnalysis && run.AnalysisDispatched) {
 			return fmt.Errorf("%w: analysis input is unavailable or a previous batch is still being cleaned up", errRecordingMediaConflict)
 		}
 	}
 	now := time.Now().UTC()
+	if chunkAnalysis {
+		return rearmCloudChunkAnalysisTx(tx, run, now)
+	}
 	// Immutable source/artifact identities survive retries. The coordinator
 	// resumes from those checkpoints rather than rebuilding an earlier stage.
 	reset := map[string]any{
@@ -724,8 +734,33 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		updates["video_analysis_execution_backend"] = ""
 		updates["pass2_poll_check_at"] = nil
 		updates["pass2_poll_execution_backend"] = ""
+		updates["pass2_segment_execution_backend"] = ""
 		updates["finalize_check_at"] = nil
 		updates["finalize_execution_backend"] = ""
 	}
 	return tx.Model(run).Updates(updates).Error
+}
+
+// The coordinator already verified the merge and prepared input. Keep the
+// failed observation visible until its new dispatch publishes a replacement.
+func rearmCloudChunkAnalysisTx(tx *gorm.DB, run *db.RecordingMediaRun, now time.Time) error {
+	reset := tx.Exec(`UPDATE recording_chunks AS c
+		SET ai_dispatched = false, ai_execution_backend = '', ai_check_at = NULL,
+		    ai_dispatch_version = ai_dispatch_version + 1, updated_at = ?
+		WHERE c.run_id = ? AND `+db.FailedCloudChunkAnalysisSQL, now, run.ID)
+	if reset.Error != nil {
+		return reset.Error
+	}
+	if reset.RowsAffected == 0 {
+		return fmt.Errorf("%w: no failed Cloud chunk analysis to retry", errRecordingMediaConflict)
+	}
+	if err := tx.Model(&db.AnalysisResult{}).
+		Where("session_id = ? AND profile_id = ? AND status = 'FAILED'", run.SessionID, run.ProfileID).
+		Updates(map[string]any{"status": "PENDING", "output": ""}).Error; err != nil {
+		return err
+	}
+	return tx.Model(run).Updates(map[string]any{
+		"state": "READY_FOR_ANALYSIS", "failed_stage": "", "safe_error": "",
+		"dispatch_version": gorm.Expr("dispatch_version + 1"), "next_attempt_at": now,
+	}).Error
 }

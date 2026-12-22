@@ -35,7 +35,7 @@ func (w *Worker) resumeLiveChunk(ctx context.Context, p VideoAnalysisPayload) (b
 	return true, nil
 }
 
-func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
+func failedLiveObservations(row *db.ChunkAnalysisResult) {
 	duration := 0.0
 	if activity.Timed(*row) {
 		duration = *row.EndSecs - *row.StartSecs

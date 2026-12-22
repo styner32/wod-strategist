@@ -213,10 +213,13 @@ export interface SessionAnalysisResponse {
   chunk_preparation?: {
     can_retry: boolean;
     retry_pending?: boolean;
-    retry_stage?: "chunk_preparation" | "merge" | "analysis";
+    retry_stage?: "chunk_preparation" | "chunk_analysis" | "merge" | "analysis";
+    ai_cloud_tasks?: number;
+    ai_redis?: number;
     merge_execution_backend?: "redis" | "cloud_run_jobs";
     video_analysis_execution_backend?: "redis" | "cloud_tasks";
     pass2_poll_execution_backend?: "redis" | "cloud_tasks";
+    pass2_segment_execution_backend?: "redis" | "cloud_tasks";
     finalize_execution_backend?: "redis" | "cloud_tasks";
   };
   chunks?: ChunkAnalysisResult[];

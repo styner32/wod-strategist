@@ -277,8 +277,10 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -340,7 +342,7 @@ var _ = Describe("InitServer", func() {
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:finalize,video:analysis")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
@@ -348,8 +350,10 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/p/locations/l/queues/hardsub")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/p/locations/l/queues/prepare-chunk")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "projects/p/locations/l/queues/pass2-poll")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "projects/p/locations/l/queues/pass2-segment")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/p/locations/l/queues/finalize")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/video-analysis")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/chunk-analysis")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 			setEnv(missing, "")
@@ -362,8 +366,10 @@ var _ = Describe("InitServer", func() {
 			Entry("hard-sub queue", "CLOUD_TASKS_HARDSUB_QUEUE_PATH"),
 			Entry("chunk preparation queue", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"),
 			Entry("Pass 2 poll queue", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"),
+			Entry("Pass 2 segment queue", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"),
 			Entry("video finalization queue", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("recording analysis queue", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
+			Entry("chunk analysis queue", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
 			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
 		)
@@ -460,8 +466,10 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
 			setEnv(queue, "projects/p/locations/l/queues/recording")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -472,11 +480,15 @@ var _ = Describe("InitServer", func() {
 			Entry("chunk OIDC service account", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("chunk target URL", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("poll OIDC service account", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("segment OIDC service account", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("poll target URL", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
+			Entry("segment target URL", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("finalizer OIDC service account", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("finalizer target URL", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("recording analysis OIDC service account", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("chunk analysis OIDC service account", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("recording analysis target URL", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
+			Entry("chunk analysis target URL", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 		)
 
 		DescribeTable("rejects shared recording queues even while draining", func(first, second string) {
@@ -488,8 +500,10 @@ var _ = Describe("InitServer", func() {
 			Expect(err).To(MatchError(ContainSubstring(second + " must use a separate queue")))
 		},
 			Entry("chunk preparation and poll", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"),
+			Entry("poll and segment", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"),
 			Entry("poll and finalizer", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("finalizer and analysis", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
+			Entry("chunk preparation and analysis", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -993,8 +1007,10 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -1009,8 +1025,10 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksHardSubQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksPass2PollQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksPass2SegmentQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksFinalizeQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksVideoAnalysisQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksChunkAnalysisQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
 		})
@@ -1029,15 +1047,17 @@ var _ = Describe("InitWorker", func() {
 		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE , MEDIA:PREPARE_CHUNK , VIDEO:PASS2_POLL , VIDEO:FINALIZE , VIDEO:ANALYSIS ")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE , MEDIA:PREPARE_CHUNK , VIDEO:PASS2_POLL , VIDEO:PASS2_SEGMENT , VIDEO:FINALIZE , VIDEO:ANALYSIS , CHUNK:ANALYSIS-WITH-SESSION ")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/hardsub")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/prepare-chunk")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/pass2-poll ")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/pass2-segment ")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/finalize ")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/video-analysis ")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/chunk-analysis ")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -1050,7 +1070,8 @@ var _ = Describe("InitWorker", func() {
 				config.CloudTasksTaskActivityReview, config.CloudTasksTaskSensorTelemetry,
 				config.CloudTasksTaskAnalysisSummary, config.CloudTasksTaskAnalysisEnrichment,
 				config.CloudTasksTaskGenerateHardSub, config.CloudTasksTaskPrepareChunk,
-				config.CloudTasksTaskPass2Poll, config.CloudTasksTaskFinalize, config.CloudTasksTaskVideoAnalysis,
+				config.CloudTasksTaskPass2Poll, config.CloudTasksTaskPass2Segment,
+				config.CloudTasksTaskFinalize, config.CloudTasksTaskVideoAnalysis, config.CloudTasksTaskChunkAnalysis,
 			}))
 			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
 			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
@@ -1058,8 +1079,10 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/hardsub"))
 			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/prepare-chunk"))
 			Expect(cfg.CloudTasksPass2PollQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/pass2-poll"))
+			Expect(cfg.CloudTasksPass2SegmentQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/pass2-segment"))
 			Expect(cfg.CloudTasksFinalizeQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/finalize"))
 			Expect(cfg.CloudTasksVideoAnalysisQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/video-analysis"))
+			Expect(cfg.CloudTasksChunkAnalysisQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/chunk-analysis"))
 			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -1073,8 +1096,10 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfgNone.CloudTasksHardSubQueuePath).To(Equal(cfg.CloudTasksHardSubQueuePath))
 			Expect(cfgNone.CloudTasksPrepareChunkQueuePath).To(Equal(cfg.CloudTasksPrepareChunkQueuePath))
 			Expect(cfgNone.CloudTasksPass2PollQueuePath).To(Equal(cfg.CloudTasksPass2PollQueuePath))
+			Expect(cfgNone.CloudTasksPass2SegmentQueuePath).To(Equal(cfg.CloudTasksPass2SegmentQueuePath))
 			Expect(cfgNone.CloudTasksFinalizeQueuePath).To(Equal(cfg.CloudTasksFinalizeQueuePath))
 			Expect(cfgNone.CloudTasksVideoAnalysisQueuePath).To(Equal(cfg.CloudTasksVideoAnalysisQueuePath))
+			Expect(cfgNone.CloudTasksChunkAnalysisQueuePath).To(Equal(cfg.CloudTasksChunkAnalysisQueuePath))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",
@@ -1089,8 +1114,10 @@ var _ = Describe("InitWorker", func() {
 			Entry("none combined with Cloud Tasks type", "CLOUD_TASKS_ENABLED_TYPES", "none,activity:review", "CLOUD_TASKS_ENABLED_TYPES"),
 			Entry("malformed queue path", "CLOUD_TASKS_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_QUEUE_PATH"),
 			Entry("malformed poll queue", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"),
+			Entry("malformed segment queue", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"),
 			Entry("malformed finalize queue", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("malformed video analysis queue", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
+			Entry("malformed chunk analysis queue", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
 			Entry("invalid target URL scheme", "CLOUD_TASKS_TARGET_URL", "ftp://worker/tasks", "CLOUD_TASKS_TARGET_URL"),
 			Entry("missing target URL host", "CLOUD_TASKS_TARGET_URL", "/tasks", "CLOUD_TASKS_TARGET_URL"),
 		)
