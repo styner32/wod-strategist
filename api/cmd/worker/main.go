@@ -22,7 +22,6 @@ import (
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/run/v2"
 )
 
@@ -105,50 +104,9 @@ func runWorker(cfg config.Worker) error {
 	defer redisQueueClient.Close()
 
 	var queueClient worker.QueueClient = redisQueueClient
-	// Recovery and in-flight enrichment runs outlive their producer flags.
-	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSensorQueuePath != "" ||
-		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
-		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
-		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
-		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
-		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != "" {
-		ctService, ctErr := cloudtasks.NewService(context.Background())
-		if ctErr != nil {
-			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
-		}
-		queueClient = worker.NewRoutingQueueClient(redisQueueClient, ctService, worker.CloudTasksConfig{
-			EnabledTypes:           cfg.CloudTasksEnabledTypes,
-			QueuePath:              cfg.CloudTasksQueuePath,
-			SensorQueuePath:        cfg.CloudTasksSensorQueuePath,
-			SummaryQueuePath:       cfg.CloudTasksSummaryQueuePath,
-			EnrichmentQueuePath:    cfg.CloudTasksEnrichmentQueuePath,
-			HardSubQueuePath:       cfg.CloudTasksHardSubQueuePath,
-			PrepareChunkQueuePath:  cfg.CloudTasksPrepareChunkQueuePath,
-			Pass2PollQueuePath:     cfg.CloudTasksPass2PollQueuePath,
-			Pass2SegmentQueuePath:  cfg.CloudTasksPass2SegmentQueuePath,
-			FinalizeQueuePath:      cfg.CloudTasksFinalizeQueuePath,
-			VideoAnalysisQueuePath: cfg.CloudTasksVideoAnalysisQueuePath,
-			ChunkAnalysisQueuePath: cfg.CloudTasksChunkAnalysisQueuePath,
-			CoordinateQueuePath:    cfg.CloudTasksCoordinateQueuePath,
-			TargetURL:              cfg.CloudTasksTargetURL,
-			ServiceAccount:         cfg.CloudTasksServiceAccount,
-			Logger:                 logger.Log,
-		})
-		logger.Log.Info("Cloud Tasks routing configured",
-			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
-			zap.String("queue_path", cfg.CloudTasksQueuePath),
-			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
-			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
-			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
-			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
-			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
-			zap.String("pass2_poll_queue_path", cfg.CloudTasksPass2PollQueuePath),
-			zap.String("pass2_segment_queue_path", cfg.CloudTasksPass2SegmentQueuePath),
-			zap.String("finalize_queue_path", cfg.CloudTasksFinalizeQueuePath),
-			zap.String("video_analysis_queue_path", cfg.CloudTasksVideoAnalysisQueuePath),
-			zap.String("chunk_analysis_queue_path", cfg.CloudTasksChunkAnalysisQueuePath),
-			zap.String("coordinate_queue_path", cfg.CloudTasksCoordinateQueuePath),
-			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
+	// The worker also reconciles sensor and hardsub deliveries after rollback.
+	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksSensorQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
+		queueClient = worker.NewCloudTasksRouter(ctx, redisQueueClient, cfg.Common, logger.Log)
 	}
 
 	if dbConn == nil {

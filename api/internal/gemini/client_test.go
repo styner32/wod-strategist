@@ -742,9 +742,9 @@ var _ = Describe("Gemini client", func() {
 		})
 
 		DescribeTable("classifies empty vs blocked generateContent responses",
-			func(body map[string]any, wantErr error) {
+			func(body map[string]any, wantText string, wantErr error) {
 				transport.New(baseURL).
-					Post("/v1beta/models/"+ModelCarbon4+":generateContent").
+					Post("/v1beta/models/" + ModelCarbon4 + ":generateContent").
 					Reply(http.StatusOK).
 					JSON(body)
 				transport.New(baseURL).
@@ -770,22 +770,59 @@ var _ = Describe("Gemini client", func() {
 						"state": "ACTIVE",
 					})
 
-				_, _, _, err := client.AnalyzeVideo(context.Background(), videoPath, "prompt")
+				text, file, _, err := client.AnalyzeVideo(context.Background(), videoPath, "prompt")
+				Expect(file).To(Equal("files/mock-file"))
+				Expect(text).To(Equal(wantText))
+				if wantErr == nil {
+					Expect(err).NotTo(HaveOccurred())
+					return
+				}
 				Expect(err).To(MatchError(wantErr))
 				Expect(err.Error()).To(ContainSubstring("no content generated"))
 			},
 			Entry("missing parts", map[string]any{
 				"candidates": []map[string]any{{"finishReason": "STOP", "content": map[string]any{"parts": []any{}}}},
-			}, ErrEmptyResponse),
+			}, "", ErrEmptyResponse),
 			Entry("prompt blocked for safety", map[string]any{
 				"promptFeedback": map[string]any{"blockReason": "SAFETY"},
-			}, ErrResponseBlocked),
+			}, "", ErrResponseBlocked),
 			Entry("candidate blocked for safety", map[string]any{
 				"candidates": []map[string]any{{"finishReason": "SAFETY"}},
-			}, ErrResponseBlocked),
+			}, "", ErrResponseBlocked),
 			Entry("candidate prohibited content", map[string]any{
 				"candidates": []map[string]any{{"finishReason": "PROHIBITED_CONTENT"}},
-			}, ErrResponseBlocked),
+			}, "", ErrResponseBlocked),
+			Entry("blocked candidate with whitespace", map[string]any{
+				"candidates": []map[string]any{{
+					"finishReason": "SAFETY",
+					"content":      map[string]any{"parts": []map[string]any{{"text": "   "}}},
+				}},
+			}, "", ErrResponseBlocked),
+			Entry("blocked candidate with only a thought", map[string]any{
+				"candidates": []map[string]any{{
+					"finishReason": "SAFETY",
+					"content":      map[string]any{"parts": []map[string]any{{"thought": true, "text": "thinking"}}},
+				}},
+			}, "", ErrResponseBlocked),
+			Entry("blocked candidate with partial JSON", map[string]any{
+				"candidates": []map[string]any{{
+					"finishReason": "PROHIBITED_CONTENT",
+					"content":      map[string]any{"parts": []map[string]any{{"text": `{"exercise":`}}},
+				}},
+			}, "", ErrResponseBlocked),
+			Entry("blocked prompt with a candidate", map[string]any{
+				"promptFeedback": map[string]any{"blockReason": "SAFETY"},
+				"candidates": []map[string]any{{
+					"finishReason": "STOP",
+					"content":      map[string]any{"parts": []map[string]any{{"text": "partial"}}},
+				}},
+			}, "", ErrResponseBlocked),
+			Entry("preserves whitespace when unblocked", map[string]any{
+				"candidates": []map[string]any{{
+					"finishReason": "STOP",
+					"content":      map[string]any{"parts": []map[string]any{{"text": "   "}}},
+				}},
+			}, "   ", nil),
 		)
 	})
 

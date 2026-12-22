@@ -349,21 +349,9 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 		`, run.ID, run.ID, run.ID).Scan(&ready).Error; err != nil {
 			return
 		}
-	case "PREPARING_ANALYSIS":
-		if run.ActivityDispatched {
+	case "PREPARING_ANALYSIS", "READY_FOR_ANALYSIS", "FAILED":
+		if run.State == "PREPARING_ANALYSIS" && run.ActivityDispatched {
 			return
-		}
-		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
-	case "READY_FOR_ANALYSIS":
-		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
-	case "FAILED":
-		if run.FailedStage != "duration" {
-			var hasFailedCloudChunk bool
-			if err := w.DB.WithContext(ctx).Raw(`
-				SELECT EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = ? AND `+db.FailedCloudChunkAnalysisSQL+`)
-			`, run.ID).Scan(&hasFailedCloudChunk).Error; err != nil || hasFailedCloudChunk {
-				return
-			}
 		}
 		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
 	}
@@ -379,12 +367,14 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 func (w *Worker) postMergeChunksReadyForRecovery(ctx context.Context, run db.RecordingMediaRun, now time.Time) bool {
 	var stats struct {
 		CloudOutstanding bool
+		CloudFailed      bool
 		AllTerminal      bool
 		HasPendingRedis  bool
 	}
 	if err := w.DB.WithContext(ctx).Raw(`
 		SELECT
 			COALESCE(BOOL_OR(c.ai_use_cloud_tasks AND (NOT c.ai_dispatched OR c.ai_check_at IS NOT NULL)), false) AS cloud_outstanding,
+			COALESCE(BOOL_OR(`+db.FailedCloudChunkAnalysisSQL+`), false) AS cloud_failed,
 			COALESCE(BOOL_AND(EXISTS (
 				SELECT 1 FROM chunk_analysis_results a
 				WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
@@ -400,11 +390,13 @@ func (w *Worker) postMergeChunksReadyForRecovery(ctx context.Context, run db.Rec
 	`, run.ID).Scan(&stats).Error; err != nil {
 		return false
 	}
-	if stats.CloudOutstanding {
+	if stats.CloudOutstanding || (run.State == "FAILED" && run.FailedStage != "duration" && stats.CloudFailed) {
 		return false
 	}
 	if stats.AllTerminal {
-		return true
+		// A failed Cloud chunk blocks review. Input readiness wakes the
+		// coordinator to publish the failure with a reusable video.
+		return run.State != "PREPARING_ANALYSIS" || !stats.CloudFailed
 	}
 	return stats.HasPendingRedis && !run.UpdatedAt.After(now.Add(-recordingCoordinateRecoveryPollInterval))
 }

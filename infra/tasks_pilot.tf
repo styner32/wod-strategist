@@ -232,6 +232,24 @@ resource "google_cloud_tasks_queue" "media_coordinate" {
   depends_on = [google_project_service.apis]
 }
 
+locals {
+  cloud_tasks_queue_env = [
+    { name = "CLOUD_TASKS_ENABLED_TYPES", value = var.cloud_tasks_enabled_types },
+    { name = "CLOUD_TASKS_QUEUE_PATH", value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}" },
+    { name = "CLOUD_TASKS_SENSOR_QUEUE_PATH", value = google_cloud_tasks_queue.sensor_telemetry.id },
+    { name = "CLOUD_TASKS_SUMMARY_QUEUE_PATH", value = google_cloud_tasks_queue.analysis_summary.id },
+    { name = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", value = google_cloud_tasks_queue.analysis_enrichment.id },
+    { name = "CLOUD_TASKS_HARDSUB_QUEUE_PATH", value = google_cloud_tasks_queue.hardsub_generate.id },
+    { name = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", value = google_cloud_tasks_queue.media_prepare_chunk.id },
+    { name = "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", value = google_cloud_tasks_queue.pass2_poll.id },
+    { name = "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", value = google_cloud_tasks_queue.pass2_segment.id },
+    { name = "CLOUD_TASKS_FINALIZE_QUEUE_PATH", value = google_cloud_tasks_queue.video_finalize.id },
+    { name = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.video_analysis.id },
+    { name = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_analysis.id },
+    { name = "CLOUD_TASKS_COORDINATE_QUEUE_PATH", value = google_cloud_tasks_queue.media_coordinate.id },
+  ]
+}
+
 resource "google_cloud_run_v2_service" "worker_http" {
   name     = "${var.app_name}-worker-http-${var.environment}"
   location = var.region
@@ -301,57 +319,12 @@ resource "google_cloud_run_v2_service" "worker_http" {
         name  = "DB_MAX_IDLE_CONNS"
         value = "1"
       }
-      env {
-        name  = "CLOUD_TASKS_ENABLED_TYPES"
-        value = var.cloud_tasks_enabled_types
-      }
-      env {
-        name  = "CLOUD_TASKS_QUEUE_PATH"
-        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
-      }
-      env {
-        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
-        value = google_cloud_tasks_queue.sensor_telemetry.id
-      }
-      env {
-        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_summary.id
-      }
-      env {
-        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_enrichment.id
-      }
-      env {
-        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
-        value = google_cloud_tasks_queue.hardsub_generate.id
-      }
-      env {
-        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
-        value = google_cloud_tasks_queue.media_prepare_chunk.id
-      }
-      env {
-        name  = "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"
-        value = google_cloud_tasks_queue.pass2_poll.id
-      }
-      env {
-        name  = "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"
-        value = google_cloud_tasks_queue.pass2_segment.id
-      }
-      env {
-        name  = "CLOUD_TASKS_FINALIZE_QUEUE_PATH"
-        value = google_cloud_tasks_queue.video_finalize.id
-      }
-      env {
-        name  = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"
-        value = google_cloud_tasks_queue.video_analysis.id
-      }
-      env {
-        name  = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"
-        value = google_cloud_tasks_queue.chunk_analysis.id
-      }
-      env {
-        name  = "CLOUD_TASKS_COORDINATE_QUEUE_PATH"
-        value = google_cloud_tasks_queue.media_coordinate.id
+      dynamic "env" {
+        for_each = local.cloud_tasks_queue_env
+        content {
+          name  = env.value.name
+          value = env.value.value
+        }
       }
       dynamic "env" {
         for_each = local.merge_job_provisioned ? {

@@ -568,28 +568,8 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 				if hex.EncodeToString(digest[:]) != run.ManifestHash {
 					return fmt.Errorf("%w: recording manifest cannot change after sealing", errRecordingMediaConflict)
 				}
-				// Duplicate merge receipts must preserve a manual Cloud retry decision.
-				if run.State == "FAILED" && run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs {
-					return nil
-				}
-				if run.State == "FAILED" && run.FailedStage == "chunk_preparation" {
-					var failedCloudChunk bool
-					if err := tx.Raw(`SELECT EXISTS (
-						SELECT 1 FROM chunk_media_preparations
-						WHERE run_id = ? AND use_cloud_tasks AND state = 'FAILED'
-					)`, run.ID).Scan(&failedCloudChunk).Error; err != nil {
-						return err
-					}
-					if failedCloudChunk {
-						return nil
-					}
-				}
 			}
-			// Only retry-analysis may authorize another paid analysis attempt or explicit preparation retry.
-			if !manualRetry && run.State == "FAILED" && (run.FailedStage == "analysis" || run.FailedStage == "chunk_analysis" || run.FailedStage == "analysis_preparation") {
-				return nil
-			}
-			return rearmRecordingMediaRunTx(tx, &run)
+			return rearmRecordingMediaRunTx(tx, &run, manualRetry)
 		}
 		if len(requested) == 0 || run.State != "RECORDING" {
 			return fmt.Errorf("%w: an unsealed recording requires the complete receipt list", errRecordingMediaConflict)
@@ -653,9 +633,33 @@ func (ctl *Controller) handleRecordingMediaRetry(c *gin.Context, sessionID strin
 	return true
 }
 
-func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
+func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetry bool) error {
 	if run.State != "FAILED" {
 		return nil
+	}
+	// The sealed input cannot change duration. Keep the activity review fence.
+	if run.FailedStage == "duration" {
+		if manualRetry {
+			return fmt.Errorf("%w: recording exceeds the analysis duration limit", errRecordingMediaConflict)
+		}
+		return nil
+	}
+	cloudMerge := run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs
+	// A duplicate merge may omit the manifest. Only /retry-analysis authorizes
+	// another paid attempt or a manual retry of Cloud-owned media work.
+	if !manualRetry {
+		if cloudMerge || run.FailedStage == "analysis" || run.FailedStage == "chunk_analysis" || run.FailedStage == "analysis_preparation" {
+			return nil
+		}
+		if run.FailedStage == "chunk_preparation" {
+			var failedCloudChunk bool
+			if err := tx.Raw(`SELECT EXISTS (
+				SELECT 1 FROM chunk_media_preparations
+				WHERE run_id = ? AND use_cloud_tasks AND state = 'FAILED'
+			)`, run.ID).Scan(&failedCloudChunk).Error; err != nil || failedCloudChunk {
+				return err
+			}
+		}
 	}
 	chunkAnalysis := run.FailedStage == "chunk_analysis"
 	if run.FailedStage == "analysis" || chunkAnalysis {
@@ -697,7 +701,6 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		Updates(reset).Error; err != nil {
 		return err
 	}
-	cloudMerge := run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs
 	if run.FailedStage == "chunk_preparation" || run.FailedStage == "analysis_preparation" || run.FailedStage == "analysis" || cloudMerge {
 		if err := tx.Model(&db.AnalysisResult{}).
 			Where("session_id = ? AND profile_id = ? AND status = 'FAILED'", run.SessionID, run.ProfileID).
@@ -726,7 +729,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 	updates := map[string]any{
 		"state": run.State, "failed_stage": "", "attempts": 0,
 		"dispatch_version": gorm.Expr("dispatch_version + 1"),
-		"safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now,
+		"safe_error":       "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now,
 		"coordinate_dirty": coordinateDirty, "coordinate_lease_token": "",
 		"coordinate_check_at": nil, "coordinate_execution_backend": "",
 	}

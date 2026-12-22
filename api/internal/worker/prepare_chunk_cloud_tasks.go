@@ -43,14 +43,18 @@ func dispatchCloudChunk(ctx context.Context, database *gorm.DB, queue QueueClien
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return errors.Join(err, failCloudChunkDelivery(database.WithContext(saveCtx), p))
+	return errors.Join(err, failCloudChunkDelivery(database.WithContext(saveCtx), p, nil))
 }
 
 // Leave the parent open for further uploads. Once the manifest is sealed,
 // coordinateRecordingPreparation publishes the failure for manual retry.
-func failCloudChunkDelivery(conn *gorm.DB, p recordingMediaTask) error {
+func failCloudChunkDelivery(conn *gorm.DB, p recordingMediaTask, observedCheckAt *time.Time) error {
 	return conn.Transaction(func(tx *gorm.DB) error {
-		result := pendingCloudChunk(tx, p).Updates(map[string]any{
+		query := pendingCloudChunk(tx, p)
+		if observedCheckAt != nil {
+			query = query.Where("cloud_task_check_at = ?", observedCheckAt)
+		}
+		result := query.Updates(map[string]any{
 			"state": "FAILED", "safe_error": "청크 영상 준비 작업을 전달하지 못했습니다.",
 			"cloud_task_check_at": nil, "next_attempt_at": nil,
 		})
@@ -93,18 +97,7 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 				Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
 				Update("cloud_task_check_at", time.Now().UTC().Add(prepareChunkCheckDelay)).Error
 		} else {
-			err = w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				result := pendingCloudChunk(tx, p).
-					Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
-					Updates(map[string]any{
-						"state": "FAILED", "safe_error": "청크 영상 준비 작업을 전달하지 못했습니다.",
-						"cloud_task_check_at": nil, "next_attempt_at": nil,
-					})
-				if result.Error != nil || result.RowsAffected == 0 {
-					return result.Error
-				}
-				return markCloudCoordinateDirtyTx(tx, p.RunID)
-			})
+			err = failCloudChunkDelivery(w.DB.WithContext(ctx), p, prep.CloudTaskCheckAt)
 		}
 		if err != nil {
 			return err

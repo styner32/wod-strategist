@@ -819,6 +819,37 @@ var _ = Describe("RetryAnalysis", func() {
 	})
 
 	Context("recording media checkpoints", func() {
+
+		DescribeTable("keeps the duration limit on sealed requests",
+			func(manual bool, status int) {
+				f.seedFreshSession()
+				receipt := f.admit(1, "101", true)
+				body := f.mergeBody(receipt)
+				Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+				var run db.RecordingMediaRun
+				Expect(dbConn.First(&run, receipt.MediaRunID).Error).To(Succeed())
+				Expect(dbConn.Model(&run).Updates(map[string]any{
+					"state": "FAILED", "failed_stage": "duration", "merged_generation": 15,
+					"coordinate_use_cloud_tasks": true, "coordinate_dirty": false,
+					"activity_dispatched": true,
+				}).Error).To(Succeed())
+
+				path := "/api/v1/merge-chunks"
+				if manual {
+					path = "/api/v1/retry-analysis"
+					body = map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID}
+				}
+				Expect(f.post(path, body).Code).To(Equal(status))
+				var after db.RecordingMediaRun
+				Expect(dbConn.First(&after, run.ID).Error).To(Succeed())
+				Expect(after.State).To(Equal("FAILED"))
+				Expect(after.FailedStage).To(Equal("duration"))
+				Expect(after.DispatchVersion).To(Equal(run.DispatchVersion))
+			},
+			Entry("duplicate merge", false, http.StatusAccepted),
+			Entry("manual retry", true, http.StatusConflict),
+		)
+
 		Context("failed Cloud chunk analysis after merge", func() {
 			var (
 				run     db.RecordingMediaRun
@@ -950,6 +981,7 @@ var _ = Describe("RetryAnalysis", func() {
 
 			f.useChunkQueue()
 			Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+			Expect(f.post("/api/v1/merge-chunks", f.mergeBody()).Code).To(Equal(http.StatusAccepted))
 			Expect(f.analysis().ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
 				Total: 3, NativeReady: 1, CloudTasksReady: 1, CanRetry: true, RetryStage: "chunk_preparation",
 			}))
@@ -999,6 +1031,7 @@ var _ = Describe("RetryAnalysis", func() {
 				})
 
 				Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+				Expect(f.post("/api/v1/merge-chunks", f.mergeBody()).Code).To(Equal(http.StatusAccepted))
 				Expect(f.analysis().ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
 					Total: 1, NativeReady: 1, RedisReady: 1, MergeExecutionBackend: executionBackend,
 					CanRetry: true, RetryStage: "merge",

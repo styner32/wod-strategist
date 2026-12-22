@@ -37,8 +37,6 @@ type chunkAnalysisStageError struct {
 func (e *chunkAnalysisStageError) Error() string { return e.err.Error() }
 func (e *chunkAnalysisStageError) Unwrap() error { return e.err }
 
-var chunkPersistRetryDelays = []time.Duration{100 * time.Millisecond, 250 * time.Millisecond}
-
 func isRetryableChunkPersistError(ctx context.Context, err error) bool {
 	if err == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
@@ -52,10 +50,7 @@ func isRetryableChunkPersistError(ctx context.Context, err error) bool {
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		if strings.HasPrefix(pgErr.Code, "08") || pgErr.Code == "57P01" || pgErr.Code == "40001" {
-			return true
-		}
-		return false
+		return strings.HasPrefix(pgErr.Code, "08") || pgErr.Code == "57P01" || pgErr.Code == "40001"
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
@@ -71,19 +66,19 @@ func isRetryableChunkPersistError(ctx context.Context, err error) bool {
 }
 
 func retryChunkPersist(ctx context.Context, op func() error) error {
-	var err error
-	for attempt := 0; ; attempt++ {
-		err = op()
-		if err == nil || attempt >= len(chunkPersistRetryDelays) || !isRetryableChunkPersistError(ctx, err) {
+	err := op()
+	for _, delay := range []time.Duration{100 * time.Millisecond, 250 * time.Millisecond} {
+		if !isRetryableChunkPersistError(ctx, err) {
 			return err
 		}
-		delay := chunkPersistRetryDelays[attempt]
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(delay):
+			err = op()
 		}
 	}
+	return err
 }
 
 func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) (*asynq.Task, error) {
@@ -204,7 +199,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 				zap.String("session_id", p.SessionID),
 				zap.String("file_path", p.FilePath),
 				zap.Int("retry_count", int(retryCount)))
-			return &chunkAnalysisStageError{stage: chunkAnalysisStageModel, err: fmt.Errorf("%w", video_analysis.ErrChunkAnalysisEmpty)}
+			return &chunkAnalysisStageError{stage: chunkAnalysisStageModel, err: err}
 		}
 		w.logger.Error("Chunk analysis failed",
 			zap.Error(err),

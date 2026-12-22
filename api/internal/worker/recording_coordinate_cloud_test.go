@@ -164,6 +164,34 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		return run
 	}
 
+	It("does not poll a failed Cloud observation while analysis input is preparing", func() {
+		run, chunk, _ := newSealedRun("PREPARING_ANALYSIS", true)
+		Expect(w.DB.Model(&run).Updates(map[string]any{
+			"coordinate_dirty": false, "merged_generation": 15,
+			"merged_object": fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID),
+			"intervals":     recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 10}}),
+		}).Error).To(Succeed())
+		Expect(w.DB.Model(&chunk).Updates(map[string]any{
+			"ai_use_cloud_tasks": true, "ai_execution_backend": "cloud_tasks",
+		}).Error).To(Succeed())
+		testhelpers.CreateChunkAnalysisResult(w.DB, &db.ChunkAnalysisResult{
+			ProfileID: run.ProfileID, SessionID: run.SessionID, FilePath: chunk.SourceURI, Status: "FAILED",
+		})
+		w.maybeMarkCloudCoordinateDirtyForRecovery(ctx, loadRun(run.ID))
+		Expect(loadRun(run.ID).CoordinateDirty).To(BeFalse())
+
+		// Simulate a lost wakeup after preparation finished.
+		Expect(w.DB.Model(&run).Update("state", "READY_FOR_ANALYSIS").Error).To(Succeed())
+		expectCoordCreate(run.ID, 0, 1, http.StatusOK)
+		w.recoverRecordingMedia(ctx)
+		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(post(decodeCoordEnvelope(transport.Requests()[0])).Code).To(Equal(http.StatusOK))
+		failed := loadRun(run.ID)
+		Expect(failed.State).To(Equal("FAILED"))
+		Expect(failed.FailedStage).To(Equal("chunk_analysis"))
+		Expect(failed.AnalysisDispatched).To(BeFalse())
+	})
+
 	It("deduplicates concurrent kicks and launches the merge Job once from worker_http", func() {
 		run, _, _ := newSealedRun("WAITING_PREPARATION", true)
 		expectCoordCreate(run.ID, 0, 1, http.StatusOK)

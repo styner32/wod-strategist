@@ -29,12 +29,8 @@ func cloudChunkAnalysisRetryDelay(attempt int, err error) time.Duration {
 	if attempt > 1 {
 		base = 30 * time.Second
 	}
-	if retryAfter, ok := gemini.RetryAfterDuration(err); ok && retryAfter > 0 {
-		if capped := min(retryAfter, chunkAnalysisMaxRetryAfter); capped > base {
-			return capped
-		}
-	}
-	return base
+	retryAfter, _ := gemini.RetryAfterDuration(err)
+	return max(base, min(retryAfter, chunkAnalysisMaxRetryAfter))
 }
 
 func isRetryableCloudChunkAnalysisError(parentCtx context.Context, err error) bool {
@@ -46,34 +42,31 @@ func isRetryableCloudChunkAnalysisError(parentCtx context.Context, err error) bo
 		errors.Is(err, gemini.ErrResponseBlocked) {
 		return false
 	}
+	var stage chunkAnalysisStage
 	var stageErr *chunkAnalysisStageError
 	if errors.As(err, &stageErr) {
-		switch stageErr.stage {
-		case chunkAnalysisStagePersist:
-			return false
-		case chunkAnalysisStageParse:
-			return errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse)
-		case chunkAnalysisStagePrepare:
-			return isRetryableActivityReviewAIError(parentCtx, err)
-		case chunkAnalysisStageModel:
-			if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) || errors.Is(err, gemini.ErrEmptyResponse) {
-				return true
-			}
-			if code, ok := gemini.HTTPStatusCode(err); ok {
-				return code == 429 || (code >= 500 && code <= 599 && code != 501)
-			}
-			return errors.Is(err, syscall.ECONNREFUSED)
+		stage = stageErr.stage
+	}
+	switch stage {
+	case chunkAnalysisStagePersist:
+		return false
+	case chunkAnalysisStageParse:
+		return errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse)
+	case chunkAnalysisStagePrepare:
+		return isRetryableActivityReviewAIError(parentCtx, err)
+	case "":
+		if errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse) {
+			return true
 		}
 	}
-	if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) ||
-		errors.Is(err, gemini.ErrEmptyResponse) ||
-		errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse) {
+	if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) || errors.Is(err, gemini.ErrEmptyResponse) {
 		return true
 	}
 	if code, ok := gemini.HTTPStatusCode(err); ok {
 		return code == 429 || (code >= 500 && code <= 599 && code != 501)
 	}
-	return false
+	// EOF and timeouts can follow a paid request. Refusal precedes delivery.
+	return stage == chunkAnalysisStageModel && errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func chunkAnalysisTaskID(p VideoAnalysisWithSessionPayload) string {
@@ -174,7 +167,7 @@ func (w *Worker) handleCloudChunkAnalysis(ctx context.Context, task *asynq.Task)
 				}).Error; err != nil {
 					return err
 				}
-				return persistFailedChunkObservationTx(tx, chunk, "Recording exceeded maximum analysis duration.")
+				return persistFailedChunkObservationsTx(tx, "Recording exceeded maximum analysis duration.", chunk)
 			}
 			// A lost worker may already have called the model. A delivery
 			// retry can never take over this claim, even after its deadline.
@@ -305,19 +298,27 @@ func (w *Worker) scheduleCloudChunkAnalysisRetry(ctx context.Context, chunk db.R
 	return next, retried, err
 }
 
-func persistFailedChunkObservationTx(tx *gorm.DB, chunk db.RecordingChunk, message string) error {
-	p, err := recordingChunkInput(chunk)
-	if err != nil {
-		return err
+// All chunks belong to the same recording. Rebuild its activity summary once
+// after publishing the observations, while the transaction holds the session lock.
+func persistFailedChunkObservationsTx(tx *gorm.DB, message string, chunks ...db.RecordingChunk) error {
+	var observed *db.ChunkAnalysisResult
+	for _, chunk := range chunks {
+		p, err := recordingChunkInput(chunk)
+		if err != nil {
+			return err
+		}
+		result := failedChunkAnalysisResult(p, message)
+		if err := persistChunkAnalysisResultTx(tx, result); err != nil {
+			return err
+		}
+		if len(result.MovementObservations) > 0 {
+			observed = result
+		}
 	}
-	failedResult := failedChunkAnalysisResult(p, message)
-	if err := persistChunkAnalysisResultTx(tx, failedResult); err != nil {
-		return err
-	}
-	if len(failedResult.MovementObservations) == 0 {
+	if observed == nil {
 		return nil
 	}
-	if _, err := refreshLiveActivityTx(tx, failedResult); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := refreshLiveActivityTx(tx, observed); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
 	return nil
@@ -336,6 +337,7 @@ func closeUnclaimedCloudChunksTx(tx *gorm.DB, runID uint, includeReservedUnclaim
 	if err := query.Order("capture_order ASC, id ASC").Find(&chunks).Error; err != nil {
 		return err
 	}
+	var closed []db.RecordingChunk
 	for _, chunk := range chunks {
 		result := tx.Model(&db.RecordingChunk{}).
 			Where("id = ? AND ai_dispatch_version = ? AND ai_execution_backend = ''", chunk.ID, chunk.AIDispatchVersion).
@@ -347,14 +349,11 @@ func closeUnclaimedCloudChunksTx(tx *gorm.DB, runID uint, includeReservedUnclaim
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected == 0 {
-			continue
-		}
-		if err := persistFailedChunkObservationTx(tx, chunk, message); err != nil {
-			return err
+		if result.RowsAffected > 0 {
+			closed = append(closed, chunk)
 		}
 	}
-	return nil
+	return persistFailedChunkObservationsTx(tx, message, closed...)
 }
 
 // The delivery deadline and backend identify the reservation or claim that
@@ -412,7 +411,7 @@ func finishCloudChunkAnalysis(ctx context.Context, database *gorm.DB, chunk db.R
 			return result.Error
 		}
 		if failed {
-			if err := persistFailedChunkObservationTx(tx, chunk, "Recording chunk analysis failed."); err != nil {
+			if err := persistFailedChunkObservationsTx(tx, "Recording chunk analysis failed.", chunk); err != nil {
 				return err
 			}
 		}

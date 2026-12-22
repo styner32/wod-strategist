@@ -25,10 +25,10 @@ func (w *Worker) resumeLiveChunk(ctx context.Context, p VideoAnalysisPayload) (b
 		return false, nil
 	}
 	if err != nil {
-		return true, err
+		return true, &chunkAnalysisStageError{stage: chunkAnalysisStagePrepare, err: err}
 	}
 	if err = w.refreshLiveActivity(ctx, &existing); err != nil {
-		return true, err
+		return true, &chunkAnalysisStageError{stage: chunkAnalysisStagePersist, err: err}
 	}
 	// Resume only optional coaching; the saved video observation stays unchanged.
 	w.addContextualCoaching(ctx, &existing)
