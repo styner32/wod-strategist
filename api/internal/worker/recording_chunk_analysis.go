@@ -7,14 +7,41 @@ import (
 	"fmt"
 	"time"
 
+	gcs "cloud.google.com/go/storage"
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/session"
+	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
-const chunkAnalysisTimeout = 10 * time.Minute
+const (
+	chunkAnalysisTimeout     = 10 * time.Minute
+	chunkAnalysisMaxAttempts = recordingMediaMaxAttempts
+)
+
+func cloudChunkAnalysisRetryDelay(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 15 * time.Second
+	}
+	return 30 * time.Second
+}
+
+func isRetryableCloudChunkAnalysisError(parentCtx context.Context, err error) bool {
+	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, asynq.SkipRetry) || errors.Is(err, db.ErrSessionWorkCancelled) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, gcs.ErrObjectNotExist) {
+		return false
+	}
+	if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) ||
+		errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse) {
+		return true
+	}
+	return isRetryableActivityReviewAIError(parentCtx, err)
+}
 
 func chunkAnalysisTaskID(p VideoAnalysisWithSessionPayload) string {
 	return fmt.Sprintf("recording:%d:chunk-ai:%d:v%d", p.MediaRunID, p.RecordingChunkID, p.MediaDispatchVersion)
@@ -43,11 +70,21 @@ func recordingChunkIdentity(tx *gorm.DB, p VideoAnalysisWithSessionPayload) *gor
 // Reserve after the admission transaction. A concurrent kick can only
 // dispatch a different chunk, never this same version.
 func dispatchCloudChunkAnalysis(ctx context.Context, database *gorm.DB, queue QueueClient, chunk db.RecordingChunk) error {
+	return dispatchCloudChunkAnalysisAt(ctx, database, queue, chunk, nil)
+}
+
+func dispatchCloudChunkAnalysisAt(ctx context.Context, database *gorm.DB, queue QueueClient, chunk db.RecordingChunk, scheduleAt *time.Time) error {
 	p, err := recordingChunkInput(chunk)
 	if err != nil {
 		return err
 	}
-	checkAt := time.Now().UTC().Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
+	now := time.Now().UTC()
+	checkAt := now.Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
+	opts := []asynq.Option{asynq.TaskID(chunkAnalysisTaskID(p)), asynq.Timeout(chunkAnalysisTimeout), asynq.MaxRetry(0)}
+	if scheduleAt != nil && scheduleAt.After(now) {
+		checkAt = scheduleAt.Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
+		opts = append(opts, asynq.ProcessAt(*scheduleAt))
+	}
 	reservation := recordingChunkIdentity(database.WithContext(ctx), p).
 		Where("ai_use_cloud_tasks AND NOT ai_dispatched AND ai_dispatch_version = ?", p.MediaDispatchVersion).
 		Where("EXISTS (SELECT 1 FROM recording_media_runs WHERE id = ? AND version = ? AND state NOT IN ('CANCELLED','COMPLETED','FAILED'))", chunk.RunID, db.RecordingMediaVersion).
@@ -56,8 +93,7 @@ func dispatchCloudChunkAnalysis(ctx context.Context, database *gorm.DB, queue Qu
 		return reservation.Error
 	}
 	router, _ := queue.(*RoutingQueueClient)
-	_, err = router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypeChunkAnalysisWithSession, recordingJSON(p)),
-		asynq.TaskID(chunkAnalysisTaskID(p)), asynq.Timeout(chunkAnalysisTimeout), asynq.MaxRetry(0))
+	_, err = router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypeChunkAnalysisWithSession, recordingJSON(p)), opts...)
 	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
 		return nil
 	}
@@ -79,7 +115,7 @@ func (w *Worker) handleCloudChunkAnalysis(ctx context.Context, task *asynq.Task)
 		return db.WithSessionAutomaticWork(ctx, owner.DB, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 			err := recordingChunkIdentity(tx, p).
 				Where("ai_use_cloud_tasks AND ai_dispatched AND ai_dispatch_version = ?", p.MediaDispatchVersion).
-				Where("ai_execution_backend = '' AND ai_check_at IS NOT NULL").
+				Where("ai_execution_backend = '' AND ai_check_at IS NOT NULL AND ai_attempts < ?", chunkAnalysisMaxAttempts).
 				Where("EXISTS (SELECT 1 FROM recording_media_runs WHERE id = ? AND version = ? AND state NOT IN ('CANCELLED','COMPLETED'))", p.MediaRunID, db.RecordingMediaVersion).
 				First(&chunk).Error
 			if err != nil {
@@ -90,8 +126,11 @@ func (w *Worker) handleCloudChunkAnalysis(ctx context.Context, task *asynq.Task)
 			expires := time.Now().UTC().Add(chunkAnalysisTimeout + time.Minute).Truncate(time.Microsecond)
 			chunk.AICheckAt = &expires
 			chunk.AIExecutionBackend = "cloud_tasks"
+			chunk.AIAttempts++
 			return tx.Model(&chunk).UpdateColumns(map[string]any{
-				"ai_execution_backend": chunk.AIExecutionBackend, "ai_check_at": expires,
+				"ai_execution_backend": chunk.AIExecutionBackend,
+				"ai_check_at":          expires,
+				"ai_attempts":          chunk.AIAttempts,
 			}).Error
 		})
 	})
@@ -122,15 +161,83 @@ func (w *Worker) handleCloudChunkAnalysis(ctx context.Context, task *asynq.Task)
 	})
 	defer cancel()
 	err = w.scopedSessionWorker(workCtx).processChunkAnalysis(workCtx, p)
+	if err != nil && chunk.AIAttempts < chunkAnalysisMaxAttempts && isRetryableCloudChunkAnalysisError(ctx, err) {
+		nextChunk, retried, retryErr := w.scheduleCloudChunkAnalysisRetry(ctx, chunk)
+		if retryErr != nil {
+			return retryErr
+		}
+		if retried {
+			delay := cloudChunkAnalysisRetryDelay(chunk.AIAttempts)
+			retryAt := time.Now().UTC().Add(delay)
+			w.logger.Warn("Recording chunk AI failed; scheduling retry",
+				zap.String("session_id", p.SessionID),
+				zap.Uint("chunk_id", chunk.ID),
+				zap.Int("attempt", chunk.AIAttempts),
+				zap.Int64("next_dispatch_version", nextChunk.AIDispatchVersion),
+				zap.Duration("retry_delay", delay),
+				zap.Error(err))
+			if dispatchErr := dispatchCloudChunkAnalysisAt(ctx, w.DB, recordingBaseQueue(w.QueueClient), nextChunk, &retryAt); dispatchErr != nil {
+				w.logger.Warn("Recording chunk AI retry dispatch failed",
+					zap.String("session_id", p.SessionID),
+					zap.Uint("chunk_id", chunk.ID),
+					zap.Int64("dispatch_version", nextChunk.AIDispatchVersion),
+					zap.Error(dispatchErr))
+				w.kickPostMergeRecordingCoordinator(ctx, chunk.RunID)
+			}
+			return asynq.SkipRetry
+		}
+	}
 	if saveErr := finishCloudChunkAnalysis(ctx, w.DB, chunk, err != nil); saveErr != nil {
 		return saveErr
 	}
+	w.kickPostMergeRecordingCoordinator(ctx, chunk.RunID)
 	if err != nil {
 		w.logger.Warn("Recording chunk AI processing failed", zap.String("session_id", p.SessionID),
-			zap.Uint("chunk_id", chunk.ID), zap.Error(err))
+			zap.Uint("chunk_id", chunk.ID), zap.Int("attempt", chunk.AIAttempts), zap.Error(err))
 		return asynq.SkipRetry
 	}
 	return nil
+}
+
+func (w *Worker) scheduleCloudChunkAnalysisRetry(ctx context.Context, chunk db.RecordingChunk) (db.RecordingChunk, bool, error) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	var next db.RecordingChunk
+	var retried bool
+	err := db.WithSessionAutomaticWork(saveCtx, w.DB, chunk.ProfileID, chunk.SessionID, func(tx *gorm.DB) error {
+		var completed int64
+		if err := tx.Model(&db.ChunkAnalysisResult{}).
+			Where("profile_id = ? AND session_id = ? AND file_path = ? AND status = 'COMPLETED'", chunk.ProfileID, chunk.SessionID, chunk.SourceURI).
+			Limit(1).Count(&completed).Error; err != nil {
+			return err
+		}
+		if completed > 0 {
+			return nil
+		}
+		result := observedChunkAnalysis(tx, chunk).
+			Where("ai_attempts < ?", chunkAnalysisMaxAttempts).
+			Where("EXISTS (SELECT 1 FROM recording_media_runs WHERE id = ? AND version = ? AND state NOT IN ('CANCELLED','COMPLETED','FAILED'))", chunk.RunID, db.RecordingMediaVersion).
+			Updates(map[string]any{
+				"ai_dispatched":        false,
+				"ai_execution_backend": "",
+				"ai_check_at":          nil,
+				"ai_dispatch_version":  gorm.Expr("ai_dispatch_version + 1"),
+			})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		next = chunk
+		next.AIDispatched = false
+		next.AIExecutionBackend = ""
+		next.AICheckAt = nil
+		next.AIDispatchVersion++
+		retried = true
+		return nil
+	})
+	if recordingMediaIgnored(err) {
+		return db.RecordingChunk{}, false, nil
+	}
+	return next, retried, err
 }
 
 // The delivery deadline and backend identify the reservation or claim that
@@ -140,6 +247,38 @@ func observedChunkAnalysis(tx *gorm.DB, chunk db.RecordingChunk) *gorm.DB {
 	return tx.Model(&db.RecordingChunk{}).
 		Where("id = ? AND ai_use_cloud_tasks AND ai_dispatched AND ai_dispatch_version = ?", chunk.ID, chunk.AIDispatchVersion).
 		Where("ai_execution_backend = ? AND ai_check_at = ?", chunk.AIExecutionBackend, chunk.AICheckAt)
+}
+
+func (w *Worker) kickPostMergeRecordingCoordinator(ctx context.Context, runID uint) {
+	if w.DB == nil || w.QueueClient == nil || runID == 0 {
+		return
+	}
+	kickCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	var shouldKick bool
+	err := w.DB.WithContext(kickCtx).Raw(`
+		SELECT EXISTS (
+			SELECT 1 FROM recording_media_runs
+			WHERE id = ? AND version = ?
+			  AND (state IN ('MERGED', 'PREPARING_ANALYSIS', 'READY_FOR_ANALYSIS')
+			       OR (state = 'FAILED' AND failed_stage = 'duration' AND NOT activity_dispatched))
+		)`, runID, db.RecordingMediaVersion).Scan(&shouldKick).Error
+	if err != nil {
+		if w.logger != nil {
+			w.logger.Warn("Recording coordinator check deferred to recovery",
+				zap.Uint("run_id", runID), zap.Error(err))
+		}
+		return
+	}
+	if !shouldKick {
+		return
+	}
+	if err := DispatchRecordingMedia(kickCtx, w.DB, w.QueueClient, runID); err != nil && !recordingMediaIgnored(err) {
+		if w.logger != nil {
+			w.logger.Warn("Recording coordinator dispatch deferred to recovery",
+				zap.Uint("run_id", runID), zap.Error(err))
+		}
+	}
 }
 
 func finishCloudChunkAnalysis(ctx context.Context, database *gorm.DB, chunk db.RecordingChunk, failed bool) error {
@@ -154,7 +293,17 @@ func finishCloudChunkAnalysis(ctx context.Context, database *gorm.DB, chunk db.R
 		if err != nil {
 			return err
 		}
-		return persistChunkAnalysisResultTx(tx, failedChunkAnalysisResult(p, "Recording chunk analysis failed."))
+		failedResult := failedChunkAnalysisResult(p, "Recording chunk analysis failed.")
+		if err := persistChunkAnalysisResultTx(tx, failedResult); err != nil {
+			return err
+		}
+		if len(failedResult.MovementObservations) == 0 {
+			return nil
+		}
+		if _, err := refreshLiveActivityTx(tx, failedResult); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return nil
 	})
 	if recordingMediaIgnored(err) {
 		return nil

@@ -824,6 +824,7 @@ var _ = Describe("RetryAnalysis", func() {
 			})
 
 			It("rearms only the failed cloud observation once, even after the producer is disabled", func() {
+				Expect(dbConn.Model(&chunks[0]).Update("ai_attempts", 3).Error).To(Succeed())
 				for _, body := range []map[string]any{merged, retry} {
 					Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
 				}
@@ -849,6 +850,7 @@ var _ = Describe("RetryAnalysis", func() {
 				Expect(dbConn.Where("run_id = ?", run.ID).Order("capture_order").Find(&after).Error).To(Succeed())
 				Expect(after).To(HaveLen(3))
 				Expect(after[0].AIDispatchVersion).To(Equal(int64(2)))
+				Expect(after[0].AIAttempts).To(BeZero())
 				Expect(after[0].AIUseCloudTasks).To(BeTrue())
 				Expect(after[0].AIExecutionBackend).To(BeEmpty())
 				Expect(after[0].AICheckAt).NotTo(BeNil())

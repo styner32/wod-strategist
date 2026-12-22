@@ -200,7 +200,7 @@ resource "google_cloud_tasks_queue" "chunk_analysis" {
 
   rate_limits {
     max_dispatches_per_second = 5
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 2
   }
 
   retry_config {

@@ -746,7 +746,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 func rearmCloudChunkAnalysisTx(tx *gorm.DB, run *db.RecordingMediaRun, now time.Time) error {
 	reset := tx.Exec(`UPDATE recording_chunks AS c
 		SET ai_dispatched = false, ai_execution_backend = '', ai_check_at = NULL,
-		    ai_dispatch_version = ai_dispatch_version + 1, updated_at = ?
+		    ai_attempts = 0, ai_dispatch_version = ai_dispatch_version + 1, updated_at = ?
 		WHERE c.run_id = ? AND `+db.FailedCloudChunkAnalysisSQL, now, run.ID)
 	if reset.Error != nil {
 		return reset.Error

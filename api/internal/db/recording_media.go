@@ -78,6 +78,7 @@ type RecordingChunk struct {
 	AIUseCloudTasks    bool         `gorm:"column:ai_use_cloud_tasks"`
 	AIExecutionBackend string       `gorm:"column:ai_execution_backend"`
 	AIDispatchVersion  int64        `gorm:"column:ai_dispatch_version"`
+	AIAttempts         int          `gorm:"column:ai_attempts"`
 	AICheckAt          *time.Time   `gorm:"column:ai_check_at"`
 	CreatedAt          time.Time
 	UpdatedAt          time.Time

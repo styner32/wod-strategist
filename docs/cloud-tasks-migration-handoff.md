@@ -63,7 +63,7 @@ SELECT table_name, column_name FROM information_schema.columns
 WHERE table_schema = 'public' AND (
   (table_name = 'recording_media_runs' AND column_name = 'pass2_segment_execution_backend')
   OR (table_name = 'recording_chunks' AND column_name IN
-      ('ai_use_cloud_tasks','ai_execution_backend','ai_dispatch_version','ai_check_at'))
+      ('ai_use_cloud_tasks','ai_execution_backend','ai_dispatch_version','ai_attempts','ai_check_at'))
 ) ORDER BY 1, 2;
 ```
 
@@ -132,7 +132,7 @@ SELECT r.id, r.state, r.failed_stage, r.dispatch_version, r.merge_execution_back
 FROM recording_media_runs r WHERE r.profile_id = 10 AND r.session_id = '<SESSION_ID>';
 
 SELECT c.capture_order, c.ai_use_cloud_tasks, c.ai_dispatched, c.ai_execution_backend,
-       c.ai_dispatch_version, c.ai_check_at,
+       c.ai_dispatch_version, c.ai_attempts, c.ai_check_at,
        bool_or(a.status = 'COMPLETED') AS completed, bool_or(a.status = 'FAILED') AS failed
 FROM recording_chunks c LEFT JOIN chunk_analysis_results a
   ON a.profile_id = c.profile_id AND a.session_id = c.session_id AND a.file_path = c.source_uri
@@ -148,7 +148,7 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 | --- | --- |
 | DB 연결 획득 2초 초과 또는 획득 중 PostgreSQL 53300 | HTTP 503 + Retry-After 30. 총 6회 전달, backoff 10~120초. 기존 이름으로 재전달하며 유료 실행 선점 전인지 확인 |
 | 생성 응답 유실 | 선점 전 2분 뒤 같은 이름으로 GetTask. 존재하거나 조회 오류면 2분 연기. 404 확정 또는 명시적 거절은 실패 기록 |
-| 선점 후 응답 유실 | 3A는 10분 + 1분 뒤 복구. 성공 결과를 보존하고 미완료면 실패 기록. 같은 버전의 자동 유료 재실행 금지 |
+| 선점 후 응답 유실 / 일시 오류 | 3A는 일시 오류(429/5xx/네트워크·빈 응답·JSON 파싱) 시 `ai_attempts < 3`까지 `ai_dispatch_version + 1`과 15s/30s 지연으로 최대 3회 시도한다. 영구 오류나 만료된 실행(10분 + 1분 뒤 복구)은 성공 결과를 보존하고 미완료면 실패 기록. 같은 버전의 자동 유료 재실행 금지 |
 | 일부 청크 실패 | 녹화·병합·입력 준비까지 완료 후 `failed_stage=chunk_analysis`. 웹의 **청크 분석 재시도** → `POST /api/v1/retry-analysis`. 실패한 Cloud 청크만 버전 증가. 기존 성공·병합·분석 입력 재사용 |
 | 2E 일부 구간 실패 | 신규 선점 중단, 실행 중인 형제 구간 종료·정리 확인 후 수동 영상 분석 재시도. 완료된 체크포인트 재사용 확인 |
 | 긴급 롤백 | 신규 두 타입만 allowlist에서 빼고 `terraform -chdir=infra apply`. 이미 Cloud로 예약된 작업은 해당 리시버와 큐, IAM, 스키마로 소진. 실패 시 Redis 자동 전환 금지 |
@@ -186,7 +186,7 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 ## 상시 워커와 Redis를 끄기 위한 별도 작업
 
 1. **복구 실행 주체 분리.** `api/cmd/worker/main.go`의 `runAsynqWorker`에서만 센서 10초, 녹화 15초, enrichment와 하드섭 각 30초 복구가 시작된다. 각 루프를 한 번에 제한된 분량만 처리하는 함수로 분리하고 독립적인 예약 실행 또는 이벤트 기반 조율과 누락 복구로 이전한다. 스케줄 간격 변경에 따른 지연을 측정한다. HTTP 인스턴스 0개에서도 예약 유실·만료 lease·미완료 정리·병합 Job 종료가 복구되어야 한다.
-2. **실제 확장 한도 검토.** 현재 HTTP 서비스는 0~1 인스턴스, 인스턴스당 요청 2개, DB 2개, 각 큐 동시 1개다. 구간을 최대 5개 예약해도 해당 큐는 한 번에 하나씩 처리한다. 청크 대기 시간, 처리 시간 p95, backlog, `db_busy`, `wait_count_delta`, `wait_duration_delta_ms`를 기록한다. dev 연결 예산은 API 10 + 풀 4 + HTTP 2 + 병합 Job 2 = 18이다. 기존 풀 축소로 생긴 여유와 DB 등급을 확인한 뒤 동시성을 조정한다. [연결 예산](agent-memory/db-connection-budget.md)
+2. **실제 확장 한도 검토.** 현재 HTTP 서비스는 0~1 인스턴스, 인스턴스당 요청 2개, DB 2개, 대부분 큐 동시 1개(`chunk_analysis`는 `max_dispatches_per_second=5`, `max_concurrent_dispatches=2`)다. 구간을 최대 5개 예약해도 해당 큐는 한 번에 하나씩 처리한다. 청크 대기 시간, 처리 시간 p95, backlog, `db_busy`, `wait_count_delta`, `wait_duration_delta_ms`를 기록한다. dev 연결 예산은 API 10 + 풀 4 + HTTP 2 + 병합 Job 2 = 18이다. 기존 풀 축소로 생긴 여유와 DB 등급을 확인한 뒤 동시성을 조정한다. [연결 예산](agent-memory/db-connection-budget.md)
 3. **기존 작업 소진.** Redis DB 5의 `default`, `sensor`, `media:chunk`, `media:session`, `video:pass2`, `video:stages` 큐에서 pending/active/scheduled/retry와 복구 대상 archived를 확인한다. DB의 미완료 Redis 소유 행과 함께 검사한다. `merge_chunk_state.go`, `recording_media*.go`, `recording_pass2_segments.go`, `hardsub_recovery.go`의 QueueInspector 의존을 제거한다. 롤백 기간 동안 구형 소비자만 유지하는 단계를 둔다.
 4. **클라이언트와 인프라 정리.** API·HTTP에서 `REDIS_URL` 필수 검증, Asynq client/inspector 생성을 분리한다. Redis 없이 시작·녹화·직접 업로드·수동 재개·복구를 검증한 후 워커 풀을 정지하고 관찰한다. 마지막에 `infra/compute.tf`, `tasks_pilot.tf`, `redis.tf`, `apis.tf`의 리소스와 의존성을 정리한다. Cloud SQL도 사용하는 VPC 연결은 유지한다. Asynq Go 타입과 테스트 DB 15 교체는 별도 정리 작업이다.
 
