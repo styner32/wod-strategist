@@ -451,7 +451,7 @@ func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
 			if lookupErr != nil {
 				w.logger.Warn("Chunk AI delivery lookup failed", zap.Uint("chunk_id", chunk.ID), zap.Error(lookupErr))
 			}
-			if exists || lookupErr != nil {
+			if exists || (lookupErr != nil && !isPermanentCloudTaskLookupError(lookupErr)) {
 				if err := observedChunkAnalysis(w.DB.WithContext(ctx), chunk).
 					UpdateColumn("ai_check_at", time.Now().UTC().Add(recordingCloudCheckDelay)).Error; err != nil {
 					return err

@@ -126,6 +126,9 @@ var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() 
 		Entry("recording coordinate", TypeCoordinateRecordingMedia, recordingCoordinateTask{
 			RunID: 1, DispatchVersion: 0, CoordinateSeq: 1,
 		}),
+		Entry("prepare analysis", TypePrepareAnalysisVideo, recordingMediaTask{
+			RunID: 1, PreparationID: 2, DispatchVersion: 0,
+		}),
 		Entry("Pass 2 poll", TypeRecordingPass2Poll, recording),
 		Entry("Pass 2 segment", TypeRecordingPass2Segment, segment),
 		Entry("video finalization", TypeRecordingFinalize, recording),
@@ -138,6 +141,7 @@ var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() 
 		Entry("highlight", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "highlight"}),
 		Entry("cleanup", TypeAnalysisEnrichment, enrichmentTask{SessionID: sessionID, RunID: "run", Phase: "cleanup"}),
 		Entry("hardsub", TypeGenerateHardSub, HardSubPayload{ProfileID: 10, SessionID: sessionID, RunID: "hardsub-1"}),
+		Entry("injury analysis", TypeInjuryAnalysis, InjuryAnalysisPayload{ProfileID: 10, SessionID: sessionID, RunID: "injury-1"}),
 	)
 })
 
@@ -175,12 +179,14 @@ var _ = Describe("RoutingQueueClient", func() {
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
 	const summaryQueue = "projects/p/locations/l/queues/summary"
 	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
+	const prepareAnalysisQueue = "projects/p/locations/l/queues/prepare-analysis"
 	const pass2PollQueue = "projects/p/locations/l/queues/pass2-poll"
 	const pass2SegmentQueue = "projects/p/locations/l/queues/pass2-segment"
 	const finalizeQueue = "projects/p/locations/l/queues/finalize"
 	const videoAnalysisQueue = "projects/p/locations/l/queues/video-analysis"
 	const chunkAnalysisQueue = "projects/p/locations/l/queues/chunk-analysis"
 	const coordinateQueue = "projects/p/locations/l/queues/media-coordinate"
+	const injuryQueue = "projects/p/locations/l/queues/injury-analysis"
 
 	DescribeTable("creates a named dispatch on its dedicated queue", func(taskType, queue, taskID string) {
 		fullName := queue + "/tasks/" + sanitizeCloudTaskID(taskID)
@@ -216,6 +222,8 @@ var _ = Describe("RoutingQueueClient", func() {
 	segment.Pass2WindowIndex = ptr(0)
 	chunk := VideoAnalysisWithSessionPayload{MediaRunID: 4, RecordingChunkID: 8, SourceGeneration: 3, MediaDispatchVersion: 2}
 	coord := recordingCoordinateTask{RunID: 4, DispatchVersion: 2, CoordinateSeq: 5}
+	prep := recordingMediaTask{RunID: 4, PreparationID: 8, DispatchVersion: 0}
+	injury := InjuryAnalysisPayload{RunID: "injury-1", SessionID: "WOD-1", ProfileID: 10, FilePath: "gs://b/v.mp4", Injuries: []string{"Knee"}}
 	DescribeTable("keeps recording deadlines, schedules and OIDC targets when draining after rollback", func(taskType, queue string, timeout time.Duration, payload any) {
 		ctx := context.Background()
 		id := recordingAnalysisTaskID(4, 8, 2)
@@ -226,14 +234,16 @@ var _ = Describe("RoutingQueueClient", func() {
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			Pass2PollQueuePath:     pass2PollQueue,
-			Pass2SegmentQueuePath:  pass2SegmentQueue,
-			FinalizeQueuePath:      finalizeQueue,
-			VideoAnalysisQueuePath: videoAnalysisQueue,
-			ChunkAnalysisQueuePath: chunkAnalysisQueue,
-			CoordinateQueuePath:    coordinateQueue,
-			TargetURL:              "https://worker.run.app/tasks",
-			ServiceAccount:         "run-sa@my-proj.iam.gserviceaccount.com",
+			PrepareAnalysisQueuePath: prepareAnalysisQueue,
+			Pass2PollQueuePath:       pass2PollQueue,
+			Pass2SegmentQueuePath:    pass2SegmentQueue,
+			FinalizeQueuePath:        finalizeQueue,
+			VideoAnalysisQueuePath:   videoAnalysisQueue,
+			ChunkAnalysisQueuePath:   chunkAnalysisQueue,
+			CoordinateQueuePath:      coordinateQueue,
+			InjuryAnalysisQueuePath:  injuryQueue,
+			TargetURL:                "https://worker.run.app/tasks",
+			ServiceAccount:           "run-sa@my-proj.iam.gserviceaccount.com",
 		})
 		Expect(client.RoutesToCloudTasks(taskType)).To(BeFalse())
 		task := asynq.NewTask(taskType, recordingJSON(payload))
@@ -264,16 +274,20 @@ var _ = Describe("RoutingQueueClient", func() {
 		Entry("recording analysis", TypeVideoAnalysis, videoAnalysisQueue, 20*time.Minute, recording),
 		Entry("chunk analysis", TypeChunkAnalysisWithSession, chunkAnalysisQueue, 10*time.Minute, chunk),
 		Entry("recording coordinate", TypeCoordinateRecordingMedia, coordinateQueue, time.Minute, coord),
+		Entry("prepare analysis", TypePrepareAnalysisVideo, prepareAnalysisQueue, 2*time.Minute, prep),
+		Entry("injury analysis", TypeInjuryAnalysis, injuryQueue, 15*time.Minute, injury),
 	)
 
 	DescribeTable("keeps generic analysis and segment enqueues on Asynq when recording routing is enabled", func(kind string, payload any, timeout time.Duration) {
 		redis := &stubQueueClient{}
 		client := NewRoutingQueueClient(redis, nil, CloudTasksConfig{
-			EnabledTypes:           []string{kind},
-			VideoAnalysisQueuePath: videoAnalysisQueue,
-			ChunkAnalysisQueuePath: chunkAnalysisQueue,
-			Pass2SegmentQueuePath:  pass2SegmentQueue,
-			CoordinateQueuePath:    coordinateQueue,
+			EnabledTypes:             []string{kind},
+			PrepareAnalysisQueuePath: prepareAnalysisQueue,
+			VideoAnalysisQueuePath:   videoAnalysisQueue,
+			ChunkAnalysisQueuePath:   chunkAnalysisQueue,
+			Pass2SegmentQueuePath:    pass2SegmentQueue,
+			CoordinateQueuePath:      coordinateQueue,
+			InjuryAnalysisQueuePath:  injuryQueue,
 		})
 		Expect(client.RoutesToCloudTasks(kind)).To(BeTrue())
 		task := asynq.NewTask(kind, recordingJSON(payload), asynq.Timeout(timeout))
@@ -288,6 +302,8 @@ var _ = Describe("RoutingQueueClient", func() {
 		Entry("legacy chunk", TypeChunkAnalysisWithSession, VideoAnalysisWithSessionPayload{SessionID: "WOD-1"}, 30*time.Minute),
 		Entry("existing Redis chunk", TypeChunkAnalysisWithSession, chunk, 30*time.Minute),
 		Entry("existing Redis coordinate", TypeCoordinateRecordingMedia, recordingMediaTask{RunID: 4}, time.Minute),
+		Entry("existing Redis prepare analysis", TypePrepareAnalysisVideo, prep, 45*time.Minute),
+		Entry("legacy injury analysis", TypeInjuryAnalysis, injury, 15*time.Minute),
 	)
 
 	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
@@ -493,12 +509,14 @@ var _ = Describe("CloudTaskExists", func() {
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
 	const summaryQueue = "projects/p/locations/l/queues/summary"
 	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
+	const prepareAnalysisQueue = "projects/p/locations/l/queues/prepare-analysis"
 	const pass2PollQueue = "projects/p/locations/l/queues/pass2-poll"
 	const pass2SegmentQueue = "projects/p/locations/l/queues/pass2-segment"
 	const finalizeQueue = "projects/p/locations/l/queues/finalize"
 	const videoAnalysisQueue = "projects/p/locations/l/queues/video-analysis"
 	const chunkAnalysisQueue = "projects/p/locations/l/queues/chunk-analysis"
 	const coordinateQueue = "projects/p/locations/l/queues/media-coordinate"
+	const injuryAnalysisQueue = "projects/p/locations/l/queues/injury-analysis"
 
 	DescribeTable("checks the named task on its original queue after routing is disabled", func(taskType, queue string, code int, exists bool) {
 		const taskID = "task:4:retry"
@@ -508,14 +526,16 @@ var _ = Describe("CloudTaskExists", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SensorQueuePath:        sensorQueue,
-			SummaryQueuePath:       summaryQueue,
-			PrepareChunkQueuePath:  prepareChunkQueue,
-			Pass2PollQueuePath:     pass2PollQueue,
-			Pass2SegmentQueuePath:  pass2SegmentQueue,
-			FinalizeQueuePath:      finalizeQueue,
-			VideoAnalysisQueuePath: videoAnalysisQueue,
-			ChunkAnalysisQueuePath: chunkAnalysisQueue,
+			SensorQueuePath:          sensorQueue,
+			SummaryQueuePath:         summaryQueue,
+			PrepareChunkQueuePath:    prepareChunkQueue,
+			PrepareAnalysisQueuePath: prepareAnalysisQueue,
+			Pass2PollQueuePath:       pass2PollQueue,
+			Pass2SegmentQueuePath:    pass2SegmentQueue,
+			FinalizeQueuePath:        finalizeQueue,
+			VideoAnalysisQueuePath:   videoAnalysisQueue,
+			ChunkAnalysisQueuePath:   chunkAnalysisQueue,
+			InjuryAnalysisQueuePath:  injuryAnalysisQueue,
 		})
 		got, err := client.CloudTaskExists(context.Background(), taskType, taskID)
 		if code == http.StatusForbidden {
@@ -545,6 +565,10 @@ var _ = Describe("CloudTaskExists", func() {
 		Entry("deleted recording analysis", TypeVideoAnalysis, videoAnalysisQueue, http.StatusNotFound, false),
 		Entry("active chunk analysis", TypeChunkAnalysisWithSession, chunkAnalysisQueue, http.StatusOK, true),
 		Entry("deleted chunk analysis", TypeChunkAnalysisWithSession, chunkAnalysisQueue, http.StatusNotFound, false),
+		Entry("active prepare analysis", TypePrepareAnalysisVideo, prepareAnalysisQueue, http.StatusOK, true),
+		Entry("deleted prepare analysis", TypePrepareAnalysisVideo, prepareAnalysisQueue, http.StatusNotFound, false),
+		Entry("active injury analysis", TypeInjuryAnalysis, injuryAnalysisQueue, http.StatusOK, true),
+		Entry("deleted injury analysis", TypeInjuryAnalysis, injuryAnalysisQueue, http.StatusNotFound, false),
 	)
 
 	It("bounds the lookup even when the caller has no deadline", func() {

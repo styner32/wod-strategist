@@ -38,12 +38,15 @@ const (
 	WorkerModeAsynq                  = "asynq"
 	WorkerModeHTTP                   = "http"
 	WorkerModeMergeJob               = "merge_job"
+	WorkerModePrepareAnalysisJob     = "prepare_analysis_job"
 	CloudTasksTaskActivityReview     = "activity:review"
 	CloudTasksTaskSensorTelemetry    = "sensor:telemetry"
 	CloudTasksTaskAnalysisSummary    = "analysis:summary"
 	CloudTasksTaskAnalysisEnrichment = "analysis:enrichment"
 	CloudTasksTaskGenerateHardSub    = "hardsub:generate"
+	CloudTasksTaskInjuryAnalysis     = "injury:analysis"
 	CloudTasksTaskPrepareChunk       = "media:prepare_chunk"
+	CloudTasksTaskPrepareAnalysis    = "media:prepare_analysis"
 	CloudTasksTaskPass2Poll          = "video:pass2_poll"
 	CloudTasksTaskPass2Segment       = "video:pass2_segment"
 	CloudTasksTaskFinalize           = "video:finalize"
@@ -72,21 +75,23 @@ type Common struct {
 	GCSBucketName            string
 	AppEnv                   string
 
-	CloudTasksEnabledTypes           []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
-	CloudTasksQueuePath              string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
-	CloudTasksSensorQueuePath        string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
-	CloudTasksSummaryQueuePath       string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
-	CloudTasksEnrichmentQueuePath    string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
-	CloudTasksHardSubQueuePath       string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
-	CloudTasksPrepareChunkQueuePath  string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
-	CloudTasksPass2PollQueuePath     string   // CLOUD_TASKS_PASS2_POLL_QUEUE_PATH — dedicated video:pass2_poll queue
-	CloudTasksPass2SegmentQueuePath  string   // CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH — dedicated video:pass2_segment queue
-	CloudTasksFinalizeQueuePath      string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
-	CloudTasksVideoAnalysisQueuePath string   // CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH — recording v1 analysis and batch submission
-	CloudTasksChunkAnalysisQueuePath string   // CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH — recording v1 live chunk analysis
-	CloudTasksCoordinateQueuePath    string   // CLOUD_TASKS_COORDINATE_QUEUE_PATH — recording v1 coordination
-	CloudTasksTargetURL              string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
-	CloudTasksServiceAccount         string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
+	CloudTasksEnabledTypes             []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePath                string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
+	CloudTasksSensorQueuePath          string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
+	CloudTasksSummaryQueuePath         string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
+	CloudTasksEnrichmentQueuePath      string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
+	CloudTasksHardSubQueuePath         string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
+	CloudTasksInjuryAnalysisQueuePath  string   // CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH — dedicated injury:analysis queue
+	CloudTasksPrepareChunkQueuePath    string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
+	CloudTasksPrepareAnalysisQueuePath string   // CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH — dedicated media:prepare_analysis queue
+	CloudTasksPass2PollQueuePath       string   // CLOUD_TASKS_PASS2_POLL_QUEUE_PATH — dedicated video:pass2_poll queue
+	CloudTasksPass2SegmentQueuePath    string   // CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH — dedicated video:pass2_segment queue
+	CloudTasksFinalizeQueuePath        string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
+	CloudTasksVideoAnalysisQueuePath   string   // CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH — recording v1 analysis and batch submission
+	CloudTasksChunkAnalysisQueuePath   string   // CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH — recording v1 live chunk analysis
+	CloudTasksCoordinateQueuePath      string   // CLOUD_TASKS_COORDINATE_QUEUE_PATH — recording v1 coordination
+	CloudTasksTargetURL                string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount           string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -122,12 +127,17 @@ type Worker struct {
 	OpenAIFrameGridModel           string        // OPENAI_FRAME_GRID_MODEL — default "gpt-6.2-sol"
 	OpenAIFrameGridReasoningEffort string        // OPENAI_FRAME_GRID_REASONING_EFFORT — default "low" (low, medium, high, xhigh, max)
 
-	WorkerMode           string // WORKER_MODE — asynq (default), http or merge_job
-	Port                 string // PORT — HTTP listen port in WORKER_MODE=http; defaults to "8080"
-	MergeJobName         string // MERGE_JOB_NAME — retain the full Job path while draining existing runs
-	MergeJobEnabled      bool   // MERGE_JOB_ENABLED — route new merges to Cloud Run Jobs
-	MergeRunID           uint   // MERGE_RUN_ID — recording_media_runs.id
-	MergeDispatchVersion int64  // MERGE_DISPATCH_VERSION — reserved dispatch version
+	WorkerMode                     string // WORKER_MODE — asynq (default), http, merge_job or prepare_analysis_job
+	Port                           string // PORT — HTTP listen port in WORKER_MODE=http; defaults to "8080"
+	MergeJobName                   string // MERGE_JOB_NAME — retain the full Job path while draining existing runs
+	MergeJobEnabled                bool   // MERGE_JOB_ENABLED — route new merges to Cloud Run Jobs
+	MergeRunID                     uint   // MERGE_RUN_ID — recording_media_runs.id
+	MergeDispatchVersion           int64  // MERGE_DISPATCH_VERSION — reserved dispatch version
+	PrepareAnalysisJobName         string // PREPARE_ANALYSIS_JOB_NAME — retain the full Job path while draining existing runs
+	PrepareAnalysisJobEnabled      bool   // PREPARE_ANALYSIS_JOB_ENABLED — route oversized analysis encodings to Cloud Run Jobs
+	PrepareAnalysisRunID           uint   // PREPARE_ANALYSIS_RUN_ID — recording_media_runs.id
+	PrepareAnalysisPrepID          uint   // PREPARE_ANALYSIS_PREP_ID — analysis_video_preparations.id
+	PrepareAnalysisDispatchVersion int64  // PREPARE_ANALYSIS_DISPATCH_VERSION — reserved dispatch version (starts at 0)
 }
 
 var loadEnvOnce sync.Once
@@ -225,6 +235,9 @@ func InitWorker() (Worker, error) {
 	if workerMode == WorkerModeMergeJob {
 		return initMergeJob(appEnv)
 	}
+	if workerMode == WorkerModePrepareAnalysisJob {
+		return initPrepareAnalysisJob(appEnv)
+	}
 
 	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
 	if model == "" {
@@ -314,6 +327,17 @@ func InitWorker() (Worker, error) {
 		if (cfg.MergeJobEnabled || cfg.MergeJobName != "") && !mergeJobPath.MatchString(cfg.MergeJobName) {
 			return Worker{}, fmt.Errorf("MERGE_JOB_NAME must match projects/<project>/locations/<location>/jobs/<job>")
 		}
+		cfg.PrepareAnalysisJobName = strings.TrimSpace(os.Getenv("PREPARE_ANALYSIS_JOB_NAME"))
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("PREPARE_ANALYSIS_JOB_ENABLED"))) {
+		case "true":
+			cfg.PrepareAnalysisJobEnabled = true
+		case "", "false":
+		default:
+			return Worker{}, fmt.Errorf("PREPARE_ANALYSIS_JOB_ENABLED must be true or false")
+		}
+		if (cfg.PrepareAnalysisJobEnabled || cfg.PrepareAnalysisJobName != "") && !mergeJobPath.MatchString(cfg.PrepareAnalysisJobName) {
+			return Worker{}, fmt.Errorf("PREPARE_ANALYSIS_JOB_NAME must match projects/<project>/locations/<location>/jobs/<job>")
+		}
 	}
 
 	if err := validateRequired(
@@ -386,6 +410,53 @@ func initMergeJob(appEnv string) (Worker, error) {
 	cfg.MergeRunID = uint(runID)
 	cfg.MergeDispatchVersion = version
 	return cfg, nil
+}
+
+// A prepare_analysis Job runs a single reserved dispatch using only the DB and storage.
+// Unlike merges, analysis_video_preparations.dispatch_version starts at 0.
+func initPrepareAnalysisJob(appEnv string) (Worker, error) {
+	cfg := Worker{
+		WorkerMode: WorkerModePrepareAnalysisJob,
+		Common: Common{
+			AppEnv:        appEnv,
+			DatabaseURL:   strings.TrimSpace(os.Getenv("DATABASE_URL")),
+			GCSBucketName: strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")),
+		},
+	}
+	if err := validateRequired(
+		requiredEnv("DATABASE_URL", cfg.DatabaseURL),
+		requiredEnv("GCS_BUCKET_NAME", cfg.GCSBucketName),
+		requiredEnv("PREPARE_ANALYSIS_RUN_ID", os.Getenv("PREPARE_ANALYSIS_RUN_ID")),
+		requiredEnv("PREPARE_ANALYSIS_PREP_ID", os.Getenv("PREPARE_ANALYSIS_PREP_ID")),
+		requiredEnv("PREPARE_ANALYSIS_DISPATCH_VERSION", os.Getenv("PREPARE_ANALYSIS_DISPATCH_VERSION")),
+	); err != nil {
+		return Worker{}, err
+	}
+	runID, runIDErr := parsePositiveIntWithDefault("PREPARE_ANALYSIS_RUN_ID", 0)
+	prepID, prepIDErr := parsePositiveIntWithDefault("PREPARE_ANALYSIS_PREP_ID", 0)
+	version, versionErr := parseNonNegativeInt("PREPARE_ANALYSIS_DISPATCH_VERSION")
+	maxOpen, openErr := parsePositiveIntWithDefault("DB_MAX_OPEN_CONNS", 1)
+	maxIdle, idleErr := parsePositiveIntWithDefault("DB_MAX_IDLE_CONNS", 1)
+	if err := validateValues(validateDatabaseURL(cfg.DatabaseURL), runIDErr, prepIDErr, versionErr, openErr, idleErr); err != nil {
+		return Worker{}, err
+	}
+	if maxOpen != 1 || maxIdle != 1 {
+		return Worker{}, fmt.Errorf("prepare_analysis_job requires DB_MAX_OPEN_CONNS and DB_MAX_IDLE_CONNS to be 1")
+	}
+	cfg.DBMaxOpenConns, cfg.DBMaxIdleConns = maxOpen, maxIdle
+	cfg.PrepareAnalysisRunID = uint(runID)
+	cfg.PrepareAnalysisPrepID = uint(prepID)
+	cfg.PrepareAnalysisDispatchVersion = version
+	return cfg, nil
+}
+
+func parseNonNegativeInt(name string) (int64, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", name, raw)
+	}
+	return value, nil
 }
 
 // --- presence validation ---
@@ -613,7 +684,9 @@ func loadCloudTasksConfig(cfg *Common) error {
 	cfg.CloudTasksSummaryQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH"))
 	cfg.CloudTasksEnrichmentQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"))
 	cfg.CloudTasksHardSubQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH"))
+	cfg.CloudTasksInjuryAnalysisQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH"))
 	cfg.CloudTasksPrepareChunkQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"))
+	cfg.CloudTasksPrepareAnalysisQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH"))
 	cfg.CloudTasksPass2PollQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"))
 	cfg.CloudTasksPass2SegmentQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"))
 	cfg.CloudTasksFinalizeQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH"))
@@ -629,7 +702,8 @@ func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
 	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{
 		CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
 		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
-		CloudTasksTaskGenerateHardSub, CloudTasksTaskPrepareChunk,
+		CloudTasksTaskGenerateHardSub, CloudTasksTaskInjuryAnalysis, CloudTasksTaskPrepareChunk,
+		CloudTasksTaskPrepareAnalysis,
 		CloudTasksTaskPass2Poll, CloudTasksTaskPass2Segment,
 		CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
 		CloudTasksTaskChunkAnalysis, CloudTasksTaskCoordinate,
@@ -687,10 +761,10 @@ func parseWorkerMode(raw string) (string, error) {
 		return WorkerModeAsynq, nil
 	}
 	switch mode {
-	case WorkerModeAsynq, WorkerModeHTTP, WorkerModeMergeJob:
+	case WorkerModeAsynq, WorkerModeHTTP, WorkerModeMergeJob, WorkerModePrepareAnalysisJob:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid WORKER_MODE %q: must be one of %s, %s, %s", raw, WorkerModeAsynq, WorkerModeHTTP, WorkerModeMergeJob)
+		return "", fmt.Errorf("invalid WORKER_MODE %q: must be one of %s, %s, %s, %s", raw, WorkerModeAsynq, WorkerModeHTTP, WorkerModeMergeJob, WorkerModePrepareAnalysisJob)
 	}
 }
 
@@ -699,9 +773,11 @@ func parseWorkerMode(raw string) (string, error) {
 func (cfg Common) RequiresCloudTasksDispatch() bool {
 	return len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSummaryQueuePath != "" ||
 		cfg.CloudTasksEnrichmentQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
+		cfg.CloudTasksPrepareAnalysisQueuePath != "" ||
 		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
 		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
-		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != ""
+		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != "" ||
+		cfg.CloudTasksInjuryAnalysisQueuePath != ""
 }
 
 func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
@@ -711,7 +787,9 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		{CloudTasksTaskAnalysisSummary, "CLOUD_TASKS_SUMMARY_QUEUE_PATH", cfg.CloudTasksSummaryQueuePath},
 		{CloudTasksTaskAnalysisEnrichment, "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", cfg.CloudTasksEnrichmentQueuePath},
 		{CloudTasksTaskGenerateHardSub, "CLOUD_TASKS_HARDSUB_QUEUE_PATH", cfg.CloudTasksHardSubQueuePath},
+		{CloudTasksTaskInjuryAnalysis, "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", cfg.CloudTasksInjuryAnalysisQueuePath},
 		{CloudTasksTaskPrepareChunk, "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", cfg.CloudTasksPrepareChunkQueuePath},
+		{CloudTasksTaskPrepareAnalysis, "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", cfg.CloudTasksPrepareAnalysisQueuePath},
 		{CloudTasksTaskPass2Poll, "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", cfg.CloudTasksPass2PollQueuePath},
 		{CloudTasksTaskPass2Segment, "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", cfg.CloudTasksPass2SegmentQueuePath},
 		{CloudTasksTaskFinalize, "CLOUD_TASKS_FINALIZE_QUEUE_PATH", cfg.CloudTasksFinalizeQueuePath},

@@ -53,7 +53,7 @@ func (w *Worker) dispatchMergeJob(ctx context.Context, recording db.RecordingMed
 			SELECT candidate FROM generate_series(1, 2) AS candidate
 			WHERE NOT EXISTS (
 				SELECT 1 FROM recording_media_runs
-				WHERE state = 'MERGING' AND merge_job_slot = candidate
+				WHERE state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot = candidate
 			)
 			ORDER BY candidate LIMIT 1`).Scan(&slot).Error; err != nil || slot == 0 {
 			return err

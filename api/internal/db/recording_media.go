@@ -135,6 +135,9 @@ type ChunkMediaPreparation struct {
 type AnalysisVideoPreparation struct {
 	ID               uint `gorm:"primaryKey"`
 	RunID            uint
+	Backend          string
+	ExecutionBackend string
+	CloudTaskCheckAt *time.Time
 	SourceObject     string
 	SourceGeneration int64
 	PresetVersion    string

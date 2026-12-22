@@ -109,15 +109,18 @@ func commandIO(args []string, in io.Reader, out io.Writer) error {
 			ExpectedLightModel:           strings.TrimSpace(os.Getenv("LIVE_TEST_LIGHT_MODEL")),
 			ExpectedPrepareChunkBackend:  strings.TrimSpace(os.Getenv("LIVE_TEST_PREPARE_CHUNK_BACKEND")),
 			ExpectedChunkAnalysisBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_CHUNK_ANALYSIS_BACKEND")),
-			ExpectedCoordinateBackend:    strings.TrimSpace(os.Getenv("LIVE_TEST_COORDINATE_BACKEND")),
-			ExpectedMergeBackend:         strings.TrimSpace(os.Getenv("LIVE_TEST_MERGE_BACKEND")),
-			ExpectedVideoAnalysisBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_VIDEO_ANALYSIS_BACKEND")),
+			ExpectedCoordinateBackend:      strings.TrimSpace(os.Getenv("LIVE_TEST_COORDINATE_BACKEND")),
+			ExpectedMergeBackend:           strings.TrimSpace(os.Getenv("LIVE_TEST_MERGE_BACKEND")),
+			ExpectedPrepareAnalysisBackend: strings.TrimSpace(os.Getenv("LIVE_TEST_PREPARE_ANALYSIS_BACKEND")),
+			ExpectedVideoAnalysisBackend:   strings.TrimSpace(os.Getenv("LIVE_TEST_VIDEO_ANALYSIS_BACKEND")),
 			ExpectedPass2PollBackend:     strings.TrimSpace(os.Getenv("LIVE_TEST_PASS2_POLL_BACKEND")),
 			ExpectedPass2SegmentBackend:  strings.TrimSpace(os.Getenv("LIVE_TEST_PASS2_SEGMENT_BACKEND")),
 			ExpectedFinalizeBackend:      strings.TrimSpace(os.Getenv("LIVE_TEST_FINALIZE_BACKEND")),
 			ExpectedSummaryBackend:       strings.TrimSpace(os.Getenv("LIVE_TEST_SUMMARY_BACKEND")),
 			ExpectedEnrichmentBackend:    strings.TrimSpace(os.Getenv("LIVE_TEST_ENRICHMENT_BACKEND")),
 			ExpectedHardSubBackend:       strings.TrimSpace(os.Getenv("LIVE_TEST_HARDSUB_BACKEND")),
+			ExpectedInjuryBackend:        strings.TrimSpace(os.Getenv("LIVE_TEST_INJURY_BACKEND")),
+			Injuries:                     parseCommaList(os.Getenv("LIVE_TEST_INJURIES")),
 		}
 		if opts.APIBase == "" {
 			opts.APIBase = os.Getenv("EXPO_PUBLIC_API_URL")
@@ -148,6 +151,16 @@ func commandIO(args []string, in io.Reader, out io.Writer) error {
 	default:
 		return fmt.Errorf("unknown command %q; use prepare, run, or list", args[0])
 	}
+}
+
+func parseCommaList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func redact(message string) string {

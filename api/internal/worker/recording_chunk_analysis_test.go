@@ -217,12 +217,12 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		mockGeminiFileDelete(transport, "files/mock-chunk")
 	}
 
-	It("waits for a confirmed missing delivery after an ambiguous create, even after rollback", func() {
+	DescribeTable("reconciles an ambiguous create after rollback", func(terminalStatus int) {
 		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queuePath + "/tasks").
 			Reply(http.StatusGatewayTimeout).BodyString("{}")
 		kick()
 		route(transport)
-		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
 			expire()
 			lookup(status)
 			Expect(w.recoverCloudChunkAnalysis(ctx)).To(Succeed())
@@ -230,7 +230,7 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 			Expect(results()).To(BeEmpty())
 		}
 		expire()
-		lookup(http.StatusNotFound)
+		lookup(terminalStatus)
 		Expect(w.recoverCloudChunkAnalysis(ctx)).To(Succeed())
 		kick()
 		Expect(load().AICheckAt).To(BeNil())
@@ -238,8 +238,11 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Expect(results()).To(HaveLen(1))
 		Expect(results()[0].Status).To(Equal("FAILED"))
 		Expect(loadSummary().Unassessed).To(ContainElement(HaveField("Reason", "analysis_incomplete")))
-		Expect(transport.Requests()).To(HaveLen(4))
-	})
+		Expect(transport.Requests()).To(HaveLen(5))
+	},
+		Entry("missing task", http.StatusNotFound),
+		Entry("permission denied", http.StatusForbidden),
+	)
 
 	It("does not let a stale missing-task lookup overwrite a new claim", func() {
 		dispatch()

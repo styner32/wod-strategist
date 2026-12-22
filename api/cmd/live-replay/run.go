@@ -30,6 +30,7 @@ type RunOptions struct {
 	ExpectedChunkAnalysisBackend                 string
 	ExpectedCoordinateBackend                    string
 	ExpectedMergeBackend                         string
+	ExpectedPrepareAnalysisBackend               string
 	ExpectedVideoAnalysisBackend                 string
 	ExpectedPass2PollBackend                     string
 	ExpectedPass2SegmentBackend                  string
@@ -37,6 +38,8 @@ type RunOptions struct {
 	ExpectedSummaryBackend                       string
 	ExpectedEnrichmentBackend                    string
 	ExpectedHardSubBackend                       string
+	ExpectedInjuryBackend                        string
+	Injuries                                     []string
 	FixtureDir, OutputDir                        string
 	PollInterval, SensorTimeout, AnalysisTimeout time.Duration
 	// Concrete clock functions keep scheduling specs fast without changing run speed.
@@ -70,9 +73,10 @@ type ChunkPreparationProgress struct {
 	RedisReady                    int    `json:"redis_ready"`
 	AICloudTasks                  int    `json:"ai_cloud_tasks"`
 	AIRedis                       int    `json:"ai_redis"`
-	CoordinateExecutionBackend    string `json:"coordinate_execution_backend,omitempty"`
-	MergeExecutionBackend         string `json:"merge_execution_backend,omitempty"`
-	VideoAnalysisExecutionBackend string `json:"video_analysis_execution_backend,omitempty"`
+	CoordinateExecutionBackend          string `json:"coordinate_execution_backend,omitempty"`
+	MergeExecutionBackend               string `json:"merge_execution_backend,omitempty"`
+	AnalysisPreparationExecutionBackend string `json:"analysis_preparation_execution_backend,omitempty"`
+	VideoAnalysisExecutionBackend       string `json:"video_analysis_execution_backend,omitempty"`
 	Pass2PollExecutionBackend     string `json:"pass2_poll_execution_backend,omitempty"`
 	Pass2SegmentExecutionBackend  string `json:"pass2_segment_execution_backend,omitempty"`
 	FinalizeExecutionBackend      string `json:"finalize_execution_backend,omitempty"`
@@ -118,6 +122,15 @@ type HardSubProgress struct {
 	EnableTTS        bool   `json:"enable_tts"`
 }
 
+// Exclude free-form worker errors, which can contain signed media URLs.
+type InjuryProgress struct {
+	Status           string   `json:"status"`
+	RunID            string   `json:"run_id"`
+	ExecutionBackend string   `json:"execution_backend"`
+	Available        bool     `json:"available"`
+	Injuries         []string `json:"injuries,omitempty"`
+}
+
 type RunReport struct {
 	Version             int                         `json:"version"`
 	Status              string                      `json:"status"`
@@ -144,6 +157,7 @@ type RunReport struct {
 	ModelTokens         map[string]map[string]int64 `json:"model_tokens,omitempty"`
 	Enrichment          *EnrichmentProgress         `json:"enrichment,omitempty"`
 	HardSub             *HardSubProgress            `json:"hardsub,omitempty"`
+	Injury              *InjuryProgress             `json:"injury,omitempty"`
 	ChunkResults        []db.ChunkAnalysisResult    `json:"chunk_results,omitempty"`
 	MergedDurationSecs  float64                     `json:"merged_duration_secs,omitempty"`
 	HardSubDurationSecs float64                     `json:"hardsub_duration_secs,omitempty"`
@@ -212,6 +226,9 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	if want := opts.ExpectedMergeBackend; want != "" && want != "cloud_run_jobs" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_MERGE_BACKEND must be cloud_run_jobs or redis when set")
 	}
+	if want := opts.ExpectedPrepareAnalysisBackend; want != "" && want != "cloud_tasks" && want != "cloud_run_jobs" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_PREPARE_ANALYSIS_BACKEND must be cloud_tasks, cloud_run_jobs, or redis when set")
+	}
 	if want := opts.ExpectedVideoAnalysisBackend; want != "" && want != "cloud_tasks" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_VIDEO_ANALYSIS_BACKEND must be cloud_tasks or redis when set")
 	}
@@ -232,6 +249,12 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	}
 	if want := opts.ExpectedHardSubBackend; want != "" && want != "cloud_tasks" && want != "redis" {
 		return fmt.Errorf("LIVE_TEST_HARDSUB_BACKEND must be cloud_tasks or redis when set")
+	}
+	if want := opts.ExpectedInjuryBackend; want != "" && want != "cloud_tasks" && want != "redis" {
+		return fmt.Errorf("LIVE_TEST_INJURY_BACKEND must be cloud_tasks or redis when set")
+	}
+	if opts.ExpectedInjuryBackend != "" && len(opts.Injuries) == 0 {
+		return fmt.Errorf("LIVE_TEST_INJURIES is required when LIVE_TEST_INJURY_BACKEND is set")
 	}
 	api, err := newReplayClient(opts.APIBase, opts.Token, client)
 	if err != nil {
@@ -390,6 +413,7 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 		return err
 	}
 	if opts.ExpectedPrepareChunkBackend != "" || opts.ExpectedChunkAnalysisBackend != "" || opts.ExpectedCoordinateBackend != "" || opts.ExpectedMergeBackend != "" ||
+		opts.ExpectedPrepareAnalysisBackend != "" ||
 		opts.ExpectedVideoAnalysisBackend != "" || opts.ExpectedPass2PollBackend != "" ||
 		opts.ExpectedPass2SegmentBackend != "" || opts.ExpectedFinalizeBackend != "" {
 		if err = r.stage("chunk_preparation", func() error {
@@ -404,6 +428,13 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 		return r.waitAnalysisSummary(ctx, analysisDeadline.Sub(opts.Now()))
 	}); err != nil {
 		return err
+	}
+	if opts.ExpectedInjuryBackend != "" {
+		if err = r.stage("injury_analysis", func() error {
+			return r.waitInjuryAnalysis(ctx, analysisDeadline.Sub(opts.Now()))
+		}); err != nil {
+			return err
+		}
 	}
 	if err = r.stage("merged_video", func() error { return r.checkVideo(ctx, "merged") }); err != nil {
 		return err
@@ -460,7 +491,11 @@ func (r *replayRun) stage(name string, work func() error) error {
 
 func (r *replayRun) workoutBody() map[string]any {
 	m := r.report.Fixture
-	return map[string]any{"session_id": r.report.SessionID, "profile_id": targetProfileID, "workout_type": "wod", "movements": m.Movements, "injuries": []string{}, "wod_description": m.WODDescription, "appearance_hints": m.AppearanceHints}
+	injuries := r.opts.Injuries
+	if injuries == nil {
+		injuries = []string{}
+	}
+	return map[string]any{"session_id": r.report.SessionID, "profile_id": targetProfileID, "workout_type": "wod", "movements": m.Movements, "injuries": injuries, "wod_description": m.WODDescription, "appearance_hints": m.AppearanceHints}
 }
 
 func (r *replayRun) uploadChunks(ctx context.Context, start time.Time) error {
@@ -761,6 +796,12 @@ func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
 		}
 		fmt.Fprintf(r.out, "[merge] execution_backend=%q\n", progress.MergeExecutionBackend)
 	}
+	if want := r.opts.ExpectedPrepareAnalysisBackend; want != "" {
+		if progress.AnalysisPreparationExecutionBackend != want {
+			return fmt.Errorf("expected prepare analysis execution backend %q, got %q", want, progress.AnalysisPreparationExecutionBackend)
+		}
+		fmt.Fprintf(r.out, "[media:prepare_analysis] execution_backend=%q\n", progress.AnalysisPreparationExecutionBackend)
+	}
 	if want := r.opts.ExpectedVideoAnalysisBackend; want != "" {
 		if progress.VideoAnalysisExecutionBackend != want {
 			return fmt.Errorf("expected video analysis execution backend %q, got %q", want, progress.VideoAnalysisExecutionBackend)
@@ -940,6 +981,37 @@ func (r *replayRun) waitHardSub(ctx context.Context, remaining time.Duration) er
 			return false, fmt.Errorf("hardsub unexpectedly enabled TTS")
 		}
 		fmt.Fprintf(r.out, "[hardsub] run_id=%s execution_backend=%q\n", progress.RunID, progress.ExecutionBackend)
+		return true, nil
+	})
+}
+
+func (r *replayRun) waitInjuryAnalysis(ctx context.Context, remaining time.Duration) error {
+	if remaining <= 0 {
+		return fmt.Errorf("analysis deadline expired before injury analysis verification")
+	}
+	path := "/sessions/" + r.report.SessionID + "/injury-status?profile_id=10"
+	return r.poll(ctx, remaining, "injury analysis", func(ctx context.Context) (bool, error) {
+		var progress InjuryProgress
+		if err := r.client.json(ctx, http.MethodGet, path, nil, &progress); err != nil {
+			return false, err
+		}
+		r.report.Injury = &progress
+		switch progress.Status {
+		case "none", "pending", "running":
+			return false, nil
+		case "completed":
+		case "failed":
+			return false, fmt.Errorf("injury analysis %s: %s", progress.RunID, progress.Status)
+		default:
+			return false, fmt.Errorf("unknown injury analysis status")
+		}
+		if strings.TrimSpace(progress.RunID) == "" || !progress.Available {
+			return false, fmt.Errorf("completed injury analysis requires run_id and available output")
+		}
+		if want := r.opts.ExpectedInjuryBackend; progress.ExecutionBackend != want {
+			return false, fmt.Errorf("injury analysis %s used backend %q, expected %q", progress.RunID, progress.ExecutionBackend, want)
+		}
+		fmt.Fprintf(r.out, "[injury_analysis] run_id=%s execution_backend=%q\n", progress.RunID, progress.ExecutionBackend)
 		return true, nil
 	})
 }

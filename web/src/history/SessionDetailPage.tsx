@@ -55,6 +55,7 @@ import { formatDurationMs, SessionCostCard } from "./components/SessionCostCard"
 import { SessionReanalysisPanel } from "./components/SessionReanalysisPanel";
 import { VideoTransportBar } from "./components/VideoTransportBar";
 import { GuidedVideoStatus } from "./components/GuidedVideoStatus";
+import { InjuryAnalysisPanel } from "./components/InjuryAnalysisPanel";
 import { VideoFeedbackList } from "./components/VideoFeedbackList";
 import { TrackingBoxOverlay } from "./components/TrackingBoxOverlay";
 import { WorkoutFatiguePanel } from "./components/WorkoutFatiguePanel";
@@ -1211,6 +1212,14 @@ export function SessionDetailPage() {
     : [];
   const hasVideo = !!videoUrl?.download_url;
   const isOriginalVideo = effectiveVideoKind === "merged";
+  const injuryPanel = isCompleted && analysis && (analysis.analysis_type ?? "wod") === "wod" &&
+    analysis.session_id === sessionId && analysis.profile_id === profileId && (
+      <InjuryAnalysisPanel
+        key={`${sessionId}:${profileId}`}
+        analysis={analysis}
+        onSeek={hasVideo && isOriginalVideo ? handleAnalysisSeek : undefined}
+      />
+    );
   const hasGuidedVideo =
     (hardsubState?.sessionKey === hardsubSessionKey && hardsubState.available) ||
     Boolean(analysis?.available_videos?.includes("hardsubbed"));
@@ -1448,7 +1457,10 @@ export function SessionDetailPage() {
             />
           )}
         </>}
-        panels={isArchived && analysis ? [{ id: "archived", label: "보관 기록", content: <ArchivedSessionContent analysis={analysis} chunks={chunks} seek={handleAnalysisSeek} seekHighlight={handleHighlightSeek} canSeek={!!videoUrl?.download_url} /> }] : [
+        panels={isArchived && analysis ? [{ id: "archived", label: "보관 기록", content: <>
+          <ArchivedSessionContent analysis={analysis} chunks={chunks} seek={handleAnalysisSeek} seekHighlight={handleHighlightSeek} canSeek={!!videoUrl?.download_url} />
+          {injuryPanel}
+        </> }] : [
           { id: "summary", label: "요약", group: "primary", content: <>
           {isCompleted && analysis && (
             <section
@@ -1628,6 +1640,7 @@ export function SessionDetailPage() {
             </section>
           )}
 
+          {injuryPanel}
           {/* WOD Description summary card */}
           <div
             data-testid="session-summary-wod-description"

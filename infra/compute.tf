@@ -210,6 +210,10 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       condition     = !var.merge_job_enabled || local.merge_job_provisioned
       error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
     }
+    precondition {
+      condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
+    }
   }
 
   scaling {
@@ -342,11 +346,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       }
       # Keep two DB connections available while job-owned runs drain on rollback.
       dynamic "env" {
-        for_each = local.merge_job_provisioned ? {
-          DB_MAX_OPEN_CONNS = "4"
-          MERGE_JOB_NAME    = google_cloud_run_v2_job.media_merge[0].id
-          MERGE_JOB_ENABLED = tostring(var.merge_job_enabled)
-        } : {}
+        for_each = local.merge_job_provisioned ? merge({ DB_MAX_OPEN_CONNS = "4" }, local.media_job_env) : {}
         content {
           name  = env.key
           value = env.value
@@ -359,6 +359,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
     google_cloud_run_v2_job_iam_member.merge_launcher,
+    google_cloud_run_v2_job_iam_member.prepare_analysis_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

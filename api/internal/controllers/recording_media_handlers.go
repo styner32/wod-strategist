@@ -690,7 +690,14 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		"state": "PENDING", "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"),
 		"safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now,
 	}
-	if err := tx.Model(&db.AnalysisVideoPreparation{}).Where("run_id = ? AND state = 'FAILED'", run.ID).Updates(reset).Error; err != nil {
+	analysisReset := map[string]any{
+		"state": "PENDING", "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"),
+		"safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now,
+		"cloud_task_check_at": nil, "execution_backend": "",
+	}
+	if err := tx.Model(&db.AnalysisVideoPreparation{}).Where("run_id = ?", run.ID).
+		Where("state = 'FAILED' OR (state = 'PENDING' AND backend = 'cloud_tasks' AND cloud_task_check_at IS NOT NULL)").
+		Updates(analysisReset).Error; err != nil {
 		return err
 	}
 	// A reserved sibling may have been delivered while its parent was FAILED.
@@ -725,7 +732,16 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		}
 	}
 	run.Attempts, run.NextAttemptAt = 0, &now
-	coordinateDirty := run.CoordinateUseCloudTasks && ((run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs) || run.State == "MERGED" || run.State == "READY_FOR_ANALYSIS")
+	hasPendingAnalysisJob := false
+	if run.CoordinateUseCloudTasks && run.State == "PREPARING_ANALYSIS" {
+		if err := tx.Raw(`SELECT EXISTS (
+			SELECT 1 FROM analysis_video_preparations
+			WHERE run_id = ? AND backend = ? AND state = 'PENDING' AND lease_token = ''
+		)`, run.ID, db.MergeBackendCloudRunJobs).Scan(&hasPendingAnalysisJob).Error; err != nil {
+			return err
+		}
+	}
+	coordinateDirty := run.CoordinateUseCloudTasks && ((run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs) || run.State == "MERGED" || run.State == "READY_FOR_ANALYSIS" || hasPendingAnalysisJob)
 	updates := map[string]any{
 		"state": run.State, "failed_stage": "", "attempts": 0,
 		"dispatch_version": gorm.Expr("dispatch_version + 1"),
@@ -733,12 +749,14 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		"coordinate_dirty": coordinateDirty, "coordinate_lease_token": "",
 		"coordinate_check_at": nil, "coordinate_execution_backend": "",
 	}
+	if run.FailedStage == "merge" || run.FailedStage == "analysis_preparation" {
+		updates["merge_job_slot"] = 0
+	}
 	if run.FailedStage == "merge" {
 		if run.MergeBackend == "" {
 			// Failed before merge routing was introduced.
 			updates["merge_backend"] = db.MergeBackendRedis
 		}
-		updates["merge_job_slot"] = 0
 		updates["merge_execution_backend"] = ""
 	}
 	if run.FailedStage == "analysis" {

@@ -45,11 +45,15 @@ func main() {
 func runWorker(cfg config.Worker) error {
 	ctx := context.Background()
 	process := "worker"
-	if cfg.WorkerMode == config.WorkerModeMergeJob {
-		// Leave time for failure publication before Cloud Run's 60-minute cutoff.
+	if cfg.WorkerMode == config.WorkerModeMergeJob || cfg.WorkerMode == config.WorkerModePrepareAnalysisJob {
+		// Leave time for failure publication before Cloud Run's timeout cutoff (60m merge, 45m prepare_analysis).
+		deadline := 58 * time.Minute
+		if cfg.WorkerMode == config.WorkerModePrepareAnalysisJob {
+			deadline = 43 * time.Minute
+		}
 		signalCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		jobCtx, cancel := context.WithTimeout(signalCtx, 58*time.Minute)
+		jobCtx, cancel := context.WithTimeout(signalCtx, deadline)
 		defer cancel()
 		ctx = jobCtx
 		process = cfg.WorkerMode
@@ -79,6 +83,14 @@ func runWorker(cfg config.Worker) error {
 			zap.Int64("dispatch_version", cfg.MergeDispatchVersion))
 		w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, nil, nil, logger.Log)
 		return w.RunMergeJob(ctx, cfg.MergeRunID, cfg.MergeDispatchVersion)
+	}
+	if cfg.WorkerMode == config.WorkerModePrepareAnalysisJob {
+		logger.Log.Info("Starting recording analysis preparation job",
+			zap.Uint("run_id", cfg.PrepareAnalysisRunID),
+			zap.Uint("preparation_id", cfg.PrepareAnalysisPrepID),
+			zap.Int64("dispatch_version", cfg.PrepareAnalysisDispatchVersion))
+		w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, nil, nil, logger.Log)
+		return w.RunPrepareAnalysisJob(ctx, cfg.PrepareAnalysisRunID, cfg.PrepareAnalysisPrepID, cfg.PrepareAnalysisDispatchVersion)
 	}
 
 	// Initialize Redis Connection for Asynq
@@ -170,14 +182,16 @@ func runWorker(cfg config.Worker) error {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
-	// Previously routed merges still need the Job client after producer rollback.
-	if cfg.MergeJobName != "" {
+	// Previously routed media Jobs still need the Job client after producer rollback.
+	if cfg.MergeJobName != "" || cfg.PrepareAnalysisJobName != "" {
 		w.MergeJobClient, err = run.NewService(ctx)
 		if err != nil {
 			return fmt.Errorf("create Cloud Run Jobs client: %w", err)
 		}
 		w.MergeJobName = cfg.MergeJobName
 		w.MergeJobEnabled = cfg.MergeJobEnabled
+		w.PrepareAnalysisJobName = cfg.PrepareAnalysisJobName
+		w.PrepareAnalysisJobEnabled = cfg.PrepareAnalysisJobEnabled
 	}
 
 	if cfg.WorkerMode == config.WorkerModeHTTP {
@@ -211,6 +225,8 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
 		zap.Bool("merge_job_enabled", cfg.MergeJobEnabled),
 		zap.Bool("has_merge_job_name", cfg.MergeJobName != ""),
+		zap.Bool("prepare_analysis_job_enabled", cfg.PrepareAnalysisJobEnabled),
+		zap.Bool("has_prepare_analysis_job_name", cfg.PrepareAnalysisJobName != ""),
 	)
 
 	go func() {
@@ -292,6 +308,7 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 	go recoveryMgr.Start(recoveryCtx, 10*time.Second)
 	go w.RunEnrichmentRecovery(recoveryCtx)
 	go w.RunHardSubRecovery(recoveryCtx)
+	go w.RunInjuryRecovery(recoveryCtx)
 	go w.RunRecordingMediaRecovery(recoveryCtx)
 
 	logger.Log.Info("Starting worker server",
@@ -307,6 +324,8 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
 		zap.Bool("merge_job_enabled", cfg.MergeJobEnabled),
 		zap.Bool("has_merge_job_name", cfg.MergeJobName != ""),
+		zap.Bool("prepare_analysis_job_enabled", cfg.PrepareAnalysisJobEnabled),
+		zap.Bool("has_prepare_analysis_job_name", cfg.PrepareAnalysisJobName != ""),
 	)
 
 	go func() {

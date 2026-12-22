@@ -379,6 +379,10 @@ func (ctl *Controller) setHistoryArchived(c *gin.Context, archive bool) {
 				CASE WHEN hardsub_processing->>'status' IN ('pending', 'running')
 				     THEN (hardsub_processing - 'next_check_at') || '{"status":"failed","safe_error":"SESSION_ARCHIVED"}'::jsonb
 				     ELSE hardsub_processing END`)
+			updates["injury_processing"] = gorm.Expr(`
+				CASE WHEN injury_processing->>'status' IN ('pending', 'running')
+				     THEN (injury_processing - 'next_check_at') || '{"status":"failed","safe_error":"SESSION_ARCHIVED"}'::jsonb
+				     ELSE injury_processing END`)
 			if err := tx.Model(&db.AnalysisResult{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 				return err
 			}

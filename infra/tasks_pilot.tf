@@ -232,6 +232,44 @@ resource "google_cloud_tasks_queue" "media_coordinate" {
   depends_on = [google_project_service.apis]
 }
 
+resource "google_cloud_tasks_queue" "media_prepare_analysis" {
+  name     = "${var.app_name}-media-prepare-analysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 5
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "injury_analysis" {
+  name     = "${var.app_name}-injury-analysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 locals {
   cloud_tasks_queue_env = [
     { name = "CLOUD_TASKS_ENABLED_TYPES", value = var.cloud_tasks_enabled_types },
@@ -241,12 +279,14 @@ locals {
     { name = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", value = google_cloud_tasks_queue.analysis_enrichment.id },
     { name = "CLOUD_TASKS_HARDSUB_QUEUE_PATH", value = google_cloud_tasks_queue.hardsub_generate.id },
     { name = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", value = google_cloud_tasks_queue.media_prepare_chunk.id },
+    { name = "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.media_prepare_analysis.id },
     { name = "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", value = google_cloud_tasks_queue.pass2_poll.id },
     { name = "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", value = google_cloud_tasks_queue.pass2_segment.id },
     { name = "CLOUD_TASKS_FINALIZE_QUEUE_PATH", value = google_cloud_tasks_queue.video_finalize.id },
     { name = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.video_analysis.id },
     { name = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_analysis.id },
     { name = "CLOUD_TASKS_COORDINATE_QUEUE_PATH", value = google_cloud_tasks_queue.media_coordinate.id },
+    { name = "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.injury_analysis.id },
   ]
 }
 
@@ -259,6 +299,10 @@ resource "google_cloud_run_v2_service" "worker_http" {
     precondition {
       condition     = !var.merge_job_enabled || local.merge_job_provisioned
       error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
+    }
+    precondition {
+      condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
     }
   }
 
@@ -327,10 +371,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
         }
       }
       dynamic "env" {
-        for_each = local.merge_job_provisioned ? {
-          MERGE_JOB_NAME    = google_cloud_run_v2_job.media_merge[0].id
-          MERGE_JOB_ENABLED = tostring(var.merge_job_enabled)
-        } : {}
+        for_each = local.media_job_env
         content {
           name  = env.key
           value = env.value
@@ -437,6 +478,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
     google_redis_instance.cache,
     google_cloud_tasks_queue_iam_member.run_sa_task_lookup,
     google_cloud_run_v2_job_iam_member.merge_launcher,
+    google_cloud_run_v2_job_iam_member.prepare_analysis_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

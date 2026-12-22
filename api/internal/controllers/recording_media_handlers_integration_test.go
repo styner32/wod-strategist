@@ -36,6 +36,8 @@ const chunkAIQueuePath = "projects/test/locations/as/queues/chunk-analysis"
 const chunkAIEndpoint = "/v2/" + chunkAIQueuePath + "/tasks"
 const coordinateQueuePath = "projects/test/locations/as/queues/media-coordinate"
 const coordinateTaskEndpoint = "/v2/" + coordinateQueuePath + "/tasks"
+const prepareAnalysisQueuePath = "projects/test/locations/as/queues/media-prepare-analysis"
+const prepareAnalysisTaskEndpoint = "/v2/" + prepareAnalysisQueuePath + "/tasks"
 
 func (f recordingMediaFixture) admitWithCloudDelivery(order, status int) controllers.RecordingMediaChunkReceipt {
 	GinkgoHelper()
@@ -59,7 +61,8 @@ func (f *recordingMediaFixture) useChunkQueue(enabled ...string) {
 	DeferCleanup(redis.Close)
 	queue := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
 		EnabledTypes: enabled, PrepareChunkQueuePath: chunkQueuePath,
-		ChunkAnalysisQueuePath: chunkAIQueuePath, CoordinateQueuePath: coordinateQueuePath,
+		PrepareAnalysisQueuePath: prepareAnalysisQueuePath,
+		ChunkAnalysisQueuePath:   chunkAIQueuePath, CoordinateQueuePath: coordinateQueuePath,
 		TargetURL: "https://worker.run.app/tasks",
 	})
 	f.router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, BucketName: "test-bucket", QueueClient: queue})
@@ -1082,8 +1085,12 @@ var _ = Describe("RetryAnalysis", func() {
 			})
 			var run db.RecordingMediaRun
 			Expect(dbConn.First(&run, receipt.MediaRunID).Error).To(Succeed())
+			checkAt := time.Now().UTC().Add(time.Minute)
 			prep := testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
-				RunID: run.ID, SourceObject: mergedObject, SourceGeneration: 15, PresetVersion: worker.RecordingAnalysisPreset, State: "FAILED",
+				RunID: run.ID, Backend: "cloud_tasks", ExecutionBackend: "cloud_tasks",
+				CloudTaskCheckAt: &checkAt,
+				SourceObject:     mergedObject, SourceGeneration: 15, PresetVersion: worker.RecordingAnalysisPreset, State: "FAILED",
+				OutputObject: "videos/derived/encoded.mp4", OutputGeneration: 99, OutputBytes: 4096,
 			})
 			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
 				ProfileID: f.profile.ID, SessionID: f.sessionID, Status: "FAILED", Output: "encode failed",
@@ -1095,9 +1102,13 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(run.State).To(Equal("FAILED"))
 			Expect(f.analysis().ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
 				Total: 1, NativeReady: 1, RedisReady: 1, AICloudTasks: 1,
-				CanRetry: true, RetryStage: "analysis_preparation",
+				AnalysisPreparationExecutionBackend: "cloud_tasks",
+				CanRetry:                            true, RetryStage: "analysis_preparation",
 			}))
 
+			f.transport.New("https://cloudtasks.googleapis.com").Post(prepareAnalysisTaskEndpoint).
+				MatchBodyContains(fmt.Sprintf("recording_%d_media_prepare_analysis_%d_1", run.ID, prep.ID)).
+				Reply(http.StatusOK).BodyString("{}")
 			resp := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
 			Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
 			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
@@ -1105,14 +1116,60 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(run.FailedStage).To(BeEmpty())
 			Expect(run.MergedGeneration).To(Equal(int64(15)))
 			Expect(run.DispatchVersion).To(Equal(int64(3)))
+			Expect(run.MergeJobSlot).To(BeZero())
 			Expect(dbConn.First(&prep, prep.ID).Error).To(Succeed())
 			Expect(prep.State).To(Equal("PENDING"))
+			Expect(prep.Backend).To(Equal("cloud_tasks"))
+			Expect(prep.ExecutionBackend).To(BeEmpty())
+			Expect(prep.CloudTaskCheckAt).NotTo(BeNil())
+			Expect(prep.OutputObject).To(Equal("videos/derived/encoded.mp4"))
+			Expect(prep.OutputGeneration).To(Equal(int64(99)))
 			Expect(f.analysis().Analysis.Status).To(Equal("PENDING"))
 			Expect(f.analysis().ChunkPreparation.CanRetry).To(BeFalse())
 			var chunkRes []db.ChunkAnalysisResult
 			Expect(dbConn.Where("session_id = ?", f.sessionID).Find(&chunkRes).Error).To(Succeed())
 			Expect(chunkRes).To(HaveLen(1))
 			Expect(chunkRes[0].Status).To(Equal("FAILED"))
+			Expect(f.transport.Verify()).To(Succeed())
+		})
+
+		It("clears merge_job_slot and marks coordinate_dirty when retrying a failed prepare_analysis Job", func() {
+			f.seedFreshSession()
+			f.useChunkQueue(worker.TypeCoordinateRecordingMedia)
+			receipt := f.admit(1, "101", true)
+			body := f.mergeBody(receipt)
+			f.transport.New("https://cloudtasks.googleapis.com").Post(coordinateTaskEndpoint).Reply(http.StatusOK).BodyString("{}")
+			Expect(f.post("/api/v1/merge-chunks", body).Code).To(Equal(http.StatusAccepted))
+			mergedObject := fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID)
+			var run db.RecordingMediaRun
+			Expect(dbConn.First(&run, receipt.MediaRunID).Error).To(Succeed())
+			Expect(dbConn.Model(&run).Updates(map[string]any{
+				"state": "FAILED", "failed_stage": "analysis_preparation",
+				"merged_object": mergedObject, "merged_generation": 15, "merge_job_slot": 2,
+				"coordinate_dirty": false, "coordinate_check_at": nil, "coordinate_lease_token": "",
+			}).Error).To(Succeed())
+			prep := testhelpers.CreateAnalysisVideoPreparation(dbConn, &db.AnalysisVideoPreparation{
+				RunID: run.ID, Backend: db.MergeBackendCloudRunJobs, ExecutionBackend: db.MergeBackendCloudRunJobs,
+				SourceObject: mergedObject, SourceGeneration: 15, PresetVersion: worker.RecordingAnalysisPreset, State: "FAILED",
+				OutputObject: "videos/derived/job-encoded.mp4", OutputGeneration: 88, OutputBytes: 8192,
+			})
+			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
+				ProfileID: f.profile.ID, SessionID: f.sessionID, Status: "FAILED",
+			})
+			f.transport.New("https://cloudtasks.googleapis.com").Post(coordinateTaskEndpoint).
+				MatchBodyContains(fmt.Sprintf("recording_%d_coordinate_v1_s2", run.ID)).
+				Reply(http.StatusOK).BodyString("{}")
+			resp := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
+			Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
+			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
+			Expect(run.State).To(Equal("PREPARING_ANALYSIS"))
+			Expect(run.MergeJobSlot).To(BeZero())
+			Expect(run.CoordinateSeq).To(Equal(int64(2)))
+			Expect(run.CoordinateCheckAt).NotTo(BeNil())
+			Expect(dbConn.First(&prep, prep.ID).Error).To(Succeed())
+			Expect(prep.Backend).To(Equal(db.MergeBackendCloudRunJobs))
+			Expect(prep.ExecutionBackend).To(BeEmpty())
+			Expect(prep.OutputGeneration).To(Equal(int64(88)))
 			Expect(f.transport.Verify()).To(Succeed())
 		})
 

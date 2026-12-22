@@ -1,14 +1,15 @@
 # Redis Asynq → Cloud Tasks / Cloud Run Jobs 인수인계
 
-2026-12-22 KST · `sunjin/cloud-tasks` · Phase 3B `7699319` 및 후속 리뷰 수정 기준
+2026-12-22 KST · `sunjin/cloud-tasks` · Phase 3B dev 검증 완료, 3C·3D 배포 전
 
 ## 다음 스레드에서 먼저 할 일
 
 1. 아래 요청을 새 스레드에 붙여 넣는다. 배포와 유료 리플레이는 사용자가 실행한다.
 2. 같은 체크아웃에서 `git status --short --branch`, `git log -5 --oneline`, `git diff --stat`으로 작업 트리와 배포할 이미지의 차이를 확인한다.
-3. 배포 후 세션으로 Phase 2E·3A·3B를 검증한다. 통과하면 다음 작업은 **Phase 3C 분석 영상 준비 분리**다.
+3. 기존 12종에서 3C 13종, 3D 14종 순서로 활성화한다. 단계별로 새 세션을 검증한다.
+4. 3D 검증 후에는 [Redis 제거 계획](#phase-3d-이후-redis-제거-계획)을 따른다. 미이관 5종의 신규 요청 중지는 다음 작업으로 남아 있다.
 
-> wod-strategist의 docs/cloud-tasks-migration-handoff.md, AGENTS.md, api/AGENTS.md를 읽고 현재 브랜치와 미커밋 변경부터 확인해 주세요. Phase 2E·3A·3B 배포 결과는 세션 <SESSION_ID>의 report.json, DB, HTTP 워커·워커 풀 로그로 검증하세요. 실패가 있으면 우선 수정하세요. 통과했다면 Phase 3C의 media:prepare_analysis 분리 계획을 세워주세요. 실제 배포와 유료 make test-live는 제가 합니다.
+> wod-strategist의 docs/cloud-tasks-migration-handoff.md, AGENTS.md, api/AGENTS.md를 읽고 현재 브랜치와 미커밋 변경부터 확인해 주세요. Phase 3C·3D 배포 결과는 세션 <SESSION_ID>의 report.json, DB, HTTP 워커·워커 풀 및 Job 로그로 검증하세요. 실패가 있으면 우선 수정하세요. 실제 배포와 유료 make test-live는 제가 합니다.
 
 ## 진행 상태와 판단 기준
 
@@ -19,10 +20,12 @@
 | 기존 6종 | `activity:review`, `sensor:telemetry`, `analysis:summary`, `analysis:enrichment`, `hardsub:generate`, `media:prepare_chunk` | 로컬 dev 설정에서 활성. 센서·Activity Review의 실제 경로는 HTTP 로그로 확인 |
 | 병합 | `media:merge` → Cloud Run Job, 실행 슬롯 2개 | `media:coordinate` 활성화 시 HTTP 워커가 새 Job을 기동한다. 기존 Redis 소유 작업과 복구는 워커 풀에서 처리한다. |
 | Phase 2A~2D | 단계 분리 `81caf09`, `video:pass2_poll` 3분 `14150dd`, `video:finalize` 15분 `8db324c`, 녹화 v1 `video:analysis` 초기 분석·추가 제출 20분 `079fe57` | 로컬 dev 설정에서 활성. 초기 분석, 폴링, 최종화는 각각 실행 백엔드를 확인 |
-| Phase 2E | `video:pass2_segment` 개별 구간 10분, 마이그레이션 77, `recording_pass2_cloud_segments.go` | 직전 작업에서 dev DB 77 clean 확인. 코드·큐 배포 및 강제 개별 구간 검증 대기 |
-| Phase 3A | 녹화 v1 `chunk:analysis-with-session` 청크당 10분, 마이그레이션 78, `recording_chunk_analysis.go` | 로컬 테스트 DB에 78 적용·down/up 확인. dev DB 적용, 배포 및 실제 청크 확인 대기 |
+| Phase 2E | `video:pass2_segment` 개별 구간 10분, 마이그레이션 77, `recording_pass2_cloud_segments.go` | 개별 구간 실행 시 백엔드 확인 |
+| Phase 3A·3B | 녹화 v1 `chunk:analysis-with-session` 청크당 10분, `media:coordinate` 1분, 마이그레이션 78~80 | 12종 dev 리플레이 통과 |
+| Phase 3C | `media:prepare_analysis`, 마이그레이션 81 | 병합 결과 1000 MiB 이하는 Cloud Tasks, 초과는 별도 Cloud Run Job |
+| Phase 3D | `injury:analysis`, 마이그레이션 82 | 부상 입력이 있는 세션에서 WOD 완료 후 별도 결과 확인 |
 
-코드는 12개 작업 유형을 지원한다. dev에서 활성화된 유형은 실행 중인 리비전의 설정으로 확인한다. `media:merge`는 별도 Job 설정을 쓴다.
+코드는 14개 작업 유형을 지원한다. dev에서 활성화된 유형은 실행 중인 리비전의 설정으로 확인한다. `media:merge`와 `media:prepare_analysis`(1000 MiB 초과 시)는 별도 Cloud Run Job 설정을 쓴다.
 
 3A의 핵심 변경은 `api/internal/db/migrations/000078_recording_chunk_ai_cloud.*.sql`, `api/internal/worker/recording_chunk_analysis.go`, `recording_media.go`, `api/internal/controllers/recording_media_handlers.go`, `session_analysis_handlers.go`, `web/src/history/SessionDetailPage.tsx`에 있다. 청크 접수 시 `recording_chunks.ai_use_cloud_tasks`로 소유자를 고정한다. `ai_dispatched`는 발행 예약, `ai_execution_backend`는 실제 선점, `ai_check_at`은 다음 조회 또는 실행 만료 시각이다. `ai_dispatch_version`은 1부터 시작한다. 발행 후 설정을 바꿔도 기존 청크의 소유자는 유지된다.
 
@@ -36,8 +39,11 @@
 | `WOD-20261222-01MADCA5GW9NHRVQMXQF5SPWTR` | passed. 위 조건과 Pass 2 폴링 Cloud Tasks |
 | `WOD-20261222-01MADDT2D7GD2K8CWAH8B0KPMP` | failed. 폴링 Cloud Tasks, 최종화 Redis. 백엔드 기대값 불일치 |
 | `WOD-20261222-01MADW5FWM19JXV1WR14Z9FBWZ` | 로컬 파일의 최종 저장 상태는 running. 초기 분석·폴링·최종화가 모두 cloud_tasks, 준비 30/30, 병합 Job. 전체 성공 판정은 별도 확인 필요 |
+| `WOD-20261222-01MAE43KAV1KKT42EC5C5447JJ` | failed. dev DB `ai_attempts`/`ai_next_attempt_at` 누락(`000078` 기적용 후 제자리 수정). `000080_recording_chunk_ai_retry_columns` 추가로 해결 |
+| `WOD-20261222-01MAE77FP7X6DKFZ5RQC3PCTSQ` | failed. 12종 Terraform 적용(16:17~16:18 KST) 이전 실행으로 청크 AI가 Redis로 발행됨 |
+| `WOD-20261222-01MAEA5FWST11WXMQCSX3YCFAB` | passed (`7699319`, 16:24~16:37 KST). 12종 Cloud Tasks + 병합 Job(`worker_http` 기동) + 청크 AI 30/30 `cloud_tasks` 재시도 0회. `media:prepare_analysis`만 워커 풀(`23ms`) 실행 확인 → Phase 3C 착수 근거 |
 
-## 2E·3A·3B dev 배포 순서
+## 3C·3D dev 배포 순서
 
 저장소 루트에서 실행한다. 세 프로세스가 새 유형을 인식하기 전까지 기존 활성 목록을 유지한다. 구 바이너리가 지원하지 않는 유형을 받으면 설정 검증에서 종료되며 Cloud Run에는 PORT=8080 오류로 표시될 수 있다.
 
@@ -46,7 +52,7 @@
 `api/Makefile`의 `GIT_SHA` 기본값은 HEAD다. 미커밋 변경을 구분할 수 있도록 이번 빌드에 고유 태그를 붙인다. `update-image-migrate`는 이미지를 push하고 `migrate-up-remote`는 현재 Job을 비동기로 실행한다. 아래는 실행 이미지와 완료 여부를 명시하는 방법이다.
 
 ```bash
-release_tag="dev-phase3b-$(date +%Y%m%d-%H%M%S)"
+release_tag="dev-phase3cd-$(date +%Y%m%d-%H%M%S)"
 make -C api GIT_SHA="$release_tag" update-image-migrate
 gcloud run jobs update wod-strategist-migrate-dev \
   --image="asia-northeast3-docker.pkg.dev/gen-lang-client-0826771503/wod-strategist-repo-dev/migrate:$release_tag" \
@@ -55,7 +61,7 @@ gcloud run jobs execute wod-strategist-migrate-dev --wait \
   --region=asia-northeast3 --project=gen-lang-client-0826771503
 ```
 
-dev DB에서 다음 결과가 `79 / false`인지 확인한다. 이후 마이그레이션이 추가된 경우 적용 내역과 아래 컬럼도 확인한다.
+현재 빌드는 새 유형을 켜기 전에도 81의 분석 준비 컬럼과 82의 부상 분석 컬럼을 참조한다. dev DB가 `82 / false`이고 아래 컬럼이 모두 있는지 확인한 뒤 이미지를 배포한다. 이후 마이그레이션이 추가되면 해당 버전까지 적용을 확인한다.
 
 ```sql
 SELECT version, dirty FROM schema_migrations;
@@ -66,45 +72,47 @@ WHERE table_schema = 'public' AND (
        'coordinate_seq','coordinate_dirty','coordinate_lease_token','coordinate_check_at'))
   OR (table_name = 'recording_chunks' AND column_name IN
       ('ai_use_cloud_tasks','ai_execution_backend','ai_dispatch_version','ai_attempts','ai_check_at','ai_next_attempt_at'))
+  OR (table_name = 'analysis_video_preparations' AND column_name IN
+      ('backend','execution_backend','cloud_task_check_at'))
+  OR (table_name = 'analysis_results' AND column_name = 'injury_processing')
 ) ORDER BY 1, 2;
 ```
 
 ### 2. 이미지와 큐를 먼저 준비
 
-첫 배포 예시는 기존 9종이 활성화된 환경을 가정한다. `enabled_before`에 실제 운영 중인 목록을 넣는다. 로컬 `infra/terraform.tfvars`에 12종이 이미 포함돼 있을 수 있으므로 준비 단계에서는 이 목록을 명시한다.
+같은 셸에서 계속한다. 아래 예시는 기존 12종과 병합 Job이 활성화된 dev 기준이다. `enabled_before`를 실제 리비전과 대조한다. 첫 적용에서 기존 목록과 `prepare_analysis_job_enabled=false`를 명시해 로컬 설정에 새 유형이 있어도 신규 발행을 보류한다.
 
 ```bash
 make -C api GIT_SHA="$release_tag" update-image-worker update-image-api
 make -C api deploy-worker-http deploy-worker deploy-api
 terraform -chdir=infra validate
-enabled_before='activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:finalize,video:analysis'
-terraform -chdir=infra plan -var="cloud_tasks_enabled_types=$enabled_before" -var="merge_job_image_tag=$release_tag"
-terraform -chdir=infra apply -var="cloud_tasks_enabled_types=$enabled_before" -var="merge_job_image_tag=$release_tag"
+enabled_before='activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:finalize,video:analysis,video:pass2_segment,chunk:analysis-with-session,media:coordinate'
+terraform -chdir=infra apply -var="cloud_tasks_enabled_types=$enabled_before" \
+  -var="merge_job_image_tag=$release_tag" -var='prepare_analysis_job_enabled=false'
 ```
 
-- `merge_job_image_tag`를 방금 게시한 워커 태그로 고정해 병합 완료 시 `coordinate_dirty`를 기록하게 한다. 다음 apply에도 같은 태그가 유지되도록 `infra/terraform.tfvars`에 반영한다.
+- `merge_job_image_tag`를 지정하면 준비 Job을 비활성화한 상태에서도 두 Job이 생성된다. 두 이미지가 방금 게시한 `worker:$release_tag`인지 확인한다. 구 태그는 `WORKER_MODE=prepare_analysis_job`을 지원하지 않을 수 있다.
 - 세 deploy 대상은 `:latest`를 사용한다. Artifact Registry의 이번 빌드 digest와 실행 리비전 digest를 대조한다. API와 HTTP는 최신 Ready 리비전에 트래픽 100%, 풀은 최신 리비전에 인스턴스 할당 및 구 리비전 종료를 확인한다. 구 워커는 Cloud 전용 청크를 Redis에 발행할 수 있다.
-- 신규 큐 `pass2-segment`, `chunk-analysis`, `media-coordinate`의 조회 권한과 OIDC 호출 계정의 HTTP 서비스 `roles/run.invoker`를 확인한다. 세 프로세스의 `CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH`, `CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH`, `CLOUD_TASKS_COORDINATE_QUEUE_PATH`와 시작 로그 `Cloud Tasks routing configured`를 확인한다. HTTP 워커와 워커 풀의 `MERGE_JOB_NAME` 및 `MERGE_JOB_ENABLED`도 확인한다.
+- 신규 큐 `media-prepare-analysis`, `injury-analysis`의 조회 권한과 OIDC 호출 계정의 HTTP 서비스 `roles/run.invoker`를 확인한다. 세 프로세스의 `CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH`, `CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH`와 시작 로그 `Cloud Tasks routing configured`를 확인한다.
+- HTTP 워커와 워커 풀에 `MERGE_JOB_NAME`, `MERGE_JOB_ENABLED=true`, `PREPARE_ANALYSIS_JOB_NAME`, `PREPARE_ANALYSIS_JOB_ENABLED=false`가 필요하다. 두 Job에 대해 워커 계정의 `run.jobs.run`과 `run.jobs.runWithOverrides` 권한도 확인한다.
 - API와 워커 풀에서 `CLOUD_TASKS_TARGET_URL`이 HTTP 서비스의 `/tasks`를 가리켜야 한다. HTTP 워커는 들어온 요청에서 후속 발행 URL을 구성한다.
-- 웹의 **청크 분석 재시도** 버튼을 배포할 때는 별도로 `make -C api deploy-web`을 사용한다. 이 명령은 `gs://formbuddy.fit`에 동기화하고 Cloudflare Worker도 배포한다. CLI 리플레이는 API에 직접 연결한다.
+- 웹의 **청크 분석 재시도**와 **부상 분석 재시도** 버튼을 배포할 때는 별도로 `make -C api deploy-web`을 사용한다. 이 명령은 `gs://formbuddy.fit`에 동기화하고 Cloudflare Worker도 배포한다. CLI 리플레이는 API에 직접 연결한다.
 
-### 3. 새 작업을 활성화하고 한 번에 검증
+### 3. Phase 3C 활성화 및 검증 (13종)
 
-세 프로세스 교체가 끝나면 `infra/terraform.tfvars`에서 활성 목록과 병합 Job 태그를 확인한다. 다음은 12종 전체를 켜는 예시다.
-
-```hcl
-cloud_tasks_enabled_types = "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:finalize,video:analysis,video:pass2_segment,chunk:analysis-with-session,media:coordinate"
-```
-
-**권장 첫 실행**은 dev에서 영상 배치만 잠시 끄고 2E·3A·3B를 동시에 검증하는 방식이다. 이 설정은 해당 dev 환경의 다른 세션에도 적용된다. 진행 중인 녹화가 없는 시간에 실행하고, 적용 후 세 프로세스의 새 설정을 확인한다. 배치가 모든 구간을 처리하면 2E 작업이 생성되지 않는다. 개별 구간 경로에는 폴링 기대값을 지정하지 않는다.
+구 리비전이 종료되면 `media:prepare_analysis`와 대용량 준비 Job을 켠다. 아래 예시는 개별 구간 검증을 위해 영상 배치를 끈다. 같은 dev의 다른 세션에도 적용되므로 기존 배치 설정을 기록하고 진행 중인 녹화가 없는 시간에 적용한다.
 
 ```bash
-terraform -chdir=infra apply -var='gemini_batch_enabled_tasks=activity:review'
+enabled_3c="$enabled_before,media:prepare_analysis"
+terraform -chdir=infra apply -var="cloud_tasks_enabled_types=$enabled_3c" \
+  -var="merge_job_image_tag=$release_tag" -var='prepare_analysis_job_enabled=true' \
+  -var='gemini_batch_enabled_tasks=activity:review'
 ```
 
-아래 유료 명령은 사용자가 실행한다. `LIVE_TEST_*_BACKEND`는 실행 경로를 검사하며, 라우팅은 배포한 서버 설정이 결정한다.
+세 프로세스의 새 설정과 두 워커의 `PREPARE_ANALYSIS_JOB_ENABLED=true`를 확인한다. 아래 유료 명령은 사용자가 실행한다. `LIVE_TEST_*_BACKEND`는 실행 경로를 검사하며, 라우팅은 배포한 서버 설정이 결정한다.
 
 ```bash
+LIVE_TEST_PREPARE_ANALYSIS_BACKEND=cloud_tasks \
 LIVE_TEST_CHUNK_ANALYSIS_BACKEND=cloud_tasks \
 LIVE_TEST_COORDINATE_BACKEND=cloud_tasks \
 LIVE_TEST_PREPARE_CHUNK_BACKEND=cloud_tasks \
@@ -118,14 +126,32 @@ LIVE_TEST_HARDSUB_BACKEND=cloud_tasks \
 make test-live WOD=grace
 ```
 
-세션 종료 후 배치 설정을 복원할 때는 실행 전의 `gemini_batch_enabled_tasks` 값을 사용한다. 아래는 실행 전 두 작업 모두 배치였을 때의 예시다. 로컬 값이 이미 `activity:review`였다면 복원 작업을 생략한다. 배치 회귀 검증은 `LIVE_TEST_PASS2_SEGMENT_BACKEND`를 `LIVE_TEST_PASS2_POLL_BACKEND=cloud_tasks`로 바꿔 실행한다. 배치가 즉시 완료되면 폴링 실행 증거가 없어 엄격 검증에 실패할 수 있다.
+Grace는 1000 MiB 이하 경로를 검증한다. 대용량 Job은 병합 영상이 1000 MiB를 초과하는 별도 픽스처로 `LIVE_TEST_PREPARE_ANALYSIS_BACKEND=cloud_run_jobs`를 지정한다. 준비 Job 로그의 `run_id`와 `preparation_id`를 DB와 대조한다.
+
+### 4. Phase 3D 활성화 및 검증 (14종)
+
+3C 통과 후 `injury:analysis`를 추가한다. 세 프로세스 교체 후 부상 입력과 기대 백엔드를 함께 지정해 새 세션으로 검증한다.
 
 ```bash
-terraform -chdir=infra apply -var='gemini_batch_enabled_tasks=video:segment,activity:review'
+enabled_3d="$enabled_3c,injury:analysis"
+terraform -chdir=infra apply -var="cloud_tasks_enabled_types=$enabled_3d" \
+  -var="merge_job_image_tag=$release_tag" -var='prepare_analysis_job_enabled=true' \
+  -var='gemini_batch_enabled_tasks=activity:review'
 ```
 
-### 4. 세션 판정과 장애 복구
+```bash
+LIVE_TEST_INJURIES=Knee \
+LIVE_TEST_INJURY_BACKEND=cloud_tasks \
+LIVE_TEST_PREPARE_ANALYSIS_BACKEND=cloud_tasks \
+make test-live WOD=grace
+```
 
+`-var`는 이번 명령에만 적용된다. 다음 적용 전에 `infra/terraform.tfvars`의 `cloud_tasks_enabled_types`, `merge_job_image_tag`, `prepare_analysis_job_enabled`에 마지막으로 검증한 값을 저장한다. 배치 설정을 바꿨다면 기존 `gemini_batch_enabled_tasks`로 복원하고 적용한다. 배치 검증은 위 3C 명령에서 `LIVE_TEST_PASS2_SEGMENT_BACKEND`를 `LIVE_TEST_PASS2_POLL_BACKEND=cloud_tasks`로 바꾼다. 즉시 완료되면 폴링 실행 증거가 없어 엄격 검증에 실패할 수 있다.
+
+### 5. 세션 판정과 장애 복구
+
+- 3C는 `chunk_preparation.analysis_preparation_execution_backend`가 파일 크기에 따라 `cloud_tasks` 또는 `cloud_run_jobs`인지 확인한다. 완료 후 준비 행은 `READY`, 부모의 `merge_job_slot`은 0이어야 한다.
+- 3D는 `injury.status=completed`, `injury.available=true`, `injury.execution_backend=cloud_tasks`와 `injury.run_id`를 확인한다. 부상 분석이 실패해도 WOD는 완료 상태를 유지한다.
 - 보고서의 `status=passed`, 세션·프로필·API 빌드, `chunk_preparation`을 확인한다. 3A는 `ai_cloud_tasks = 업로드 영수증 수`, `ai_redis = 0`이고 모든 원본의 분석 결과가 완료되어야 한다. `native_ready`는 원본 수, `cloud_tasks_ready = total`은 병합용 변환까지 합한 수다. 예전 Grace 기록의 30은 참고값이다.
 - `coordinate_execution_backend=cloud_tasks`, `merge_execution_backend=cloud_run_jobs`, `video_analysis_execution_backend=cloud_tasks`, 개별 실행 시 `pass2_segment_execution_backend=cloud_tasks`, `finalize_execution_backend=cloud_tasks`를 확인한다. 요약과 Agentic 항목, 정리 상태, 하드섭은 각각의 보고서 항목을 확인한다.
 - 세션의 시작~종료 시각으로 Cloud Logging을 제한한다. `wod-strategist-worker-http-dev`와 `wod-strategist-worker-dev`에서 `session_id`로 찾은 뒤 `task_type`, `task_id`, 실행 시간으로 연결한다. `Cloud Tasks dispatch completed`의 `status=db_busy`, `retry_count`, 401/403, deadline, 모델 fallback, API·워커의 pool wait를 확인한다. 센서와 Activity Review는 HTTP 로그로 검증한다. HTTP 200에는 중복 무시와 기록된 실패도 포함된다.
@@ -137,6 +163,17 @@ SELECT r.id, r.state, r.failed_stage, r.dispatch_version, r.merge_execution_back
        r.coordinate_dirty, r.coordinate_check_at, r.video_analysis_execution_backend, r.pass2_poll_execution_backend,
        r.pass2_segment_execution_backend, r.finalize_execution_backend
 FROM recording_media_runs r WHERE r.profile_id = 10 AND r.session_id = '<SESSION_ID>';
+
+SELECT r.id, r.merged_bytes, r.merge_job_slot, p.id AS preparation_id, p.state,
+       p.backend, p.execution_backend, p.cloud_task_check_at
+FROM recording_media_runs r JOIN analysis_video_preparations p ON p.run_id = r.id
+WHERE r.profile_id = 10 AND r.session_id = '<SESSION_ID>';
+
+SELECT status, injury_processing->>'status' AS injury_status,
+       injury_processing->>'run_id' AS run_id,
+       injury_processing->>'execution_backend' AS execution_backend
+FROM analysis_results
+WHERE profile_id = 10 AND session_id = '<SESSION_ID>' AND analysis_type = 'wod';
 
 SELECT c.capture_order, c.ai_use_cloud_tasks, c.ai_dispatched, c.ai_execution_backend,
        c.ai_dispatch_version, c.ai_attempts, c.ai_check_at, c.ai_next_attempt_at,
@@ -154,45 +191,81 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 | 증상 | 조치 |
 | --- | --- |
 | DB 연결 획득 2초 초과 또는 획득 중 PostgreSQL 53300 | HTTP 503 + Retry-After 30. 총 6회 전달, backoff 10~120초. 기존 이름으로 재전달하며 유료 실행 선점 전인지 확인 |
-| 생성 응답 유실 | 선점 전 2분 뒤 같은 이름으로 GetTask. 존재하거나 조회 오류면 2분 연기. 404 확정 또는 명시적 거절은 실패 기록 |
+| 청크 AI·분석 영상 준비·부상 분석의 Cloud Tasks 생성 응답 유실 | 선점 전 2분 뒤 같은 이름으로 GetTask. 존재하거나 일시적 조회 오류면 2분 연기. 400·401·403·404 또는 큐 설정 누락은 실패 기록 |
 | 청크 선점 후 일시 오류 | 모델 호출 전 일시적 조회 실패, HTTP 429·5xx(501 제외), 연결 거부, 빈 응답, 잘못된 JSON은 최대 3회 시도한다. 기본 지연은 15초·30초이며 더 긴 `Retry-After`는 최대 5분까지 적용한다. 명시적 차단 및 유료 호출 결과가 불확실한 EOF·타임아웃은 자동 재호출을 중단한다. 저장 오류는 DB 작업만 재시도한다. |
 | 일부 청크 실패 | 녹화·병합·입력 준비까지 완료 후 `failed_stage=chunk_analysis`. 웹의 **청크 분석 재시도** → `POST /api/v1/retry-analysis`. 실패한 Cloud 청크만 버전 증가. 기존 성공·병합·분석 입력 재사용 |
 | 2E 일부 구간 실패 | 신규 선점 중단, 실행 중인 형제 구간 종료·정리 확인 후 수동 영상 분석 재시도. 완료된 체크포인트 재사용 확인 |
-| 긴급 롤백 | `cloud_tasks_enabled_types`를 배포 직전 값으로 되돌린다. 이미 Cloud로 예약된 작업은 해당 리시버와 큐, IAM, 스키마로 소진한다. |
+| 분석 입력 준비 실패 | `failed_stage=analysis_preparation` 확인 후 `POST /api/v1/retry-analysis`. 예약된 백엔드와 검증된 산출물을 유지한다. |
+| 부상 분석 실패 | 웹 세션 요약에서 **부상 분석 재시도**를 누르면 `POST /api/v1/sessions/:session_id/injury-analysis/resume`에 `{"profile_id":10,"expected_run_id":"<실패한 실행 ID>"}`를 보낸다. 진행 중이면 현재 실행 ID를 반환한다. 더 최근 실행이 끝났으면 `409 INJURY_ANALYSIS_STALE`로 최신 상태를 다시 읽는다. 보관·자동 처리 취소 세션과 입력이 없는 이전 기록은 저장된 결과만 표시한다. |
+| 긴급 롤백 | 활성 목록을 이전 값으로 되돌린다. 기존 12종으로 복원하면 `prepare_analysis_job_enabled=false`도 지정한다. 이미 예약된 작업을 소진할 때까지 새 Job 이미지 태그, 리시버, 큐, IAM, 스키마를 유지한다. |
 
-## 남은 이관 작업과 순서
+부상 분석의 Cloud Tasks 전달은 DB 선점 전 재시도가 가능하다. 선점 후 분석 실패는 수동 재개 대상으로 기록한다. Redis 부상 분석은 최초 실행을 포함해 최대 3회 시도한다. 같은 원본과 입력의 완료 결과를 다시 저장해도 같은 분석을 자동으로 재실행하지 않는다. Gemini 파일이 만료되어 재업로드할 때는 저장된 GCS 세대 번호가 있으면 해당 세대를 사용한다.
 
-우선순위는 정상 녹화의 상시 워커 의존성과 장시간 병목을 먼저 줄이는 순서다. 3B 이후 Asynq 전용 작업은 아래 **7종**이다. 기본 30분은 Asynq v0.25.1의 기본 제한이며 아래 시간은 실측 소요 시간이 아니다.
+## Phase 3D 이후 Redis 제거 계획
 
-| 제안 | 중요도 / 난이도 | 작업과 현재 제한 | 먼저 바꿀 부분과 완료 기준 |
-| --- | --- | --- | --- |
-| 3B | 최상 / 높음 | `media:coordinate` 1분 | **코드 구현 완료 (배포 전)** — `000079_recording_coordinate_cloud`, `recording_coordinate_cloud.go`, `worker_http`의 `MERGE_JOB_*` 기동(`run_sa` 공유 유지). 배포 순서: `000079` 적용 → `media_coordinate` 큐·`task_lookup`·`worker_http` `MERGE_JOB_*` 프로비저닝 → API/`worker`/`worker_http` 배포 → `cloud_tasks_enabled_types`에 `media:coordinate` 추가. 검증: `LIVE_TEST_COORDINATE_BACKEND=cloud_tasks` 및 `recording_media_runs.coordinate_use_cloud_tasks`, `coordinate_execution_backend`, `coordinate_seq`, `coordinate_dirty`, `coordinate_check_at` 확인. |
-| 3C | 최상 / 높음 | `media:prepare_analysis` 45분 | 작은 파일은 검증 후 원본 재사용, 대형 FFmpeg 인코딩은 별도 Job. 같은 입력으로 재시도 시 저장한 산출물을 재사용 |
-| 3D | 높음 / 중간 | `injury:analysis` 기본 30분 | 부상 정보가 있는 세션에서 최종화 뒤 자동 발생. 실행 식별자와 상태를 영속화하고 완료 영상과 독립적으로 실패·재개 검증 |
-| 4A | 중간 / 중간 | `chunk:debug-reanalysis` 30분 | 단건·일괄 요청을 청크 단위로 선점. 동일 요청 중복 과금 방지, 취소·이전 세대 차단, 일괄 일부 실패만 재개 |
-| 4B | 높음 / 높음 | `session:debug-reanalysis` 60분 | 기존 `completed_segments`로 구간 그룹별 분할. 구간 독립 실행 후 원래 순서로 한 번만 합산하고 미완료분만 재개 |
-| 4C | 높음 / 높음 | `recognition:review` 60분 | 실행 전체의 DB advisory lock을 짧은 배치별 선점으로 교체. 모델 호출 중 커넥션 반납, snapshot 버전·동시 결과 병합 검증 |
-| 5A | 중간 / 중간 | `highlight:verify` 기본 30분 | 후보 묶음별 검증 후 합산. 후보 변경·오래된 응답·부분 실패 처리 |
-| 5B | 중간 / 높음 | `highlight:generate` 기본 30분 | 영상 다운로드·편집·업로드 시간과 메모리 측정. 30분 내 여유가 작으면 Job으로 분리. 재시도 시 중복 산출물 방지 |
+**2026-12-22 결정** — 현재 이관은 `injury:analysis`까지로 마무리한다. 아래 단계는 후속 작업 계획이다. 이번 변경은 버그 수정과 계획 정리까지다. 나머지 5종은 추후 신규 실행을 중지하고, Redis를 제거한 뒤 필요한 기능부터 재설계한다.
 
-### 3B 복구 확인
+### 1. 3C·3D 배포 확인
 
-`recording_coordinate_cloud.go`에서 `coordinate_seq`는 평가 요청 순번이고 `dispatch_version`은 실행 세대다. 선점 중 들어온 완료 이벤트는 `coordinate_dirty`로 보존한다. 준비 중 실패한 Cloud 청크는 영상 입력이 준비되면 수동 재시도 대상으로 표시한다. 길이 초과로 실패한 녹화는 중복 병합 요청에도 `failed_stage=duration`을 유지하며, 직접 재시도하면 HTTP 409를 반환한다. 15초 복구 루프와 기존 Redis 작업을 위해 워커 풀은 계속 필요하다.
+- 위 절차대로 마이그레이션 81·82, API·워커 풀·HTTP 워커·웹 및 두 Job의 이미지 버전을 확인한다. 12종에서 13종, 14종 순으로 활성화한다. 부상 입력이 있는 Grace와 병합 결과 1000 MiB 초과 영상을 각각 검증한다.
+- 정상 녹화에서 `media:coordinate` 및 작은 영상 준비는 HTTP, 병합과 큰 영상 인코딩은 두 슬롯을 공유하는 Job으로 실행됐는지 확인한다. 슬롯이 찬 상태와 Redis 조율 요청 오류에서도 Cloud 청크 재시도가 한 번 발행되어야 한다.
+- 수동 복구 검증에 중복 병합 요청, 길이 초과, 잘못된 세대의 Job 응답, 청크 3회 실패, 부상 분석 실패 후 두 탭의 동시 재시도를 포함한다. 기존 성공 결과와 원본 GCS 세대를 보존하고, 유료 호출은 실행 ID별로 확인한다.
+- `recording_coordinate_cloud.go`에서 `coordinate_seq`는 평가 요청 순번이고 `dispatch_version`은 실행 세대다. 선점 중 들어온 완료 이벤트는 `coordinate_dirty`로 보존한다. 90분 초과 영상은 병합 재생을 유지하고 중복 병합 요청에도 `failed_stage=duration`을 보존한다. 직접 재시도에는 HTTP 409를 반환한다.
 
-### 3C 이후 코드 위치와 제약
+### 2. 후속 5종의 신규 실행 중지
 
-- **분석 입력** — `recording_media.go`의 `HandlePrepareAnalysisVideoTask`, `saveRecordingAnalysisVideo`. 현재 `1000 << 20` 바이트 초과만 인코딩하며 하드 상한은 `1 << 30`. 병합 세대·preset·산출물 generation/크기 검증 후 READY를 게시한다. 90분 초과 영상은 병합 재생을 유지한다. Job 슬롯과 DB 예산을 먼저 정한다.
-- **부상 분석** — `video_analysis.go`의 `finishVideoAnalysis`, `recording_pass2.go`, `injury_analysis.go`. 일반 Grace 실행과 별개로 부상 입력이 있는 테스트가 필요하다.
-- **수동 재분석** — `api/internal/controllers/{chunk_reanalysis,session_reanalysis,recognition_review}_handlers.go`와 `api/internal/worker/{chunk_debug_reanalysis,session_debug_reanalysis,recognition_review}.go`. 이전 실행의 결과 덮어쓰기와 병렬 JSON 갱신 유실을 테스트한다. 실제 DB 연결을 오래 잡는 인식 검토는 압박이 확인되면 앞당긴다.
-- **하이라이트** — `video_processing_handlers.go`, `generate_highlight.go`, `verify_highlights.go`. Agentic enrichment가 수행하는 하이라이트 관찰과 별도 API다.
-- **구형 업로드·재시도** — 7종 외에 `/upload`, `/upload-complete`, 구형 `/retry-analysis`의 `video:analysis` 60분 경로와 기존 Redis 소유 청크도 남는다. `upload_handlers.go`, `video_processing_handlers.go`, `cloud_tasks.go`를 확인한다. 업로드된 단일 영상에 대해 병합 이후의 준비·분석 단계를 재사용하는 진입점을 만든다. 기존 LEGACY 기록과 세션 ID를 보존한다. `media:merge`의 구 Redis 소유분도 소진한다.
+이 단계의 API와 화면 변경은 후속 배포에서 적용한다. 인증과 소유권 확인 뒤 DB 실행 행을 만들거나 외부 요청을 보내기 전에 생성을 거절한다. 구버전 클라이언트에는 재시도 대상에서 제외할 전용 4xx 코드(제안 `409 FEATURE_PAUSED`)를 반환한다. 조회·다운로드·기존 결과 열람은 유지한다.
 
-## 상시 워커와 Redis를 끄기 위한 별도 작업
+| 기능 | 차단할 POST 경로 (`/api/v1` 하위)와 호출부 | Redis 제거 후 재구현 기준 |
+| --- | --- | --- |
+| `chunk:debug-reanalysis` | `/sessions/:session_id/chunks/:chunk_id/reanalyses`, `/sessions/:session_id/chunks/batch-reanalyses` · 웹 `SessionDetailPage` | 청크별 선점과 중복 요청 방지. 일괄 요청 실패 시 단건 우회 호출을 막고 실패분만 재개 |
+| `session:debug-reanalysis` | `/sessions/:session_id/reanalyses` · `SessionReanalysisPanel`, `WODTrainingPanel` | `completed_segments` 재사용, 30분 이내 구간 단위 병렬 실행과 최종 합산 1회 |
+| `recognition:review` | `/sessions/:session_id/recognition-reviews` · `RecognitionReviewPanel` | 실행 전체 advisory lock을 짧은 DB 선점으로 전환. 모델 호출 전에 연결을 반납하고 snapshot 버전 대조 |
+| `highlight:verify` | `/verify-highlights` · `VerifyHighlights` | 후보 묶음별 결과 저장, 이전 버전 응답 무시, 부분 재개 |
+| `highlight:generate` | `/generate-highlight` · 모바일 `useHighlightResults` | 입력 세대별 결과 중복 생성 방지. 다운로드·편집·업로드 실측 후 장시간 작업은 Job으로 처리 |
 
-1. **복구 실행 주체 분리.** `api/cmd/worker/main.go`의 `runAsynqWorker`에서만 센서 10초, 녹화 15초, enrichment와 하드섭 각 30초 복구가 시작된다. 각 루프를 한 번에 제한된 분량만 처리하는 함수로 분리하고 독립적인 예약 실행 또는 이벤트 기반 조율과 누락 복구로 이전한다. 스케줄 간격 변경에 따른 지연을 측정한다. HTTP 인스턴스 0개에서도 예약 유실·만료 lease·미완료 정리·병합 Job 종료가 복구되어야 한다.
-2. **실제 확장 한도 검토.** 현재 HTTP 서비스는 0~1 인스턴스, 인스턴스당 요청 2개, DB 2개, 대부분 큐 동시 1개(`chunk_analysis`는 `max_dispatches_per_second=5`, `max_concurrent_dispatches=2`)다. 구간을 최대 5개 예약해도 해당 큐는 한 번에 하나씩 처리한다. 청크 대기 시간, 처리 시간 p95, backlog, `db_busy`, `wait_count_delta`, `wait_duration_delta_ms`를 기록한다. dev 연결 예산은 API 10 + 풀 4 + HTTP 2 + 병합 Job 2 = 18이다. 기존 풀 축소로 생긴 여유와 DB 등급을 확인한 뒤 동시성을 조정한다. [연결 예산](agent-memory/db-connection-budget.md)
-3. **기존 작업 소진.** Redis DB 5의 `default`, `sensor`, `media:chunk`, `media:session`, `video:pass2`, `video:stages` 큐에서 pending/active/scheduled/retry와 복구 대상 archived를 확인한다. DB의 미완료 Redis 소유 행과 함께 검사한다. `merge_chunk_state.go`, `recording_media*.go`, `recording_pass2_segments.go`, `hardsub_recovery.go`의 QueueInspector 의존을 제거한다. 롤백 기간 동안 구형 소비자만 유지하는 단계를 둔다.
-4. **클라이언트와 인프라 정리.** API·HTTP에서 `REDIS_URL` 필수 검증, Asynq client/inspector 생성을 분리한다. Redis 없이 시작·녹화·직접 업로드·수동 재개·복구를 검증한 후 워커 풀을 정지하고 관찰한다. 마지막에 `infra/compute.tf`, `tasks_pilot.tf`, `redis.tf`, `apis.tf`의 리소스와 의존성을 정리한다. Cloud SQL도 사용하는 VPC 연결은 유지한다. Asynq Go 타입과 테스트 DB 15 교체는 별도 정리 작업이다.
+정상 녹화의 `chunk:analysis-with-session`, 실패한 v1 분석의 `/retry-analysis`, `activity:review`, `analysis:enrichment`의 Agentic 하이라이트, 하드섭과 부상 분석은 계속 지원한다. 차단 테스트에서 위 5종의 새 실행 행·큐 메시지·모델 호출이 모두 0건인지 확인한다.
+
+### 3. 단일 영상 업로드와 이전 기록 처리
+
+| 진입점 | 현재 의존성 | 제거 전 완료 조건 |
+| --- | --- | --- |
+| 촬영 `/chunk-complete` → `/merge-chunks` | `app/workout/record.tsx`가 v1 영수증과 manifest 전달 | 촬영 중 청크 병렬 처리, 병합, 준비, 최종화, 재시도까지 신규 Redis 발행 0건 |
+| 모바일 파일 업로드·오프라인 재개·웹 업로드 | `features/wod/api.ts`의 `processWorkoutVideo`, `store/useVideoQueue.ts`, `web/src/upload/UploadPage.tsx` → `/upload-complete` | 녹화와 별도로 단일 원본을 접수해 GCS generation, 운동·부상 입력과 첫 작업 예약을 같은 트랜잭션에 저장 |
+| 직접 `/upload`와 구형 `/retry-analysis` | `video_processing_handlers.go` → `enqueueSessionAutomaticTaskWithMetadata` → `LEGACY` 및 Redis `video:analysis` | 기존 ID·원본 선택·운동 정보를 보존하고 수동 요청으로만 새 실행을 예약. 원본이 없는 경우 명시적 오류 반환 |
+
+`RoutingQueueClient.Enqueue`는 기존 `video:analysis`를 Redis로 보낸다. HTTP 수신기는 준비 행과 실행 ID가 필요하다. `recordingManifest`는 빈 목록을 거부하고 `chunkPreparationStatus`는 청크 준비 행을 조인한다. 단일 영상은 유효한 입력 상태와 웹 재개 판정을 함께 설계해야 한다. 긴 단일 영상의 `splitAndAnalyzeChunks`와 `analyzeChunkInline`은 분할 Job과 독립 청크 처리로 나누고 이후 단계는 기존 준비·Pass 2·최종화 경로를 재사용한다.
+
+### 4. 워커 풀에서 복구 분리
+
+`api/cmd/worker/main.go`의 `runAsynqWorker`가 센서 10초, 녹화 15초, enrichment·하드섭·부상 분석 각 30초 복구를 시작한다. 14종 활성화 후에도 이 루프가 미발행 작업, Job 종료 후 다음 단계, 만료된 실행과 정리를 담당한다.
+
+1. 복구를 종류별로 실행 시간과 조회량에 제한이 있는 단일 실행 함수로 분리한다. 평상시에는 완료 이벤트가 다음 작업을 호출하고, 유실된 이벤트는 독립 예약 실행으로 복구한다. 주기 변경에 따른 지연을 측정한다.
+2. 기존 풀과 새 실행 주체가 겹치는 동안 동일 실행 ID·버전·lease·확인 시각을 조건으로 갱신한다. DB 잠금을 해제한 뒤 Cloud Tasks와 GCS를 호출한다. 예약 전 연결 부족은 `503 + Retry-After`로 전달을 재시도한다. 선점한 유료 작업의 결과가 불확실하면 수동 복구로 넘긴다.
+3. 풀의 복구 루프를 종류별로 중지한 뒤 HTTP 워커가 0개에서 시작하는 상황을 검증한다. 작업 생성 응답 유실, 조회 권한 오류, 실행 만료, 두 Job 슬롯 포화, 배치 정리, 보관·취소 경합을 재현한다. 같은 실행의 중복 과금이나 미완료 행 누락이 없어야 한다.
+
+### 5. Redis 의존성 확인 및 제거
+
+현재 dev에는 사용자가 없어 Redis 큐 소진 대기는 생략한다. 전환 기준은 새 녹화·업로드·복구·수동 재개에서 Redis 발행이 0건이고, 기존 테스트 기록이 복구 루프에서 Redis 작업을 다시 만들지 않는 것이다.
+
+| 확인 위치 | 종료 전에 확인할 내용 |
+| --- | --- |
+| Redis DB 5 | `default`, `sensor`, `media:chunk`, `media:session`, `video:pass2`, `video:stages`의 신규 발행과 자동 재발행 경로 확인 |
+| 녹화·병합·준비 | `coordinate_use_cloud_tasks`, `merge_backend`, `ai_use_cloud_tasks`, `chunk_media_preparations.use_cloud_tasks`, `analysis_video_preparations.backend`를 기준으로 미완료·재시도 가능 행 확인. 기존 빈 backend는 Redis 소유 |
+| Pass 2 | `recordingDelivery`와 `nextRecordingStage` 기준으로 판정. `PASS2_CLOUD_SUBMIT`은 Redis 제출과 Cloud 폴링, `CLOUD_SUBMIT_REDIS_POLL`은 Cloud 제출과 Redis 폴링이다. `pass2_batch`·`pass2_cleanup` 잔여 작업도 확인 |
+| 센서와 후처리 | `sensor_processing.cloud_task_id`, `analysis_summary.cloud_task_id`, `agentic_highlight_analysis.cloud_dispatch`, `cleanup_pending`, `hardsub_processing.queue_backend`, `injury_processing.queue_backend` 확인 |
+| 수동 재개 | 실패한 Redis 소유 행은 별도 집계한다. 재개 가능한 입력과 성공 체크포인트를 보존하고 새 실행으로 전환하거나 지원 중단 사유를 표시한다. 기존 실행의 소유자를 일괄 변경하면 늦게 도착한 작업과 충돌한다. |
+
+- 발행과 복구가 Redis를 다시 사용하는 경로를 `QueueInspector`, `enqueueFallback`, `resolvePendingChunks`, `recoverRecordingPendingDeliveries`, `recoverRecordingVideoAnalysis`, `recoverRecordingSegments`에서 확인한다.
+- `internal/config/config.go`의 `REDIS_URL` 검증과 `cmd/server/main.go`·`cmd/worker/main.go`의 Asynq client/inspector 생성을 분리한다. Redis 주소 없이 API와 HTTP 워커를 시작하고 촬영·단일 업로드·수동 재개·복구를 검증한다. 활성 기능의 필수 큐가 빠지면 설정 단계에서 오류를 반환한다.
+- 풀을 먼저 정지하고 실제 촬영과 장애 복구를 확인한다. 정지 직후 이상이 있으면 기존 리비전·풀을 복원하고 신규 발행을 중단한 상태에서 누락된 실행 ID를 대조한다.
+- 검증 후 `infra/compute.tf`, `tasks_pilot.tf`의 Redis 참조와 워커 풀을 정리한다. 마지막에 `infra/redis.tf`의 Memorystore 및 `apis.tf`의 전용 API 의존성을 제거한다. Cloud SQL의 VPC 연결은 유지한다. Asynq Go 타입과 테스트 Redis DB 15 교체는 별도 정리 항목이다.
+
+### 6. 확장 검증과 재구현 착수 조건
+
+dev의 현재 최대 연결 예산은 API 10 + 풀 4 + HTTP 2 + 두 미디어 Job 합계 2 = 18이다. 풀 정지 시 기존 구성의 합계는 14이며 새 복구 주체와 리비전 중첩 비용을 별도 산정한다. HTTP 서비스는 최대 1개 인스턴스, 인스턴스당 요청 2개, DB 2개다. [연결 예산](agent-memory/db-connection-budget.md)을 확인하고, 두 세션 동시 촬영에서 청크 대기 시간·처리 시간 p95·큐 적체·`db_busy`·`wait_count_delta`·`wait_duration_delta_ms`를 측정한다.
+
+Redis 주소와 워커 풀 없이 지원 대상 전체가 통과하면 5종을 사용 빈도에 따라 하나씩 재구현한다. 각 기능은 수동 재개, 취소, 구버전 응답 무시, 실패 구간만 재실행하는 테스트를 통과한 뒤 다시 연다.
 
 ## 로컬 회귀 검증
 
@@ -207,7 +280,7 @@ go -C api test -p 1 ./internal/config ./cmd/live-replay ./internal/db ./internal
 go -C api vet ./internal/config ./cmd/... ./internal/db ./internal/controllers ./internal/worker
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go -C api build -trimpath ./cmd/server ./cmd/worker
 web/node_modules/.bin/tsc -b web --noEmit
-terraform -chdir=infra fmt -check compute.tf tasks_pilot.tf iam.tf variables.tf
+terraform -chdir=infra fmt -check compute.tf merge_job.tf tasks_pilot.tf iam.tf variables.tf
 git diff --check
 ```
 

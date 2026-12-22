@@ -38,6 +38,7 @@ const InjuryAnalysisPrompt = `
 
 // InjuryAnalysisPayload is the payload for the injury:analysis task.
 type InjuryAnalysisPayload struct {
+	RunID           string `json:"run_id,omitempty"`
 	SessionID       string
 	FilePath        string
 	Injuries        []string
@@ -71,10 +72,7 @@ func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) er
 		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
 	}
 
-	retryCount, ok := asynq.GetRetryCount(ctx)
-	if !ok {
-		retryCount = 0
-	}
+	retryCount := getRetryCount(ctx)
 
 	w.logger.Info("Processing injury analysis",
 		zap.String("session_id", p.SessionID),
@@ -83,7 +81,7 @@ func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) er
 		zap.String("focus_timestamps", p.FocusTimestamps),
 		zap.Int("retry_count", int(retryCount)))
 
-	if retryCount >= 3 {
+	if retryCount > injuryRedisMaxRetry {
 		w.logger.Error("Max retries reached. Skipping injury analysis.")
 		return asynq.SkipRetry
 	}
@@ -129,8 +127,8 @@ func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) er
 	return w.handleInjuryAnalysisWithFile(ctx, p)
 }
 
-// handleInjuryAnalysisWithFile analyzes merged/capped focus timestamp segments using AnalyzeSegment.
-func (w *Worker) handleInjuryAnalysisWithFile(ctx context.Context, p InjuryAnalysisPayload) error {
+// generateInjuryOutput analyzes merged/capped focus timestamp segments using AnalyzeSegment.
+func (w *Worker) generateInjuryOutput(ctx context.Context, p InjuryAnalysisPayload) string {
 	prompt := w.buildInjuryAnalysisPrompt(p)
 
 	// Parse focus timestamps to get segment ranges
@@ -163,10 +161,21 @@ func (w *Worker) handleInjuryAnalysisWithFile(ctx context.Context, p InjuryAnaly
 			zap.Int("skipped_calls", skippedCalls))
 	}
 
-	mainOutput := w.runInjuryVariant(ctx, p, prompt, "optimized", optIntervals, skippedCalls)
+	return w.runInjuryVariant(ctx, p, prompt, "optimized", optIntervals, skippedCalls)
+}
+
+// handleInjuryAnalysisWithFile analyzes merged/capped focus timestamp segments using AnalyzeSegment.
+func (w *Worker) handleInjuryAnalysisWithFile(ctx context.Context, p InjuryAnalysisPayload) error {
+	mainOutput := w.generateInjuryOutput(ctx, p)
 	if mainOutput == "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		w.logger.Warn("Injury analysis returned empty. Retrying...")
 		return fmt.Errorf("injury analysis failed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Persist — append to existing result if present
@@ -226,7 +235,7 @@ func (w *Worker) runInjuryVariant(ctx context.Context, p InjuryAnalysisPayload,
 			return ""
 		}
 		w.recordStageMetrics(p.SessionID, p.ProfileID, "injury_analysis", variant, 1, 0, 0, time.Since(started))
-		return analysis
+		return strings.TrimSpace(analysis)
 	}
 
 	type injurySegmentResult struct {
@@ -276,6 +285,9 @@ func (w *Worker) runInjuryVariant(ctx context.Context, p InjuryAnalysisPayload,
 		if res.err != nil {
 			w.logger.Error("Injury segment analysis failed",
 				zap.String("variant", variant), zap.Error(res.err))
+			continue
+		}
+		if strings.TrimSpace(res.analysis) == "" {
 			continue
 		}
 		sb.WriteString(fmt.Sprintf("\n\n---\n## 부상 분석 구간 %d: %s ~ %s\n\n%s",

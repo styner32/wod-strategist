@@ -275,7 +275,10 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
@@ -343,13 +346,15 @@ var _ = Describe("InitServer", func() {
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/p/locations/l/queues/enrichment")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/p/locations/l/queues/hardsub")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/injury-analysis")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/p/locations/l/queues/prepare-chunk")
+			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/prepare-analysis")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "projects/p/locations/l/queues/pass2-poll")
 			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "projects/p/locations/l/queues/pass2-segment")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/p/locations/l/queues/finalize")
@@ -366,7 +371,9 @@ var _ = Describe("InitServer", func() {
 			Entry("summary queue", "CLOUD_TASKS_SUMMARY_QUEUE_PATH"),
 			Entry("enrichment queue", "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"),
 			Entry("hard-sub queue", "CLOUD_TASKS_HARDSUB_QUEUE_PATH"),
+			Entry("injury analysis queue", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH"),
 			Entry("chunk preparation queue", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"),
+			Entry("analysis preparation queue", "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH"),
 			Entry("Pass 2 poll queue", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"),
 			Entry("Pass 2 segment queue", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"),
 			Entry("video finalization queue", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
@@ -468,6 +475,8 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
@@ -483,6 +492,8 @@ var _ = Describe("InitServer", func() {
 		},
 			Entry("chunk OIDC service account", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("chunk target URL", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
+			Entry("prepare analysis OIDC service account", "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("prepare analysis target URL", "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("poll OIDC service account", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("segment OIDC service account", "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("poll target URL", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
@@ -492,9 +503,11 @@ var _ = Describe("InitServer", func() {
 			Entry("recording analysis OIDC service account", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("chunk analysis OIDC service account", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("coordinate OIDC service account", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("injury analysis OIDC service account", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("recording analysis target URL", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("chunk analysis target URL", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("coordinate target URL", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
+			Entry("injury analysis target URL", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 		)
 
 		DescribeTable("rejects shared recording queues even while draining", func(first, second string) {
@@ -511,6 +524,8 @@ var _ = Describe("InitServer", func() {
 			Entry("finalizer and analysis", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
 			Entry("chunk preparation and analysis", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
 			Entry("chunk analysis and coordinate", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
+			Entry("prepare chunk and prepare analysis", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH"),
+			Entry("hardsub and injury analysis", "CLOUD_TASKS_HARDSUB_QUEUE_PATH", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH"),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -536,6 +551,8 @@ var _ = Describe("InitWorker", func() {
 		setEnv("WORKER_MODE", "")
 		setEnv("MERGE_JOB_NAME", "")
 		setEnv("MERGE_JOB_ENABLED", "")
+		setEnv("PREPARE_ANALYSIS_JOB_NAME", "")
+		setEnv("PREPARE_ANALYSIS_JOB_ENABLED", "")
 		setEnv("DATABASE_URL", "postgresql://user:pass@localhost:5432/wod_dev?sslmode=disable")
 		setEnv("REDIS_URL", "localhost:6379")
 		setEnv("GCS_BUCKET_NAME", "uploads-bucket")
@@ -636,6 +653,76 @@ var _ = Describe("InitWorker", func() {
 			Entry("invalid flag", "asynq", "enabled", job, "MERGE_JOB_ENABLED"),
 			Entry("HTTP missing job", "http", "true", "", "MERGE_JOB_NAME"),
 			Entry("HTTP invalid flag", "http", "enabled", job, "MERGE_JOB_ENABLED"),
+		)
+	})
+
+	Context("Cloud Run prepare_analysis Job", func() {
+		BeforeEach(func() {
+			setEnv("WORKER_MODE", " prepare_analysis_job ")
+			setEnv("PREPARE_ANALYSIS_RUN_ID", "23")
+			setEnv("PREPARE_ANALYSIS_PREP_ID", "45")
+			setEnv("PREPARE_ANALYSIS_DISPATCH_VERSION", "0")
+			setEnv("DB_MAX_OPEN_CONNS", "")
+			setEnv("DB_MAX_IDLE_CONNS", "")
+			setEnv("REDIS_URL", "")
+			setEnv("GEMINI_API_KEY", "")
+		})
+
+		It("accepts dispatch_version 0 and configures a single DB connection", func() {
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.WorkerMode).To(Equal(config.WorkerModePrepareAnalysisJob))
+			Expect(cfg.PrepareAnalysisRunID).To(Equal(uint(23)))
+			Expect(cfg.PrepareAnalysisPrepID).To(Equal(uint(45)))
+			Expect(cfg.PrepareAnalysisDispatchVersion).To(Equal(int64(0)))
+			Expect(cfg.DBMaxOpenConns).To(Equal(1))
+			Expect(cfg.DBMaxIdleConns).To(Equal(1))
+		})
+
+		DescribeTable("rejects invalid prepare_analysis Job inputs", func(name, value string) {
+			setEnv(name, value)
+			_, err := config.InitWorker()
+			Expect(err).To(MatchError(ContainSubstring(name)))
+		},
+			Entry("missing run", "PREPARE_ANALYSIS_RUN_ID", ""),
+			Entry("nonpositive run", "PREPARE_ANALYSIS_RUN_ID", "0"),
+			Entry("missing prep", "PREPARE_ANALYSIS_PREP_ID", ""),
+			Entry("nonpositive prep", "PREPARE_ANALYSIS_PREP_ID", "0"),
+			Entry("missing version", "PREPARE_ANALYSIS_DISPATCH_VERSION", ""),
+			Entry("negative version", "PREPARE_ANALYSIS_DISPATCH_VERSION", "-1"),
+			Entry("excess connections", "DB_MAX_OPEN_CONNS", "2"),
+			Entry("invalid idle limit", "DB_MAX_IDLE_CONNS", "0"),
+		)
+	})
+
+	Context("prepare_analysis Job dispatch", func() {
+		const job = "projects/my-proj/locations/asia-northeast3/jobs/media-prepare-analysis"
+		DescribeTable("configures both Asynq and HTTP producers", func(mode, flag, path, wantPath string, enabled bool) {
+			setEnv("WORKER_MODE", mode)
+			setEnv("PREPARE_ANALYSIS_JOB_NAME", path)
+			setEnv("PREPARE_ANALYSIS_JOB_ENABLED", flag)
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.PrepareAnalysisJobEnabled).To(Equal(enabled))
+			Expect(cfg.PrepareAnalysisJobName).To(Equal(wantPath))
+		},
+			Entry("disabled by default", "", "", "", "", false),
+			Entry("asynq opt-in", "asynq", "true", job, job, true),
+			Entry("asynq draining", "asynq", "false", job, job, false),
+			Entry("http opt-in", "http", "true", job, job, true),
+			Entry("http draining", "http", "false", job, job, false),
+		)
+
+		DescribeTable("rejects invalid prepare_analysis launch configuration", func(mode, flag, path, key string) {
+			setEnv("WORKER_MODE", mode)
+			setEnv("PREPARE_ANALYSIS_JOB_ENABLED", flag)
+			setEnv("PREPARE_ANALYSIS_JOB_NAME", path)
+			_, err := config.InitWorker()
+			Expect(err).To(MatchError(ContainSubstring(key)))
+		},
+			Entry("missing job", "asynq", "true", "", "PREPARE_ANALYSIS_JOB_NAME"),
+			Entry("invalid job path", "http", "false", "bad", "PREPARE_ANALYSIS_JOB_NAME"),
+			Entry("invalid flag", "http", "yes", job, "PREPARE_ANALYSIS_JOB_ENABLED"),
 		)
 	})
 
@@ -1016,7 +1103,10 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")

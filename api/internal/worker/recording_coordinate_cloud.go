@@ -334,7 +334,7 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 	case "MERGING":
 		var occupied int64
 		if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
-			Where("state = 'MERGING' AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
+			Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
 			return
 		}
 		ready = occupied < 2
@@ -350,6 +350,22 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 			return
 		}
 	case "PREPARING_ANALYSIS", "READY_FOR_ANALYSIS", "FAILED":
+		if run.State == "PREPARING_ANALYSIS" && run.MergeJobSlot == 0 {
+			var pendingJob int64
+			if err := w.DB.WithContext(ctx).Model(&db.AnalysisVideoPreparation{}).
+				Where("run_id = ? AND source_object = ? AND source_generation = ? AND preset_version = ?",
+					run.ID, run.MergedObject, run.MergedGeneration, RecordingAnalysisPreset).
+				Where("backend = ? AND state = 'PENDING' AND lease_token = '' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+					db.MergeBackendCloudRunJobs, now).
+				Count(&pendingJob).Error; err == nil && pendingJob > 0 {
+				var occupied int64
+				if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+					Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err == nil && occupied < 2 {
+					ready = true
+					break
+				}
+			}
+		}
 		if run.State == "PREPARING_ANALYSIS" && run.ActivityDispatched {
 			return
 		}

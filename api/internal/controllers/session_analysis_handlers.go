@@ -155,7 +155,13 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		       (SELECT COUNT(*) FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_execution_backend = 'cloud_tasks') AS ai_cloud_tasks,
 		       (SELECT COUNT(*) FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_execution_backend = 'redis') AS ai_redis,
 		       r.coordinate_execution_backend,
-		       r.merge_execution_backend, r.video_analysis_execution_backend,
+		       r.merge_execution_backend,
+		       COALESCE((SELECT avp.execution_backend FROM analysis_video_preparations avp
+		                 WHERE avp.run_id = r.id AND r.merged_generation > 0
+		                   AND avp.source_object = r.merged_object AND avp.source_generation = r.merged_generation
+		                   AND avp.preset_version = ?
+		                 ORDER BY avp.id DESC LIMIT 1), '') AS analysis_preparation_execution_backend,
+		       r.video_analysis_execution_backend,
 		       r.pass2_poll_execution_backend, r.pass2_segment_execution_backend, r.finalize_execution_backend,
 		       r.failed_stage AS retry_stage,
 		       av.pass2_batch IS NOT NULL OR av.pass2_cleanup IS NOT NULL AS retry_pending,
@@ -170,7 +176,7 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		  FROM recording_media_runs r JOIN chunk_media_preparations p ON p.run_id = r.id
 		  LEFT JOIN analysis_video_preparations av ON r.failed_stage IN ('analysis', 'chunk_analysis') AND `+readyRecordingAnalysisSQL+`
 		 WHERE r.profile_id = ? AND r.session_id = ? AND r.version = ?
-		 GROUP BY r.id, av.id`, db.MergeBackendCloudRunJobs, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
+		 GROUP BY r.id, av.id`, worker.RecordingAnalysisPreset, db.MergeBackendCloudRunJobs, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
 	if err != nil || status.Total == 0 {
 		return nil, err
 	}

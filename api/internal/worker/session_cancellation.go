@@ -236,17 +236,7 @@ func (w *Worker) executeActivityReview(ctx context.Context, t *asynq.Task, cloud
 }
 
 func (w *Worker) HandleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) error {
-	var p InjuryAnalysisPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleInjuryAnalysisTask(workCtx, t))
+	return w.executeInjuryAnalysis(ctx, t, "redis")
 }
 
 func (w *Worker) HandleGenerateHighlightTask(ctx context.Context, t *asynq.Task) error {

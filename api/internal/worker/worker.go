@@ -192,10 +192,12 @@ type QueueClient interface {
 
 // Worker holds all dependencies shared across task handlers.
 type Worker struct {
-	AgenticHighlightsEnabled bool
-	MergeJobEnabled          bool
-	MergeJobName             string
-	MergeJobClient           *run.Service
+	AgenticHighlightsEnabled  bool
+	MergeJobEnabled           bool
+	MergeJobName              string
+	PrepareAnalysisJobEnabled bool
+	PrepareAnalysisJobName    string
+	MergeJobClient            *run.Service
 
 	DB                             *gorm.DB
 	StorageClient                  *storage.Client

@@ -237,8 +237,11 @@ func (w *Worker) resolveVideoAnalysisProfile(ctx context.Context, sessionID stri
 }
 
 func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnalysisPayload, result *db.AnalysisResult) error {
+	var existing db.AnalysisResult
+	var injuryRunID string
 	prepareFollowups := func(tx *gorm.DB) {
 		w.PrepareEnrichmentOutbox(ctx, tx, p.SessionID)
+		injuryRunID = w.prepareInjuryOutbox(tx, p, result, existing.InjuryProcessing)
 	}
 	err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 		// Keep interim results until the final analysis and its outbox commit together.
@@ -262,7 +265,6 @@ func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnaly
 			sessionCreatedAt = &session.CreatedAt
 		}
 
-		var existing db.AnalysisResult
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("session_id = ?", p.SessionID).
 			First(&existing).Error
@@ -342,6 +344,7 @@ func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnaly
 		return err
 	}
 	w.PublishEnrichmentOutbox(ctx, p.SessionID)
+	w.PublishInjuryOutbox(ctx, p.ProfileID, p.SessionID, injuryRunID)
 	return nil
 }
 
@@ -947,34 +950,6 @@ func (w *Worker) finishVideoAnalysis(ctx context.Context, p VideoAnalysisPayload
 	w.logger.Info("Two-pass analysis completed",
 		zap.String("session_id", p.SessionID),
 		zap.Int("segments_analyzed", plan.SegmentCount))
-
-	// Agentic follow-up: pass fileURI/fileName so injury analysis can reuse the uploaded video
-	if len(p.Injuries) > 0 {
-		focusTimestamps := parseInjuryTimestamps(analysis)
-		injuryTask, taskErr := NewInjuryAnalysisTask(p.SessionID, p.FilePath, p.Injuries, p.ProfileID, focusTimestamps)
-		if taskErr != nil {
-			w.logger.Error("Failed to create injury analysis task", zap.Error(taskErr))
-		} else {
-			// Attach file info to the injury task payload
-			var injPayload InjuryAnalysisPayload
-			_ = json.Unmarshal(injuryTask.Payload(), &injPayload)
-			injPayload.GeminiFileURI = upload.FileURI
-			injPayload.GeminiFileName = upload.FileName
-			injPayload.GeminiMIMEType = upload.MIMEType
-
-			data, _ := json.Marshal(injPayload)
-			injuryTask = asynq.NewTask(TypeInjuryAnalysis, data)
-
-			if _, enqErr := w.QueueClient.Enqueue(injuryTask); enqErr != nil {
-				w.logger.Error("Failed to enqueue injury analysis task", zap.Error(enqErr))
-			} else {
-				w.logger.Info("Injury analysis enqueued with file URI",
-					zap.String("session_id", p.SessionID),
-					zap.String("file_uri", upload.FileURI),
-					zap.Strings("injuries", p.Injuries))
-			}
-		}
-	}
 
 	w.recordStageMetrics(p.SessionID, p.ProfileID, "video_analysis", "optimized", apiCalls, observed.reused, plan.FileSizeBytes, time.Since(plan.Started))
 	return nil
