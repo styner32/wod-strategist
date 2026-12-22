@@ -35,10 +35,12 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll" for all seven.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:finalize" for all eight.
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 # Add media:prepare_chunk after migration 000068, queue provisioning and the API and both worker rollouts.
 # Add video:pass2_poll after migration 000074, queue provisioning and rollout of the API and both worker modes.
+# Before adding video:finalize, apply migration 000075 and provision the queue.
+# Build both API and worker images and finish deploying the API, worker pool and HTTP worker first.
 cloud_tasks_enabled_types = ""
 
 # Set the short SHA pushed by make -C api update-image-worker to provision the job.

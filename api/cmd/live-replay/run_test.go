@@ -247,6 +247,26 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		Entry("unexpected Redis poll", "cloud_tasks", "redis"),
 		Entry("unexpected Cloud Tasks poll", "redis", "cloud_tasks"),
 	)
+
+	DescribeTable("requires actual finalize execution even when polling used the expected backend",
+		func(expected, actual string) {
+			run.opts.ExpectedPass2PollBackend = expected
+			run.opts.ExpectedFinalizeBackend = expected
+			progress := &ChunkPreparationProgress{
+				Total: 2, NativeReady: 2, CloudTasksReady: 2,
+				Pass2PollExecutionBackend: expected,
+				FinalizeExecutionBackend:  actual,
+			}
+			transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
+				"session_id": runTestSessionID, "chunk_preparation": progress,
+			})
+			Expect(run.checkChunkPreparation(context.Background())).To(MatchError(ContainSubstring("finalize execution backend")))
+			Expect(run.report.ChunkPreparation).To(Equal(progress))
+		},
+		Entry("missing execution evidence", "cloud_tasks", ""),
+		Entry("unexpected Redis finalizer", "cloud_tasks", "redis"),
+		Entry("unexpected Cloud Tasks finalizer", "redis", "cloud_tasks"),
+	)
 })
 
 var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
@@ -595,6 +615,11 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		opts.ExpectedPass2PollBackend = "cloud_run_jobs"
 		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PASS2_POLL_BACKEND")))
 	})
+	It("rejects invalid finalize routing expectations before starting a session", func() {
+		opts := runTestOptions("", &runTestClock{now: time.Now()})
+		opts.ExpectedFinalizeBackend = "cloud_run_jobs"
+		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_FINALIZE_BACKEND")))
+	})
 	It("rejects invalid summary routing expectations before starting a session", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedSummaryBackend = "cloud"
@@ -629,16 +654,20 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		})
 		Expect(err).To(MatchError(ContainSubstring("sensor processing timed out")))
 	})
-	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(hardSubBackend, lightModel, prepareChunkBackend, mergeBackend, pass2PollBackend string) {
+	type replayChecks struct {
+		hardSub, lightModel, prepareChunk, merge, pass2Poll, finalize string
+	}
+	DescribeTable("replays capture deadlines through real HTTP clients and retains verified videos", func(checks replayChecks) {
 		dir, manifest, merged := runTestFixture(true)
 		clock := &runTestClock{now: time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)}
 		opts := runTestOptions(dir, clock)
 		opts.ExpectedSummaryBackend = "cloud_tasks"
-		opts.ExpectedHardSubBackend = hardSubBackend
-		opts.ExpectedLightModel = lightModel
-		opts.ExpectedPrepareChunkBackend = prepareChunkBackend
-		opts.ExpectedMergeBackend = mergeBackend
-		opts.ExpectedPass2PollBackend = pass2PollBackend
+		opts.ExpectedHardSubBackend = checks.hardSub
+		opts.ExpectedLightModel = checks.lightModel
+		opts.ExpectedPrepareChunkBackend = checks.prepareChunk
+		opts.ExpectedMergeBackend = checks.merge
+		opts.ExpectedPass2PollBackend = checks.pass2Poll
+		opts.ExpectedFinalizeBackend = checks.finalize
 		runTestPreflight(transport)
 		runTestCreateSession(transport)
 		runTestChunkUpload(transport, manifest)
@@ -665,14 +694,16 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		afterMerge := beforeMerge
 		afterMerge.VideoMapping.Segments = []MappingSegment{{MediaStartMs: 0, MediaEndMs: 1000, CaptureStartMs: 0, CaptureEndMs: 1000}, {MediaStartMs: 1000, MediaEndMs: 2000, CaptureStartMs: 1000, CaptureEndMs: 2000}}
 		transport.New(runTestAPI).Get(prefix + "/sensor-timeline?profile_id=10").Reply(200).JSON(afterMerge)
-		if prepareChunkBackend != "" || mergeBackend != "" || pass2PollBackend != "" {
+		checkPreparation := checks.prepareChunk != "" || checks.merge != "" || checks.pass2Poll != "" || checks.finalize != ""
+		if checkPreparation {
 			transport.New(runTestAPI).Get(prefix+"/analysis").
 				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).JSON(map[string]any{
 				"session_id": runTestSessionID,
 				"chunk_preparation": map[string]any{
 					"total": 3, "native_ready": 2, "cloud_tasks_ready": 3, "redis_ready": 0,
-					"merge_execution_backend":      mergeBackend,
-					"pass2_poll_execution_backend": pass2PollBackend,
+					"merge_execution_backend":      checks.merge,
+					"pass2_poll_execution_backend": checks.pass2Poll,
+					"finalize_execution_backend":   checks.finalize,
 				},
 			})
 		}
@@ -704,7 +735,7 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		})
 		transport.New(runTestAPI).Get("/api/v1/video-download/" + runTestSessionID + "?profile_id=10&kind=merged").Reply(200).JSON(map[string]string{"session_id": runTestSessionID, "kind": "merged", "download_url": runTestStorage + "/merged?signature=private-signature"})
 		transport.New(runTestStorage).Get("/merged").Reply(200).Body(merged)
-		if hardSubBackend != "" {
+		if checks.hardSub != "" {
 			transport.New(runTestAPI).Post("/api/v1/generate-hardsub").
 				MatchHeader("Authorization", "Bearer "+opts.Token).
 				Reply(http.StatusAccepted).
@@ -720,7 +751,7 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 			})
 			transport.New(runTestStorage).Get("/hardsubbed").Reply(200).Body(merged)
 		}
-		if lightModel != "" {
+		if checks.lightModel != "" {
 			transport.New(runTestAPI).Get(prefix+"/cost?profile_id=10").
 				MatchHeader("Authorization", "Bearer "+opts.Token).Reply(200).JSON(map[string]any{
 				"session_id": runTestSessionID,
@@ -739,28 +770,30 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		report, data := runTestReport(opts)
 		Expect(report.Status).To(Equal("passed"))
 		Expect(report.APICommit).To(Equal("release-under-test"))
-		if lightModel != "" {
-			Expect(report.ModelTokens["video:wod-start"][lightModel]).To(Equal(int64(42)))
-			Expect(report.ModelTokens["highlight:agentic"][lightModel]).To(Equal(int64(90)))
+		if checks.lightModel != "" {
+			Expect(report.ModelTokens["video:wod-start"][checks.lightModel]).To(Equal(int64(42)))
+			Expect(report.ModelTokens["highlight:agentic"][checks.lightModel]).To(Equal(int64(90)))
 		} else {
 			Expect(report.ModelTokens).To(BeNil())
 		}
 		Expect(string(report.Analysis.AnalysisSummary)).To(MatchJSON(string(finalSummary)))
 		Expect(report.MergedDurationSecs).To(BeNumerically("~", 2, 0.001))
-		if prepareChunkBackend == "" && mergeBackend == "" && pass2PollBackend == "" {
+		if !checkPreparation {
 			Expect(string(data)).NotTo(ContainSubstring("chunk_preparation"))
 		} else {
 			Expect(report.ChunkPreparation).To(HaveValue(Equal(ChunkPreparationProgress{
-				Total: 3, NativeReady: 2, CloudTasksReady: 3, MergeExecutionBackend: mergeBackend,
-				Pass2PollExecutionBackend: pass2PollBackend,
+				Total: 3, NativeReady: 2, CloudTasksReady: 3,
+				MergeExecutionBackend:     checks.merge,
+				Pass2PollExecutionBackend: checks.pass2Poll,
+				FinalizeExecutionBackend:  checks.finalize,
 			})))
 		}
-		if hardSubBackend == "" {
+		if checks.hardSub == "" {
 			Expect(report.HardSub).To(BeNil())
 			Expect(string(data)).NotTo(ContainSubstring("hardsub"))
 		} else {
 			Expect(report.HardSub).To(HaveValue(Equal(HardSubProgress{
-				Status: "completed", RunID: "sub", ExecutionBackend: hardSubBackend, Available: true,
+				Status: "completed", RunID: "sub", ExecutionBackend: checks.hardSub, Available: true,
 			})))
 			Expect(report.HardSubDurationSecs).To(BeNumerically("~", 2, 0.001))
 			Expect(filepath.Join(opts.OutputDir, runTestSessionID, "hardsubbed.mp4")).To(BeAnExistingFile())
@@ -823,14 +856,21 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 			map[string]any{"chunk_id": "2", "source_generation": "101"},
 		}))
 	},
-		Entry("default merge only", "", "", "", "", ""),
-		Entry("including Cloud Tasks hardsub", "cloud_tasks", "", "", "", ""),
-		Entry("checking ordinary and Agentic Helium usage together", "", "gemini-helium", "", "", ""),
-		Entry("including Cloud Tasks native and normalized chunks", "", "", "cloud_tasks", "", ""),
-		Entry("checking the Cloud Run merge independently", "", "", "", "cloud_run_jobs", ""),
-		Entry("checking Cloud Tasks polling independently", "", "", "", "", "cloud_tasks"),
-		Entry("checking a Redis merge and poll after Cloud Tasks preparation", "", "", "cloud_tasks", "redis", "redis"),
-		Entry("checking Helium usage with Cloud Tasks preparation, polling, hardsub and Cloud Run merge", "cloud_tasks", "gemini-helium", "cloud_tasks", "cloud_run_jobs", "cloud_tasks"),
+		Entry("default merge only", replayChecks{}),
+		Entry("including Cloud Tasks hardsub", replayChecks{hardSub: "cloud_tasks"}),
+		Entry("checking ordinary and Agentic Helium usage together", replayChecks{lightModel: "gemini-helium"}),
+		Entry("including Cloud Tasks native and normalized chunks", replayChecks{prepareChunk: "cloud_tasks"}),
+		Entry("checking the Cloud Run merge independently", replayChecks{merge: "cloud_run_jobs"}),
+		Entry("checking Cloud Tasks polling independently", replayChecks{pass2Poll: "cloud_tasks"}),
+		Entry("checking Cloud Tasks finalization independently", replayChecks{finalize: "cloud_tasks"}),
+		Entry("checking a Redis finalizer after Cloud Tasks polling", replayChecks{pass2Poll: "cloud_tasks", finalize: "redis"}),
+		Entry("checking a Redis merge and poll after Cloud Tasks preparation", replayChecks{
+			prepareChunk: "cloud_tasks", merge: "redis", pass2Poll: "redis",
+		}),
+		Entry("checking Helium usage with all media routing options", replayChecks{
+			hardSub: "cloud_tasks", lightModel: "gemini-helium", prepareChunk: "cloud_tasks",
+			merge: "cloud_run_jobs", pass2Poll: "cloud_tasks", finalize: "cloud_tasks",
+		}),
 	)
 
 	DescribeTable("stops before uploading when profile access is rejected",

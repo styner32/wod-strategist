@@ -827,6 +827,7 @@ var _ = Describe("RetryAnalysis", func() {
 
 		failedAnalysis := func() (db.RecordingMediaRun, db.AnalysisVideoPreparation) {
 			GinkgoHelper()
+			checkAt := time.Now().UTC().Add(time.Minute)
 			run := testhelpers.CreateRecordingMediaRun(dbConn, &db.RecordingMediaRun{
 				ProfileID:                 f.profile.ID,
 				SessionID:                 f.sessionID,
@@ -835,7 +836,9 @@ var _ = Describe("RetryAnalysis", func() {
 				FailedStage:               "analysis",
 				MergeBackend:              db.MergeBackendCloudRunJobs,
 				MergeExecutionBackend:     db.MergeBackendCloudRunJobs,
-				Pass2PollExecutionBackend: "cloud_tasks",
+				Pass2PollExecutionBackend: "redis",
+				FinalizeExecutionBackend:  "cloud_tasks",
+				FinalizeCheckAt:           &checkAt,
 				MergedObject:              fmt.Sprintf("videos/%d/%s/merged.mp4", f.profile.ID, f.sessionID),
 				MergedGeneration:          7,
 				ManifestHash:              "sealed",
@@ -893,29 +896,35 @@ var _ = Describe("RetryAnalysis", func() {
 			Expect(resp.Code).To(Equal(http.StatusAccepted), resp.Body.String())
 			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
 			Expect(run.State).To(Equal("FAILED"))
+			Expect(run.FinalizeCheckAt).NotTo(BeNil())
 			status := f.analysis()
 			Expect(status.Analysis.Status).To(Equal("FAILED"))
 			Expect(status.ChunkPreparation).To(Equal(&controllers.ChunkPreparationStatus{
 				Total: 1, NativeReady: 1, CloudTasksReady: 1, MergeExecutionBackend: db.MergeBackendCloudRunJobs,
-				Pass2PollExecutionBackend: "cloud_tasks",
+				Pass2PollExecutionBackend: "redis",
+				FinalizeExecutionBackend:  "cloud_tasks",
 				CanRetry:                  true, RetryStage: "analysis",
 			}))
 
 			response := f.post("/api/v1/retry-analysis", map[string]any{"session_id": f.sessionID, "profile_id": f.profile.ID})
 			Expect(response.Code).To(Equal(http.StatusAccepted), response.Body.String())
 
-			Expect(dbConn.First(&run, run.ID).Error).To(Succeed())
-			Expect(run.State).To(Equal("READY_FOR_ANALYSIS"))
-			Expect(run.MergeExecutionBackend).To(Equal(db.MergeBackendCloudRunJobs))
-			Expect(run.Pass2PollExecutionBackend).To(BeEmpty())
-			Expect(run.AnalysisDispatched).To(BeFalse())
-			Expect(run.AnalysisAttempts).To(BeZero())
-			Expect(run.DispatchVersion).To(Equal(int64(5)))
+			var retried db.RecordingMediaRun
+			Expect(dbConn.First(&retried, run.ID).Error).To(Succeed())
+			Expect(retried.State).To(Equal("READY_FOR_ANALYSIS"))
+			Expect(retried.MergeExecutionBackend).To(Equal(db.MergeBackendCloudRunJobs))
+			Expect(retried.Pass2PollExecutionBackend).To(BeEmpty())
+			Expect(retried.FinalizeExecutionBackend).To(BeEmpty())
+			Expect(retried.FinalizeCheckAt).To(BeNil())
+			Expect(retried.AnalysisDispatched).To(BeFalse())
+			Expect(retried.AnalysisAttempts).To(BeZero())
+			Expect(retried.DispatchVersion).To(Equal(int64(5)))
 			Expect(dbConn.First(&prep, prep.ID).Error).To(Succeed())
 			Expect(prep.OutputGeneration).To(Equal(int64(9)))
 			status = f.analysis()
 			Expect(status.Analysis.Status).To(Equal("PENDING"))
 			Expect(status.ChunkPreparation.Pass2PollExecutionBackend).To(BeEmpty())
+			Expect(status.ChunkPreparation.FinalizeExecutionBackend).To(BeEmpty())
 			Expect(status.ChunkPreparation.CanRetry).To(BeFalse())
 			Expect(status.ChunkPreparation.RetryStage).To(BeEmpty())
 			Expect(f.transport.Requests()).To(BeEmpty())

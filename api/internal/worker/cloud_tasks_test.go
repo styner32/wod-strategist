@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -79,6 +80,9 @@ func hasTaskIDOption(opts []asynq.Option) bool {
 
 var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() {
 	const sessionID = "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
+	recording := VideoAnalysisPayload{
+		MediaRunID: 1, AnalysisPreparationID: 2, ProfileID: 10, SessionID: sessionID, SourceGeneration: 3,
+	}
 	var w *Worker
 
 	BeforeAll(func() {
@@ -112,9 +116,8 @@ var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() 
 			ProfileID: 10, SessionID: sessionID, Generation: 17, SourceVersion: "src",
 			Object: "videos/10/" + sessionID + "/merged.mp4", RunSeq: 1,
 		}),
-		Entry("Pass 2 poll", TypeRecordingPass2Poll, VideoAnalysisPayload{
-			MediaRunID: 1, AnalysisPreparationID: 2, ProfileID: 10, SessionID: sessionID, SourceGeneration: 3,
-		}),
+		Entry("Pass 2 poll", TypeRecordingPass2Poll, recording),
+		Entry("video finalization", TypeRecordingFinalize, recording),
 		Entry("sensor telemetry", TypeSensorTelemetry, SensorTelemetryPayload{
 			AnalysisResultID: 1, ProfileID: 10, Version: 1, RequestID: "req", CloudTaskID: "sensor-1",
 		}),
@@ -161,6 +164,7 @@ var _ = Describe("RoutingQueueClient", func() {
 	const summaryQueue = "projects/p/locations/l/queues/summary"
 	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
 	const pass2PollQueue = "projects/p/locations/l/queues/pass2-poll"
+	const finalizeQueue = "projects/p/locations/l/queues/finalize"
 
 	DescribeTable("creates a named dispatch on its dedicated queue", func(taskType, queue, taskID string) {
 		fullName := queue + "/tasks/" + sanitizeCloudTaskID(taskID)
@@ -176,6 +180,7 @@ var _ = Describe("RoutingQueueClient", func() {
 			SummaryQueuePath:      summaryQueue,
 			PrepareChunkQueuePath: prepareChunkQueue,
 			Pass2PollQueuePath:    pass2PollQueue,
+			FinalizeQueuePath:     finalizeQueue,
 			TargetURL:             "https://worker.run.app/tasks",
 		})
 		task := asynq.NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
@@ -187,47 +192,52 @@ var _ = Describe("RoutingQueueClient", func() {
 		Entry("analysis summary", TypeAnalysisSummary, summaryQueue, "summary:run-1"),
 		Entry("chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, "recording:4:media:prepare_chunk:8:1"),
 		Entry("Pass 2 poll", TypeRecordingPass2Poll, pass2PollQueue, recordingAnalysisTaskID(4, 8, 1)),
+		Entry("video finalization", TypeRecordingFinalize, finalizeQueue, recordingAnalysisTaskID(4, 8, 2)),
 	)
 
-	It("keeps the original Pass 2 poll schedule and OIDC target when draining after rollback", func() {
+	DescribeTable("keeps recording deadlines, schedules and OIDC targets when draining after rollback", func(taskType, queue string, timeout time.Duration) {
 		ctx := context.Background()
 		id := recordingAnalysisTaskID(4, 8, 2)
 		scheduled := time.Now().UTC().Add(45 * time.Second).Truncate(time.Second)
 		transport := testhelpers.NewMockTransport()
-		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + pass2PollQueue + "/tasks").
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queue + "/tasks").
 			Reply(http.StatusOK).JSON(cloudtasks.Task{})
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
 			Pass2PollQueuePath: pass2PollQueue,
+			FinalizeQueuePath:  finalizeQueue,
 			TargetURL:          "https://worker.run.app/tasks",
 			ServiceAccount:     "run-sa@my-proj.iam.gserviceaccount.com",
 		})
-		Expect(client.RoutesToCloudTasks(TypeRecordingPass2Poll)).To(BeFalse())
-		task := asynq.NewTask(TypeRecordingPass2Poll, recordingJSON(VideoAnalysisPayload{
+		Expect(client.RoutesToCloudTasks(taskType)).To(BeFalse())
+		task := asynq.NewTask(taskType, recordingJSON(VideoAnalysisPayload{
 			MediaRunID: 4, AnalysisPreparationID: 8, MediaDispatchVersion: 2,
 		}))
 		_, err = client.enqueueCloudTaskContext(ctx, task, asynq.TaskID(id), asynq.ProcessAt(scheduled),
-			asynq.Timeout(3*time.Minute), asynq.MaxRetry(0))
+			asynq.Timeout(timeout), asynq.MaxRetry(0))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(transport.Verify()).To(Succeed())
 
 		var request cloudtasks.CreateTaskRequest
 		Expect(json.Unmarshal(transport.Requests()[0].Body, &request)).To(Succeed())
-		Expect(request.Task.Name).To(Equal(pass2PollQueue + "/tasks/" + sanitizeCloudTaskID(id)))
+		Expect(request.Task.Name).To(Equal(queue + "/tasks/" + sanitizeCloudTaskID(id)))
 		Expect(request.Task.ScheduleTime).To(Equal(scheduled.Format(time.RFC3339Nano)))
-		Expect(request.Task.DispatchDeadline).To(Equal("180s"))
+		Expect(request.Task.DispatchDeadline).To(Equal(fmt.Sprintf("%ds", timeout/time.Second)))
 		Expect(request.Task.HttpRequest.OidcToken.Audience).To(Equal("https://worker.run.app"))
 		Expect(request.Task.HttpRequest.OidcToken.ServiceAccountEmail).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
 		decoded, err := base64.StdEncoding.DecodeString(request.Task.HttpRequest.Body)
 		Expect(err).NotTo(HaveOccurred())
 		var envelope CloudTasksTaskEnvelope
 		Expect(json.Unmarshal(decoded, &envelope)).To(Succeed())
-		Expect(envelope.Type).To(Equal(TypeRecordingPass2Poll))
-		Expect(envelope.TimeoutSeconds).To(Equal(int64(180)))
+		Expect(envelope.Type).To(Equal(taskType))
+		Expect(envelope.TimeoutSeconds).To(Equal(int64(timeout / time.Second)))
 		Expect(envelope.MaxRetry).To(BeZero())
 		Expect([]byte(envelope.Payload)).To(MatchJSON(task.Payload()))
-	})
+	},
+		Entry("Pass 2 poll", TypeRecordingPass2Poll, pass2PollQueue, 3*time.Minute),
+		Entry("video finalization", TypeRecordingFinalize, finalizeQueue, 15*time.Minute),
+	)
 
 	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
 		fallback := &stubQueueClient{}
@@ -433,6 +443,7 @@ var _ = Describe("CloudTaskExists", func() {
 	const summaryQueue = "projects/p/locations/l/queues/summary"
 	const prepareChunkQueue = "projects/p/locations/l/queues/prepare-chunk"
 	const pass2PollQueue = "projects/p/locations/l/queues/pass2-poll"
+	const finalizeQueue = "projects/p/locations/l/queues/finalize"
 
 	DescribeTable("checks the named task on its original queue after routing is disabled", func(taskType, queue string, code int, exists bool) {
 		const taskID = "task:4:retry"
@@ -446,6 +457,7 @@ var _ = Describe("CloudTaskExists", func() {
 			SummaryQueuePath:      summaryQueue,
 			PrepareChunkQueuePath: prepareChunkQueue,
 			Pass2PollQueuePath:    pass2PollQueue,
+			FinalizeQueuePath:     finalizeQueue,
 		})
 		got, err := client.CloudTaskExists(context.Background(), taskType, taskID)
 		if code == http.StatusForbidden {
@@ -467,6 +479,8 @@ var _ = Describe("CloudTaskExists", func() {
 		Entry("deleted chunk preparation", TypePrepareRecordingChunk, prepareChunkQueue, http.StatusNotFound, false),
 		Entry("active Pass 2 poll", TypeRecordingPass2Poll, pass2PollQueue, http.StatusOK, true),
 		Entry("deleted Pass 2 poll", TypeRecordingPass2Poll, pass2PollQueue, http.StatusNotFound, false),
+		Entry("active finalizer", TypeRecordingFinalize, finalizeQueue, http.StatusOK, true),
+		Entry("deleted finalizer", TypeRecordingFinalize, finalizeQueue, http.StatusNotFound, false),
 	)
 
 	It("bounds the lookup even when the caller has no deadline", func() {

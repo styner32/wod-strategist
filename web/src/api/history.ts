@@ -216,6 +216,7 @@ export interface SessionAnalysisResponse {
     retry_stage?: "chunk_preparation" | "merge" | "analysis";
     merge_execution_backend?: "redis" | "cloud_run_jobs";
     pass2_poll_execution_backend?: "redis" | "cloud_tasks";
+    finalize_execution_backend?: "redis" | "cloud_tasks";
   };
   chunks?: ChunkAnalysisResult[];
   feedback?: AnalysisFeedback[];

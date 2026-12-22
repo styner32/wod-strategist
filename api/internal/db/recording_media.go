@@ -30,6 +30,8 @@ type RecordingMediaRun struct {
 	MergeExecutionBackend     string
 	Pass2PollExecutionBackend string
 	Pass2PollCheckAt          *time.Time
+	FinalizeExecutionBackend  string
+	FinalizeCheckAt           *time.Time
 	MergeJobSlot              int
 	MergedObject              string
 	MergedGeneration          int64

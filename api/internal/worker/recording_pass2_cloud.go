@@ -13,17 +13,20 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const pass2PollCheckDelay = 2 * time.Minute
+const recordingCloudCheckDelay = 2 * time.Minute
 
-// Choose the transport when the first plan is saved. A later wave is still
-// submitted by Asynq, but retains ownership of the next poll across rollbacks.
+// Poll ownership is pinned for the lifetime of a plan. The finalizer gets
+// its own owner at handoff, whether the last result came from a poll or a segment.
 func (w *Worker) nextRecordingStage(current, next string) string {
+	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	if next == recordingFinalizeState && router.RoutesToCloudTasks(TypeRecordingFinalize) {
+		return recordingCloudFinalizeState
+	}
 	if next != recordingPass2State && next != recordingSubmitState {
 		return next
 	}
 	cloud := current == recordingCloudPollState || current == recordingCloudSubmitState
 	if current == "ANALYZING" {
-		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 		cloud = router.RoutesToCloudTasks(TypeRecordingPass2Poll)
 	}
 	if !cloud {
@@ -35,45 +38,69 @@ func (w *Worker) nextRecordingStage(current, next string) string {
 	return recordingCloudPollState
 }
 
-func (w *Worker) handleCloudPass2Poll(ctx context.Context, task *asynq.Task) error {
+// A non-empty column identifies a Cloud Tasks delivery. A nil timestamp
+// means the handoff was committed but CreateTask has not been reserved yet.
+func recordingCloudCheck(run db.RecordingMediaRun) (string, *time.Time) {
+	switch run.State {
+	case recordingCloudPollState:
+		return "pass2_poll_check_at", run.Pass2PollCheckAt
+	case recordingCloudFinalizeState:
+		return "finalize_check_at", run.FinalizeCheckAt
+	default:
+		return "", nil
+	}
+}
+
+func (w *Worker) handleCloudRecordingAnalysis(ctx context.Context, task *asynq.Task) error {
 	var p VideoAnalysisPayload
 	if json.Unmarshal(task.Payload(), &p) != nil || p.MediaRunID == 0 || p.ProfileID == 0 || p.SessionID == "" {
 		return asynq.SkipRetry
 	}
-	return w.handleRecordingVideoAnalysisTask(ctx, p, TypeRecordingPass2Poll, true)
+	return w.handleRecordingVideoAnalysisTask(ctx, p, task.Type(), true)
 }
 
 // Reserve a single CreateTask per dispatch version. Recovery can reserve a
 // missed handoff, but a lost response is resolved by lookup, never by Redis.
-func (w *Worker) dispatchCloudPass2Poll(ctx context.Context, run db.RecordingMediaRun, p VideoAnalysisPayload, id string, due *time.Time) error {
+func (w *Worker) dispatchCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, p VideoAnalysisPayload, id string, due *time.Time) error {
+	delivery := recordingDelivery(run.State)
+	column, _ := recordingCloudCheck(run)
 	now := time.Now().UTC()
-	checkAt := now.Add(pass2PollCheckDelay)
-	opts := []asynq.Option{asynq.TaskID(id), asynq.Timeout(recordingPollTimeout), asynq.MaxRetry(0)}
+	checkAt := now.Add(recordingCloudCheckDelay)
+	opts := []asynq.Option{asynq.TaskID(id), asynq.Timeout(delivery.timeout), asynq.MaxRetry(0)}
 	if due != nil && due.After(now) {
 		opts = append(opts, asynq.ProcessAt(*due))
-		checkAt = due.Add(pass2PollCheckDelay)
+		checkAt = due.Add(recordingCloudCheckDelay)
 	}
-	// An interrupted first submission can leave an expired lease with no
-	// scheduled poll. Fence that claimant before recovering its saved plan.
-	result := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
-		Where("id = ? AND state = ? AND dispatch_version = ? AND pass2_poll_check_at IS NULL", run.ID, recordingCloudPollState, run.DispatchVersion).
-		Where("lease_token = '' OR lease_expires_at <= ?", now).
-		Updates(map[string]any{"pass2_poll_check_at": checkAt, "lease_token": "", "lease_expires_at": nil})
+	reserve := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND state = ? AND dispatch_version = ?", run.ID, run.State, run.DispatchVersion).
+		Where(map[string]any{column: nil})
+	if run.State == recordingCloudPollState {
+		// A saved first batch can outlive the submitting worker's lease.
+		reserve = reserve.Where("lease_token = '' OR lease_expires_at <= ?", now)
+	} else {
+		// A finalizer with any prior claim may have issued a paid request.
+		reserve = reserve.Where("lease_token = ''")
+	}
+	result := reserve.Updates(map[string]any{column: checkAt, "lease_token": "", "lease_expires_at": nil})
 	if result.Error != nil || result.RowsAffected == 0 {
 		return result.Error
 	}
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	task := asynq.NewTask(TypeRecordingPass2Poll, recordingJSON(p))
+	task := asynq.NewTask(delivery.kind, recordingJSON(p))
 	_, err := router.enqueueCloudTaskContext(ctx, task, opts...)
 	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
 		return nil
 	}
-	w.logger.Warn("Pass 2 Cloud Tasks dispatch rejected", zap.String("session_id", run.SessionID), zap.Error(err))
-	return w.failCloudPass2Poll(ctx, run, p.AnalysisPreparationID)
+	w.logger.Warn("Recording Cloud Tasks dispatch rejected", zap.String("stage", run.State), zap.String("session_id", run.SessionID), zap.Error(err))
+	return w.failCloudRecordingAnalysis(ctx, run, p.AnalysisPreparationID)
 }
 
-func (w *Worker) recoverCloudPass2Poll(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) error {
-	if run.Pass2PollCheckAt == nil {
+func (w *Worker) recoverCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) error {
+	if run.State == recordingCloudFinalizeState && run.LeaseToken != "" {
+		return w.failCloudRecordingAnalysis(ctx, run, prep.ID)
+	}
+	column, checkAt := recordingCloudCheck(run)
+	if checkAt == nil {
 		var p VideoAnalysisPayload
 		if err := json.Unmarshal(run.Payload, &p); err != nil {
 			return err
@@ -84,19 +111,20 @@ func (w *Worker) recoverCloudPass2Poll(ctx context.Context, run db.RecordingMedi
 	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	id := recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)
-	exists, err := router.CloudTaskExists(lookupCtx, TypeRecordingPass2Poll, id)
+	exists, err := router.CloudTaskExists(lookupCtx, recordingDelivery(run.State).kind, id)
 	if err != nil {
-		w.logger.Warn("Pass 2 Cloud Tasks lookup failed", zap.String("task_id", id), zap.Error(err))
+		w.logger.Warn("Recording Cloud Tasks lookup failed", zap.String("task_id", id), zap.Error(err))
 	}
 	if !exists && err == nil {
-		return w.failCloudPass2Poll(ctx, run, prep.ID)
+		return w.failCloudRecordingAnalysis(ctx, run, prep.ID)
 	}
 	return w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
-		Where("id = ? AND state = ? AND dispatch_version = ? AND pass2_poll_check_at = ?", run.ID, recordingCloudPollState, run.DispatchVersion, run.Pass2PollCheckAt).
-		UpdateColumn("pass2_poll_check_at", time.Now().UTC().Add(pass2PollCheckDelay)).Error
+		Where("id = ? AND state = ? AND dispatch_version = ?", run.ID, run.State, run.DispatchVersion).
+		Where(map[string]any{column: *checkAt}).
+		UpdateColumn(column, time.Now().UTC().Add(recordingCloudCheckDelay)).Error
 }
 
-func (w *Worker) failCloudPass2Poll(ctx context.Context, run db.RecordingMediaRun, prepID uint) error {
+func (w *Worker) failCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, prepID uint) error {
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	return db.WithSessionAutomaticWork(persistCtx, w.DB, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
@@ -106,10 +134,17 @@ func (w *Worker) failCloudPass2Poll(ctx context.Context, run db.RecordingMediaRu
 		}
 		// A concurrent HTTP claim, newer delivery or successful lookup wins
 		// over a stale negative response.
-		if current.State != recordingCloudPollState || current.DispatchVersion != run.DispatchVersion || current.Pass2PollCheckAt == nil ||
-			(current.LeaseExpiresAt != nil && current.LeaseExpiresAt.After(time.Now())) ||
-			(run.Pass2PollCheckAt != nil && !run.Pass2PollCheckAt.Equal(*current.Pass2PollCheckAt)) {
+		if current.State != run.State || current.DispatchVersion != run.DispatchVersion ||
+			(current.LeaseExpiresAt != nil && current.LeaseExpiresAt.After(time.Now())) {
 			return nil
+		}
+		_, previousCheck := recordingCloudCheck(run)
+		_, currentCheck := recordingCloudCheck(current)
+		if previousCheck != nil && (currentCheck == nil || !previousCheck.Equal(*currentCheck)) {
+			return nil
+		}
+		if done, err := repairRecordingCompletion(tx, current); done || err != nil {
+			return err
 		}
 		return w.failRecordingAnalysisTx(persistCtx, tx, current, prepID, nil)
 	})

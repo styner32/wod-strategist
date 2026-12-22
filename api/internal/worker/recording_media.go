@@ -34,6 +34,7 @@ const (
 	recordingCloudSubmitState       = "PASS2_CLOUD_SUBMIT"
 	recordingSegmentsState          = "PASS2_SEGMENTS"
 	recordingFinalizeState          = "FINALIZING"
+	recordingCloudFinalizeState     = "CLOUD_FINALIZING"
 	RecordingChunkQueueName         = "media:chunk"
 	RecordingSessionQueueName       = "media:session"
 	TypePrepareRecordingChunk       = "media:prepare_chunk"
@@ -1259,7 +1260,9 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 		}
 		if err := db.SessionAutomaticWorkAllowed(ctx, w.DB, run.ProfileID, run.SessionID); err != nil {
 			if errors.Is(err, db.ErrSessionWorkCancelled) {
-				_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).Where("id = ? AND version = ?", run.ID, db.RecordingMediaVersion).Updates(map[string]any{"state": "CANCELLED", "lease_token": "", "lease_expires_at": nil}).Error
+				_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+					Where("id = ? AND version = ?", run.ID, db.RecordingMediaVersion).
+					Updates(recordingAnalysisTerminalUpdates("CANCELLED")).Error
 			}
 			continue
 		}

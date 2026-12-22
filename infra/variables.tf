@@ -173,7 +173,7 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate, media:prepare_chunk and video:pass2_poll routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
+  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate, media:prepare_chunk, video:pass2_poll and video:finalize routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
   type        = string
   default     = ""
 }

@@ -16,10 +16,11 @@ import (
 	"google.golang.org/api/option"
 )
 
-var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll)", Ordered, ContinueOnFailure, func() {
+var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll and video:finalize)", Ordered, ContinueOnFailure, func() {
 	const (
-		queuePath = "projects/test/locations/as/queues/pass2-poll"
-		jobName   = "batches/recording-pass2"
+		queuePath         = "projects/test/locations/as/queues/pass2-poll"
+		finalizeQueuePath = "projects/test/locations/as/queues/finalize"
+		jobName           = "batches/recording-pass2"
 	)
 	ctx := context.Background()
 	var w *Worker
@@ -33,9 +34,10 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll)",
 		Expect(err).NotTo(HaveOccurred())
 		redis := testhelpers.NewQueueClient()
 		DeferCleanup(redis.Close)
-		// Producer routing is disabled after rollback. The existing poll still belongs to Cloud Tasks.
+		// Producer routing is disabled after rollback. Existing deliveries still belong to Cloud Tasks.
 		router := NewRoutingQueueClient(redis, service, CloudTasksConfig{
 			Pass2PollQueuePath: queuePath,
+			FinalizeQueuePath:  finalizeQueuePath,
 			TargetURL:          "https://worker.run.app/tasks",
 		})
 		w = NewWorker(ensureWorkerTestDB(), nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
@@ -90,10 +92,10 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll)",
 		}
 	})
 
-	mockLookup := func(status int) {
+	mockLookup := func(queue string, status int) {
 		id := recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)
 		transport.New("https://cloudtasks.googleapis.com").
-			Get("/v2/" + queuePath + "/tasks/" + sanitizeCloudTaskID(id)).
+			Get("/v2/" + queue + "/tasks/" + sanitizeCloudTaskID(id)).
 			Reply(status).BodyString("{}")
 	}
 	loadRun := func() db.RecordingMediaRun {
@@ -117,8 +119,20 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll)",
 		Expect(loadRun().LeaseToken).To(Equal("active-poll"))
 	})
 
+	It("honors the lookup delay after the poll lease expires", func() {
+		Expect(w.DB.Model(&run).Updates(map[string]any{
+			"lease_token": "expired-poll", "lease_expires_at": time.Now().Add(-time.Minute),
+		}).Error).To(Succeed())
+		mockLookup(queuePath, http.StatusServiceUnavailable)
+		Expect(w.recoverRecordingVideoAnalysis(ctx, loadRun())).To(Succeed())
+		current := loadRun()
+		Expect(current.Pass2PollCheckAt).To(HaveValue(BeTemporally(">", time.Now())))
+		Expect(w.recoverRecordingVideoAnalysis(ctx, current)).To(Succeed())
+		Expect(loadRun().Pass2PollCheckAt).To(Equal(current.Pass2PollCheckAt))
+	})
+
 	DescribeTable("defers further checks without changing poll ownership", func(status int) {
-		mockLookup(status)
+		mockLookup(queuePath, status)
 		Expect(w.recoverRecordingVideoAnalysis(ctx, loadRun())).To(Succeed())
 		current := loadRun()
 		Expect(current.State).To(Equal(recordingCloudPollState))
@@ -133,7 +147,7 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll)",
 	)
 
 	It("keeps the remote batch for cleanup and exposes a missing delivery for manual retry", func() {
-		mockLookup(http.StatusNotFound)
+		mockLookup(queuePath, http.StatusNotFound)
 		Expect(w.recoverRecordingVideoAnalysis(ctx, loadRun())).To(Succeed())
 		current := loadRun()
 		Expect(current.State).To(Equal("FAILED"))
@@ -148,5 +162,90 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:pass2_poll)",
 		Expect(w.DB.Where("profile_id = ? AND session_id = ?", run.ProfileID, run.SessionID).First(&history).Error).To(Succeed())
 		Expect(history.Status).To(Equal("FAILED"))
 		Expect(history.AvailableVideos).To(ContainElement("merged"))
+	})
+
+	Context("video:finalize", func() {
+		BeforeEach(func() {
+			Expect(w.DB.Model(&run).Updates(map[string]any{
+				"state": recordingCloudFinalizeState, "next_attempt_at": nil,
+				"pass2_poll_check_at": nil, "finalize_check_at": time.Now().Add(-time.Minute),
+			}).Error).To(Succeed())
+			plan, err := loadRecordingPass2(prep)
+			Expect(err).NotTo(HaveOccurred())
+			plan.Jobs = nil
+			Expect(w.DB.Model(&prep).UpdateColumns(map[string]any{
+				"pass2_batch":      recordingJSON(plan),
+				"pass2_checkpoint": recordingJSON(map[string]string{plan.Keys[0]: "completed observation"}),
+			}).Error).To(Succeed())
+		})
+
+		claim := func(expires time.Time) {
+			GinkgoHelper()
+			Expect(w.DB.Model(&run).Updates(map[string]any{
+				"lease_token": "finalizer", "lease_expires_at": expires,
+				"finalize_execution_backend": "cloud_tasks",
+			}).Error).To(Succeed())
+		}
+
+		It("leaves a live finalizer alone even after its delivery check is due", func() {
+			claim(time.Now().Add(time.Minute))
+			Expect(w.recoverRecordingVideoAnalysis(ctx, loadRun())).To(Succeed())
+			current := loadRun()
+			Expect(current.State).To(Equal(recordingCloudFinalizeState))
+			Expect(current.LeaseToken).To(Equal("finalizer"))
+			Expect(current.FinalizeExecutionBackend).To(Equal("cloud_tasks"))
+		})
+
+		DescribeTable("recovers a lost finalizer without repeating synthesis", func(expired, published bool) {
+			if expired {
+				claim(time.Now().Add(-time.Minute))
+			} else {
+				mockLookup(finalizeQueuePath, http.StatusNotFound)
+			}
+			if published {
+				testhelpers.CreateAnalysisResult(w.DB, &db.AnalysisResult{
+					SessionID: run.SessionID, ProfileID: run.ProfileID,
+					Status: "COMPLETED", Output: "already synthesized",
+				})
+				Expect(w.DB.Model(&prep).UpdateColumns(map[string]any{
+					"pass2_batch": nil, "pass2_checkpoint": recordingJSON(map[string]string{}),
+				}).Error).To(Succeed())
+			}
+
+			Expect(w.recoverRecordingVideoAnalysis(ctx, loadRun())).To(Succeed())
+			current := loadRun()
+			Expect(current.LeaseToken).To(BeEmpty())
+			Expect(current.LeaseExpiresAt).To(BeNil())
+			Expect(current.FinalizeCheckAt).To(BeNil())
+			Expect(current.DispatchVersion).To(Equal(run.DispatchVersion))
+			if expired {
+				Expect(current.FinalizeExecutionBackend).To(Equal("cloud_tasks"))
+			} else {
+				Expect(current.FinalizeExecutionBackend).To(BeEmpty())
+			}
+			var history db.AnalysisResult
+			Expect(w.DB.Where("profile_id = ? AND session_id = ?", run.ProfileID, run.SessionID).First(&history).Error).To(Succeed())
+			if published {
+				Expect(current.State).To(Equal("COMPLETED"))
+				Expect(history.Status).To(Equal("COMPLETED"))
+				Expect(history.Output).To(Equal("already synthesized"))
+				return
+			}
+			Expect(current.State).To(Equal("FAILED"))
+			Expect(current.FailedStage).To(Equal("analysis"))
+			Expect(history.Status).To(Equal("FAILED"))
+			var stopped db.AnalysisVideoPreparation
+			Expect(w.DB.First(&stopped, prep.ID).Error).To(Succeed())
+			Expect(stopped.Pass2Batch).To(BeEmpty())
+			Expect(string(stopped.Pass2Cleanup)).To(ContainSubstring("files/pass2"))
+			texts, err := pass2CheckpointTexts(stopped.Pass2Checkpoint)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(texts).To(HaveKeyWithValue("window-0", "completed observation"))
+		},
+			Entry("repairs a published result after lease expiry", true, true),
+			Entry("repairs a published result after a missing task", false, true),
+			Entry("requires manual retry after an expired paid claim", true, false),
+			Entry("requires manual retry for a missing unclaimed task", false, false),
+		)
 	})
 })

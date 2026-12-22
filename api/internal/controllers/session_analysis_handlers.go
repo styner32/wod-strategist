@@ -152,7 +152,7 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.profile_key = 'native') AS native_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'cloud_tasks') AS cloud_tasks_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'redis') AS redis_ready,
-		       r.merge_execution_backend, r.pass2_poll_execution_backend,
+		       r.merge_execution_backend, r.pass2_poll_execution_backend, r.finalize_execution_backend,
 		       r.failed_stage AS retry_stage,
 		       av.pass2_batch IS NOT NULL OR av.pass2_cleanup IS NOT NULL AS retry_pending,
 		       r.state = 'FAILED' AND r.manifest_hash <> '' AND (

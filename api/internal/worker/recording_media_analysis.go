@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	recordingSegmentTimeout = 10 * time.Minute
-	recordingPollTimeout    = 3 * time.Minute
+	recordingSegmentTimeout  = 10 * time.Minute
+	recordingPollTimeout     = 3 * time.Minute
+	recordingFinalizeTimeout = 15 * time.Minute
 )
 
 type recordingAnalysisDelivery struct {
@@ -43,7 +44,9 @@ func recordingDelivery(state string) recordingAnalysisDelivery {
 	case recordingSegmentsState:
 		return recordingAnalysisDelivery{TypeRecordingPass2Segment, RecordingPass2QueueName, recordingSegmentTimeout}
 	case recordingFinalizeState:
-		return recordingAnalysisDelivery{TypeRecordingFinalize, RecordingPass2QueueName, 15 * time.Minute}
+		return recordingAnalysisDelivery{TypeRecordingFinalize, RecordingPass2QueueName, recordingFinalizeTimeout}
+	case recordingCloudFinalizeState:
+		return recordingAnalysisDelivery{kind: TypeRecordingFinalize, timeout: recordingFinalizeTimeout}
 	default:
 		return recordingAnalysisDelivery{}
 	}
@@ -60,8 +63,8 @@ func (w *Worker) enqueueRecordingAnalysis(ctx context.Context, p VideoAnalysisPa
 	p.MediaDispatchVersion = run.DispatchVersion
 	p.Pass2WindowIndex = nil
 	id := recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)
-	if run.State == recordingCloudPollState {
-		return w.dispatchCloudPass2Poll(ctx, run, p, id, due)
+	if column, _ := recordingCloudCheck(run); column != "" {
+		return w.dispatchCloudRecordingAnalysis(ctx, run, p, id, due)
 	}
 	if run.State == recordingSegmentsState {
 		plan, err := loadRecordingPass2(prep)
@@ -99,9 +102,8 @@ func (w *Worker) enqueueAnalysisDelivery(p VideoAnalysisPayload, delivery record
 	}
 	queue := recordingBaseQueue(w.QueueClient)
 	task := asynq.NewTask(delivery.kind, data, opts...)
-	// Older plans and previously issued Redis deliveries retain their owner
-	// even if the producer flag changes between two polls.
-	if router, ok := queue.(*RoutingQueueClient); ok && delivery.kind == TypeRecordingPass2Poll {
+	// Redis stages keep their owner across producer flag changes.
+	if router, ok := queue.(*RoutingQueueClient); ok && (delivery.kind == TypeRecordingPass2Poll || delivery.kind == TypeRecordingFinalize) {
 		_, err = router.enqueueFallback(task)
 	} else {
 		_, err = queue.Enqueue(task)
@@ -112,6 +114,13 @@ func (w *Worker) enqueueAnalysisDelivery(p VideoAnalysisPayload, delivery record
 	return err
 }
 
+func recordingAnalysisTerminalUpdates(state string) map[string]any {
+	return map[string]any{
+		"state": state, "lease_token": "", "lease_expires_at": nil,
+		"next_attempt_at": nil, "pass2_poll_check_at": nil, "finalize_check_at": nil,
+	}
+}
+
 // The caller holds the session fence and run row lock. Publication and the
 // final release are separate transactions, so history can already be complete.
 func repairRecordingCompletion(tx *gorm.DB, run db.RecordingMediaRun) (bool, error) {
@@ -119,7 +128,7 @@ func repairRecordingCompletion(tx *gorm.DB, run db.RecordingMediaRun) (bool, err
 	if err := tx.Model(&db.AnalysisResult{}).Where("profile_id = ? AND session_id = ? AND status = ? AND updated_at >= ?", run.ProfileID, run.SessionID, "COMPLETED", run.CreatedAt).Count(&completed).Error; err != nil || completed == 0 {
 		return false, err
 	}
-	return true, tx.Model(&run).Updates(map[string]any{"state": "COMPLETED", "lease_token": "", "lease_expires_at": nil}).Error
+	return true, tx.Model(&run).Updates(recordingAnalysisTerminalUpdates("COMPLETED")).Error
 }
 
 func (w *Worker) failRecordingAnalysisTx(ctx context.Context, tx *gorm.DB, run db.RecordingMediaRun, prepID uint, cause error) error {
@@ -136,10 +145,10 @@ func (w *Worker) failRecordingAnalysisTx(ctx context.Context, tx *gorm.DB, run d
 	if err := detachPass2Batch(tx, prepID); err != nil {
 		return err
 	}
-	return tx.Model(&run).Updates(map[string]any{
-		"state": "FAILED", "failed_stage": "analysis", "safe_error": failed.Output,
-		"lease_token": "", "lease_expires_at": nil, "next_attempt_at": nil, "pass2_poll_check_at": nil,
-	}).Error
+	updates := recordingAnalysisTerminalUpdates("FAILED")
+	updates["failed_stage"] = "analysis"
+	updates["safe_error"] = failed.Output
+	return tx.Model(&run).Updates(updates).Error
 }
 
 func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAnalysisPayload, kind string, cloud bool) error {
@@ -157,7 +166,9 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 		if recordingDelivery(run.State).kind != kind || p.MediaDispatchVersion != run.DispatchVersion {
 			return errRecordingMediaStale
 		}
-		if cloud != (run.State == recordingCloudPollState) || (cloud && run.Pass2PollCheckAt == nil) {
+		column, checkAt := recordingCloudCheck(run)
+		cloudOwned := column != ""
+		if cloud != cloudOwned || (cloud && checkAt == nil) {
 			return errRecordingMediaStale
 		}
 		if run.LeaseToken != "" && run.LeaseExpiresAt != nil && run.LeaseExpiresAt.After(time.Now()) {
@@ -190,7 +201,7 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 			}
 			run.AnalysisAttempts++
 		} else {
-			if len(prep.Pass2Batch) == 0 || (run.State == recordingFinalizeState && run.LeaseToken != "") {
+			if len(prep.Pass2Batch) == 0 || (kind == TypeRecordingFinalize && run.LeaseToken != "") {
 				// A lost finalizer may have issued paid requests. Only an explicit
 				// manual retry can authorize another synthesis.
 				return w.failRecordingAnalysisTx(ctx, tx, run, prep.ID, nil)
@@ -208,11 +219,15 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 			"state": run.State, "lease_token": token, "lease_expires_at": time.Now().UTC().Add(recordingMediaLeaseDuration),
 			"analysis_attempts": run.AnalysisAttempts, "analysis_dispatched": true, "next_attempt_at": nil,
 		}
-		if kind == TypeRecordingPass2Poll {
-			updates["pass2_poll_execution_backend"] = "redis"
-			if cloud {
-				updates["pass2_poll_execution_backend"] = "cloud_tasks"
-			}
+		backend := "redis"
+		if cloud {
+			backend = "cloud_tasks"
+		}
+		switch kind {
+		case TypeRecordingPass2Poll:
+			updates["pass2_poll_execution_backend"] = backend
+		case TypeRecordingFinalize:
+			updates["finalize_execution_backend"] = backend
 		}
 		return tx.Model(&run).Updates(updates).Error
 	}
@@ -250,12 +265,13 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 		run.State = w.nextRecordingStage(run.State, pending.state)
 		run.DispatchVersion++
 		run.Pass2PollCheckAt = nil
+		run.FinalizeCheckAt = nil
 		releaseErr := scoped.withSessionPublication(workCtx, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 			result := tx.Model(&db.RecordingMediaRun{}).
 				Where("id = ? AND lease_token = ? AND dispatch_version = ?", run.ID, token, p.MediaDispatchVersion).
 				Updates(map[string]any{
 					"state": run.State, "lease_token": "", "lease_expires_at": nil,
-					"next_attempt_at": pending.at, "dispatch_version": run.DispatchVersion, "pass2_poll_check_at": nil,
+					"next_attempt_at": pending.at, "dispatch_version": run.DispatchVersion, "pass2_poll_check_at": nil, "finalize_check_at": nil,
 				})
 			if result.Error == nil && result.RowsAffected != 1 {
 				return errRecordingMediaStale
@@ -276,7 +292,7 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 		return nil
 	}
 	// Keep an uncertain committed reservation intact on retriable errors.
-	failed := err != nil && (cloud || run.State == recordingFinalizeState || errors.Is(err, asynq.SkipRetry) || getRetryCount(ctx) >= 3)
+	failed := err != nil && (cloud || kind == TypeRecordingFinalize || errors.Is(err, asynq.SkipRetry) || getRetryCount(ctx) >= 3)
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	persistErr := db.WithSessionAutomaticWork(persistCtx, w.DB, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
@@ -290,14 +306,17 @@ func (w *Worker) handleRecordingVideoAnalysisTask(ctx context.Context, p VideoAn
 			}
 			return w.failRecordingAnalysisTx(persistCtx, tx, current, prep.ID, err)
 		}
-		release := map[string]any{"lease_token": "", "lease_expires_at": nil, "failed_stage": ""}
+		release := map[string]any{"lease_token": "", "lease_expires_at": nil}
 		if err == nil {
-			release["state"] = "COMPLETED"
+			release = recordingAnalysisTerminalUpdates("COMPLETED")
 		}
+		release["failed_stage"] = ""
 		return tx.Model(&current).Updates(release).Error
 	})
 	if errors.Is(persistErr, db.ErrSessionWorkCancelled) {
-		return w.DB.WithContext(persistCtx).Model(&db.RecordingMediaRun{}).Where("id = ? AND lease_token = ?", run.ID, token).Updates(map[string]any{"state": "CANCELLED", "lease_token": "", "lease_expires_at": nil}).Error
+		return w.DB.WithContext(persistCtx).Model(&db.RecordingMediaRun{}).
+			Where("id = ? AND lease_token = ?", run.ID, token).
+			Updates(recordingAnalysisTerminalUpdates("CANCELLED")).Error
 	}
 	if persistErr != nil && !errors.Is(persistErr, gorm.ErrRecordNotFound) {
 		return persistErr
@@ -333,18 +352,20 @@ func (w *Worker) recoverRecordingVideoAnalysis(ctx context.Context, run db.Recor
 	if run.LeaseToken != "" && run.LeaseExpiresAt != nil && run.LeaseExpiresAt.After(time.Now()) {
 		return nil
 	}
-	if run.State == recordingCloudPollState && run.Pass2PollCheckAt != nil && run.Pass2PollCheckAt.After(time.Now()) {
+	column, checkAt := recordingCloudCheck(run)
+	expiredFinalizer := run.State == recordingCloudFinalizeState && run.LeaseToken != ""
+	if checkAt != nil && checkAt.After(time.Now()) && !expiredFinalizer {
 		return nil
 	}
-	if w.QueueInspector == nil && run.State != recordingCloudPollState {
+	if w.QueueInspector == nil && column == "" {
 		return errors.New("analysis recovery requires a queue inspector")
 	}
 	var prep db.AnalysisVideoPreparation
 	if err := w.DB.WithContext(ctx).Where("run_id = ? AND source_generation = ? AND preset_version = ? AND state = ?", run.ID, run.MergedGeneration, RecordingAnalysisPreset, "READY").First(&prep).Error; err != nil {
 		return err
 	}
-	if run.State == recordingCloudPollState {
-		return w.recoverCloudPass2Poll(ctx, run, prep)
+	if column != "" {
+		return w.recoverCloudRecordingAnalysis(ctx, run, prep)
 	}
 	if run.State == recordingSegmentsState {
 		return w.recoverRecordingSegments(ctx, run, prep)

@@ -78,7 +78,7 @@ func main() {
 	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" ||
 		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
 		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
-		cfg.CloudTasksPass2PollQueuePath != "" {
+		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksFinalizeQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
@@ -92,6 +92,7 @@ func main() {
 			HardSubQueuePath:      cfg.CloudTasksHardSubQueuePath,
 			PrepareChunkQueuePath: cfg.CloudTasksPrepareChunkQueuePath,
 			Pass2PollQueuePath:    cfg.CloudTasksPass2PollQueuePath,
+			FinalizeQueuePath:     cfg.CloudTasksFinalizeQueuePath,
 			TargetURL:             cfg.CloudTasksTargetURL,
 			ServiceAccount:        cfg.CloudTasksServiceAccount,
 			Logger:                logger.Log,
@@ -105,6 +106,7 @@ func main() {
 			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
 			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
 			zap.String("pass2_poll_queue_path", cfg.CloudTasksPass2PollQueuePath),
+			zap.String("finalize_queue_path", cfg.CloudTasksFinalizeQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

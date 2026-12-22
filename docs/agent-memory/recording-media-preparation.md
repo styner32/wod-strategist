@@ -37,6 +37,13 @@
 - A null `pass2_poll_check_at` in the cloud poll state permits one CreateTask reservation per dispatch version once the lease is free. After reservation, look up the named task two minutes after the scheduled time. Recheck existing tasks and uncertain lookups after two minutes. A definitive dispatch rejection or a confirmed missing delivery with no active lease requires manual retry. The same run and dispatch version fence HTTP claims and late responses.
 - A busy DB checkout returns HTTP 503 with `Retry-After: 30`. Early HTTP delivery returns 503 with `Retry-After: 10`. The receiver records `pass2_poll_execution_backend` on claim. A manual analysis retry clears this value. Use `LIVE_TEST_PASS2_POLL_BACKEND=cloud_tasks` to require actual poll execution.
 
+## Cloud Tasks for recording v1 finalization
+
+- Apply `000075_recording_cloud_finalize` first. Deploy the API and both worker modes with the existing allowlist. Provision the `video_finalize` queue, task lookup IAM and `CLOUD_TASKS_FINALIZE_QUEUE_PATH`. Verify all three revisions are ready before adding `video:finalize` to `cloud_tasks_enabled_types`. An older binary rejects the new task type at startup. The queue permits one concurrent dispatch and six delivery attempts.
+- The last poll or segment, or a fully reusable plan, selects `FINALIZING` (Redis) or `CLOUD_FINALIZING` (Cloud Tasks) at handoff. The choice is independent of poll routing. Removing the flag changes future handoffs. Keep the queue path, IAM and compatible receivers until all cloud finalizers drain.
+- One named task per dispatch version has a 900-second deadline. A null `finalize_check_at` permits recovery of an unclaimed handoff. Look up uncertain deliveries after two minutes. On a confirmed missing task, rejected dispatch or expired claim, check for a published result before marking analysis failed. Preserve checkpoints for manual retry. An expired claim never authorizes another synthesis.
+- `finalize_execution_backend` identifies the actual claimant. A manual retry clears it and the delivery check. Require `LIVE_TEST_FINALIZE_BACKEND=cloud_tasks` in live replay to verify this path.
+
 ## Cloud Run Jobs for recording v1 merges
 
 - Apply `000070_recording_merge_jobs` before the API and worker rollout. Deploy the API, both worker modes and web. Set `merge_job_image_tag` to a published worker tag (default empty) and apply Terraform with `merge_job_enabled = false`. Once old revisions drain, enable and apply again. Keep the tag current when changing the Job binary. The Cloud Tasks allowlist applies only to the HTTP worker.
