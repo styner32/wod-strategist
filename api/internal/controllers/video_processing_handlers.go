@@ -53,6 +53,9 @@ func (ctl *Controller) Upload(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sessionID, profileID, true) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "direct video upload is paused; please record via the mobile app") {
+		return
+	}
 
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
@@ -141,6 +144,9 @@ func (ctl *Controller) GenerateHighlight(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, req.SessionID, req.ProfileID, true) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "highlight generation is temporarily paused") {
+		return
+	}
 
 	if req.MaxDuration <= 0 {
 		req.MaxDuration = 60
@@ -211,6 +217,9 @@ func (ctl *Controller) VerifyHighlights(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, req.SessionID, 0, true) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "highlight verification is temporarily paused") {
+		return
+	}
 
 	logger.Log.Info("Submit a highlight verification request",
 		zap.String("session_id", req.SessionID))
@@ -273,6 +282,9 @@ func (ctl *Controller) RetryAnalysis(c *gin.Context) {
 		return
 	}
 	if ctl.handleRecordingMediaRetry(c, req.SessionID, req.ProfileID) {
+		return
+	}
+	if !ctl.requireRedisQueue(c, "legacy video analysis retry is paused") {
 		return
 	}
 

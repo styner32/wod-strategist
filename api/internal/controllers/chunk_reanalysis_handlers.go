@@ -114,6 +114,9 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sessionID, target.ProfileID, false) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "chunk re-analysis is temporarily paused") {
+		return
+	}
 
 	req, err := decodeCreateChunkReanalysisRequest(c.Request.Body)
 	if err != nil {
@@ -315,6 +318,9 @@ func (ctl *Controller) CreateBatchChunkReanalysis(c *gin.Context) {
 	}
 
 	if !ctl.assertOwnsSession(c, sessionID) || !ctl.requireSessionProcessing(c, sessionID, 0, false) {
+		return
+	}
+	if !ctl.requireRedisQueue(c, "chunk re-analysis is temporarily paused") {
 		return
 	}
 	req, err := decodeCreateBatchChunkReanalysisRequest(c.Request.Body)

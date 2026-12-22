@@ -15,7 +15,7 @@ import (
 // result. A lost lease cannot publish directly; this path rechecks the sealed
 // run under the parent fence and never replaces a completed analysis.
 func (w *Worker) persistRecordingMediaFailure(ctx context.Context, runID uint) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	cleanup, cancel := recordingCleanupContext(ctx, 10*time.Second)
 	defer cancel()
 	var run db.RecordingMediaRun
 	if err := w.DB.WithContext(cleanup).Where("id = ? AND version = ?", runID, db.RecordingMediaVersion).First(&run).Error; err != nil {

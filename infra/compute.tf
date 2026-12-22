@@ -98,9 +98,12 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "DATABASE_URL"
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
-      env {
-        name  = "REDIS_URL"
-        value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+      dynamic "env" {
+        for_each = var.enable_redis_fallback ? [1] : []
+        content {
+          name  = "REDIS_URL"
+          value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+        }
       }
       env {
         name  = "GEMINI_API_KEY"

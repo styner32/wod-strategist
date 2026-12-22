@@ -400,7 +400,7 @@ func (w *Worker) kickPostMergeRecordingCoordinator(ctx context.Context, runID ui
 }
 
 func finishCloudChunkAnalysis(ctx context.Context, database *gorm.DB, chunk db.RecordingChunk, failed bool) error {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 10*time.Second)
 	defer cancel()
 	err := db.WithSessionAutomaticWork(saveCtx, database, chunk.ProfileID, chunk.SessionID, func(tx *gorm.DB) error {
 		result := observedChunkAnalysis(tx, chunk).UpdateColumns(map[string]any{

@@ -29,15 +29,14 @@ func (w *Worker) RunHardSubRecovery(ctx context.Context) {
 }
 
 func (w *Worker) recoverHardSubs(ctx context.Context) error {
-	var analyses []db.AnalysisResult
 	// Keep the active-state predicate in sync with the partial index in migration 67.
-	if err := w.DB.WithContext(ctx).Select("id, hardsub_processing").
+	// Skip uninspectable legacy Redis pending rows when QueueInspector is absent.
+	query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
+		Select("id, hardsub_processing").
 		Where("hardsub_processing->>'status' IN ('pending', 'running')").
 		Where("(hardsub_processing->>'next_check_at')::timestamptz <= ?", time.Now()).
-		Order("id").Limit(50).Find(&analyses).Error; err != nil {
-		return err
-	}
-	for _, analysis := range analyses {
+		Where("hardsub_processing->>'status' = 'running' OR ? OR hardsub_processing->>'queue_backend' = 'cloud_tasks'", w.QueueInspector != nil)
+	return scanRecoveryPages(ctx, query, func(a db.AnalysisResult) uint { return a.ID }, func(analysis db.AnalysisResult) error {
 		var run HardSubProcessing
 		if err := json.Unmarshal(analysis.HardSubProcessing, &run); err != nil {
 			return err
@@ -59,13 +58,10 @@ func (w *Worker) recoverHardSubs(ctx context.Context) error {
 		}
 		// Queue lookup is outside the transaction. A claim, retry or completion
 		// during that lookup always wins over this observed deadline.
-		query := w.DB.WithContext(ctx).Model(&analysis).
+		saveQuery := w.DB.WithContext(ctx).Model(&analysis).
 			Where("hardsub_processing = ?", analysis.HardSubProcessing)
-		if err := saveHardSubProcessing(query, run); err != nil {
-			return err
-		}
-	}
-	return nil
+		return saveHardSubProcessing(saveQuery, run)
+	})
 }
 
 func (w *Worker) hardSubTaskExists(ctx context.Context, run HardSubProcessing) (bool, error) {

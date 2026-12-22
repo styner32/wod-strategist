@@ -38,6 +38,10 @@ const (
 // because Cloud Tasks service/queue/target configuration is incomplete.
 var ErrCloudTasksConfigIncomplete = errors.New("cloud tasks configuration incomplete")
 
+// ErrRedisQueueDisabled is returned when a legacy Redis-owned task cannot be enqueued
+// because Redis fallback is disabled.
+var ErrRedisQueueDisabled = errors.New("redis fallback queue is disabled")
+
 // CloudTasksTaskEnvelope is the JSON payload wrapped inside a Cloud Tasks HTTP POST body.
 type CloudTasksTaskEnvelope struct {
 	Type           string          `json:"type"`
@@ -190,6 +194,11 @@ func (r *RoutingQueueClient) RoutesToCloudTasks(taskType string) bool {
 // HasCloudTasksQueue reports whether this task type has a queue to drain after rollback.
 func (r *RoutingQueueClient) HasCloudTasksQueue(taskType string) bool {
 	return r != nil && r.queuePaths[taskType] != ""
+}
+
+// HasFallbackQueue reports whether a legacy Redis fallback queue is attached.
+func (r *RoutingQueueClient) HasFallbackQueue() bool {
+	return r != nil && r.fallback != nil
 }
 
 // CloudTaskExists checks the named delivery, including after its producer flag is disabled.
@@ -430,7 +439,7 @@ func (r *RoutingQueueClient) isEnabled(taskType string) bool {
 
 func (r *RoutingQueueClient) enqueueFallback(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	if r.fallback == nil {
-		return nil, errors.New("fallback queue client is nil")
+		return nil, ErrRedisQueueDisabled
 	}
 	return r.fallback.Enqueue(task, opts...)
 }

@@ -157,7 +157,7 @@ func (w *Worker) recoverCloudRecordingAnalysis(ctx context.Context, run db.Recor
 }
 
 func (w *Worker) failCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, prepID uint) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	persistCtx, cancel := recordingCleanupContext(ctx, 10*time.Second)
 	defer cancel()
 	return db.WithSessionAutomaticWork(persistCtx, w.DB, run.ProfileID, run.SessionID, func(tx *gorm.DB) error {
 		var current db.RecordingMediaRun

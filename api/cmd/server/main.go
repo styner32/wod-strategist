@@ -63,19 +63,23 @@ func main() {
 		db.StartPoolStatsReporter(poolCtx, sqlDB, logger.Log, "api", db.PoolStatsReportInterval)
 	}
 
-	// Initialize Redis Connection for Asynq Client
-	redisAddr := cfg.RedisURL
-
-	logger.Log.Info("Redis connection established", zap.String("redis_addr", redisAddr))
-
-	redisOpt := asynq.RedisClientOpt{Addr: redisAddr, DB: 5} // Use DB 5 for Asynq tasks
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
-
-	var queueClient controllers.QueueClient = client
+	// Initialize optional Redis Connection for Asynq Client (omitted in zero-Redis Cloud Tasks mode).
+	// Keep fallbackQueue untyped-nil when disabled so RoutingQueueClient never holds a typed nil.
+	var fallbackQueue worker.QueueClient
+	var queueClient controllers.QueueClient
+	if cfg.RedisURL != "" {
+		redisOpt := asynq.RedisClientOpt{Addr: cfg.RedisURL, DB: 5} // Use DB 5 for Asynq tasks
+		client := asynq.NewClient(redisOpt)
+		defer client.Close()
+		fallbackQueue = client
+		queueClient = client
+		logger.Log.Info("Redis connection established", zap.String("redis_addr", cfg.RedisURL))
+	} else {
+		logger.Log.Info("Starting API without Redis (Cloud Tasks only)")
+	}
 	// The API also reconciles activity review and hardsub deliveries after rollback.
 	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
-		queueClient = worker.NewCloudTasksRouter(context.Background(), client, cfg.Common, logger.Log)
+		queueClient = worker.NewCloudTasksRouter(context.Background(), fallbackQueue, cfg.Common, logger.Log)
 	}
 
 	// Initialize Storage Client
@@ -128,7 +132,7 @@ func main() {
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")
 	}
-	if client == nil {
+	if queueClient == nil {
 		logger.Log.Fatal("Queue client is required")
 	}
 	if storageClient == nil {

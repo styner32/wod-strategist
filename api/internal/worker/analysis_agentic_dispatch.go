@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -48,16 +49,17 @@ func (d *agenticCloudDispatch) reserve(p enrichmentTask, now time.Time) *agentic
 	return &agenticDelivery{task: p, lookup: lookup}
 }
 
-func (w *Worker) publishCloudAgentic(ctx context.Context, delivery agenticDelivery) {
+func (w *Worker) publishCloudAgentic(ctx context.Context, delivery agenticDelivery) error {
 	p := delivery.task
 	id := p.cloudTaskID()
-	if !w.cloudEnrichmentDispatchFailed(ctx, TypeAnalysisEnrichment, id, p, delivery.lookup) {
-		return
+	failed, dispatchErr := w.cloudEnrichmentDispatchFailed(ctx, TypeAnalysisEnrichment, id, p, delivery.lookup)
+	if !failed {
+		return dispatchErr
 	}
 
 	// A late rejection or 404 must not overwrite a claim, cancellation,
 	// subsequent phase or manual rerun that won the race with the RPC.
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 5*time.Second)
 	defer cancel()
 	err := w.DB.WithContext(saveCtx).Transaction(func(tx *gorm.DB) error {
 		var a db.AnalysisResult
@@ -100,6 +102,7 @@ func (w *Worker) publishCloudAgentic(ctx context.Context, delivery agenticDelive
 	if err != nil {
 		w.logger.Error("could not mark enrichment dispatch failed", zap.String("task_id", id), zap.Error(err))
 	}
+	return errors.Join(dispatchErr, err)
 }
 
 func (b *AgenticHighlights) cleanupReady(now time.Time) bool {

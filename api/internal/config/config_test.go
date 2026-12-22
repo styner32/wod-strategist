@@ -176,7 +176,7 @@ var _ = Describe("InitServer", func() {
 		setEnv("JWT_SIGNING_SECRET", "")
 
 		_, err := config.InitServer()
-		Expect(err).To(MatchError("missing required environment variables: DATABASE_URL, REDIS_URL, GCS_BUCKET_NAME, JWT_SIGNING_SECRET"))
+		Expect(err).To(MatchError("missing required environment variables: DATABASE_URL, GCS_BUCKET_NAME, JWT_SIGNING_SECRET"))
 	})
 
 	Context("value validation", func() {
@@ -1228,6 +1228,93 @@ var _ = Describe("InitWorker", func() {
 			Entry("malformed coordinate queue", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
 			Entry("invalid target URL scheme", "CLOUD_TASKS_TARGET_URL", "ftp://worker/tasks", "CLOUD_TASKS_TARGET_URL"),
 			Entry("missing target URL host", "CLOUD_TASKS_TARGET_URL", "/tasks", "CLOUD_TASKS_TARGET_URL"),
+		)
+	})
+
+	Context("zero-Redis mode", func() {
+		setAll14CloudTasks := func() {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES",
+				"activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/hardsub")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/injury")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/prepare-chunk")
+			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/prepare-analysis")
+			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/pass2-poll")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/pass2-segment")
+			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/finalize")
+			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/video-analysis")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/chunk-analysis")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/media-coordinate")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
+		}
+
+		BeforeEach(func() {
+			setEnv("REDIS_URL", "")
+			setEnv("GCS_BUCKET_NAME", "uploads-bucket")
+			setEnv("JWT_SIGNING_SECRET", "test-jwt-signing-secret")
+			setAll14CloudTasks()
+		})
+
+		It("allows InitServer without REDIS_URL when all 14 Cloud Tasks types and target URL are configured", func() {
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.RedisURL).To(BeEmpty())
+			Expect(cfg.CloudTasksEnabledTypes).To(HaveLen(14))
+		})
+
+		It("rejects InitServer without REDIS_URL when a Cloud Tasks type or target URL is missing", func() {
+			setEnv("CLOUD_TASKS_TARGET_URL", "")
+			_, err := config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("CLOUD_TASKS_TARGET_URL")))
+
+			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review")
+			_, err = config.InitServer()
+			Expect(err).To(MatchError(ContainSubstring("REDIS_URL is required unless all Cloud Tasks types are enabled")))
+			Expect(err).To(MatchError(ContainSubstring("injury:analysis")))
+		})
+
+		It("still requires REDIS_URL in asynq worker mode", func() {
+			setEnv("WORKER_MODE", "asynq")
+			_, err := config.InitWorker()
+			Expect(err).To(MatchError("missing required environment variables: REDIS_URL"))
+		})
+
+		It("allows InitWorker in http mode without REDIS_URL or target URL when all 14 types and both media Jobs are enabled", func() {
+			setEnv("WORKER_MODE", "http")
+			setEnv("CLOUD_TASKS_TARGET_URL", "")
+			setEnv("MERGE_JOB_ENABLED", "true")
+			setEnv("MERGE_JOB_NAME", "projects/my-proj/locations/asia-northeast3/jobs/media-merge")
+			setEnv("PREPARE_ANALYSIS_JOB_ENABLED", "true")
+			setEnv("PREPARE_ANALYSIS_JOB_NAME", "projects/my-proj/locations/asia-northeast3/jobs/media-prepare-analysis")
+
+			cfg, err := config.InitWorker()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.RedisURL).To(BeEmpty())
+			Expect(cfg.MergeJobEnabled).To(BeTrue())
+			Expect(cfg.PrepareAnalysisJobEnabled).To(BeTrue())
+		})
+
+		DescribeTable("rejects InitWorker in http mode without REDIS_URL when prerequisites are missing",
+			func(envName, value, substr string) {
+				setEnv("WORKER_MODE", "http")
+				setEnv("MERGE_JOB_ENABLED", "true")
+				setEnv("MERGE_JOB_NAME", "projects/my-proj/locations/asia-northeast3/jobs/media-merge")
+				setEnv("PREPARE_ANALYSIS_JOB_ENABLED", "true")
+				setEnv("PREPARE_ANALYSIS_JOB_NAME", "projects/my-proj/locations/asia-northeast3/jobs/media-prepare-analysis")
+				setEnv(envName, value)
+
+				_, err := config.InitWorker()
+				Expect(err).To(MatchError(ContainSubstring(substr)))
+			},
+			Entry("missing Cloud Tasks type", "CLOUD_TASKS_ENABLED_TYPES", "activity:review", "REDIS_URL is required unless all Cloud Tasks types are enabled"),
+			Entry("merge job disabled", "MERGE_JOB_ENABLED", "false", "MERGE_JOB_ENABLED must be true"),
+			Entry("prepare analysis job disabled", "PREPARE_ANALYSIS_JOB_ENABLED", "false", "PREPARE_ANALYSIS_JOB_ENABLED must be true"),
 		)
 	})
 })

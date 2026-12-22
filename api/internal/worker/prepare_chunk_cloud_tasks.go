@@ -41,7 +41,7 @@ func dispatchCloudChunk(ctx context.Context, database *gorm.DB, queue QueueClien
 		return nil
 	}
 
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 5*time.Second)
 	defer cancel()
 	return errors.Join(err, failCloudChunkDelivery(database.WithContext(saveCtx), p, nil))
 }

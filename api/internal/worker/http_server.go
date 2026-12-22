@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -80,12 +81,51 @@ func (w *Worker) NewHTTPTaskHandler() http.Handler {
 
 func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *asynq.Task) error) http.Handler {
 	mux := http.NewServeMux()
+	// Keep the guard closure-local so Worker value copies never copy atomic state.
+	var recoveryRunning atomic.Bool
 	mux.HandleFunc("/health", func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		writeJSONResponse(rw, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("/internal/recover", func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if w == nil || w.DB == nil {
+			http.Error(rw, "worker not initialized", http.StatusInternalServerError)
+			return
+		}
+		if rq, ok := w.QueueClient.(*RoutingQueueClient); ok {
+			rq.SetTargetURLIfEmpty(deriveTasksTargetURL(r))
+		}
+		if !recoveryRunning.CompareAndSwap(false, true) {
+			writeJSONResponse(rw, http.StatusOK, map[string]string{"status": "already_running"})
+			return
+		}
+		defer recoveryRunning.Store(false)
+
+		sweepCtx, cancel := context.WithTimeout(r.Context(), recoverySweepTimeout)
+		defer cancel()
+		if err := w.withTaskClaim(sweepCtx, true, func(*Worker) error { return nil }); err != nil {
+			if errors.Is(err, errCloudTaskDBBusy) {
+				rw.Header().Set("Retry-After", "30")
+				writeJSONResponse(rw, http.StatusServiceUnavailable, map[string]string{"status": "db_busy"})
+				return
+			}
+			writeJSONResponse(rw, http.StatusInternalServerError, map[string]string{"status": "failed"})
+			return
+		}
+		result := w.RunRecoverySweep(sweepCtx)
+		status := http.StatusOK
+		if result.Status != "ok" {
+			status = http.StatusInternalServerError
+		}
+		writeJSONResponse(rw, status, result)
 	})
 
 	mux.HandleFunc("/tasks", func(rw http.ResponseWriter, r *http.Request) {

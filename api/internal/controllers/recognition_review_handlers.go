@@ -167,6 +167,9 @@ func (ctl *Controller) CreateRecognitionReview(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sid, pid, false) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "오류 진단 기능이 일시 중지되었습니다") {
+		return
+	}
 	req, err := decodeRecognitionRequest(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

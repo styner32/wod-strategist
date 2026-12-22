@@ -29,19 +29,18 @@ func (w *Worker) RunInjuryRecovery(ctx context.Context) {
 }
 
 func (w *Worker) recoverInjuryAnalyses(ctx context.Context) error {
-	var analyses []db.AnalysisResult
 	// Keep the active-state predicate in sync with idx_analysis_results_injury_open (migration 82).
-	if err := w.DB.WithContext(ctx).Select("id, archived_at, injury_processing").
+	// Skip uninspectable legacy Redis pending rows when QueueInspector is absent.
+	query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
+		Select("id, archived_at, injury_processing").
 		Where("injury_processing->>'status' IN ('pending', 'running')").
 		Where("(injury_processing->>'next_check_at')::timestamptz <= ?", time.Now()).
-		Order("id").Limit(50).Find(&analyses).Error; err != nil {
-		return err
-	}
-	for _, analysis := range analyses {
+		Where("archived_at IS NOT NULL OR injury_processing->>'status' = 'running' OR ? OR injury_processing->>'queue_backend' = 'cloud_tasks'", w.QueueInspector != nil)
+	return scanRecoveryPages(ctx, query, func(a db.AnalysisResult) uint { return a.ID }, func(analysis db.AnalysisResult) error {
 		var run InjuryProcessing
 		if err := json.Unmarshal(analysis.InjuryProcessing, &run); err != nil {
 			w.logger.Warn("Skipping unreadable injury_processing state", zap.Uint("analysis_id", analysis.ID), zap.Error(err))
-			continue
+			return nil
 		}
 		run.NextCheckAt = nil
 		switch {
@@ -65,13 +64,10 @@ func (w *Worker) recoverInjuryAnalyses(ctx context.Context) error {
 			run.Status, run.SafeError = "failed", "INJURY_ANALYSIS_TIMEOUT"
 		}
 		// Queue lookup runs outside the transaction; a claim, retry, or completion wins.
-		query := w.DB.WithContext(ctx).Model(&analysis).
+		saveQuery := w.DB.WithContext(ctx).Model(&analysis).
 			Where("injury_processing = ?", analysis.InjuryProcessing)
-		if err := saveInjuryProcessing(query, run); err != nil {
-			return err
-		}
-	}
-	return nil
+		return saveInjuryProcessing(saveQuery, run)
+	})
 }
 
 func (w *Worker) injuryTaskExists(ctx context.Context, run InjuryProcessing) (bool, error) {

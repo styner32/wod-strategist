@@ -36,7 +36,7 @@ func (w *Worker) dispatchCloudSegments(ctx context.Context, run db.RecordingMedi
 			continue
 		}
 		w.logger.Warn("Pass 2 segment dispatch rejected", zap.String("task_id", taskID), zap.Error(err))
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		saveCtx, cancel := recordingCleanupContext(ctx, 10*time.Second)
 		defer cancel()
 		_, err = w.updateSegmentCheck(saveCtx, run, p.AnalysisPreparationID, index, checkAt, time.Time{})
 		return err

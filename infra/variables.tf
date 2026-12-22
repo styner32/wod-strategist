@@ -198,3 +198,10 @@ variable "prepare_analysis_job_enabled" {
   default     = false
   nullable    = false
 }
+
+variable "enable_redis_fallback" {
+  description = "Inject REDIS_URL into api and worker_http. Set to false only after all 14 Cloud Tasks types and both media Jobs are enabled."
+  type        = bool
+  default     = true
+  nullable    = false
+}

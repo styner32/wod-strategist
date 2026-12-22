@@ -67,7 +67,7 @@ func dispatchCloudPrepareAnalysis(ctx context.Context, database *gorm.DB, queue 
 		return nil
 	}
 
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 5*time.Second)
 	defer cancel()
 	_, failErr := failCloudPrepareAnalysisDelivery(database.WithContext(saveCtx), p, &checkAt)
 	return errors.Join(err, failErr)
@@ -153,17 +153,20 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 		return err
 	}
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	var errs []error
 	for _, prep := range due {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		var meta db.RecordingMediaRun
 		if err := w.DB.WithContext(ctx).Select("id, profile_id, session_id").Where("id = ? AND version = ?", prep.RunID, db.RecordingMediaVersion).First(&meta).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				errs = append(errs, err)
+			}
 			continue
 		}
-		if err := db.SessionAutomaticWorkAllowed(ctx, w.DB, meta.ProfileID, meta.SessionID); err != nil {
-			if errors.Is(err, db.ErrSessionWorkCancelled) {
-				_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
-					Where("id = ? AND version = ?", meta.ID, db.RecordingMediaVersion).
-					Updates(recordingAnalysisTerminalUpdates("CANCELLED")).Error
-			}
+		if allowed, err := w.recordingRecoveryAllowed(ctx, meta); !allowed {
+			errs = append(errs, err)
 			continue
 		}
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
@@ -179,21 +182,22 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 			if err := pendingCloudPrepareAnalysis(w.DB.WithContext(ctx), p).
 				Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
 				Update("cloud_task_check_at", nextCheck).Error; err != nil {
-				return err
+				errs = append(errs, err)
 			}
 			continue
 		}
 		parentFailed, err := failCloudPrepareAnalysisDelivery(w.DB.WithContext(ctx), p, prep.CloudTaskCheckAt)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if parentFailed {
 			if err := w.persistRecordingMediaFailure(ctx, prep.RunID); err != nil {
-				w.logger.Warn("Recording failure history publication deferred", zap.Uint("run_id", prep.RunID), zap.Error(err))
+				errs = append(errs, fmt.Errorf("publish failure for run %d: %w", prep.RunID, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // RunPrepareAnalysisJob is the single-execution entry point for oversized analysis encodings.
@@ -303,7 +307,7 @@ func pendingPrepareAnalysisJob(tx *gorm.DB, recording db.RecordingMediaRun, prep
 }
 
 func (w *Worker) failPendingPrepareAnalysisJob(ctx context.Context, recording db.RecordingMediaRun, prep db.AnalysisVideoPreparation, message string) error {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 10*time.Second)
 	defer cancel()
 	var parentFailed bool
 	err := db.WithSessionAutomaticWork(saveCtx, w.DB, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {

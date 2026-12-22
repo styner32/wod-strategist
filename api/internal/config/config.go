@@ -190,7 +190,6 @@ func InitServer() (Server, error) {
 
 	if err := validateRequired(
 		requiredEnv("DATABASE_URL", cfg.DatabaseURL),
-		requiredEnv("REDIS_URL", cfg.RedisURL),
 		requiredEnv("GCS_BUCKET_NAME", cfg.GCSBucketName),
 		requiredEnv("JWT_SIGNING_SECRET", cfg.JWTSigningSecret),
 	); err != nil {
@@ -215,6 +214,7 @@ func InitServer() (Server, error) {
 		dbMaxOpenConnsErr,
 		dbMaxIdleConnsErr,
 		cloudTasksErr,
+		validateZeroRedisCloudTasks(cfg.Common),
 		validateCloudTasksConfig(cfg.Common, false),
 	); err != nil {
 		return Server{}, err
@@ -340,12 +340,15 @@ func InitWorker() (Worker, error) {
 		}
 	}
 
-	if err := validateRequired(
+	requiredEnvs := []required{
 		requiredEnv("DATABASE_URL", cfg.DatabaseURL),
-		requiredEnv("REDIS_URL", cfg.RedisURL),
 		requiredEnv("GCS_BUCKET_NAME", cfg.GCSBucketName),
 		requiredEnv("GEMINI_API_KEY", cfg.GeminiAPIKey),
-	); err != nil {
+	}
+	if workerMode == WorkerModeAsynq {
+		requiredEnvs = append(requiredEnvs, requiredEnv("REDIS_URL", cfg.RedisURL))
+	}
+	if err := validateRequired(requiredEnvs...); err != nil {
 		return Worker{}, err
 	}
 
@@ -370,6 +373,7 @@ func InitWorker() (Worker, error) {
 		workerModeErr,
 		validatePort(cfg.Port),
 		cloudTasksErr,
+		validateZeroRedisWorker(cfg),
 		validateCloudTasksConfig(cfg.Common, cfg.WorkerMode == WorkerModeHTTP),
 	); err != nil {
 		return Worker{}, err
@@ -521,6 +525,9 @@ func validateDatabaseURL(url string) error {
 }
 
 func validateRedisURL(url string) error {
+	if url == "" {
+		return nil
+	}
 	host, port, err := net.SplitHostPort(url)
 	if err != nil {
 		return fmt.Errorf("REDIS_URL must be in host:port format, got %q", url)
@@ -698,16 +705,58 @@ func loadCloudTasksConfig(cfg *Common) error {
 	return err
 }
 
+var allCloudTasksTypes = []string{
+	CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
+	CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
+	CloudTasksTaskGenerateHardSub, CloudTasksTaskInjuryAnalysis, CloudTasksTaskPrepareChunk,
+	CloudTasksTaskPrepareAnalysis,
+	CloudTasksTaskPass2Poll, CloudTasksTaskPass2Segment,
+	CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
+	CloudTasksTaskChunkAnalysis, CloudTasksTaskCoordinate,
+}
+
 func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
-	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, []string{
-		CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
-		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
-		CloudTasksTaskGenerateHardSub, CloudTasksTaskInjuryAnalysis, CloudTasksTaskPrepareChunk,
-		CloudTasksTaskPrepareAnalysis,
-		CloudTasksTaskPass2Poll, CloudTasksTaskPass2Segment,
-		CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
-		CloudTasksTaskChunkAnalysis, CloudTasksTaskCoordinate,
-	})
+	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, allCloudTasksTypes)
+}
+
+func validateZeroRedisCloudTasks(cfg Common) error {
+	if cfg.RedisURL != "" {
+		return nil
+	}
+	var missing []string
+	for _, taskType := range allCloudTasksTypes {
+		if !slices.Contains(cfg.CloudTasksEnabledTypes, taskType) {
+			missing = append(missing, taskType)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("REDIS_URL is required unless all Cloud Tasks types are enabled (missing: %s)", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func validateZeroRedisWorker(cfg Worker) error {
+	if cfg.WorkerMode != WorkerModeHTTP || cfg.RedisURL != "" {
+		return nil
+	}
+	var errs []error
+	if err := validateZeroRedisCloudTasks(cfg.Common); err != nil {
+		errs = append(errs, err)
+	}
+	if !cfg.MergeJobEnabled {
+		errs = append(errs, fmt.Errorf("MERGE_JOB_ENABLED must be true when REDIS_URL is unset in http mode"))
+	}
+	if !cfg.PrepareAnalysisJobEnabled {
+		errs = append(errs, fmt.Errorf("PREPARE_ANALYSIS_JOB_ENABLED must be true when REDIS_URL is unset in http mode"))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(errs))
+	for _, err := range errs {
+		parts = append(parts, err.Error())
+	}
+	return fmt.Errorf("%s", strings.Join(parts, "; "))
 }
 
 func parseTaskListEnv(envName, raw string, defaultTasks, allowedTasks []string) ([]string, error) {

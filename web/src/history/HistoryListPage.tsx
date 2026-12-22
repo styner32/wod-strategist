@@ -671,9 +671,9 @@ export function HistoryListPage() {
           {!archiveView && !missingFilter && (
             <div className="grid gap-3 sm:grid-cols-3 text-left max-w-2xl mx-auto mt-6">
               <div className="rounded-xl border border-border bg-bg-elevated p-4">
-                <p className="text-xs font-semibold text-accent">1. 운동 영상 업로드</p>
+                <p className="text-xs font-semibold text-accent">1. 모바일 앱에서 촬영</p>
                 <p className="mt-1 text-xs text-text-secondary leading-relaxed">
-                  촬영한 운동 영상을 올리고 WOD 정보를 남기세요.
+                  Polar H10 심박 데이터와 함께 모바일 앱에서 운동 영상을 촬영해 업로드하세요.
                 </p>
               </div>
               <div className="rounded-xl border border-border bg-bg-elevated p-4">
@@ -700,12 +700,9 @@ export function HistoryListPage() {
                 전체 기록 보기
               </button>
             ) : (
-              <Link
-                to="/upload"
-                className="inline-flex min-h-11 items-center gap-2 mt-6 bg-accent hover:bg-accent-hover text-white font-semibold rounded-xl px-5 py-2.5 text-sm transition-all duration-200"
-              >
-                운동 영상 업로드
-              </Link>
+              <p className="mt-6 text-xs text-text-muted">
+                모바일 앱에서 Polar H10과 함께 촬영한 운동이 여기에 표시됩니다.
+              </p>
             )
           )}
         </div>

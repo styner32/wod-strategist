@@ -642,6 +642,21 @@ func writeSessionProcessingConflict(c *gin.Context, err error) bool {
 	return true
 }
 
+// requireRedisQueue rejects legacy Redis-only creation endpoints with a
+// non-retryable 409 FEATURE_PAUSED when the API runs without Redis fallback.
+// Call only after auth, ownership, and session archive/cancellation checks,
+// and before creating DB run rows or issuing storage/queue requests.
+func (ctl *Controller) requireRedisQueue(c *gin.Context, message string) bool {
+	if router, ok := ctl.queueClient.(*worker.RoutingQueueClient); ok && !router.HasFallbackQueue() {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":      message,
+			"error_code": "FEATURE_PAUSED",
+		})
+		return false
+	}
+	return true
+}
+
 func lockActiveSession(tx *gorm.DB, sessionID string, profileID uint) error {
 	var row db.AnalysisResult
 	err := tx.Select("id,profile_id,archived_at").Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", sessionID).First(&row).Error

@@ -110,7 +110,7 @@ func pendingMergeJob(tx *gorm.DB, recording db.RecordingMediaRun) *gorm.DB {
 }
 
 func (w *Worker) failPendingMergeJob(ctx context.Context, recording db.RecordingMediaRun, message string) error {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 10*time.Second)
 	defer cancel()
 	var failed bool
 	err := db.WithSessionAutomaticWork(saveCtx, w.DB, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {

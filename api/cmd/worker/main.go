@@ -93,11 +93,24 @@ func runWorker(cfg config.Worker) error {
 		return w.RunPrepareAnalysisJob(ctx, cfg.PrepareAnalysisRunID, cfg.PrepareAnalysisPrepID, cfg.PrepareAnalysisDispatchVersion)
 	}
 
-	// Initialize Redis Connection for Asynq
-	redisAddr := cfg.RedisURL
-	redisOpt := asynq.RedisClientOpt{Addr: redisAddr, DB: 5} // Use DB 5 for Asynq tasks
-
-	logger.Log.Info("Redis connection established", zap.String("redis_addr", redisAddr))
+	// Initialize optional Redis Connection for Asynq (omitted in zero-Redis HTTP mode).
+	// Keep fallbackQueue untyped-nil when disabled so RoutingQueueClient never holds a typed nil.
+	var redisOpt asynq.RedisClientOpt
+	var fallbackQueue worker.QueueClient
+	var queueClient worker.QueueClient
+	var queueInspector *asynq.Inspector
+	if cfg.RedisURL != "" {
+		redisOpt = asynq.RedisClientOpt{Addr: cfg.RedisURL, DB: 5} // Use DB 5 for Asynq tasks
+		logger.Log.Info("Redis connection established", zap.String("redis_addr", cfg.RedisURL))
+		redisQueueClient := asynq.NewClient(redisOpt)
+		defer redisQueueClient.Close()
+		fallbackQueue = redisQueueClient
+		queueClient = redisQueueClient
+		queueInspector = asynq.NewInspector(redisOpt)
+		defer queueInspector.Close()
+	} else {
+		logger.Log.Info("Starting HTTP worker without Redis (Cloud Tasks only)")
+	}
 
 	geminiClient, err := gemini.NewClientWithOptions(context.Background(), logger.Log, gemini.Options{
 		APIKey:             cfg.GeminiAPIKey,
@@ -111,14 +124,9 @@ func runWorker(cfg config.Worker) error {
 		logger.Log.Fatal("Failed to create gemini client", zap.Error(err))
 	}
 
-	// Create the Asynq client for Redis-owned work.
-	redisQueueClient := asynq.NewClient(redisOpt)
-	defer redisQueueClient.Close()
-
-	var queueClient worker.QueueClient = redisQueueClient
 	// The worker also reconciles sensor and hardsub deliveries after rollback.
 	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksSensorQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
-		queueClient = worker.NewCloudTasksRouter(ctx, redisQueueClient, cfg.Common, logger.Log)
+		queueClient = worker.NewCloudTasksRouter(ctx, fallbackQueue, cfg.Common, logger.Log)
 	}
 
 	if dbConn == nil {
@@ -159,8 +167,7 @@ func runWorker(cfg config.Worker) error {
 	if err := w.Validate(); err != nil {
 		logger.Log.Fatal("Worker validation failed", zap.Error(err))
 	}
-	w.QueueInspector = asynq.NewInspector(redisOpt)
-	defer w.QueueInspector.Close()
+	w.QueueInspector = queueInspector
 	w.MediaRunner = media.NewRunner(true, logger.Log)
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
 	w.ChunkFPS = cfg.GeminiChunkFPS

@@ -67,6 +67,9 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sessionID, profileID, false) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "session re-analysis is temporarily paused") {
+		return
+	}
 
 	req, err := decodeCreateSessionReanalysisRequest(c.Request.Body)
 	if err != nil {

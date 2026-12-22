@@ -122,7 +122,7 @@ func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, qu
 		return nil
 	}
 
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	releaseCtx, cancel := recordingCleanupContext(ctx, 5*time.Second)
 	defer cancel()
 	releaseErr := database.WithContext(releaseCtx).Model(&db.RecordingMediaRun{}).
 		Where("id = ? AND coordinate_use_cloud_tasks AND coordinate_seq = ? AND coordinate_lease_token = '' AND coordinate_check_at = ?",
@@ -267,16 +267,13 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 		return err
 	}
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	var errs []error
 	for _, run := range due {
 		if err := ctx.Err(); err != nil {
-			return err
+			return errors.Join(append(errs, err)...)
 		}
-		if err := db.SessionAutomaticWorkAllowed(ctx, w.DB, run.ProfileID, run.SessionID); err != nil {
-			if errors.Is(err, db.ErrSessionWorkCancelled) {
-				_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
-					Where("id = ? AND version = ?", run.ID, db.RecordingMediaVersion).
-					Updates(recordingAnalysisTerminalUpdates("CANCELLED")).Error
-			}
+		if allowed, err := w.recordingRecoveryAllowed(ctx, run); !allowed {
+			errs = append(errs, err)
 			continue
 		}
 		if run.CoordinateLeaseToken != "" {
@@ -288,7 +285,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 					"coordinate_check_at":    nil,
 					"coordinate_dirty":       true,
 				}).Error; err != nil {
-				return err
+				errs = append(errs, err)
 			}
 			continue
 		}
@@ -299,6 +296,9 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 		if lookupErr != nil {
 			w.logger.Warn("Recording coordinate delivery lookup failed",
 				zap.Uint("run_id", run.ID), zap.String("task_id", taskID), zap.Error(lookupErr))
+			if isPermanentCloudTaskLookupError(lookupErr) {
+				errs = append(errs, fmt.Errorf("lookup %s: %w", taskID, lookupErr))
+			}
 		}
 		guard := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
 			Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = '' AND coordinate_check_at = ?",
@@ -306,7 +306,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 		if exists || lookupErr != nil {
 			nextCheck := time.Now().UTC().Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
 			if err := guard.UpdateColumn("coordinate_check_at", nextCheck).Error; err != nil {
-				return err
+				errs = append(errs, err)
 			}
 			continue
 		}
@@ -314,18 +314,18 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 			"coordinate_check_at": nil,
 			"coordinate_dirty":    true,
 		}).Error; err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // maybeMarkCloudCoordinateDirtyForRecovery re-arms an idle Cloud-coordinated run
 // only when recovery sees durable readiness or an aging legacy Redis chunk.
-func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, run db.RecordingMediaRun) {
+func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, run db.RecordingMediaRun) error {
 	now := time.Now().UTC()
 	if !run.CoordinateUseCloudTasks || run.CoordinateDirty || run.CoordinateLeaseToken != "" || run.CoordinateCheckAt != nil || !needsRecordingCoordination(run, now) {
-		return
+		return nil
 	}
 	ready := false
 	switch run.State {
@@ -335,7 +335,7 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 		var occupied int64
 		if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
 			Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
-			return
+			return err
 		}
 		ready = occupied < 2
 	case "WAITING_PREPARATION":
@@ -347,7 +347,7 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 				AND NOT EXISTS (SELECT 1 FROM chunk_media_preparations WHERE run_id = ? AND state IN ('PENDING', 'RUNNING'))
 			)
 		`, run.ID, run.ID, run.ID).Scan(&ready).Error; err != nil {
-			return
+			return err
 		}
 	case "PREPARING_ANALYSIS", "READY_FOR_ANALYSIS", "FAILED":
 		if run.State == "PREPARING_ANALYSIS" && run.MergeJobSlot == 0 {
@@ -357,30 +357,40 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 					run.ID, run.MergedObject, run.MergedGeneration, RecordingAnalysisPreset).
 				Where("backend = ? AND state = 'PENDING' AND lease_token = '' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
 					db.MergeBackendCloudRunJobs, now).
-				Count(&pendingJob).Error; err == nil && pendingJob > 0 {
+				Count(&pendingJob).Error; err != nil {
+				return err
+			}
+			if pendingJob > 0 {
 				var occupied int64
 				if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
-					Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err == nil && occupied < 2 {
+					Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
+					return err
+				}
+				if occupied < 2 {
 					ready = true
 					break
 				}
 			}
 		}
 		if run.State == "PREPARING_ANALYSIS" && run.ActivityDispatched {
-			return
+			return nil
 		}
-		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
+		var err error
+		ready, err = w.postMergeChunksReadyForRecovery(ctx, run, now)
+		if err != nil {
+			return err
+		}
 	}
 	if !ready {
-		return
+		return nil
 	}
-	_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+	return w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
 		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks AND NOT coordinate_dirty AND coordinate_lease_token = '' AND coordinate_check_at IS NULL",
 			run.ID, db.RecordingMediaVersion).
 		UpdateColumn("coordinate_dirty", true).Error
 }
 
-func (w *Worker) postMergeChunksReadyForRecovery(ctx context.Context, run db.RecordingMediaRun, now time.Time) bool {
+func (w *Worker) postMergeChunksReadyForRecovery(ctx context.Context, run db.RecordingMediaRun, now time.Time) (bool, error) {
 	var stats struct {
 		CloudOutstanding bool
 		CloudFailed      bool
@@ -404,15 +414,15 @@ func (w *Worker) postMergeChunksReadyForRecovery(ctx context.Context, run db.Rec
 		FROM recording_chunks c
 		WHERE c.run_id = ?
 	`, run.ID).Scan(&stats).Error; err != nil {
-		return false
+		return false, err
 	}
 	if stats.CloudOutstanding || (run.State == "FAILED" && run.FailedStage != "duration" && stats.CloudFailed) {
-		return false
+		return false, nil
 	}
 	if stats.AllTerminal {
 		// A failed Cloud chunk blocks review. Input readiness wakes the
 		// coordinator to publish the failure with a reusable video.
-		return run.State != "PREPARING_ANALYSIS" || !stats.CloudFailed
+		return run.State != "PREPARING_ANALYSIS" || !stats.CloudFailed, nil
 	}
-	return stats.HasPendingRedis && !run.UpdatedAt.After(now.Add(-recordingCoordinateRecoveryPollInterval))
+	return stats.HasPendingRedis && !run.UpdatedAt.After(now.Add(-recordingCoordinateRecoveryPollInterval)), nil
 }

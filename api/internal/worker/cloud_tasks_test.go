@@ -314,6 +314,12 @@ var _ = Describe("RoutingQueueClient", func() {
 		Expect(fallback.tasks).To(BeEmpty())
 	})
 
+	It("returns ErrRedisQueueDisabled when fallback is nil for non-Cloud-Tasks types", func() {
+		client := NewRoutingQueueClient(nil, nil, CloudTasksConfig{})
+		_, err := client.Enqueue(asynq.NewTask("video:segment", []byte(`{"session_id":"s1"}`)))
+		Expect(err).To(MatchError(ErrRedisQueueDisabled))
+	})
+
 	It("forwards non-enabled task types directly to the Redis fallback without calling Cloud Tasks", func() {
 		calledCT := false
 		svc := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {

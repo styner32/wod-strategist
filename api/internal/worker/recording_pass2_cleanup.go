@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -70,9 +71,9 @@ func (w *Worker) retainPass2CleanupJob(ctx context.Context, p VideoAnalysisPaylo
 
 // Process one detached entry per recovery tick. A transient failure or worker
 // exit leaves the remote identities available after the short cleanup lease.
-func (w *Worker) cleanupStoppedPass2Batches(ctx context.Context) {
+func (w *Worker) cleanupStoppedPass2Batches(ctx context.Context) error {
 	if w.GeminiClient == nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -101,22 +102,20 @@ func (w *Worker) cleanupStoppedPass2Batches(ctx context.Context) {
 		return tx.Model(&entry).Clauses(clause.Returning{Columns: []clause.Column{{Name: "pass2_cleanup"}}}).
 			Where("id = ?", stopped.ID).UpdateColumn("next_attempt_at", time.Now().UTC().Add(time.Minute)).Error
 	})
-	if err != nil {
-		w.logger.Warn("Could not claim stopped Pass 2 batch cleanup", zap.Error(err))
-		return
-	}
-	if stopped.ID == 0 {
-		return
+	if err != nil || stopped.ID == 0 {
+		return err
 	}
 	var pending []pass2BatchState
-	if err := json.Unmarshal(entry.Pass2Cleanup, &pending); err != nil || len(pending) == 0 {
-		w.logger.Warn("Could not decode stopped Pass 2 batch", zap.Uint("preparation_id", stopped.ID), zap.Error(err))
-		return
+	if err := json.Unmarshal(entry.Pass2Cleanup, &pending); err != nil {
+		return fmt.Errorf("decode cleanup for preparation %d: %w", stopped.ID, err)
+	}
+	if len(pending) == 0 {
+		return fmt.Errorf("empty cleanup for preparation %d", stopped.ID)
 	}
 	plan := &pending[0]
 	results, confirmed := w.confirmStoppedPass2Jobs(ctx, plan.Jobs)
 	if !confirmed {
-		return
+		return ctx.Err()
 	}
 	updates := map[string]any{
 		"pass2_cleanup":   gorm.Expr("NULLIF(pass2_cleanup - 0, '[]'::jsonb)"),
@@ -142,21 +141,17 @@ func (w *Worker) cleanupStoppedPass2Batches(ctx context.Context) {
 			Where("profile_id = ? AND session_id = ?", stopped.ProfileID, stopped.SessionID).
 			Where("gemini_file_name = ? OR (gemini_file_uri <> '' AND gemini_file_uri = ?)", upload.FileName, upload.FileURI).
 			Count(&references).Error; err != nil {
-			w.logger.Warn("Could not check Pass 2 upload ownership", zap.Error(err))
-			return
+			return fmt.Errorf("check upload ownership: %w", err)
 		}
 		if references == 0 {
 			if err := w.GeminiClient.DeleteFile(ctx, upload.FileName); !isTerminalBatchCancelError(err) {
-				w.logger.Warn("Could not delete stopped Pass 2 upload", zap.String("session_id", stopped.SessionID), zap.Error(err))
-				return
+				return fmt.Errorf("delete stopped upload for %s: %w", stopped.SessionID, err)
 			}
 		}
 	}
-	if err := w.DB.WithContext(ctx).Model(&db.AnalysisVideoPreparation{}).
+	return w.DB.WithContext(ctx).Model(&db.AnalysisVideoPreparation{}).
 		Where("id = ? AND pass2_cleanup->0 = (?::jsonb)->0", stopped.ID, entry.Pass2Cleanup).
-		UpdateColumns(updates).Error; err != nil {
-		w.logger.Warn("Could not acknowledge Pass 2 batch cleanup", zap.Error(err))
-	}
+		UpdateColumns(updates).Error
 }
 
 // A successful Cancel only acknowledges the request. Keep the cleanup lease

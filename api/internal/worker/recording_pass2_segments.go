@@ -217,6 +217,9 @@ func (w *Worker) recoverRecordingSegments(ctx context.Context, run db.RecordingM
 			}
 			continue
 		}
+		if w.QueueInspector == nil {
+			return errors.New("segment recovery requires a queue inspector")
+		}
 		info, err := w.QueueInspector.GetTaskInfo(RecordingPass2QueueName, segmentTaskID(id, index))
 		if err != nil && !errors.Is(err, asynq.ErrTaskNotFound) && !errors.Is(err, asynq.ErrQueueNotFound) {
 			return err

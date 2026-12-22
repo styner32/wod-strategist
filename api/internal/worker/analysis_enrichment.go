@@ -288,15 +288,15 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 // enqueueRedisEnrichment deduplicates by payload for longer than the task timeout, so
 // recovery passes never pile up copies of queued work. An archived task (crash,
 // timeout) releases its lock when the TTL expires.
-func (w *Worker) enqueueRedisEnrichment(p enrichmentTask) {
+func (w *Worker) enqueueRedisEnrichment(ctx context.Context, p enrichmentTask) error {
 	if w.QueueClient == nil || w.DB == nil {
-		return
+		return nil
 	}
-	ctx := w.DB.Statement.Context
-	if ctx == nil {
-		ctx = context.Background()
+	queue := recordingBaseQueue(w.QueueClient)
+	if router, ok := queue.(*RoutingQueueClient); ok && !router.HasFallbackQueue() {
+		return nil
 	}
-	ctx, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, done := context.WithTimeout(ctx, 5*time.Second)
 	defer done()
 	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var a db.AnalysisResult
@@ -338,7 +338,6 @@ func (w *Worker) enqueueRedisEnrichment(p enrichmentTask) {
 			opts = append(opts, asynq.ProcessIn(delay))
 		}
 		opts = append(opts, asynq.Unique(unique))
-		queue := recordingBaseQueue(w.QueueClient)
 		task := asynq.NewTask(TypeAnalysisEnrichment, raw)
 		// Legacy runs and Redis summaries share this task type even if new
 		// Agentic runs are now routed to Cloud Tasks.
@@ -349,9 +348,13 @@ func (w *Worker) enqueueRedisEnrichment(p enrichmentTask) {
 		_, err := queue.Enqueue(task, opts...)
 		return err
 	})
-	if err != nil && !errors.Is(err, asynq.ErrDuplicateTask) && !errors.Is(err, db.ErrSessionWorkCancelled) && w.logger != nil {
+	if errors.Is(err, asynq.ErrDuplicateTask) || errors.Is(err, db.ErrSessionWorkCancelled) {
+		return nil
+	}
+	if err != nil && w.logger != nil {
 		w.logger.Warn("enrichment scheduling deferred", zap.Error(err))
 	}
+	return err
 }
 
 // Reconciliation only visits rows with an existing outbox; it never backfills
@@ -368,39 +371,54 @@ func (w *Worker) RunEnrichmentRecovery(ctx context.Context) {
 		}
 	}
 }
+
 func (w *Worker) recoverEnrichments(ctx context.Context) {
-	var rows []struct {
-		SessionID      string
-		Status         string
-		SummaryStatus  string
-		AgenticStatus  string
-		CleanupPending bool
+	if err := w.recoverEnrichmentsOnce(ctx); err != nil && ctx.Err() == nil && w.logger != nil {
+		w.logger.Warn("Enrichment recovery failed", zap.Error(err))
 	}
-	if err := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
-		Select("session_id, status, COALESCE(analysis_summary->>'status', '') AS summary_status, COALESCE(agentic_highlight_analysis->>'status', '') AS agentic_status, COALESCE(agentic_highlight_analysis->>'cleanup_pending' = 'true', false) AS cleanup_pending").
-		Where("(" + enrichmentOpenPredicate + ")").Scan(&rows).Error; err != nil {
-		return
+}
+
+func (w *Worker) recoverEnrichmentsOnce(ctx context.Context) error {
+	type candidate struct {
+		ID        uint
+		SessionID string
 	}
-	for _, r := range rows {
-		// Stale state restarts only on a completed analysis, and Agentic state
-		// only while enabled. Skip the rest instead of locking them every pass.
-		restartable := r.Status == "COMPLETED" && (r.SummaryStatus == "stale" || (w.AgenticHighlightsEnabled && r.AgenticStatus == "stale"))
-		if activeEnrichment(r.SummaryStatus) || activeEnrichment(r.AgenticStatus) || r.CleanupPending || restartable {
-			w.reconcileEnrichment(ctx, r.SessionID)
+	// Keep the partial-index predicate. Only restart eligible stale runs, but
+	// retain cleanup work even after a session has been archived or cancelled.
+	query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
+		Select("id, session_id").
+		Where("("+enrichmentOpenPredicate+")").
+		Where(`agentic_highlight_analysis->>'cleanup_pending' = 'true'
+			OR (archived_at IS NULL AND (
+				analysis_summary->>'status' IN ('pending', 'running')
+				OR agentic_highlight_analysis->>'status' IN ('pending', 'preparing', 'running')
+				OR (status = 'COMPLETED' AND automatic_processing_cancelled_at IS NULL AND (
+					analysis_summary->>'status' = 'stale'
+					OR (? AND agentic_highlight_analysis->>'status' = 'stale')
+				))
+			))`, w.AgenticHighlightsEnabled)
+	return scanRecoveryPages(ctx, query, func(row candidate) uint { return row.ID }, func(row candidate) error {
+		err := w.reconcileEnrichment(ctx, row.SessionID)
+		if errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
 		}
-	}
+		return err
+	})
 }
 
 // reconcileEnrichment restarts a stale source at most once per call. The new
 // run is published by one more pass that never restarts, so the reconcile and
 // schedule steps cannot recurse.
-func (w *Worker) reconcileEnrichment(ctx context.Context, sessionID string) {
-	if !w.reconcileEnrichmentOnce(ctx, sessionID) {
-		return
+func (w *Worker) reconcileEnrichment(ctx context.Context, sessionID string) error {
+	restart, err := w.reconcileEnrichmentOnce(ctx, sessionID)
+	if !restart {
+		return err
 	}
-	if _, err := w.scheduleEnrichment(ctx, sessionID, w.AgenticHighlightsEnabled, false); err == nil {
-		w.reconcileEnrichmentOnce(ctx, sessionID)
+	if _, scheduleErr := w.scheduleEnrichment(ctx, sessionID, w.AgenticHighlightsEnabled, false); scheduleErr != nil {
+		return errors.Join(err, scheduleErr)
 	}
+	_, publishErr := w.reconcileEnrichmentOnce(ctx, sessionID)
+	return errors.Join(err, publishErr)
 }
 
 // PublishEnrichmentOutbox enqueues work recorded by PrepareEnrichmentOutbox.
@@ -411,7 +429,7 @@ func (w *Worker) PublishEnrichmentOutbox(ctx context.Context, sessionID string) 
 	}
 }
 
-func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) bool {
+func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) (bool, error) {
 	var redisTasks []enrichmentTask
 	var cloudAgentic *agenticDelivery
 	var cloudSummary AnalysisSummary
@@ -600,18 +618,18 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		if w.logger != nil {
 			w.logger.Warn("enrichment reconciliation deferred", zap.String("session_id", sessionID), zap.Error(err))
 		}
-		return false
+		return false, err
 	}
 	if cloudSummary.CloudTaskID != "" {
-		w.publishCloudSummary(ctx, sessionID, cloudSummary)
+		err = w.publishCloudSummary(ctx, sessionID, cloudSummary)
 	}
 	if cloudAgentic != nil {
-		w.publishCloudAgentic(ctx, *cloudAgentic)
+		err = errors.Join(err, w.publishCloudAgentic(ctx, *cloudAgentic))
 	}
 	for _, task := range redisTasks {
-		w.enqueueRedisEnrichment(task)
+		err = errors.Join(err, w.enqueueRedisEnrichment(ctx, task))
 	}
-	return restart
+	return restart, err
 }
 
 func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentTask, cloudDelivery bool) error {
