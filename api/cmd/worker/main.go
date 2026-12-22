@@ -111,7 +111,7 @@ func runWorker(cfg config.Worker) error {
 		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
 		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
 		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
-		cfg.CloudTasksChunkAnalysisQueuePath != "" {
+		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
@@ -129,6 +129,7 @@ func runWorker(cfg config.Worker) error {
 			FinalizeQueuePath:      cfg.CloudTasksFinalizeQueuePath,
 			VideoAnalysisQueuePath: cfg.CloudTasksVideoAnalysisQueuePath,
 			ChunkAnalysisQueuePath: cfg.CloudTasksChunkAnalysisQueuePath,
+			CoordinateQueuePath:    cfg.CloudTasksCoordinateQueuePath,
 			TargetURL:              cfg.CloudTasksTargetURL,
 			ServiceAccount:         cfg.CloudTasksServiceAccount,
 			Logger:                 logger.Log,
@@ -146,6 +147,7 @@ func runWorker(cfg config.Worker) error {
 			zap.String("finalize_queue_path", cfg.CloudTasksFinalizeQueuePath),
 			zap.String("video_analysis_queue_path", cfg.CloudTasksVideoAnalysisQueuePath),
 			zap.String("chunk_analysis_queue_path", cfg.CloudTasksChunkAnalysisQueuePath),
+			zap.String("coordinate_queue_path", cfg.CloudTasksCoordinateQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 
@@ -210,12 +212,6 @@ func runWorker(cfg config.Worker) error {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
-	if cfg.WorkerMode == config.WorkerModeHTTP {
-		runHTTPWorker(cfg, w, quit)
-		logger.Log.Info("Worker exiting")
-		return nil
-	}
-
 	// Previously routed merges still need the Job client after producer rollback.
 	if cfg.MergeJobName != "" {
 		w.MergeJobClient, err = run.NewService(ctx)
@@ -225,6 +221,13 @@ func runWorker(cfg config.Worker) error {
 		w.MergeJobName = cfg.MergeJobName
 		w.MergeJobEnabled = cfg.MergeJobEnabled
 	}
+
+	if cfg.WorkerMode == config.WorkerModeHTTP {
+		runHTTPWorker(cfg, w, quit)
+		logger.Log.Info("Worker exiting")
+		return nil
+	}
+
 	runAsynqWorker(cfg, redisOpt, w, queueClient, quit)
 	logger.Log.Info("Worker exiting")
 	return nil
@@ -248,6 +251,8 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
 		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
 		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
+		zap.Bool("merge_job_enabled", cfg.MergeJobEnabled),
+		zap.Bool("has_merge_job_name", cfg.MergeJobName != ""),
 	)
 
 	go func() {
@@ -342,6 +347,8 @@ func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.
 		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
 		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
 		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
+		zap.Bool("merge_job_enabled", cfg.MergeJobEnabled),
+		zap.Bool("has_merge_job_name", cfg.MergeJobName != ""),
 	)
 
 	go func() {

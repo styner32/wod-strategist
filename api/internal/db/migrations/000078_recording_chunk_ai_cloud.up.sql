@@ -5,6 +5,7 @@ ALTER TABLE recording_chunks
         CHECK (ai_execution_backend IN ('', 'redis', 'cloud_tasks')),
     ADD COLUMN ai_dispatch_version BIGINT NOT NULL DEFAULT 1 CHECK (ai_dispatch_version > 0),
     ADD COLUMN ai_attempts INTEGER NOT NULL DEFAULT 0 CHECK (ai_attempts >= 0),
+    ADD COLUMN ai_next_attempt_at TIMESTAMPTZ DEFAULT NULL,
     ADD COLUMN ai_check_at TIMESTAMPTZ DEFAULT NULL;
 
 CREATE INDEX recording_chunks_ai_cloud_checks

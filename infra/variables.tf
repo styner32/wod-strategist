@@ -173,7 +173,7 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate, media:prepare_chunk, video:pass2_poll, video:pass2_segment, video:finalize, video:analysis and chunk:analysis-with-session routed to Cloud Tasks. The video:analysis flag covers recording v1 initial analysis and batch submissions. The chunk:analysis-with-session flag covers recording v1 live chunk analysis. Legacy analysis uses Redis Asynq. Empty or none sends new runs to Redis Asynq."
+  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate, media:prepare_chunk, video:pass2_poll, video:pass2_segment, video:finalize, video:analysis, chunk:analysis-with-session and media:coordinate routed to Cloud Tasks. The video:analysis flag covers recording v1 initial analysis and batch submissions. The chunk:analysis-with-session flag covers recording v1 live chunk analysis. The media:coordinate flag covers recording v1 coordination and merge Job launching from worker_http. Legacy analysis uses Redis Asynq. Empty or none sends new runs to Redis Asynq."
   type        = string
   default     = ""
 }

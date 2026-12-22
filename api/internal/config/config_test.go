@@ -281,6 +281,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -342,7 +343,7 @@ var _ = Describe("InitServer", func() {
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
@@ -354,6 +355,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/p/locations/l/queues/finalize")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/video-analysis")
 			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/chunk-analysis")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "projects/p/locations/l/queues/media-coordinate")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 			setEnv(missing, "")
@@ -370,6 +372,7 @@ var _ = Describe("InitServer", func() {
 			Entry("video finalization queue", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("recording analysis queue", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
 			Entry("chunk analysis queue", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
+			Entry("coordinate queue", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
 			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
 		)
@@ -470,6 +473,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "")
 			setEnv(queue, "projects/p/locations/l/queues/recording")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -487,8 +491,10 @@ var _ = Describe("InitServer", func() {
 			Entry("finalizer target URL", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("recording analysis OIDC service account", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("chunk analysis OIDC service account", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("coordinate OIDC service account", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("recording analysis target URL", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("chunk analysis target URL", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
+			Entry("coordinate target URL", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 		)
 
 		DescribeTable("rejects shared recording queues even while draining", func(first, second string) {
@@ -504,6 +510,7 @@ var _ = Describe("InitServer", func() {
 			Entry("poll and finalizer", "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("finalizer and analysis", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
 			Entry("chunk preparation and analysis", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
+			Entry("chunk analysis and coordinate", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -600,7 +607,7 @@ var _ = Describe("InitWorker", func() {
 
 	Context("merge Job dispatch", func() {
 		const job = "projects/my-proj/locations/asia-northeast3/jobs/media-merge"
-		DescribeTable("configures only the Asynq producer", func(mode, flag, path, wantPath string, enabled bool) {
+		DescribeTable("configures both Asynq and HTTP producers", func(mode, flag, path, wantPath string, enabled bool) {
 			setEnv("WORKER_MODE", mode)
 			setEnv("MERGE_JOB_NAME", path)
 			setEnv("MERGE_JOB_ENABLED", flag)
@@ -612,19 +619,23 @@ var _ = Describe("InitWorker", func() {
 			Entry("disabled by default", "", "", "", "", false),
 			Entry("explicit opt-in", "asynq", "true", job, job, true),
 			Entry("draining existing runs", "asynq", "false", job, job, false),
-			Entry("HTTP worker", "http", "true", job, "", false),
+			Entry("HTTP worker opt-in", "http", "true", job, job, true),
+			Entry("HTTP worker draining existing runs", "http", "false", job, job, false),
 		)
 
-		DescribeTable("rejects invalid launch configuration", func(flag, path, key string) {
+		DescribeTable("rejects invalid launch configuration", func(mode, flag, path, key string) {
+			setEnv("WORKER_MODE", mode)
 			setEnv("MERGE_JOB_ENABLED", flag)
 			setEnv("MERGE_JOB_NAME", path)
 			_, err := config.InitWorker()
 			Expect(err).To(MatchError(ContainSubstring(key)))
 		},
-			Entry("missing job", "true", "", "MERGE_JOB_NAME"),
-			Entry("invalid job while draining", "false", "projects/p/locations/l/queues/q", "MERGE_JOB_NAME"),
-			Entry("job with query", "true", job+"?invalid", "MERGE_JOB_NAME"),
-			Entry("invalid flag", "enabled", job, "MERGE_JOB_ENABLED"),
+			Entry("missing job", "asynq", "true", "", "MERGE_JOB_NAME"),
+			Entry("invalid job while draining", "asynq", "false", "projects/p/locations/l/queues/q", "MERGE_JOB_NAME"),
+			Entry("job with query", "asynq", "true", job+"?invalid", "MERGE_JOB_NAME"),
+			Entry("invalid flag", "asynq", "enabled", job, "MERGE_JOB_ENABLED"),
+			Entry("HTTP missing job", "http", "true", "", "MERGE_JOB_NAME"),
+			Entry("HTTP invalid flag", "http", "enabled", job, "MERGE_JOB_ENABLED"),
 		)
 	})
 
@@ -1011,6 +1022,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "")
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -1029,6 +1041,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksFinalizeQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksVideoAnalysisQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksChunkAnalysisQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksCoordinateQueuePath).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
 		})
@@ -1047,7 +1060,7 @@ var _ = Describe("InitWorker", func() {
 		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE , MEDIA:PREPARE_CHUNK , VIDEO:PASS2_POLL , VIDEO:PASS2_SEGMENT , VIDEO:FINALIZE , VIDEO:ANALYSIS , CHUNK:ANALYSIS-WITH-SESSION ")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE , MEDIA:PREPARE_CHUNK , VIDEO:PASS2_POLL , VIDEO:PASS2_SEGMENT , VIDEO:FINALIZE , VIDEO:ANALYSIS , CHUNK:ANALYSIS-WITH-SESSION , MEDIA:COORDINATE ")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
 			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
@@ -1058,6 +1071,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/finalize ")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/video-analysis ")
 			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/chunk-analysis ")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/media-coordinate ")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -1072,6 +1086,7 @@ var _ = Describe("InitWorker", func() {
 				config.CloudTasksTaskGenerateHardSub, config.CloudTasksTaskPrepareChunk,
 				config.CloudTasksTaskPass2Poll, config.CloudTasksTaskPass2Segment,
 				config.CloudTasksTaskFinalize, config.CloudTasksTaskVideoAnalysis, config.CloudTasksTaskChunkAnalysis,
+				config.CloudTasksTaskCoordinate,
 			}))
 			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
 			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
@@ -1083,6 +1098,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.CloudTasksFinalizeQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/finalize"))
 			Expect(cfg.CloudTasksVideoAnalysisQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/video-analysis"))
 			Expect(cfg.CloudTasksChunkAnalysisQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/chunk-analysis"))
+			Expect(cfg.CloudTasksCoordinateQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/media-coordinate"))
 			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -1100,6 +1116,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfgNone.CloudTasksFinalizeQueuePath).To(Equal(cfg.CloudTasksFinalizeQueuePath))
 			Expect(cfgNone.CloudTasksVideoAnalysisQueuePath).To(Equal(cfg.CloudTasksVideoAnalysisQueuePath))
 			Expect(cfgNone.CloudTasksChunkAnalysisQueuePath).To(Equal(cfg.CloudTasksChunkAnalysisQueuePath))
+			Expect(cfgNone.CloudTasksCoordinateQueuePath).To(Equal(cfg.CloudTasksCoordinateQueuePath))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",
@@ -1118,6 +1135,7 @@ var _ = Describe("InitWorker", func() {
 			Entry("malformed finalize queue", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("malformed video analysis queue", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
 			Entry("malformed chunk analysis queue", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
+			Entry("malformed coordinate queue", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "projects/p/queues/q", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
 			Entry("invalid target URL scheme", "CLOUD_TASKS_TARGET_URL", "ftp://worker/tasks", "CLOUD_TASKS_TARGET_URL"),
 			Entry("missing target URL host", "CLOUD_TASKS_TARGET_URL", "/tasks", "CLOUD_TASKS_TARGET_URL"),
 		)

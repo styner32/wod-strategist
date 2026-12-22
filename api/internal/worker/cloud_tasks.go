@@ -59,6 +59,7 @@ type CloudTasksConfig struct {
 	FinalizeQueuePath      string
 	VideoAnalysisQueuePath string
 	ChunkAnalysisQueuePath string
+	CoordinateQueuePath    string
 	TargetURL              string
 	ServiceAccount         string
 	Logger                 *zap.Logger
@@ -83,6 +84,7 @@ type RoutingQueueClient struct {
 	finalizeQueuePath      string
 	videoAnalysisQueuePath string
 	chunkAnalysisQueuePath string
+	coordinateQueuePath    string
 	serviceAccount         string
 	enqueueTimeout         time.Duration
 	logger                 *zap.Logger
@@ -126,6 +128,7 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 		finalizeQueuePath:      strings.TrimSpace(cfg.FinalizeQueuePath),
 		videoAnalysisQueuePath: strings.TrimSpace(cfg.VideoAnalysisQueuePath),
 		chunkAnalysisQueuePath: strings.TrimSpace(cfg.ChunkAnalysisQueuePath),
+		coordinateQueuePath:    strings.TrimSpace(cfg.CoordinateQueuePath),
 		targetURL:              strings.TrimSpace(cfg.TargetURL),
 		serviceAccount:         strings.TrimSpace(cfg.ServiceAccount),
 		enqueueTimeout:         enqueueTimeout,
@@ -165,6 +168,8 @@ func (r *RoutingQueueClient) taskQueuePath(taskType string) string {
 		return r.videoAnalysisQueuePath
 	case TypeChunkAnalysisWithSession:
 		return r.chunkAnalysisQueuePath
+	case TypeCoordinateRecordingMedia:
+		return r.coordinateQueuePath
 	default:
 		return ""
 	}
@@ -241,7 +246,7 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	// Only reserved recording v1 deliveries send these tasks directly to
 	// Cloud Tasks. Legacy uploads and existing Redis plans keep their owner.
 	switch task.Type() {
-	case TypeVideoAnalysis, TypeRecordingPass2Segment, TypeChunkAnalysisWithSession:
+	case TypeVideoAnalysis, TypeRecordingPass2Segment, TypeChunkAnalysisWithSession, TypeCoordinateRecordingMedia:
 		return r.enqueueFallback(task, opts...)
 	default:
 		return r.enqueueCloudTask(task, opts...)

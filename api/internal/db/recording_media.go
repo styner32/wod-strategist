@@ -35,6 +35,12 @@ type RecordingMediaRun struct {
 	Pass2SegmentExecutionBackend  string
 	FinalizeExecutionBackend      string
 	FinalizeCheckAt               *time.Time
+	CoordinateUseCloudTasks       bool
+	CoordinateExecutionBackend    string
+	CoordinateSeq                 int64
+	CoordinateDirty               bool
+	CoordinateLeaseToken          string
+	CoordinateCheckAt             *time.Time
 	MergeJobSlot                  int
 	MergedObject                  string
 	MergedGeneration              int64
@@ -79,6 +85,7 @@ type RecordingChunk struct {
 	AIExecutionBackend string       `gorm:"column:ai_execution_backend"`
 	AIDispatchVersion  int64        `gorm:"column:ai_dispatch_version"`
 	AIAttempts         int          `gorm:"column:ai_attempts"`
+	AINextAttemptAt    *time.Time   `gorm:"column:ai_next_attempt_at"`
 	AICheckAt          *time.Time   `gorm:"column:ai_check_at"`
 	CreatedAt          time.Time
 	UpdatedAt          time.Time

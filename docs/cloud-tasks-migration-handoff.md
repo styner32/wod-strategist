@@ -159,7 +159,7 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 
 | 제안 | 중요도 / 난이도 | 작업과 현재 제한 | 먼저 바꿀 부분과 완료 기준 |
 | --- | --- | --- | --- |
-| 3B | 최상 / 높음 | `media:coordinate` 1분 | DB에서 실행 세대를 선점하고 짧은 HTTP 작업으로 전환. 동시 완료·중복 전달·재기동에도 병합 Job과 후속 분석이 한 번만 시작 |
+| 3B | 최상 / 높음 | `media:coordinate` 1분 | **코드 구현 완료 (배포 전)** — `000079_recording_coordinate_cloud`, `recording_coordinate_cloud.go`, `worker_http`의 `MERGE_JOB_*` 기동(`run_sa` 공유 유지). 배포 순서: `000079` 적용 → `media_coordinate` 큐·`task_lookup`·`worker_http` `MERGE_JOB_*` 프로비저닝 → API/`worker`/`worker_http` 배포 → `cloud_tasks_enabled_types`에 `media:coordinate` 추가. 검증: `LIVE_TEST_COORDINATE_BACKEND=cloud_tasks` 및 `recording_media_runs.coordinate_use_cloud_tasks`, `coordinate_execution_backend`, `coordinate_seq`, `coordinate_dirty`, `coordinate_check_at` 확인. |
 | 3C | 최상 / 높음 | `media:prepare_analysis` 45분 | 작은 파일은 검증 후 원본 재사용, 대형 FFmpeg 인코딩은 별도 Job. 같은 입력으로 재시도 시 저장한 산출물을 재사용 |
 | 3D | 높음 / 중간 | `injury:analysis` 기본 30분 | 부상 정보가 있는 세션에서 최종화 뒤 자동 발생. 실행 식별자와 상태를 영속화하고 완료 영상과 독립적으로 실패·재개 검증 |
 | 4A | 중간 / 중간 | `chunk:debug-reanalysis` 30분 | 단건·일괄 요청을 청크 단위로 선점. 동일 요청 중복 과금 방지, 취소·이전 세대 차단, 일괄 일부 실패만 재개 |

@@ -123,6 +123,9 @@ var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() 
 			ProfileID: 10, SessionID: sessionID, FilePath: "gs://bucket/videos/10/" + sessionID + "/chunk.mp4",
 			EndSecs: 10,
 		}),
+		Entry("recording coordinate", TypeCoordinateRecordingMedia, recordingCoordinateTask{
+			RunID: 1, DispatchVersion: 0, CoordinateSeq: 1,
+		}),
 		Entry("Pass 2 poll", TypeRecordingPass2Poll, recording),
 		Entry("Pass 2 segment", TypeRecordingPass2Segment, segment),
 		Entry("video finalization", TypeRecordingFinalize, recording),
@@ -177,6 +180,7 @@ var _ = Describe("RoutingQueueClient", func() {
 	const finalizeQueue = "projects/p/locations/l/queues/finalize"
 	const videoAnalysisQueue = "projects/p/locations/l/queues/video-analysis"
 	const chunkAnalysisQueue = "projects/p/locations/l/queues/chunk-analysis"
+	const coordinateQueue = "projects/p/locations/l/queues/media-coordinate"
 
 	DescribeTable("creates a named dispatch on its dedicated queue", func(taskType, queue, taskID string) {
 		fullName := queue + "/tasks/" + sanitizeCloudTaskID(taskID)
@@ -211,11 +215,12 @@ var _ = Describe("RoutingQueueClient", func() {
 	segment := recording
 	segment.Pass2WindowIndex = ptr(0)
 	chunk := VideoAnalysisWithSessionPayload{MediaRunID: 4, RecordingChunkID: 8, SourceGeneration: 3, MediaDispatchVersion: 2}
+	coord := recordingCoordinateTask{RunID: 4, DispatchVersion: 2, CoordinateSeq: 5}
 	DescribeTable("keeps recording deadlines, schedules and OIDC targets when draining after rollback", func(taskType, queue string, timeout time.Duration, payload any) {
 		ctx := context.Background()
 		id := recordingAnalysisTaskID(4, 8, 2)
-		scheduled := time.Now().UTC().Add(45 * time.Second).Truncate(time.Second)
 		transport := testhelpers.NewMockTransport()
+		scheduled := time.Now().UTC().Add(45 * time.Second).Truncate(time.Second)
 		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queue + "/tasks").
 			Reply(http.StatusOK).JSON(cloudtasks.Task{})
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
@@ -226,6 +231,7 @@ var _ = Describe("RoutingQueueClient", func() {
 			FinalizeQueuePath:      finalizeQueue,
 			VideoAnalysisQueuePath: videoAnalysisQueue,
 			ChunkAnalysisQueuePath: chunkAnalysisQueue,
+			CoordinateQueuePath:    coordinateQueue,
 			TargetURL:              "https://worker.run.app/tasks",
 			ServiceAccount:         "run-sa@my-proj.iam.gserviceaccount.com",
 		})
@@ -257,6 +263,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		Entry("video finalization", TypeRecordingFinalize, finalizeQueue, 15*time.Minute, recording),
 		Entry("recording analysis", TypeVideoAnalysis, videoAnalysisQueue, 20*time.Minute, recording),
 		Entry("chunk analysis", TypeChunkAnalysisWithSession, chunkAnalysisQueue, 10*time.Minute, chunk),
+		Entry("recording coordinate", TypeCoordinateRecordingMedia, coordinateQueue, time.Minute, coord),
 	)
 
 	DescribeTable("keeps generic analysis and segment enqueues on Asynq when recording routing is enabled", func(kind string, payload any, timeout time.Duration) {
@@ -266,6 +273,7 @@ var _ = Describe("RoutingQueueClient", func() {
 			VideoAnalysisQueuePath: videoAnalysisQueue,
 			ChunkAnalysisQueuePath: chunkAnalysisQueue,
 			Pass2SegmentQueuePath:  pass2SegmentQueue,
+			CoordinateQueuePath:    coordinateQueue,
 		})
 		Expect(client.RoutesToCloudTasks(kind)).To(BeTrue())
 		task := asynq.NewTask(kind, recordingJSON(payload), asynq.Timeout(timeout))
@@ -279,6 +287,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		Entry("existing Redis segment", TypeRecordingPass2Segment, segment, 10*time.Minute),
 		Entry("legacy chunk", TypeChunkAnalysisWithSession, VideoAnalysisWithSessionPayload{SessionID: "WOD-1"}, 30*time.Minute),
 		Entry("existing Redis chunk", TypeChunkAnalysisWithSession, chunk, 30*time.Minute),
+		Entry("existing Redis coordinate", TypeCoordinateRecordingMedia, recordingMediaTask{RunID: 4}, time.Minute),
 	)
 
 	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
@@ -489,6 +498,7 @@ var _ = Describe("CloudTaskExists", func() {
 	const finalizeQueue = "projects/p/locations/l/queues/finalize"
 	const videoAnalysisQueue = "projects/p/locations/l/queues/video-analysis"
 	const chunkAnalysisQueue = "projects/p/locations/l/queues/chunk-analysis"
+	const coordinateQueue = "projects/p/locations/l/queues/media-coordinate"
 
 	DescribeTable("checks the named task on its original queue after routing is disabled", func(taskType, queue string, code int, exists bool) {
 		const taskID = "task:4:retry"

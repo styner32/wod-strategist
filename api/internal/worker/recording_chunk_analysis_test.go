@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -23,6 +25,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
+	"gorm.io/gorm"
 )
 
 var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, func() {
@@ -512,7 +515,7 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		testhelpers.CreateChunkAnalysisResult(w.DB, &db.ChunkAnalysisResult{
 			ProfileID: run.ProfileID, SessionID: run.SessionID, FilePath: chunk.SourceURI, Status: "COMPLETED",
 		})
-		_, retried, err := w.scheduleCloudChunkAnalysisRetry(ctx, chunk)
+		_, retried, err := w.scheduleCloudChunkAnalysisRetry(ctx, chunk, time.Now().UTC().Add(15*time.Second))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(retried).To(BeFalse())
 		Expect(finishCloudChunkAnalysis(ctx, w.DB, chunk, true)).To(Succeed())
@@ -592,5 +595,336 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		rows := results()
 		Expect(rows).To(HaveLen(1))
 		Expect(rows[0].Status).To(Equal("COMPLETED"))
+	})
+
+	It("retries blank and empty-candidate Gemini responses, fails on exhaustion, and skips explicit blocks", func() {
+		mockChunkResp := func(body map[string]any) {
+			transport.New(testhelpers.GCSBaseURL).Get(downloadPath).Reply(http.StatusOK).Body([]byte{0})
+			mockGeminiFileUpload(transport, "files/mock-chunk", "")
+			transport.New(testGeminiBaseURL).
+				Post("/v1beta/models/" + gemini.DefaultLightModel + ":generateContent").
+				Reply(http.StatusOK).JSON(body)
+			mockGeminiFileDelete(transport, "files/mock-chunk")
+		}
+		expectRetryCreate := func(version int64) {
+			taskID := fmt.Sprintf("recording:%d:chunk-ai:%d:v%d", run.ID, chunk.ID, version)
+			transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queuePath + "/tasks").
+				MatchBodyContains(sanitizeCloudTaskID(taskID)).Reply(http.StatusOK).BodyString("{}")
+		}
+		decodeEnv := func(reqIdx int) CloudTasksTaskEnvelope {
+			var req cloudtasks.CreateTaskRequest
+			Expect(json.Unmarshal(transport.Requests()[reqIdx].Body, &req)).To(Succeed())
+			body, err := base64.StdEncoding.DecodeString(req.Task.HttpRequest.Body)
+			Expect(err).NotTo(HaveOccurred())
+			var env CloudTasksTaskEnvelope
+			Expect(json.Unmarshal(body, &env)).To(Succeed())
+			return env
+		}
+
+		// Whitespace response retries and completes on attempt 2.
+		env1 := dispatch()
+		mockChunkResp(map[string]any{
+			"candidates": []map[string]any{{"finishReason": "STOP", "content": map[string]any{"parts": []map[string]any{{"text": "   "}}}}},
+		})
+		expectRetryCreate(chunk.AIDispatchVersion + 1)
+		post(env1, "0")
+		env2 := decodeEnv(len(transport.Requests()) - 1)
+		Expect(results()).To(BeEmpty())
+
+		mockAnalysis()
+		post(env2, "0")
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("COMPLETED"))
+		Expect(load().AIAttempts).To(Equal(2))
+
+		// Reset to test 3 consecutive empty-candidate responses exhausting budget.
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.ChunkAnalysisResult{}).Error).To(Succeed())
+		chunk.AIDispatchVersion = 10
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": nil, "ai_attempts": 0, "ai_dispatch_version": chunk.AIDispatchVersion,
+		}).Error).To(Succeed())
+		transport.Reset()
+		env := dispatch()
+		for i := 1; i <= 2; i++ {
+			mockChunkResp(map[string]any{"candidates": []map[string]any{}})
+			expectRetryCreate(chunk.AIDispatchVersion + int64(i))
+			post(env, "0")
+			env = decodeEnv(len(transport.Requests()) - 1)
+		}
+		mockChunkResp(map[string]any{"candidates": []map[string]any{}})
+		post(env, "0")
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("FAILED"))
+		Expect(load().AIAttempts).To(Equal(3))
+
+		// Explicit safety block fails immediately on attempt 1.
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.ChunkAnalysisResult{}).Error).To(Succeed())
+		chunk.AIDispatchVersion = 20
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": nil, "ai_attempts": 0, "ai_dispatch_version": chunk.AIDispatchVersion,
+		}).Error).To(Succeed())
+		transport.Reset()
+		blockedEnv := dispatch()
+		mockChunkResp(map[string]any{"promptFeedback": map[string]any{"blockReason": "SAFETY"}})
+		post(blockedEnv, "0")
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("FAILED"))
+		Expect(load().AIAttempts).To(Equal(1))
+		Expect(load().AIDispatchVersion).To(Equal(int64(20)))
+	})
+
+	It("retries transient DB persist errors locally without re-calling the model and never retries uncertain paid loss", func() {
+		origDelays := chunkPersistRetryDelays
+		chunkPersistRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+		DeferCleanup(func() { chunkPersistRetryDelays = origDelays })
+
+		const cbName = "test:chunk_persist_inject"
+		var failTable string
+		var failRemaining int
+		Expect(w.DB.Callback().Create().Before("gorm:create").Register(cbName, func(tx *gorm.DB) {
+			if tx.Statement.Table == failTable && failRemaining > 0 {
+				failRemaining--
+				_ = tx.AddError(io.ErrUnexpectedEOF)
+			}
+		})).To(Succeed())
+		const updCbName = "test:chunk_session_update_inject"
+		var failUpdateTable string
+		var failUpdateRemaining int
+		Expect(w.DB.Callback().Update().Before("gorm:update").Register(updCbName, func(tx *gorm.DB) {
+			if tx.Statement.Table == failUpdateTable && failUpdateRemaining > 0 {
+				failUpdateRemaining--
+				_ = tx.AddError(io.ErrUnexpectedEOF)
+			}
+		})).To(Succeed())
+		DeferCleanup(func() {
+			_ = w.DB.Callback().Create().Remove(cbName)
+			_ = w.DB.Callback().Update().Remove(updCbName)
+		})
+
+		countGenerateContent := func() int {
+			count := 0
+			for _, req := range transport.Requests() {
+				if strings.Contains(req.URL, "/v1beta/models/"+gemini.DefaultLightModel+":generateContent") {
+					count++
+				}
+			}
+			return count
+		}
+
+		// Case 1: first INSERT fails with io.ErrUnexpectedEOF -> local retry succeeds with 1 model call.
+		env1 := dispatch()
+		mockAnalysis()
+		failTable, failRemaining = "chunk_analysis_results", 1
+		post(env1, "0")
+		Expect(countGenerateContent()).To(Equal(1))
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("COMPLETED"))
+		Expect(load().AIAttempts).To(Equal(1))
+		Expect(load().AIDispatchVersion).To(Equal(chunk.AIDispatchVersion))
+
+		// Case 2: COMPLETED row committed, then session refresh hits persistent EOF -> keeps COMPLETED & usage, 1 model call.
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.ChunkAnalysisResult{}).Error).To(Succeed())
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.TokenUsage{}).Error).To(Succeed())
+		chunk.AIDispatchVersion = 10
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": nil, "ai_attempts": 0, "ai_dispatch_version": chunk.AIDispatchVersion,
+		}).Error).To(Succeed())
+		transport.Reset()
+		env2 := dispatch()
+		mockAnalysis()
+		failUpdateTable, failUpdateRemaining = "sessions", 3
+		post(env2, "0")
+		failUpdateTable, failUpdateRemaining = "", 0
+		Expect(countGenerateContent()).To(Equal(1))
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("COMPLETED"))
+		var usages int64
+		Expect(w.DB.Model(&db.TokenUsage{}).Where("session_id = ?", run.SessionID).Count(&usages).Error).To(Succeed())
+		Expect(usages).To(Equal(int64(1)))
+
+		// Case 3: all 3 local INSERT attempts fail -> 1 model call, chunk marked FAILED for manual retry.
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.ChunkAnalysisResult{}).Error).To(Succeed())
+		chunk.AIDispatchVersion = 20
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": nil, "ai_attempts": 0, "ai_dispatch_version": chunk.AIDispatchVersion,
+		}).Error).To(Succeed())
+		transport.Reset()
+		env3 := dispatch()
+		mockAnalysis()
+		failTable, failRemaining = "chunk_analysis_results", 3
+		post(env3, "0")
+		failTable, failRemaining = "", 0
+		Expect(countGenerateContent()).To(Equal(1))
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("FAILED"))
+		Expect(load().AIAttempts).To(Equal(1))
+		Expect(load().AIDispatchVersion).To(Equal(int64(20)))
+
+		// Case 4: uncertain in-flight model EOF -> 1 model call, manual retry without auto re-call.
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.ChunkAnalysisResult{}).Error).To(Succeed())
+		chunk.AIDispatchVersion = 30
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": nil, "ai_attempts": 0, "ai_dispatch_version": chunk.AIDispatchVersion,
+		}).Error).To(Succeed())
+		transport.Reset()
+		env4 := dispatch()
+		origGemini := w.GeminiClient
+		eofCalls := 0
+		w.GeminiClient = newTestGeminiClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, ":generateContent") {
+				eofCalls++
+				return nil, io.ErrUnexpectedEOF
+			}
+			return transport.RoundTrip(req)
+		}))
+		DeferCleanup(func() { w.GeminiClient = origGemini })
+		transport.New(testhelpers.GCSBaseURL).Get(downloadPath).Reply(http.StatusOK).Body([]byte{0})
+		mockGeminiFileUpload(transport, "files/mock-chunk", "")
+		mockGeminiFileDelete(transport, "files/mock-chunk")
+		post(env4, "0")
+		w.GeminiClient = origGemini
+		Expect(eofCalls).To(Equal(1))
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("FAILED"))
+		Expect(load().AIAttempts).To(Equal(1))
+		Expect(load().AIDispatchVersion).To(Equal(int64(30)))
+	})
+
+	It("persists retry schedule time across recovery and respects Gemini Retry-After bounds", func() {
+		// Retry-After: 60s overrides 15s base delay; persisted ai_next_attempt_at survives restart.
+		Expect(cloudChunkAnalysisRetryDelay(1, &gemini.RetryAfterError{RetryAfter: 5 * time.Second})).To(Equal(15 * time.Second))
+		Expect(cloudChunkAnalysisRetryDelay(1, &gemini.RetryAfterError{RetryAfter: 60 * time.Second})).To(Equal(60 * time.Second))
+		Expect(cloudChunkAnalysisRetryDelay(1, &gemini.RetryAfterError{RetryAfter: time.Hour})).To(Equal(chunkAnalysisMaxRetryAfter))
+		Expect(cloudChunkAnalysisRetryDelay(2, errors.New("plain"))).To(Equal(30 * time.Second))
+
+		expires := time.Now().UTC().Add(chunkAnalysisTimeout).Truncate(time.Microsecond)
+		chunk.AIExecutionBackend = "cloud_tasks"
+		chunk.AIAttempts = 1
+		chunk.AICheckAt = &expires
+		chunk.AIDispatched = true
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": true, "ai_execution_backend": "cloud_tasks", "ai_attempts": 1, "ai_check_at": expires,
+		}).Error).To(Succeed())
+
+		retryAt := time.Now().UTC().Add(60 * time.Second).Truncate(time.Microsecond)
+		next, retried, err := w.scheduleCloudChunkAnalysisRetry(ctx, chunk, retryAt)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retried).To(BeTrue())
+		Expect(next.AINextAttemptAt).To(HaveValue(BeTemporally("==", retryAt)))
+
+		// Recovery dispatches with the persisted future ScheduleTime.
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queuePath + "/tasks").
+			Reply(http.StatusOK).BodyString("{}")
+		kick()
+		kick() // duplicate kick cannot reserve the same version twice
+		Expect(transport.Requests()).To(HaveLen(1))
+		var req cloudtasks.CreateTaskRequest
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &req)).To(Succeed())
+		Expect(req.Task.ScheduleTime).NotTo(BeEmpty())
+		scheduled, err := time.Parse(time.RFC3339Nano, req.Task.ScheduleTime)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(scheduled).To(BeTemporally("==", retryAt))
+
+		// Past ai_next_attempt_at omits ScheduleTime (does not re-add delay).
+		transport.Reset()
+		past := time.Now().UTC().Add(-30 * time.Second).Truncate(time.Microsecond)
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": past, "ai_dispatch_version": next.AIDispatchVersion + 1,
+		}).Error).To(Succeed())
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/" + queuePath + "/tasks").
+			Reply(http.StatusOK).BodyString("{}")
+		kick()
+		Expect(transport.Requests()).To(HaveLen(1))
+		req = cloudtasks.CreateTaskRequest{}
+		Expect(json.Unmarshal(transport.Requests()[0].Body, &req)).To(Succeed())
+		Expect(req.Task.ScheduleTime).To(BeEmpty())
+	})
+
+	It("closes unclaimed retry chunks on overlong duration without stranding or calling the model", func() {
+		env := dispatch()
+		run.State = "MERGED"
+		run.Manifest = recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}})
+		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
+		run.MergedGeneration = 19
+		run.Intervals = recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 5460}})
+		run.Payload = recordingJSON(VideoAnalysisPayload{SessionID: run.SessionID, ProfileID: run.ProfileID})
+		Expect(w.DB.Save(&run).Error).To(Succeed())
+
+		// Overlong fence closes the already-reserved unclaimed chunk and skips model call.
+		transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/" + bucket + "/o/" + run.MergedObject).
+			Reply(http.StatusOK).JSON(map[string]any{"name": run.MergedObject, "bucket": bucket, "generation": "19"})
+		Expect(w.coordinateRecordingAnalysis(ctx, run)).To(Succeed())
+		post(env, "0")
+		Expect(load().AICheckAt).To(BeNil())
+		Expect(load().AIDispatched).To(BeTrue())
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("FAILED"))
+		Expect(w.DB.First(&run, run.ID).Error).To(Succeed())
+		Expect(run.State).To(Equal("FAILED"))
+		Expect(run.FailedStage).To(Equal("duration"))
+		Expect(run.ActivityDispatched).To(BeTrue())
+		// No paid Gemini request was made.
+		for _, req := range transport.Requests() {
+			Expect(req.URL).NotTo(ContainSubstring(":generateContent"))
+		}
+
+		// Also verify unissued retry chunk (ai_dispatched=false) is closed immediately by duration fence.
+		Expect(w.DB.Where("session_id = ?", run.SessionID).Delete(&db.ChunkAnalysisResult{}).Error).To(Succeed())
+		Expect(w.DB.Model(&run).Updates(map[string]any{"state": "MERGED", "failed_stage": "", "activity_dispatched": false}).Error).To(Succeed())
+		Expect(w.DB.Model(&chunk).Updates(map[string]any{
+			"ai_dispatched": false, "ai_execution_backend": "", "ai_check_at": nil,
+			"ai_next_attempt_at": time.Now().UTC().Add(time.Minute), "ai_dispatch_version": chunk.AIDispatchVersion + 1,
+		}).Error).To(Succeed())
+		transport.Reset()
+		transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/" + bucket + "/o/" + run.MergedObject).
+			Reply(http.StatusOK).JSON(map[string]any{"name": run.MergedObject, "bucket": bucket, "generation": "19"})
+		Expect(w.coordinateRecordingAnalysis(ctx, run)).To(Succeed())
+		Expect(load().AIDispatched).To(BeTrue())
+		Expect(load().AINextAttemptAt).To(BeNil())
+		Expect(results()).To(HaveLen(1))
+		Expect(results()[0].Status).To(Equal("FAILED"))
+		Expect(w.DB.First(&run, run.ID).Error).To(Succeed())
+		Expect(run.ActivityDispatched).To(BeTrue())
+	})
+
+	It("does not spin recovery on compound analysis_preparation and chunk_analysis failure until prep succeeds", func() {
+		run.State = "FAILED"
+		run.FailedStage = "analysis_preparation"
+		run.Manifest = recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}})
+		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
+		run.MergedGeneration = 21
+		run.Intervals = recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 10}})
+		run.Payload = recordingJSON(VideoAnalysisPayload{SessionID: run.SessionID, ProfileID: run.ProfileID})
+		Expect(w.DB.Save(&run).Error).To(Succeed())
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_dispatched": true, "ai_execution_backend": "cloud_tasks", "ai_check_at": nil,
+		}).Error).To(Succeed())
+		testhelpers.CreateChunkAnalysisResult(w.DB, &db.ChunkAnalysisResult{
+			ProfileID: run.ProfileID, SessionID: run.SessionID, FilePath: chunk.SourceURI, Status: "FAILED",
+		})
+		testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
+			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: 21, PresetVersion: RecordingAnalysisPreset, State: "FAILED",
+		})
+
+		w.recoverRecordingMedia(ctx)
+		kick()
+		pending, err := w.QueueInspector.ListPendingTasks("default")
+		if !errors.Is(err, asynq.ErrQueueNotFound) {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(BeEmpty())
+		}
+
+		// Once analysis preparation becomes READY, coordinator surfaces failed_stage=chunk_analysis.
+		Expect(w.DB.Model(&run).Updates(map[string]any{"state": "READY_FOR_ANALYSIS", "failed_stage": ""}).Error).To(Succeed())
+		Expect(w.coordinateRecordingAnalysis(ctx, run)).To(Succeed())
+		Expect(w.DB.First(&run, run.ID).Error).To(Succeed())
+		Expect(run.State).To(Equal("FAILED"))
+		Expect(run.FailedStage).To(Equal("chunk_analysis"))
 	})
 })

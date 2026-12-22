@@ -49,6 +49,7 @@ const (
 	CloudTasksTaskFinalize           = "video:finalize"
 	CloudTasksTaskVideoAnalysis      = "video:analysis"
 	CloudTasksTaskChunkAnalysis      = "chunk:analysis-with-session"
+	CloudTasksTaskCoordinate         = "media:coordinate"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -83,6 +84,7 @@ type Common struct {
 	CloudTasksFinalizeQueuePath      string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
 	CloudTasksVideoAnalysisQueuePath string   // CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH — recording v1 analysis and batch submission
 	CloudTasksChunkAnalysisQueuePath string   // CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH — recording v1 live chunk analysis
+	CloudTasksCoordinateQueuePath    string   // CLOUD_TASKS_COORDINATE_QUEUE_PATH — recording v1 coordination
 	CloudTasksTargetURL              string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
 	CloudTasksServiceAccount         string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
@@ -167,6 +169,7 @@ func InitServer() (Server, error) {
 			CloudTasksFinalizeQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
 			CloudTasksVideoAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH")),
 			CloudTasksChunkAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH")),
+			CloudTasksCoordinateQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_COORDINATE_QUEUE_PATH")),
 			CloudTasksTargetURL:              cloudTasksTargetURL,
 			CloudTasksServiceAccount:         cloudTasksServiceAccount,
 		},
@@ -310,6 +313,7 @@ func InitWorker() (Worker, error) {
 			CloudTasksFinalizeQueuePath:      strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH")),
 			CloudTasksVideoAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH")),
 			CloudTasksChunkAnalysisQueuePath: strings.TrimSpace(os.Getenv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH")),
+			CloudTasksCoordinateQueuePath:    strings.TrimSpace(os.Getenv("CLOUD_TASKS_COORDINATE_QUEUE_PATH")),
 			CloudTasksTargetURL:              cloudTasksTargetURL,
 			CloudTasksServiceAccount:         cloudTasksServiceAccount,
 		},
@@ -331,7 +335,7 @@ func InitWorker() (Worker, error) {
 		Port:                           port,
 	}
 
-	if workerMode == WorkerModeAsynq {
+	if workerMode == WorkerModeAsynq || workerMode == WorkerModeHTTP {
 		cfg.MergeJobName = strings.TrimSpace(os.Getenv("MERGE_JOB_NAME"))
 		switch strings.ToLower(strings.TrimSpace(os.Getenv("MERGE_JOB_ENABLED"))) {
 		case "true":
@@ -648,7 +652,8 @@ func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
 		CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
 		CloudTasksTaskGenerateHardSub, CloudTasksTaskPrepareChunk,
 		CloudTasksTaskPass2Poll, CloudTasksTaskPass2Segment,
-		CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis, CloudTasksTaskChunkAnalysis,
+		CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
+		CloudTasksTaskChunkAnalysis, CloudTasksTaskCoordinate,
 	})
 }
 
@@ -723,6 +728,7 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		{CloudTasksTaskFinalize, "CLOUD_TASKS_FINALIZE_QUEUE_PATH", cfg.CloudTasksFinalizeQueuePath},
 		{CloudTasksTaskVideoAnalysis, "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", cfg.CloudTasksVideoAnalysisQueuePath},
 		{CloudTasksTaskChunkAnalysis, "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", cfg.CloudTasksChunkAnalysisQueuePath},
+		{CloudTasksTaskCoordinate, "CLOUD_TASKS_COORDINATE_QUEUE_PATH", cfg.CloudTasksCoordinateQueuePath},
 	}
 	seen := make(map[string]string, len(queues))
 	for _, queue := range queues {
@@ -745,7 +751,7 @@ func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
 		cfg.CloudTasksEnrichmentQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
 		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
 		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
-		cfg.CloudTasksChunkAnalysisQueuePath != "" {
+		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != "" {
 		if cfg.CloudTasksServiceAccount == "" {
 			return fmt.Errorf("CLOUD_TASKS_SERVICE_ACCOUNT is required for OIDC dispatch")
 		}

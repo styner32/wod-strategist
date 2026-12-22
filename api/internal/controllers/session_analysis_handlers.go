@@ -154,12 +154,14 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'redis') AS redis_ready,
 		       (SELECT COUNT(*) FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_execution_backend = 'cloud_tasks') AS ai_cloud_tasks,
 		       (SELECT COUNT(*) FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_execution_backend = 'redis') AS ai_redis,
+		       r.coordinate_execution_backend,
 		       r.merge_execution_backend, r.video_analysis_execution_backend,
 		       r.pass2_poll_execution_backend, r.pass2_segment_execution_backend, r.finalize_execution_backend,
 		       r.failed_stage AS retry_stage,
 		       av.pass2_batch IS NOT NULL OR av.pass2_cleanup IS NOT NULL AS retry_pending,
 		       r.state = 'FAILED' AND r.manifest_hash <> '' AND (
 		           (r.failed_stage = 'chunk_preparation' AND BOOL_OR(p.use_cloud_tasks AND p.state = 'FAILED'))
+		           OR (r.failed_stage = 'analysis_preparation' AND r.merged_generation > 0)
 		           OR (r.failed_stage = 'merge' AND r.merge_backend = ?)
 		           OR (r.failed_stage = 'analysis' AND av.id IS NOT NULL)
 		           OR (r.failed_stage = 'chunk_analysis' AND av.id IS NOT NULL AND NOT r.analysis_dispatched

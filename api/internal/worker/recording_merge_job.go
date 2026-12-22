@@ -42,7 +42,7 @@ func (w *Worker) dispatchMergeJob(ctx context.Context, recording db.RecordingMed
 	}
 
 	var reserved bool
-	err := db.WithSessionAutomaticWork(ctx, w.DB, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {
+	err := w.withSessionPublication(ctx, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {
 		// Serialize just the slot selection across profiles. The HTTP call is
 		// outside this transaction and the partial unique index fences old writers.
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('media:merge:slots', 0))").Error; err != nil {
@@ -117,6 +117,7 @@ func (w *Worker) failPendingMergeJob(ctx context.Context, recording db.Recording
 		result := pendingMergeJob(tx, recording).Updates(map[string]any{
 			"state": "FAILED", "failed_stage": "merge", "safe_error": message,
 			"merge_job_slot": 0, "next_attempt_at": nil, "dispatch_version": gorm.Expr("dispatch_version + 1"),
+			"coordinate_dirty": false,
 		})
 		failed = result.RowsAffected == 1
 		return result.Error

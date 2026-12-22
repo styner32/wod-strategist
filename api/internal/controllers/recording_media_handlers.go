@@ -585,8 +585,8 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 					}
 				}
 			}
-			// Only retry-analysis may authorize another paid analysis attempt.
-			if !manualRetry && run.State == "FAILED" && (run.FailedStage == "analysis" || run.FailedStage == "chunk_analysis") {
+			// Only retry-analysis may authorize another paid analysis attempt or explicit preparation retry.
+			if !manualRetry && run.State == "FAILED" && (run.FailedStage == "analysis" || run.FailedStage == "chunk_analysis" || run.FailedStage == "analysis_preparation") {
 				return nil
 			}
 			return rearmRecordingMediaRunTx(tx, &run)
@@ -617,8 +617,15 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 			return err
 		}
 		now := time.Now().UTC()
+		router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
+		coordinateCloud := router.RoutesToCloudTasks(worker.TypeCoordinateRecordingMedia)
 		run.Manifest, run.ManifestHash, run.Payload, run.State, run.NextAttemptAt = db.JSONDocument(raw), hex.EncodeToString(digest[:]), db.JSONDocument(encoded), "WAITING_PREPARATION", &now
-		if err := tx.Model(&run).Updates(map[string]any{"manifest": run.Manifest, "manifest_hash": run.ManifestHash, "payload": run.Payload, "state": run.State, "next_attempt_at": now}).Error; err != nil {
+		run.CoordinateUseCloudTasks, run.CoordinateDirty = coordinateCloud, coordinateCloud
+		if err := tx.Model(&run).Updates(map[string]any{
+			"manifest": run.Manifest, "manifest_hash": run.ManifestHash, "payload": run.Payload,
+			"state": run.State, "next_attempt_at": now,
+			"coordinate_use_cloud_tasks": coordinateCloud, "coordinate_dirty": coordinateCloud,
+		}).Error; err != nil {
 			return err
 		}
 		return persistRecordingMediaMetadata(ctx, tx, req.SessionID, req.ProfileID, req.Movements, req.WODDescription, req.AppearanceHints)
@@ -691,7 +698,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		return err
 	}
 	cloudMerge := run.FailedStage == "merge" && run.MergeBackend == db.MergeBackendCloudRunJobs
-	if run.FailedStage == "chunk_preparation" || run.FailedStage == "analysis" || cloudMerge {
+	if run.FailedStage == "chunk_preparation" || run.FailedStage == "analysis_preparation" || run.FailedStage == "analysis" || cloudMerge {
 		if err := tx.Model(&db.AnalysisResult{}).
 			Where("session_id = ? AND profile_id = ? AND status = 'FAILED'", run.SessionID, run.ProfileID).
 			Updates(map[string]any{"status": "PENDING", "output": ""}).Error; err != nil {
@@ -715,7 +722,14 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		}
 	}
 	run.Attempts, run.NextAttemptAt = 0, &now
-	updates := map[string]any{"state": run.State, "attempts": 0, "dispatch_version": gorm.Expr("dispatch_version + 1"), "safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now}
+	coordinateDirty := run.CoordinateUseCloudTasks && ((run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs) || run.State == "MERGED" || run.State == "READY_FOR_ANALYSIS")
+	updates := map[string]any{
+		"state": run.State, "failed_stage": "", "attempts": 0,
+		"dispatch_version": gorm.Expr("dispatch_version + 1"),
+		"safe_error": "", "lease_token": "", "lease_expires_at": nil, "next_attempt_at": now,
+		"coordinate_dirty": coordinateDirty, "coordinate_lease_token": "",
+		"coordinate_check_at": nil, "coordinate_execution_backend": "",
+	}
 	if run.FailedStage == "merge" {
 		if run.MergeBackend == "" {
 			// Failed before merge routing was introduced.
@@ -723,7 +737,6 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 		}
 		updates["merge_job_slot"] = 0
 		updates["merge_execution_backend"] = ""
-		updates["failed_stage"] = ""
 	}
 	if run.FailedStage == "analysis" {
 		run.AnalysisDispatched = false
@@ -745,7 +758,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun) error {
 // failed observation visible until its new dispatch publishes a replacement.
 func rearmCloudChunkAnalysisTx(tx *gorm.DB, run *db.RecordingMediaRun, now time.Time) error {
 	reset := tx.Exec(`UPDATE recording_chunks AS c
-		SET ai_dispatched = false, ai_execution_backend = '', ai_check_at = NULL,
+		SET ai_dispatched = false, ai_execution_backend = '', ai_check_at = NULL, ai_next_attempt_at = NULL,
 		    ai_attempts = 0, ai_dispatch_version = ai_dispatch_version + 1, updated_at = ?
 		WHERE c.run_id = ? AND `+db.FailedCloudChunkAnalysisSQL, now, run.ID)
 	if reset.Error != nil {
@@ -762,5 +775,7 @@ func rearmCloudChunkAnalysisTx(tx *gorm.DB, run *db.RecordingMediaRun, now time.
 	return tx.Model(run).Updates(map[string]any{
 		"state": "READY_FOR_ANALYSIS", "failed_stage": "", "safe_error": "",
 		"dispatch_version": gorm.Expr("dispatch_version + 1"), "next_attempt_at": now,
+		"coordinate_dirty": false, "coordinate_lease_token": "",
+		"coordinate_check_at": nil, "coordinate_execution_backend": "",
 	}).Error
 }

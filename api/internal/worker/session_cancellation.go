@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
@@ -186,7 +187,14 @@ func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 			return result.Error
 		}
 	}
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisWithSessionTask(workCtx, t))
+	err = sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisWithSessionTask(workCtx, t))
+	if p.MediaRunID > 0 && (err == nil || errors.Is(err, asynq.SkipRetry)) {
+		dirtyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = markPostMergeCloudCoordinateDirtyTx(w.DB.WithContext(dirtyCtx), p.MediaRunID)
+		cancel()
+		w.kickPostMergeRecordingCoordinator(ctx, p.MediaRunID)
+	}
+	return err
 }
 
 func (w *Worker) HandleActivityReviewTask(ctx context.Context, t *asynq.Task) error {

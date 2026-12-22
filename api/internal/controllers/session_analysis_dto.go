@@ -18,6 +18,7 @@ type ChunkPreparationStatus struct {
 	RedisReady                    int    `json:"redis_ready"`
 	AICloudTasks                  int    `json:"ai_cloud_tasks"`
 	AIRedis                       int    `json:"ai_redis"`
+	CoordinateExecutionBackend    string `json:"coordinate_execution_backend,omitempty"`
 	MergeExecutionBackend         string `json:"merge_execution_backend,omitempty"`
 	VideoAnalysisExecutionBackend string `json:"video_analysis_execution_backend,omitempty"`
 	Pass2PollExecutionBackend     string `json:"pass2_poll_execution_backend,omitempty"`

@@ -154,6 +154,7 @@ func recordingAnalysisTerminalUpdates(state string) map[string]any {
 	return map[string]any{
 		"state": state, "lease_token": "", "lease_expires_at": nil,
 		"next_attempt_at": nil, "video_analysis_check_at": nil, "pass2_poll_check_at": nil, "finalize_check_at": nil,
+		"coordinate_dirty": false, "coordinate_lease_token": "", "coordinate_check_at": nil,
 	}
 }
 

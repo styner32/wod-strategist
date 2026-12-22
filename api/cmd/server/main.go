@@ -80,7 +80,7 @@ func main() {
 		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
 		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
 		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
-		cfg.CloudTasksChunkAnalysisQueuePath != "" {
+		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != "" {
 		ctService, ctErr := cloudtasks.NewService(context.Background())
 		if ctErr != nil {
 			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
@@ -98,6 +98,7 @@ func main() {
 			FinalizeQueuePath:      cfg.CloudTasksFinalizeQueuePath,
 			VideoAnalysisQueuePath: cfg.CloudTasksVideoAnalysisQueuePath,
 			ChunkAnalysisQueuePath: cfg.CloudTasksChunkAnalysisQueuePath,
+			CoordinateQueuePath:    cfg.CloudTasksCoordinateQueuePath,
 			TargetURL:              cfg.CloudTasksTargetURL,
 			ServiceAccount:         cfg.CloudTasksServiceAccount,
 			Logger:                 logger.Log,
@@ -115,6 +116,7 @@ func main() {
 			zap.String("finalize_queue_path", cfg.CloudTasksFinalizeQueuePath),
 			zap.String("video_analysis_queue_path", cfg.CloudTasksVideoAnalysisQueuePath),
 			zap.String("chunk_analysis_queue_path", cfg.CloudTasksChunkAnalysisQueuePath),
+			zap.String("coordinate_queue_path", cfg.CloudTasksCoordinateQueuePath),
 			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
 	}
 

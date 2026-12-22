@@ -43,16 +43,22 @@ func dispatchCloudChunk(ctx context.Context, database *gorm.DB, queue QueueClien
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return errors.Join(err, failCloudChunkDelivery(pendingCloudChunk(database.WithContext(saveCtx), p)))
+	return errors.Join(err, failCloudChunkDelivery(database.WithContext(saveCtx), p))
 }
 
 // Leave the parent open for further uploads. Once the manifest is sealed,
 // coordinateRecordingPreparation publishes the failure for manual retry.
-func failCloudChunkDelivery(query *gorm.DB) error {
-	return query.Updates(map[string]any{
-		"state": "FAILED", "safe_error": "청크 영상 준비 작업을 전달하지 못했습니다.",
-		"cloud_task_check_at": nil, "next_attempt_at": nil,
-	}).Error
+func failCloudChunkDelivery(conn *gorm.DB, p recordingMediaTask) error {
+	return conn.Transaction(func(tx *gorm.DB) error {
+		result := pendingCloudChunk(tx, p).Updates(map[string]any{
+			"state": "FAILED", "safe_error": "청크 영상 준비 작업을 전달하지 못했습니다.",
+			"cloud_task_check_at": nil, "next_attempt_at": nil,
+		})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		return markCloudCoordinateDirtyTx(tx, p.RunID)
+	})
 }
 
 // Bound lookups across all sessions so a Cloud Tasks outage cannot monopolize
@@ -82,11 +88,23 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 		}
 
 		// A worker claim, another lookup or a new attempt wins over this check.
-		query := pendingCloudChunk(w.DB.WithContext(ctx), p).Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt)
 		if exists || lookupErr != nil {
-			err = query.Update("cloud_task_check_at", time.Now().UTC().Add(prepareChunkCheckDelay)).Error
+			err = pendingCloudChunk(w.DB.WithContext(ctx), p).
+				Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
+				Update("cloud_task_check_at", time.Now().UTC().Add(prepareChunkCheckDelay)).Error
 		} else {
-			err = failCloudChunkDelivery(query)
+			err = w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				result := pendingCloudChunk(tx, p).
+					Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
+					Updates(map[string]any{
+						"state": "FAILED", "safe_error": "청크 영상 준비 작업을 전달하지 못했습니다.",
+						"cloud_task_check_at": nil, "next_attempt_at": nil,
+					})
+				if result.Error != nil || result.RowsAffected == 0 {
+					return result.Error
+				}
+				return markCloudCoordinateDirtyTx(tx, p.RunID)
+			})
 		}
 		if err != nil {
 			return err

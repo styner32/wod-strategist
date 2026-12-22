@@ -35,7 +35,7 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session" for all eleven.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate" for all twelve.
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 # Add media:prepare_chunk after migration 000068, queue provisioning and the API and both worker rollouts.
 # Add video:pass2_poll after migration 000074, queue provisioning and rollout of the API and both worker modes.
@@ -48,6 +48,8 @@ enable_agentic_highlights = false
 # of the API and both worker modes with CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH.
 # Add chunk:analysis-with-session after migration 000078, dedicated queue provisioning and
 # deployment of the API and both worker modes with CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH.
+# Add media:coordinate after migration 000079, dedicated queue provisioning, MERGE_JOB_* on worker_http,
+# and deployment of the API and both worker modes with CLOUD_TASKS_COORDINATE_QUEUE_PATH.
 cloud_tasks_enabled_types = ""
 
 # Set the short SHA pushed by make -C api update-image-worker to provision the job.

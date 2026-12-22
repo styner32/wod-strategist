@@ -213,10 +213,36 @@ resource "google_cloud_tasks_queue" "chunk_analysis" {
   depends_on = [google_project_service.apis]
 }
 
+resource "google_cloud_tasks_queue" "media_coordinate" {
+  name     = "${var.app_name}-media-coordinate-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 5
+    max_concurrent_dispatches = 1
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_cloud_run_v2_service" "worker_http" {
   name     = "${var.app_name}-worker-http-${var.environment}"
   location = var.region
   ingress  = "INGRESS_TRAFFIC_ALL"
+
+  lifecycle {
+    precondition {
+      condition     = !var.merge_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
+    }
+  }
 
   template {
     # All queues share two HTTP slots and a two-connection DB pool.
@@ -324,6 +350,20 @@ resource "google_cloud_run_v2_service" "worker_http" {
         value = google_cloud_tasks_queue.chunk_analysis.id
       }
       env {
+        name  = "CLOUD_TASKS_COORDINATE_QUEUE_PATH"
+        value = google_cloud_tasks_queue.media_coordinate.id
+      }
+      dynamic "env" {
+        for_each = local.merge_job_provisioned ? {
+          MERGE_JOB_NAME    = google_cloud_run_v2_job.media_merge[0].id
+          MERGE_JOB_ENABLED = tostring(var.merge_job_enabled)
+        } : {}
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      env {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
         value = google_service_account.run_sa.email
       }
@@ -423,6 +463,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
     google_cloud_tasks_queue_iam_member.run_sa_task_lookup,
+    google_cloud_run_v2_job_iam_member.merge_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

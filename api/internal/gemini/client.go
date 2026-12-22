@@ -102,6 +102,39 @@ type retryAfterCapture struct {
 
 // RetryAfterError wraps an upstream Gemini HTTP error with any parsed Retry-After
 // delay and HTTP status code while preserving Unwrap() for errors.As/errors.Is.
+// Sentinel errors returned when generateContent succeeds without usable parts.
+// Both messages preserve "no content generated" for existing callers/tests.
+var (
+	ErrEmptyResponse   = errors.New("no content generated")
+	ErrResponseBlocked = errors.New("no content generated: response blocked")
+)
+
+func classifyEmptyGenerateContentResponse(resp *genai.GenerateContentResponse) error {
+	if resp != nil && resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" && resp.PromptFeedback.BlockReason != genai.BlockedReasonUnspecified {
+		return fmt.Errorf("%w (prompt block_reason=%s)", ErrResponseBlocked, resp.PromptFeedback.BlockReason)
+	}
+	if resp != nil && len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
+		reason := resp.Candidates[0].FinishReason
+		switch reason {
+		case genai.FinishReasonSafety,
+			genai.FinishReasonRecitation,
+			genai.FinishReasonLanguage,
+			genai.FinishReasonBlocklist,
+			genai.FinishReasonProhibitedContent,
+			genai.FinishReasonSPII,
+			genai.FinishReasonImageSafety,
+			genai.FinishReasonImageProhibitedContent,
+			genai.FinishReasonImageRecitation:
+			return fmt.Errorf("%w (finish_reason=%s)", ErrResponseBlocked, reason)
+		case "", genai.FinishReasonUnspecified:
+			return ErrEmptyResponse
+		default:
+			return fmt.Errorf("%w (finish_reason=%s)", ErrEmptyResponse, reason)
+		}
+	}
+	return ErrEmptyResponse
+}
+
 type RetryAfterError struct {
 	Err        error
 	RetryAfter time.Duration
@@ -687,7 +720,7 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 	}
 
 	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
-		return "", uploadResult.Name, usage, fmt.Errorf("no content generated")
+		return "", uploadResult.Name, usage, classifyEmptyGenerateContentResponse(resp)
 	}
 
 	c.logger.Info("Gemini response", zap.Any("response", resp))

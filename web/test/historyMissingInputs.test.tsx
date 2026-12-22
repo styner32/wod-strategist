@@ -232,6 +232,7 @@ it.each([
   ["chunk_preparation", "영상 준비"],
   ["chunk_analysis", "청크 분석"],
   ["merge", "영상 병합"],
+  ["analysis_preparation", "분석 영상 준비"],
   ["analysis", "영상 분석"],
 ] as const)("offers a manual %s retry without requiring the execution backend", async (stage, label) => {
   const analysis = await mountFailedSession({ can_retry: true, retry_stage: stage });

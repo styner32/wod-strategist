@@ -49,6 +49,7 @@ resource "google_cloud_tasks_queue_iam_member" "run_sa_task_lookup" {
     video_finalize      = google_cloud_tasks_queue.video_finalize.name
     video_analysis      = google_cloud_tasks_queue.video_analysis.name
     chunk_analysis      = google_cloud_tasks_queue.chunk_analysis.name
+    media_coordinate    = google_cloud_tasks_queue.media_coordinate.name
   }
   project  = var.project_id
   location = var.region

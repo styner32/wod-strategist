@@ -1,0 +1,410 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hibiken/asynq"
+	"github.com/wod-strategist/api/internal/db"
+	"go.uber.org/zap"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const (
+	recordingCoordinateTimeout              = time.Minute
+	recordingCoordinateLeaseDuration        = 90 * time.Second
+	recordingCoordinateRecoveryPollInterval = time.Minute
+)
+
+// recordingCoordinateTask separates the run's execution epoch (DispatchVersion)
+// from individual coordination wakeups (CoordinateSeq) so repeated evaluations
+// in the same state never collide on Cloud Tasks task names.
+type recordingCoordinateTask struct {
+	RunID           uint  `json:"run_id"`
+	DispatchVersion int64 `json:"dispatch_version"`
+	CoordinateSeq   int64 `json:"coordinate_seq"`
+}
+
+func recordingCoordinateTaskID(runID uint, dispatchVersion, coordinateSeq int64) string {
+	return fmt.Sprintf("recording:%d:coordinate:v%d:s%d", runID, dispatchVersion, coordinateSeq)
+}
+
+func needsRecordingCoordination(run db.RecordingMediaRun, now time.Time) bool {
+	switch run.State {
+	case "WAITING_PREPARATION", "MERGED", "PREPARING_ANALYSIS":
+		return true
+	case "READY_FOR_ANALYSIS":
+		return !run.AnalysisDispatched
+	case "MERGING":
+		return run.CoordinateUseCloudTasks &&
+			run.MergeBackend == db.MergeBackendCloudRunJobs &&
+			run.LeaseToken == "" &&
+			run.MergeJobSlot == 0 &&
+			(run.NextAttemptAt == nil || !run.NextAttemptAt.After(now))
+	case "FAILED":
+		return run.FailedStage != "chunk_analysis" && run.MergedGeneration > 0 && !run.ActivityDispatched
+	default:
+		return false
+	}
+}
+
+func markCloudCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
+	return tx.Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks AND state NOT IN ('RECORDING','COMPLETED','CANCELLED')", runID, db.RecordingMediaVersion).
+		Updates(map[string]any{"coordinate_dirty": true, "updated_at": time.Now().UTC()}).Error
+}
+
+func markPostMergeCloudCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
+	return tx.Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks", runID, db.RecordingMediaVersion).
+		Where(`state IN ('MERGED','PREPARING_ANALYSIS','READY_FOR_ANALYSIS')
+			OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND NOT activity_dispatched)`).
+		Updates(map[string]any{"coordinate_dirty": true, "updated_at": time.Now().UTC()}).Error
+}
+
+// dispatchCloudRecordingCoordinate reserves one monotonic sequence number outside
+// the profile lock before sending a named Cloud Task. A definite rejection clears
+// only this unclaimed reservation while leaving coordinate_dirty=true for retry.
+func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, queue QueueClient, runID uint) error {
+	now := time.Now().UTC()
+	checkAt := now.Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
+	var reserved struct {
+		DispatchVersion int64
+		CoordinateSeq   int64
+	}
+	err := database.WithContext(ctx).Raw(`
+		UPDATE recording_media_runs
+		SET coordinate_seq = coordinate_seq + 1,
+		    coordinate_check_at = ?,
+		    updated_at = ?
+		WHERE id = ? AND version = ?
+		  AND coordinate_use_cloud_tasks
+		  AND coordinate_dirty
+		  AND coordinate_lease_token = ''
+		  AND coordinate_check_at IS NULL
+		  AND (
+		      state IN ('WAITING_PREPARATION', 'MERGED', 'PREPARING_ANALYSIS')
+		      OR (state = 'READY_FOR_ANALYSIS' AND NOT analysis_dispatched)
+		      OR (state = 'MERGING' AND merge_backend = ? AND lease_token = '' AND merge_job_slot = 0 AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+		      OR (state = 'FAILED' AND failed_stage <> 'chunk_analysis' AND merged_generation > 0 AND NOT activity_dispatched
+		          AND (failed_stage = 'duration'
+		               OR NOT EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = recording_media_runs.id AND `+db.FailedCloudChunkAnalysisSQL+`)))
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM analysis_results a
+		      WHERE a.profile_id = recording_media_runs.profile_id
+		        AND a.session_id = recording_media_runs.session_id
+		        AND (a.archived_at IS NOT NULL OR a.automatic_processing_cancelled_at IS NOT NULL)
+		  )
+		RETURNING dispatch_version, coordinate_seq
+	`, checkAt, now, runID, db.RecordingMediaVersion, db.MergeBackendCloudRunJobs, now).Scan(&reserved).Error
+	if err != nil || reserved.CoordinateSeq == 0 {
+		return err
+	}
+
+	payload := recordingCoordinateTask{
+		RunID:           runID,
+		DispatchVersion: reserved.DispatchVersion,
+		CoordinateSeq:   reserved.CoordinateSeq,
+	}
+	taskID := recordingCoordinateTaskID(runID, reserved.DispatchVersion, reserved.CoordinateSeq)
+	router, _ := queue.(*RoutingQueueClient)
+	_, err = router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypeCoordinateRecordingMedia, recordingJSON(payload)),
+		asynq.TaskID(taskID),
+		asynq.Timeout(recordingCoordinateTimeout),
+		asynq.MaxRetry(0))
+	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
+		return nil
+	}
+
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	releaseErr := database.WithContext(releaseCtx).Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND coordinate_use_cloud_tasks AND coordinate_seq = ? AND coordinate_lease_token = '' AND coordinate_check_at = ?",
+			runID, reserved.CoordinateSeq, checkAt).
+		UpdateColumn("coordinate_check_at", nil).Error
+	return errors.Join(err, releaseErr)
+}
+
+func (w *Worker) handleCloudCoordinateRecordingMedia(ctx context.Context, task *asynq.Task) error {
+	var p recordingCoordinateTask
+	if task == nil || json.Unmarshal(task.Payload(), &p) != nil || p.RunID == 0 || p.DispatchVersion < 0 || p.CoordinateSeq < 1 {
+		return asynq.SkipRetry
+	}
+
+	var run db.RecordingMediaRun
+	var token string
+	err := w.withTaskClaim(ctx, true, func(owner *Worker) error {
+		var meta db.RecordingMediaRun
+		if err := owner.DB.WithContext(ctx).
+			Select("id, profile_id, session_id").
+			Where("id = ? AND version = ?", p.RunID, db.RecordingMediaVersion).
+			First(&meta).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errRecordingMediaStale
+			}
+			return err
+		}
+		return db.WithSessionAutomaticWork(ctx, owner.DB, meta.ProfileID, meta.SessionID, func(tx *gorm.DB) error {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("id = ? AND version = ?", p.RunID, db.RecordingMediaVersion).
+				First(&run).Error; err != nil {
+				return err
+			}
+			if run.State == "CANCELLED" || run.State == "COMPLETED" ||
+				!run.CoordinateUseCloudTasks ||
+				run.DispatchVersion != p.DispatchVersion ||
+				run.CoordinateSeq != p.CoordinateSeq ||
+				run.CoordinateLeaseToken != "" ||
+				run.CoordinateCheckAt == nil {
+				return errRecordingMediaStale
+			}
+			now := time.Now().UTC()
+			token = uuid.NewString()
+			expires := now.Add(recordingCoordinateLeaseDuration).Truncate(time.Microsecond)
+			run.CoordinateLeaseToken = token
+			run.CoordinateCheckAt = &expires
+			run.CoordinateDirty = false
+			run.CoordinateExecutionBackend = "cloud_tasks"
+			return tx.Model(&run).Updates(map[string]any{
+				"coordinate_lease_token":       token,
+				"coordinate_check_at":          expires,
+				"coordinate_dirty":             false,
+				"coordinate_execution_backend": "cloud_tasks",
+				"updated_at":                   now,
+			}).Error
+		})
+	})
+	if recordingMediaIgnored(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Do not filter by DispatchVersion: coordinateRecordingPreparation advances
+	// dispatch_version when moving WAITING_PREPARATION -> MERGING.
+	current := func(checkCtx context.Context) (bool, error) {
+		conn := w.DB
+		if tx, ok := checkCtx.Value(sessionPublicationTransactionKey{}).(*gorm.DB); ok {
+			conn = tx
+		}
+		var count int64
+		err := conn.WithContext(checkCtx).Model(&db.RecordingMediaRun{}).
+			Where("id = ? AND version = ? AND coordinate_use_cloud_tasks AND coordinate_seq = ? AND coordinate_lease_token = ? AND coordinate_check_at > NOW()",
+				run.ID, db.RecordingMediaVersion, p.CoordinateSeq, token).
+			Count(&count).Error
+		return count == 1, err
+	}
+	workCtx, cancel := w.bindSessionWorkContext(ctx, &sessionWorkGuard{
+		database:     w.DB,
+		sessionID:    run.SessionID,
+		profileID:    run.ProfileID,
+		automatic:    true,
+		stillCurrent: current,
+	})
+	defer cancel()
+
+	scoped := w.scopedSessionWorker(workCtx)
+	var workErr error
+	switch {
+	case run.State == "WAITING_PREPARATION":
+		workErr = scoped.coordinateRecordingPreparation(workCtx, run)
+	case run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs && run.LeaseToken == "":
+		workErr = scoped.dispatchMergeJob(workCtx, run)
+	case run.MergedGeneration > 0:
+		workErr = scoped.coordinateRecordingAnalysis(workCtx, run)
+	}
+	if workErr == nil {
+		workErr = scoped.persistRecordingMediaFailure(workCtx, run.ID)
+	}
+
+	cancelled := errors.Is(workErr, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(workCtx), db.ErrSessionWorkCancelled)
+	releaseCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer stop()
+	releaseUpdates := map[string]any{
+		"coordinate_lease_token": "",
+		"coordinate_check_at":    nil,
+	}
+	switch {
+	case cancelled:
+		releaseUpdates["coordinate_dirty"] = false
+	case workErr != nil && !errors.Is(workErr, errRecordingMediaStale):
+		releaseUpdates["coordinate_check_at"] = time.Now().UTC().Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
+	}
+	releaseErr := w.DB.WithContext(releaseCtx).Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = ?", run.ID, p.CoordinateSeq, token).
+		Updates(releaseUpdates).Error
+	if releaseErr != nil {
+		return errors.Join(workErr, releaseErr)
+	}
+	if cancelled {
+		return nil
+	}
+	if workErr != nil && !errors.Is(workErr, errRecordingMediaStale) {
+		return sessionWorkResult(workCtx, workErr)
+	}
+	if workErr != nil {
+		return nil
+	}
+	return sessionWorkResult(workCtx, DispatchRecordingMedia(workCtx, w.DB, w.QueueClient, run.ID))
+}
+
+func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var due []db.RecordingMediaRun
+	err := w.DB.WithContext(ctx).
+		Where("version = ? AND coordinate_use_cloud_tasks AND coordinate_check_at IS NOT NULL AND coordinate_check_at <= NOW()", db.RecordingMediaVersion).
+		Where("state NOT IN ('CANCELLED','COMPLETED')").
+		Order("coordinate_check_at, id").Limit(50).Find(&due).Error
+	if err != nil {
+		return err
+	}
+	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	for _, run := range due {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := db.SessionAutomaticWorkAllowed(ctx, w.DB, run.ProfileID, run.SessionID); err != nil {
+			if errors.Is(err, db.ErrSessionWorkCancelled) {
+				_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+					Where("id = ? AND version = ?", run.ID, db.RecordingMediaVersion).
+					Updates(recordingAnalysisTerminalUpdates("CANCELLED")).Error
+			}
+			continue
+		}
+		if run.CoordinateLeaseToken != "" {
+			if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+				Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = ? AND coordinate_check_at = ?",
+					run.ID, run.CoordinateSeq, run.CoordinateLeaseToken, run.CoordinateCheckAt).
+				Updates(map[string]any{
+					"coordinate_lease_token": "",
+					"coordinate_check_at":    nil,
+					"coordinate_dirty":       true,
+				}).Error; err != nil {
+				return err
+			}
+			continue
+		}
+		taskID := recordingCoordinateTaskID(run.ID, run.DispatchVersion, run.CoordinateSeq)
+		lookupCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeCoordinateRecordingMedia, taskID)
+		stop()
+		if lookupErr != nil {
+			w.logger.Warn("Recording coordinate delivery lookup failed",
+				zap.Uint("run_id", run.ID), zap.String("task_id", taskID), zap.Error(lookupErr))
+		}
+		guard := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+			Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = '' AND coordinate_check_at = ?",
+				run.ID, run.CoordinateSeq, run.CoordinateCheckAt)
+		if exists || lookupErr != nil {
+			nextCheck := time.Now().UTC().Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
+			if err := guard.UpdateColumn("coordinate_check_at", nextCheck).Error; err != nil {
+				return err
+			}
+			continue
+		}
+		if err := guard.Updates(map[string]any{
+			"coordinate_check_at": nil,
+			"coordinate_dirty":    true,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maybeMarkCloudCoordinateDirtyForRecovery re-arms an idle Cloud-coordinated run
+// only when recovery sees durable readiness or an aging legacy Redis chunk.
+func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, run db.RecordingMediaRun) {
+	now := time.Now().UTC()
+	if !run.CoordinateUseCloudTasks || run.CoordinateDirty || run.CoordinateLeaseToken != "" || run.CoordinateCheckAt != nil || !needsRecordingCoordination(run, now) {
+		return
+	}
+	ready := false
+	switch run.State {
+	case "MERGED":
+		ready = true
+	case "MERGING":
+		var occupied int64
+		if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+			Where("state = 'MERGING' AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
+			return
+		}
+		ready = occupied < 2
+	case "WAITING_PREPARATION":
+		if err := w.DB.WithContext(ctx).Raw(`
+			SELECT EXISTS (
+				SELECT 1 FROM chunk_media_preparations WHERE run_id = ? AND state = 'FAILED'
+			) OR (
+				NOT EXISTS (SELECT 1 FROM recording_chunks WHERE run_id = ? AND NOT probe_ready)
+				AND NOT EXISTS (SELECT 1 FROM chunk_media_preparations WHERE run_id = ? AND state IN ('PENDING', 'RUNNING'))
+			)
+		`, run.ID, run.ID, run.ID).Scan(&ready).Error; err != nil {
+			return
+		}
+	case "PREPARING_ANALYSIS":
+		if run.ActivityDispatched {
+			return
+		}
+		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
+	case "READY_FOR_ANALYSIS":
+		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
+	case "FAILED":
+		if run.FailedStage != "duration" {
+			var hasFailedCloudChunk bool
+			if err := w.DB.WithContext(ctx).Raw(`
+				SELECT EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = ? AND `+db.FailedCloudChunkAnalysisSQL+`)
+			`, run.ID).Scan(&hasFailedCloudChunk).Error; err != nil || hasFailedCloudChunk {
+				return
+			}
+		}
+		ready = w.postMergeChunksReadyForRecovery(ctx, run, now)
+	}
+	if !ready {
+		return
+	}
+	_ = w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks AND NOT coordinate_dirty AND coordinate_lease_token = '' AND coordinate_check_at IS NULL",
+			run.ID, db.RecordingMediaVersion).
+		UpdateColumn("coordinate_dirty", true).Error
+}
+
+func (w *Worker) postMergeChunksReadyForRecovery(ctx context.Context, run db.RecordingMediaRun, now time.Time) bool {
+	var stats struct {
+		CloudOutstanding bool
+		AllTerminal      bool
+		HasPendingRedis  bool
+	}
+	if err := w.DB.WithContext(ctx).Raw(`
+		SELECT
+			COALESCE(BOOL_OR(c.ai_use_cloud_tasks AND (NOT c.ai_dispatched OR c.ai_check_at IS NOT NULL)), false) AS cloud_outstanding,
+			COALESCE(BOOL_AND(EXISTS (
+				SELECT 1 FROM chunk_analysis_results a
+				WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
+				  AND a.file_path = c.source_uri AND a.status IN ('COMPLETED', 'FAILED')
+			)), true) AS all_terminal,
+			COALESCE(BOOL_OR(NOT c.ai_use_cloud_tasks AND NOT EXISTS (
+				SELECT 1 FROM chunk_analysis_results a
+				WHERE a.profile_id = c.profile_id AND a.session_id = c.session_id
+				  AND a.file_path = c.source_uri AND a.status IN ('COMPLETED', 'FAILED')
+			)), false) AS has_pending_redis
+		FROM recording_chunks c
+		WHERE c.run_id = ?
+	`, run.ID).Scan(&stats).Error; err != nil {
+		return false
+	}
+	if stats.CloudOutstanding {
+		return false
+	}
+	if stats.AllTerminal {
+		return true
+	}
+	return stats.HasPendingRedis && !run.UpdatedAt.After(now.Add(-recordingCoordinateRecoveryPollInterval))
+}
