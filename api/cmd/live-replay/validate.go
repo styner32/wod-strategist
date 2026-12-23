@@ -179,7 +179,7 @@ func validateChunkResults(m FixtureManifest, rows []db.ChunkAnalysisResult, sess
 	for _, row := range rows {
 		name := filepath.Base(row.FilePath)
 		chunk, exists := expected[name]
-		if !exists || row.ProfileID != targetProfileID || row.SessionID != sessionID || row.FilePath != fmt.Sprintf("gs://%s/videos/%d/%s/%s", m.Bucket, targetProfileID, sessionID, name) {
+		if !exists || row.ProfileID != targetProfileID || row.SessionID != sessionID || row.FilePath != fmt.Sprintf("gs://%s/tmp/%d/%s/%s", m.Bucket, targetProfileID, sessionID, name) {
 			return false, fmt.Errorf("unexpected chunk source or ownership: %s", name)
 		}
 		if _, duplicate := seen[name]; duplicate {

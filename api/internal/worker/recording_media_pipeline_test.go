@@ -147,7 +147,7 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 			prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID})
 			token, err := w.claimRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, prep.DispatchVersion, "PENDING")
 			Expect(err).NotTo(HaveOccurred())
-			output := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", profile.ID, sid, prep.ID, token)
+			output := fmt.Sprintf("tmp/%d/%s/derived/chunks/%d/%s.mp4", profile.ID, sid, prep.ID, token)
 			transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/%s?generation=%d", object, chunk.SourceGeneration)).Reply(http.StatusOK).Body(body)
 			mockUploadAndAttrs(output, int64(201+i), 1024)
 			workCtx, done, err := w.recordingMediaContext(ctx, run, "chunk_media_preparations", prep.ID, token)
@@ -200,7 +200,7 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 			var current db.RecordingMediaRun
 			Expect(database.WithContext(req.Context()).First(&current, run.ID).Error).To(Succeed())
 			Expect(current.LeaseToken).NotTo(BeEmpty())
-			staging := fmt.Sprintf("videos/%d/%s/derived/merge/%d/%s.mp4", profile.ID, sid, run.ID, current.LeaseToken)
+			staging := fmt.Sprintf("tmp/%d/%s/derived/merge/%d/%s.mp4", profile.ID, sid, run.ID, current.LeaseToken)
 			mockUploadAndAttrs(staging, 301, 4096)
 			transport.New(testhelpers.GCSBaseURL).Post("/storage/v1/b/test-bucket/o/" + url.PathEscape(staging) +
 				"/rewriteTo/b/test-bucket/o/" + url.PathEscape(canonical) + "?sourceGeneration=301&ifGenerationMatch=0").
@@ -294,7 +294,7 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 		// A successful/ambiguously committed artifact is retained, while a
 		// failed attempt may remove only its own unpublished object.
 		w.cleanupRecordingAttemptObject(ctx, preparations[0].OutputObject, "chunk_media_preparations", preparations[0].ID, "output_object")
-		unused := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/unpublished.mp4", profile.ID, sid, preparations[0].ID)
+		unused := fmt.Sprintf("tmp/%d/%s/derived/chunks/%d/unpublished.mp4", profile.ID, sid, preparations[0].ID)
 		transport.New(testhelpers.GCSBaseURL).Delete("/storage/v1/b/test-bucket/o/" + url.PathEscape(unused)).Reply(http.StatusNoContent)
 		w.cleanupRecordingAttemptObject(ctx, unused, "chunk_media_preparations", preparations[0].ID, "output_object")
 		Expect(transport.Verify()).To(Succeed())

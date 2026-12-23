@@ -100,7 +100,7 @@ func runTestRows(m FixtureManifest) []db.ChunkAnalysisResult {
 	for i, chunk := range m.Chunks {
 		row := validationRow()
 		row.ID, row.SessionID = uint(i+1), runTestSessionID
-		row.FilePath = "gs://" + m.Bucket + "/videos/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)
+		row.FilePath = "gs://" + m.Bucket + "/tmp/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)
 		row.HeartRateBPM = chunk.HeartRateBPM
 		row.StartSecs, row.EndSecs = validationNumber(chunk.CaptureStartSecs), validationNumber(chunk.CaptureEndSecs)
 		row.MediaStartSecs, row.MediaEndSecs = validationNumber(chunk.MediaStartSecs), validationNumber(chunk.MediaEndSecs)
@@ -129,9 +129,9 @@ func runTestPUT(transport *testhelpers.MockTransport, path string) {
 
 func runTestChunkUpload(transport *testhelpers.MockTransport, m FixtureManifest) {
 	for i, chunk := range m.Chunks {
-		transport.New(runTestAPI).Post("/api/v1/upload-url").MatchBodyContains(`"filename":"` + filepath.Base(chunk.File) + `"`).Reply(200).JSON(map[string]string{"upload_url": fmt.Sprintf("%s/chunk-%d?signature=private-signature", runTestStorage, i), "gcs_uri": "gs://" + m.Bucket + "/videos/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)})
+		transport.New(runTestAPI).Post("/api/v1/upload-url").MatchBodyContains(`"filename":"` + filepath.Base(chunk.File) + `"`).Reply(200).JSON(map[string]string{"upload_url": fmt.Sprintf("%s/chunk-%d?signature=private-signature", runTestStorage, i), "gcs_uri": "gs://" + m.Bucket + "/tmp/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)})
 		runTestPUT(transport, fmt.Sprintf("/chunk-%d", i))
-		transport.New(runTestAPI).Post("/api/v1/chunk-complete").MatchBodyContains(`"gcs_uri":"gs://` + m.Bucket + `/videos/10/` + runTestSessionID + `/` + filepath.Base(chunk.File) + `"`).Reply(202).JSON(map[string]any{
+		transport.New(runTestAPI).Post("/api/v1/chunk-complete").MatchBodyContains(`"gcs_uri":"gs://` + m.Bucket + `/tmp/10/` + runTestSessionID + `/` + filepath.Base(chunk.File) + `"`).Reply(202).JSON(map[string]any{
 			"session_id":        runTestSessionID,
 			"task_id":           fmt.Sprintf("chunk-%d", i),
 			"chunk_id":          fmt.Sprintf("%d", i+1),

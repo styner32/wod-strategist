@@ -525,7 +525,7 @@ func (r *replayRun) uploadChunks(ctx context.Context, start time.Time) error {
 		if err := r.client.json(ctx, http.MethodPost, "/upload-url", map[string]any{"session_id": r.report.SessionID, "profile_id": targetProfileID, "filename": filepath.Base(chunk.File)}, &upload); err != nil {
 			return err
 		}
-		wantURI := "gs://" + r.report.Fixture.Bucket + "/videos/10/" + r.report.SessionID + "/" + filepath.Base(chunk.File)
+		wantURI := "gs://" + r.report.Fixture.Bucket + "/tmp/10/" + r.report.SessionID + "/" + filepath.Base(chunk.File)
 		if upload.GCSURI != wantURI {
 			return fmt.Errorf("upload URL returned unexpected object path")
 		}

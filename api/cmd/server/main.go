@@ -11,7 +11,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -49,18 +48,22 @@ func main() {
 	defer logger.Sync()
 
 	// Initialize Database
-	dbConn, err := db.ConnectWithPool(cfg.DatabaseURL, db.PoolConfig{
-		MaxOpenConns: cfg.DBMaxOpenConns,
-		MaxIdleConns: cfg.DBMaxIdleConns,
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	dbConn, err := db.ConnectWithPoolContext(ctx, cfg.DatabaseURL, db.PoolConfig{
+		MaxOpenConns:       cfg.DBMaxOpenConns,
+		MaxIdleConns:       cfg.DBMaxIdleConns,
+		ConnectRetryBudget: db.DefaultStartupConnectBudget,
 	})
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if err != nil {
 		logger.Log.Fatal("Failed to connect to database", zap.Error(err))
 	}
-	poolCtx, cancelPoolReporter := context.WithCancel(context.Background())
-	defer cancelPoolReporter()
 	if sqlDB, sqlErr := dbConn.DB(); sqlErr == nil {
 		defer sqlDB.Close()
-		db.StartPoolStatsReporter(poolCtx, sqlDB, logger.Log, "api", db.PoolStatsReportInterval)
+		db.StartPoolStatsReporter(ctx, sqlDB, logger.Log, "api", db.PoolStatsReportInterval)
 	}
 
 	// Initialize optional Redis Connection for Asynq Client (omitted in zero-Redis Cloud Tasks mode).
@@ -190,22 +193,15 @@ func main() {
 		}
 	}()
 
-	// Wait for interrupt signal to gracefully shutdown the server with
-	// a timeout of 5 seconds.
-	quit := make(chan os.Signal, 1)
-	// kill (no param) default send syscall.SIGTERM
-	// kill -2 is syscall.SIGINT
-	// kill -9 is syscall.SIGKILL but can't be caught, so don't need to add it
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	<-ctx.Done()
 	logger.Log.Info("Shutting down server...")
 
 	// The context is used to inform the server it has 5 seconds to finish
 	// the request it is currently handling
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := srv.Shutdown(ctx); err != nil {
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Log.Fatal("Server forced to shutdown:", zap.Error(err))
 	}
 

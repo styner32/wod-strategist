@@ -48,7 +48,7 @@ func validationManifest(raw []byte) FixtureManifest {
 }
 
 func validationRow() db.ChunkAnalysisResult {
-	return db.ChunkAnalysisResult{ID: 1, SessionID: "WOD-20261026-VALIDATION", ProfileID: 10, FilePath: "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4", Status: "COMPLETED", HeartRateBPM: 125, StartSecs: validationNumber(0), EndSecs: validationNumber(2), MediaStartSecs: validationNumber(0), MediaEndSecs: validationNumber(2), MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":2,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`)}
+	return db.ChunkAnalysisResult{ID: 1, SessionID: "WOD-20261026-VALIDATION", ProfileID: 10, FilePath: "gs://replay-bucket/tmp/10/WOD-20261026-VALIDATION/chunk_0001.mp4", Status: "COMPLETED", HeartRateBPM: 125, StartSecs: validationNumber(0), EndSecs: validationNumber(2), MediaStartSecs: validationNumber(0), MediaEndSecs: validationNumber(2), MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":2,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`)}
 }
 
 func validationSensor(raw []byte) (*sensor.SensorSummaryResult, *sensor.SensorTimelineData) {
@@ -157,7 +157,7 @@ var _ = Describe("Live replay chunk result validation", func() {
 
 	It("rejects a matching basename from another session's GCS prefix", func() {
 		row := validationRow()
-		row.FilePath = "gs://replay-bucket/videos/10/WOD-OTHER/chunk_0001.mp4"
+		row.FilePath = "gs://replay-bucket/tmp/10/WOD-OTHER/chunk_0001.mp4"
 		_, err := validateChunkResults(m, []db.ChunkAnalysisResult{row}, row.SessionID, false)
 		Expect(err).To(MatchError(ContainSubstring("ownership")))
 	})
@@ -207,14 +207,14 @@ var _ = Describe("Live replay chunk result validation", func() {
 		makeRows := func(end1, start2, end2 float64) []db.ChunkAnalysisResult {
 			r1 := validationRow()
 			r1.ID = 1
-			r1.FilePath = "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0000.mp4"
+			r1.FilePath = "gs://replay-bucket/tmp/10/WOD-20261026-VALIDATION/chunk_0000.mp4"
 			r1.StartSecs, r1.EndSecs = validationNumber(0), validationNumber(10)
 			r1.MediaStartSecs, r1.MediaEndSecs = validationNumber(0), validationNumber(end1)
 			r1.HeartRateBPM = 120
 
 			r2 := validationRow()
 			r2.ID = 2
-			r2.FilePath = "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4"
+			r2.FilePath = "gs://replay-bucket/tmp/10/WOD-20261026-VALIDATION/chunk_0001.mp4"
 			r2.StartSecs, r2.EndSecs = validationNumber(10), validationNumber(20)
 			r2.MediaStartSecs, r2.MediaEndSecs = validationNumber(start2), validationNumber(end2)
 			r2.HeartRateBPM = 125

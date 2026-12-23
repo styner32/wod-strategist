@@ -587,6 +587,7 @@ func (ctl *Controller) resolveChunkPlaybackSource(ctx context.Context, target *c
 	}
 
 	allowedPrefixes := []string{
+		fmt.Sprintf("tmp/%d/%s/", target.ProfileID, target.SessionID),
 		fmt.Sprintf("videos/%d/%s/", target.ProfileID, target.SessionID),
 		fmt.Sprintf("videos/0/%s/", target.SessionID),
 		fmt.Sprintf("videos/%s_", target.SessionID),

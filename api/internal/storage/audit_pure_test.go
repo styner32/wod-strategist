@@ -17,6 +17,10 @@ var _ = Describe("Storage audit classification and listing", func() {
 			Expect(storage.ClassifyObjectCategory(objectName)).To(Equal(want))
 		},
 		Entry("raw chunk upload", "videos/10/WOD-20261106-01ABC/chunk_0001.mp4", storage.CategorySource),
+		Entry("ephemeral raw chunk upload", "tmp/10/WOD-20261106-01ABC/chunk_0001.mp4", storage.CategorySource),
+		Entry("ephemeral prepared chunk", "tmp/10/WOD-20261106-01ABC/derived/chunks/1/a.mp4", storage.CategoryPrepared),
+		Entry("ephemeral merge staging", "tmp/10/WOD-20261106-01ABC/derived/merge/1/a.mp4", storage.CategoryMergeStaging),
+		Entry("ephemeral analysis encode", "tmp/10/WOD-20261106-01ABC/derived/analysis/1/a.mp4", storage.CategoryPrepared),
 		Entry("prepared chunk", "videos/10/WOD-20261106-01ABC/prepared/v1/chunk_0001.mp4", storage.CategoryPrepared),
 		Entry("merge staging partial", "videos/10/WOD-20261106-01ABC/merge_staging/part_01.mp4", storage.CategoryMergeStaging),
 		Entry("merged playback", "videos/10/WOD-20261106-01ABC/merged.mp4", storage.CategoryPlayback),

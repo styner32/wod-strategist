@@ -30,29 +30,42 @@ Both formats must remain supported. Legacy-aware parsers:
 - `GetVideoDownloadURL` — searches for both `merged.mp4` (new) and `*_merged_*` (old).
 
 ## GCS layout
-Current layout:
+Current layout splits permanent session assets and 7-day ephemeral intermediates:
 
 ```
-videos/
+videos/                         # permanent (no lifecycle rule)
   {profileId}/
     {sessionId}/
-      chunk_001.mp4
-      chunk_002.mp4
       merged.mp4
       hardsubbed.mp4
       hl_full_a1b2.mp4
       hl_best_c3d4.mp4
       hl_music_e5f6.mp3
+      sensor_telemetry_v1_*.ndjson
+      tracking/{chunkID}.jpg
+
+tmp/                            # ephemeral (GCS lifecycle: age = 7, matches_prefix = ["tmp/"])
+  {profileId}/
+    {sessionId}/
+      chunk_<id>_<ulid>.mp4
+      derived/
+        chunks/{prepID}/{token}.mp4
+        merge/{runID}/{token}.mp4
+        analysis/{prepID}/{token}.mp4
 ```
 
 Path construction:
 
 | Layer | Function | Pattern |
 |---|---|---|
-| Upload handler | `buildVideoObjectName(profileID, sessionID, filename)` | `videos/{pid}/{sid}/{filename}` |
-| Merge worker | hardcoded `fmt.Sprintf` | `videos/{pid}/{sid}/merged.mp4` |
+| Upload URL (`chunk_*.{mp4,mov}`, `profile_id > 0`) | `buildUploadObjectName(profileID, sessionID, filename)` | `tmp/{pid}/{sid}/{filename}` |
+| Upload URL (non-chunk or `profile_id == 0`) | `buildUploadObjectName(profileID, sessionID, filename)` | `videos/{pid}/{sid}/{filename}` |
+| Prepared chunk / merge staging / analysis encode | `recording_media.go` / `recordingAnalysisPrefix` | `tmp/{pid}/{sid}/derived/{chunks,merge,analysis}/...` |
+| Merge worker (final publish) | `publishRecordingMerged` | `videos/{pid}/{sid}/merged.mp4` |
 | Hardsub worker | hardcoded `fmt.Sprintf` | `videos/{pid}/{sid}/hardsubbed.mp4` |
 | Highlight worker | hardcoded `fmt.Sprintf` | `videos/{pid}/{sid}/hl_{variant}_{rand}.mp4` |
+
+*(Note: Validators `isValidSessionGCSURI`, `validRecordingSourceObject`, `resolveChunkPlaybackSource`, and `reusableRecordingAnalysisVideo` accept both `tmp/{pid}/{sid}/` and legacy `videos/{pid}/{sid}/` for backward compatibility. Account deletion collects both `videos/{pid}/` and `tmp/{pid}/`. Note that GCS Soft Delete `retentionDurationSeconds: 604800` stays enabled on the bucket to protect permanent videos, so deleted `tmp/` objects are billed up to 14 days total.)*
 
 ## API `profile_id` requirements
 - `POST /upload-url` — required in JSON body (used to build the GCS path).
@@ -81,8 +94,8 @@ Path construction:
   Never insert `analysis_results.profile_id=0`.
 
 Rules:
-- Always pass `profile_id` when calling `buildVideoObjectName()` or any upload/download API.
-- Place new session-scoped assets under `videos/{pid}/{sid}/`, never in a separate top-level prefix.
+- Always pass `profile_id` when calling `buildUploadObjectName()` / `buildVideoObjectName()` or any upload/download API.
+- Place permanent session-scoped assets under `videos/{pid}/{sid}/` and 7-day ephemeral recording chunks (`chunk_*.{mp4,mov}`) and `derived/*` intermediates under `tmp/{pid}/{sid}/`. Never introduce any other top-level prefix.
 - A session folder is a mixed asset container: Apple AI `apple_ai_*.json`/JPEG and sensor NDJSON can coexist with video. `listOriginalChunks` and developer catalog/asset listings must filter `.mp4`/`.mov` (case-insensitive) before treating objects as videos. Non-video assets must not affect chunk counts, video links, session ordering or create video-only catalog entries. Moving evidence to a child folder alone would not replace this filter because GCS prefix listings are recursive.
 - Preserve both layouts unless a migration is explicitly requested.
 

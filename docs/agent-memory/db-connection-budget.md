@@ -14,6 +14,12 @@
   - Idle pool sizing: `DefaultMaxIdleConns = 2` (`DB_MAX_IDLE_CONNS`, `worker_http` uses `"1"`), `DefaultConnMaxIdleTime = 30s`, `DefaultConnMaxLifetime = 30m`.
 - Never increase `DefaultServerMaxOpenConns`, `DB_MAX_OPEN_CONNS`, `maxMergeJobSlots`, or Cloud Run `max_instance_count` unless `max_instances × DB_MAX_OPEN_CONNS + worker_http_max_instances × worker_http_db_conns + merge_slots × merge_job_db_conns + redis_worker_db_conns <= usable_slots - 4` (upgrade the Cloud SQL tier or `max_connections` first if exceeded).
 
+## Database startup
+
+- API and worker processes create one pool with `DisableAutomaticPing: true`. Use `PingContext` with a 30s total budget and 5s per attempt. Keep startup deadlines out of the DSN so later connections use the configured timeout.
+- Retry transient failures, including pgx's `driver.ErrBadConn`, after 1s, 2s, then 4s until the budget expires. A zero `ConnectRetryBudget` gives CLI callers one attempt.
+- Keep the HTTP worker's `/health` startup probe window above the DB budget. The 5s interval and 12 failures allow 60s for DB and client initialization.
+
 ## Lock & external I/O rules
 - Keep GCS RPCs, Gemini API calls, Cloud Tasks `CreateTask` and `GetTask` RPCs, and FFmpeg work outside `db.WithSessionAutomaticWork` and transactions holding `SELECT id FROM profiles WHERE id = ? FOR UPDATE`.
 - The final generation-conditional copy to `merged.mp4` serializes with archive. Read destination metadata before taking the lock and bound the combined metadata and copy work to 30 seconds. Pass the publication transaction through `sessionPublicationTransactionKey` to both session and lease checks in the storage transport. A second pool checkout here deadlocks a single-connection Job.

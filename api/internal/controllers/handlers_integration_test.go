@@ -261,6 +261,28 @@ var _ = Describe("POST /api/v1/upload-url", func() {
 		Expect(w.Code).To(Equal(http.StatusInternalServerError))
 		Expect(decodeMapBody(w)["error"]).To(Equal("failed to generate upload URL"))
 	})
+
+	It("routes profile-scoped chunk videos to tmp/ while keeping other assets under videos/", func() {
+		req := newAuthorizedJSONRequest(
+			http.MethodPost,
+			"/api/v1/upload-url",
+			`{"session_id":"WOD-20261223-01ABC","profile_id":1,"filename":"chunk_abc_01DEF.mp4"}`,
+		)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		Expect(w.Code).To(Equal(http.StatusOK))
+		Expect(decodeMapBody(w)["gcs_uri"]).To(Equal("gs://test-bucket/tmp/1/WOD-20261223-01ABC/chunk_abc_01DEF.mp4"))
+
+		req2 := newAuthorizedJSONRequest(
+			http.MethodPost,
+			"/api/v1/upload-url",
+			`{"session_id":"WOD-20261223-01ABC","profile_id":1,"filename":"apple_ai_01DEF.json"}`,
+		)
+		w2 := httptest.NewRecorder()
+		router.ServeHTTP(w2, req2)
+		Expect(w2.Code).To(Equal(http.StatusOK))
+		Expect(decodeMapBody(w2)["gcs_uri"]).To(Equal("gs://test-bucket/videos/1/WOD-20261223-01ABC/apple_ai_01DEF.json"))
+	})
 })
 
 var _ = Describe("POST /api/v1/upload-complete", func() {

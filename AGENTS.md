@@ -34,7 +34,9 @@
 - **Backward compatibility:** Must always handle the old format (`P{id}-WOD-YYYY-MM-DD-HH-MM`).
 
 ## GCS storage layout
-- **Path pattern:** `videos/{profileId}/{sessionId}/{filename}`
+- **Permanent session assets:** `videos/{profileId}/{sessionId}/{filename}` (no lifecycle expiry; `merged.mp4`, `hardsubbed.mp4`, `hl_*`, `sensor_telemetry*`, `apple_ai_*`, `environment_*`, `h10_memory_*`, `tracking/*`, non-chunk uploads).
+- **Ephemeral recording/media intermediates:** `tmp/{profileId}/{sessionId}/` (7-day GCS Lifecycle auto-delete via `matches_prefix = ["tmp/"]`; `chunk_*.{mp4,mov}`, `derived/chunks/*`, `derived/merge/*`, `derived/analysis/*`).
+- **Backward compatibility:** Validators accept both `tmp/{pid}/{sid}/` and legacy `videos/{pid}/{sid}/`.
 - **API `profile_id` requirements:**
   - Must be included in JSON body for `POST /upload-url`, `POST /chunk-complete`, `POST /merge-chunks`.
   - Must be included as a query parameter for `GET /video-download/:session_id`.
@@ -49,7 +51,7 @@ Never do these unless explicitly requested:
 
 ## 🚫 CRITICAL CONSTRAINTS
 - **NEVER** embed the `profile_id` directly inside the Session ID string — use it only as a GCS path prefix.
-- **NEVER** place new session file types in a separate top-level prefix — always under `videos/{pid}/{sid}/`.
+- **NEVER** place permanent assets under `tmp/` and **NEVER** add any top-level prefix other than `videos/{pid}/{sid}/` (permanent) and `tmp/{pid}/{sid}/` (7-day ephemeral recording chunks and `derived/*` intermediates).
 - **NEVER** write Go tests in `api/` as `func TestXxx(t *testing.T)`. Use Ginkgo/Gomega specs; only the `RunSpecs` runner in `*_suite_test.go` is allowed. See [api/AGENTS.md](api/AGENTS.md#testing-philosophy).
 - **NEVER** run `make test-live`, `make live-test`, or `go run ./cmd/live-replay run` autonomously (it incurs real paid AI API costs). Always let the user execute live replay manually unless explicitly instructed to run it in the current request.
 

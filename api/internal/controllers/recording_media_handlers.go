@@ -383,11 +383,16 @@ func (ctl *Controller) handleRecordingMediaChunk(c *gin.Context, req ChunkComple
 }
 
 func validRecordingSourceObject(object string, profileID uint, sessionID string) bool {
-	prefix := fmt.Sprintf("videos/%d/%s/", profileID, sessionID)
-	if !strings.HasPrefix(object, prefix) {
-		return false
+	var name string
+	for _, prefix := range []string{
+		fmt.Sprintf("tmp/%d/%s/", profileID, sessionID),
+		fmt.Sprintf("videos/%d/%s/", profileID, sessionID),
+	} {
+		if strings.HasPrefix(object, prefix) {
+			name = strings.TrimPrefix(object, prefix)
+			break
+		}
 	}
-	name := strings.TrimPrefix(object, prefix)
 	if name == "" || strings.Contains(name, "/") || isRecordingMediaOutput(name) {
 		return false
 	}

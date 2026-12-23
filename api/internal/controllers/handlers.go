@@ -62,7 +62,7 @@ func (ctl *Controller) CreateUploadURL(c *gin.Context) {
 		return
 	}
 
-	objectName := buildVideoObjectName(req.ProfileID, req.SessionID, req.Filename)
+	objectName := buildUploadObjectName(req.ProfileID, req.SessionID, req.Filename)
 	signedURL, err := ctl.storageClient.GenerateSignedURL(objectName, http.MethodPut, 15*time.Minute)
 	if err != nil {
 		logger.Log.Error("failed to generate signed URL", zap.Error(err))
@@ -172,6 +172,20 @@ func buildVideoObjectName(profileID uint, sessionID string, filename string) str
 	)
 }
 
+func isTemporaryChunkFilename(filename string) bool {
+	lower := strings.ToLower(strings.TrimSpace(filename))
+	return strings.HasPrefix(lower, "chunk_") && (strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".mov"))
+}
+
+func buildUploadObjectName(profileID uint, sessionID string, filename string) string {
+	cleanSession := sanitizeObjectPart(sessionID, "session")
+	cleanFile := sanitizeObjectPart(filename, "upload.bin")
+	if profileID > 0 && isTemporaryChunkFilename(cleanFile) {
+		return fmt.Sprintf("tmp/%d/%s/%s", profileID, cleanSession, cleanFile)
+	}
+	return fmt.Sprintf("videos/%d/%s/%s", profileID, cleanSession, cleanFile)
+}
+
 func sanitizeIdentifier(value string) string {
 	return sanitizeObjectPart(value, "")
 }
@@ -198,6 +212,7 @@ func isValidSessionGCSURI(gcsURI string, profileID uint, sessionID string) bool 
 	}
 	objectName := strings.TrimPrefix(u.Path, "/")
 	allowedPrefixes := []string{
+		fmt.Sprintf("tmp/%d/%s/", profileID, sessionID),
 		fmt.Sprintf("videos/%d/%s/", profileID, sessionID),
 		fmt.Sprintf("videos/0/%s/", sessionID),
 		fmt.Sprintf("videos/%s_", sessionID),
