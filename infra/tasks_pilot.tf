@@ -397,10 +397,10 @@ resource "google_cloud_run_v2_service" "worker_http" {
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
       dynamic "env" {
-        for_each = var.enable_redis_fallback ? [1] : []
+        for_each = var.enable_redis_fallback ? [google_redis_instance.cache[0]] : []
         content {
           name  = "REDIS_URL"
-          value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+          value = "${env.value.host}:${env.value.port}"
         }
       }
       env {

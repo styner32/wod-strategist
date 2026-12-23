@@ -99,10 +99,10 @@ resource "google_cloud_run_v2_service" "api" {
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
       dynamic "env" {
-        for_each = var.enable_redis_fallback ? [1] : []
+        for_each = var.enable_redis_fallback ? [google_redis_instance.cache[0]] : []
         content {
           name  = "REDIS_URL"
-          value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+          value = "${env.value.host}:${env.value.port}"
         }
       }
       env {
@@ -202,11 +202,18 @@ resource "google_cloud_run_v2_service" "api" {
 }
 
 # Worker Pool (for background tasks)
+moved {
+  from = google_cloud_run_v2_worker_pool.worker
+  to   = google_cloud_run_v2_worker_pool.worker[0]
+}
+
 resource "google_cloud_run_v2_worker_pool" "worker" {
-  provider     = google-beta
-  name         = "${var.app_name}-worker-${var.environment}"
-  location     = var.region
-  launch_stage = "BETA"
+  count               = var.enable_redis_fallback ? 1 : 0
+  provider            = google-beta
+  name                = "${var.app_name}-worker-${var.environment}"
+  location            = var.region
+  launch_stage        = "BETA"
+  deletion_protection = false
 
   lifecycle {
     precondition {
@@ -220,8 +227,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
   }
 
   scaling {
-    # Stop Redis consumers when HTTP recovery retires their persisted work.
-    manual_instance_count = var.enable_redis_fallback ? 1 : 0
+    manual_instance_count = 1
   }
 
   template {
@@ -251,7 +257,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       }
       env {
         name  = "REDIS_URL"
-        value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+        value = "${google_redis_instance.cache[0].host}:${google_redis_instance.cache[0].port}"
       }
       env {
         name  = "GEMINI_API_KEY"
