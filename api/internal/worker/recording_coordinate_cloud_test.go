@@ -24,6 +24,19 @@ import (
 	"gorm.io/gorm"
 )
 
+func stalledCloudTaskLookup(path string) *cloudtasks.Service {
+	GinkgoHelper()
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		Expect(req.Method).To(Equal(http.MethodGet))
+		Expect(req.URL.Path).To(Equal(path))
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
+	Expect(err).NotTo(HaveOccurred())
+	return svc
+}
+
 var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure, func() {
 	const (
 		coordQueue    = "projects/test/locations/as/queues/media-coordinate"
@@ -371,7 +384,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(loadRun(run2.ID).State).To(Equal("MERGING"))
 	})
 
-	It("handles ambiguous 502 launches, definite 403 rejections, and 2-slot saturation without spinning", func() {
+	It("handles ambiguous 502 launches, definite 403 rejections, and 4-slot saturation without spinning", func() {
 		// Slot 1: ambiguous 502 keeps slot reserved until start deadline.
 		run1, _, _ := newSealedRun("WAITING_PREPARATION", true)
 		expectCoordCreate(run1.ID, 0, 1, http.StatusOK)
@@ -383,11 +396,17 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(loadRun(run1.ID).MergeJobSlot).To(Equal(1))
 		Expect(loadRun(run1.ID).CoordinateDirty).To(BeFalse())
 
-		// Slot 2: occupied by another run; run3 saturates and does NOT spin.
+		// Slots 2..4: occupied by other runs; run3 saturates and does NOT spin.
 		run2 := testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
 			Version: db.RecordingMediaVersion, State: "MERGING",
 			MergeBackend: db.MergeBackendCloudRunJobs, MergeJobSlot: 2,
 		})
+		for _, slot := range []int{3, 4} {
+			testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
+				Version: db.RecordingMediaVersion, State: "MERGING",
+				MergeBackend: db.MergeBackendCloudRunJobs, MergeJobSlot: slot,
+			})
+		}
 		run3, _, _ := newSealedRun("WAITING_PREPARATION", true)
 		expectCoordCreate(run3.ID, 0, 1, http.StatusOK)
 		Expect(DispatchRecordingMedia(ctx, w.DB, w.QueueClient, run3.ID)).To(Succeed())
@@ -398,7 +417,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(after3.MergeJobSlot).To(BeZero())
 		Expect(after3.CoordinateDirty).To(BeFalse())
 
-		// While both slots are full, recovery without MergeJobClient does NOT enqueue a spin task.
+		// While all 4 slots are full, recovery without MergeJobClient does NOT enqueue a spin task.
 		noJobWorker := *w
 		noJobWorker.MergeJobClient = nil
 		noJobWorker.maybeMarkCloudCoordinateDirtyForRecovery(ctx, after3)
@@ -557,6 +576,47 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(post(env).Code).To(Equal(http.StatusOK))
 		Expect(loadRun(cloudRun.ID).State).To(Equal("MERGING"))
 		Expect(loadRun(cloudRun.ID).CoordinateExecutionBackend).To(Equal("cloud_tasks"))
+	})
+
+	stallCoordinatorLookup := func() uint {
+		GinkgoHelper()
+		run, _, _ := newSealedRun("WAITING_PREPARATION", true)
+		expectCoordCreate(run.ID, 0, 1, http.StatusGatewayTimeout)
+		Expect(DispatchRecordingMedia(ctx, w.DB, w.QueueClient, run.ID)).To(Succeed())
+		Expect(w.DB.Model(&run).UpdateColumn("coordinate_check_at", time.Now().UTC().Add(-time.Second)).Error).To(Succeed())
+		taskID := sanitizeCloudTaskID(recordingCoordinateTaskID(run.ID, 0, 1))
+		svc := stalledCloudTaskLookup("/v2/" + coordQueue + "/tasks/" + taskID)
+		w.QueueClient = NewRoutingQueueClient(redis, svc, CloudTasksConfig{CoordinateQueuePath: coordQueue})
+		return run.ID
+	}
+
+	It("postpones the coordinator check when the task lookup times out", func() {
+		runID := stallCoordinatorLookup()
+
+		Expect(w.recoverCloudRecordingCoordinate(ctx)).To(Succeed())
+
+		after := loadRun(runID)
+		Expect(after.State).To(Equal("WAITING_PREPARATION"))
+		Expect(after.CoordinateCheckAt).To(HaveValue(BeTemporally(">", time.Now())))
+	})
+
+	It("recovers an expired Job lease even when a coordinator lookup stalls during a bounded sweep", func() {
+		runID := stallCoordinatorLookup()
+		merge := createPendingMerge(w.DB)
+		Expect(w.DB.Model(&merge).Updates(map[string]any{
+			"merge_job_slot":   3,
+			"lease_token":      "expired",
+			"lease_expires_at": time.Now().UTC().Add(-time.Minute),
+		}).Error).To(Succeed())
+
+		sweepCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		Expect(w.recoverRecordingMediaOnce(sweepCtx)).To(Succeed())
+
+		Expect(loadRun(runID).CoordinateCheckAt).To(HaveValue(BeTemporally(">", time.Now())))
+		after := loadRun(merge.ID)
+		Expect(after.State).To(Equal("FAILED"))
+		Expect(after.MergeJobSlot).To(BeZero())
 	})
 
 	It("reconciles uncertain CreateTask, definite rejection, and expired coordinator leases", func() {

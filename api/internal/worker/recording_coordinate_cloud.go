@@ -284,14 +284,16 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 		if cloudLookupBudgetExhausted(parentCtx, loopCtx) {
 			break
 		}
-		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
-		allowed, err := w.recordingRecoveryAllowed(writeCtx, run)
+		allowed, err := w.recordingRecoveryAllowed(loopCtx, run)
 		if !allowed {
-			writeCancel()
+			if err != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
+				break
+			}
 			errs = append(errs, err)
 			continue
 		}
 		if run.CoordinateLeaseToken != "" {
+			writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
 			if err := w.DB.WithContext(writeCtx).Model(&db.RecordingMediaRun{}).
 				Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = ? AND coordinate_check_at = ?",
 					run.ID, run.CoordinateSeq, run.CoordinateLeaseToken, run.CoordinateCheckAt).
@@ -306,11 +308,10 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 			continue
 		}
 		taskID := recordingCoordinateTaskID(run.ID, run.DispatchVersion, run.CoordinateSeq)
-		lookupCtx, stop := context.WithTimeout(loopCtx, 3*time.Second)
+		lookupCtx, stop := cloudLookupRPCContext(parentCtx, loopCtx)
 		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeCoordinateRecordingMedia, taskID)
 		stop()
 		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
-			writeCancel()
 			break
 		}
 		if lookupErr != nil {
@@ -320,6 +321,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("lookup %s: %w", taskID, lookupErr))
 			}
 		}
+		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
 		guard := w.DB.WithContext(writeCtx).Model(&db.RecordingMediaRun{}).
 			Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = '' AND coordinate_check_at = ?",
 				run.ID, run.CoordinateSeq, run.CoordinateCheckAt)
@@ -359,7 +361,7 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 			Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
 			return err
 		}
-		ready = occupied < 2
+		ready = occupied < maxMergeJobSlots
 	case "WAITING_PREPARATION":
 		if err := w.DB.WithContext(ctx).Raw(`
 			SELECT EXISTS (
@@ -388,7 +390,7 @@ func (w *Worker) maybeMarkCloudCoordinateDirtyForRecovery(ctx context.Context, r
 					Where("state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot > 0").Count(&occupied).Error; err != nil {
 					return err
 				}
-				if occupied < 2 {
+				if occupied < maxMergeJobSlots {
 					ready = true
 					break
 				}

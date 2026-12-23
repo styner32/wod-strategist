@@ -15,7 +15,10 @@ import (
 	"gorm.io/gorm"
 )
 
-const mergeJobStartTimeout = 5 * time.Minute
+const (
+	mergeJobStartTimeout = 5 * time.Minute
+	maxMergeJobSlots     = 4
+)
 
 // RunMergeJob is the single-execution entry point. A delayed container can
 // never take over a newer manual retry with the same recording ID.
@@ -50,12 +53,12 @@ func (w *Worker) dispatchMergeJob(ctx context.Context, recording db.RecordingMed
 		}
 		var slot int
 		if err := tx.Raw(`
-			SELECT candidate FROM generate_series(1, 2) AS candidate
+			SELECT candidate FROM generate_series(1, ?) AS candidate
 			WHERE NOT EXISTS (
 				SELECT 1 FROM recording_media_runs
 				WHERE state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot = candidate
 			)
-			ORDER BY candidate LIMIT 1`).Scan(&slot).Error; err != nil || slot == 0 {
+			ORDER BY candidate LIMIT 1`, maxMergeJobSlots).Scan(&slot).Error; err != nil || slot == 0 {
 			return err
 		}
 		now := time.Now().UTC()

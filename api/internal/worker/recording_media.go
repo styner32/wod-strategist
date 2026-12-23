@@ -1500,8 +1500,7 @@ func (w *Worker) recoverRecordingMedia(ctx context.Context) {
 }
 
 func (w *Worker) recoverRecordingMediaOnce(ctx context.Context) error {
-	var errs []error
-	for _, step := range []struct {
+	steps := []struct {
 		name string
 		run  func(context.Context) error
 	}{
@@ -1511,11 +1510,25 @@ func (w *Worker) recoverRecordingMediaOnce(ctx context.Context) error {
 		{"chunk preparation", w.recoverCloudChunks},
 		{"analysis preparation", w.recoverCloudPrepareAnalysis},
 		{"recording runs", w.recoverRecordingRuns},
-	} {
+	}
+	var errs []error
+	deadline, bounded := ctx.Deadline()
+	for i, step := range steps {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if err := step.run(ctx); err != nil {
+		// Reserve a share for later queues and the final Job and lease scan.
+		// A fast step leaves its unused time for the rest of the sweep.
+		stepCtx := ctx
+		var cancel context.CancelFunc
+		if bounded && i < len(steps)-1 {
+			stepCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(steps)-i))
+		}
+		err := step.run(stepCtx)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", step.name, err))
 		}
 	}
@@ -1524,7 +1537,7 @@ func (w *Worker) recoverRecordingMediaOnce(ctx context.Context) error {
 
 func (w *Worker) recoverRecordingRuns(ctx context.Context) error {
 	// A reserved Job can wait for its start deadline or lease expiry. Its
-	// independent chunk retries still need dispatch even while both slots are full.
+	// independent chunk retries still need dispatch even while all slots are full.
 	now := time.Now().UTC()
 	query := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).Where(`version = ? AND (
 		state NOT IN ('LEGACY','RECORDING','MERGING','COMPLETED','CANCELLED','FAILED')

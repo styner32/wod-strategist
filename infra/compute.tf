@@ -159,8 +159,9 @@ resource "google_cloud_run_v2_service" "api" {
         value = "production"
       }
       env {
+        # With two API instances, free four connections for the Redis worker on rollback.
         name  = "DB_MAX_OPEN_CONNS"
-        value = "5"
+        value = var.enable_redis_fallback ? "3" : "5"
       }
       dynamic "env" {
         for_each = local.cloud_tasks_queue_env
@@ -354,7 +355,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
         value = google_service_account.run_sa.email
       }
-      # Keep two DB connections available while job-owned runs drain on rollback.
+      # Account for all four shared media Job slots while job-owned runs drain.
       dynamic "env" {
         for_each = local.merge_job_provisioned ? merge({ DB_MAX_OPEN_CONNS = "4" }, local.media_job_env) : {}
         content {

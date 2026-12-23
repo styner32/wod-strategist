@@ -88,7 +88,7 @@ resource "google_cloud_run_v2_job" "media_prepare_analysis" {
   location = var.region
 
   template {
-    # Share the two-slot media Job pool with merges. Each execution handles one encoding.
+    # Share the four-slot media Job pool with merges. Each execution handles one encoding.
     task_count  = 1
     parallelism = 1
 

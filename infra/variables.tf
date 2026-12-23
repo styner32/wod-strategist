@@ -21,6 +21,13 @@ variable "environment" {
   default     = "dev"
 }
 
+variable "cloud_sql_tier" {
+  description = "Cloud SQL machine tier. Resize separately after the previous HTTP worker revision drains."
+  type        = string
+  default     = "db-g1-small"
+  nullable    = false
+}
+
 variable "db_password" {
   description = "The password for the PostgreSQL database user"
   type        = string

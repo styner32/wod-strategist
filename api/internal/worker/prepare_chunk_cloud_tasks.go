@@ -29,6 +29,17 @@ func cloudLookupBudgetExhausted(parentCtx, loopCtx context.Context) bool {
 	return ok && time.Until(deadline) < cloudLookupMinRemaining
 }
 
+// A short sweep step still needs time to persist the next check after a slow
+// GetTask. The loop's own budget can expire independently and defer the row.
+func cloudLookupRPCContext(parentCtx, loopCtx context.Context) (context.Context, context.CancelFunc) {
+	timeout := 3 * time.Second
+	if deadline, ok := parentCtx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		timeout = min(timeout, remaining-min(cloudLookupMinRemaining, remaining/4))
+	}
+	return context.WithTimeout(loopCtx, timeout)
+}
+
 func cloudLookupWriteContext(parentCtx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parentCtx, 3*time.Second)
 }
@@ -112,7 +123,7 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 		}
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareRecordingChunk, p)
-		lookupCtx, cancel := context.WithTimeout(loopCtx, 3*time.Second)
+		lookupCtx, cancel := cloudLookupRPCContext(parentCtx, loopCtx)
 		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypePrepareRecordingChunk, id)
 		cancel()
 		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {

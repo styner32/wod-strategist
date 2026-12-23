@@ -450,7 +450,7 @@ func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			lookupCtx, stop := context.WithTimeout(loopCtx, 3*time.Second)
+			lookupCtx, stop := cloudLookupRPCContext(parentCtx, loopCtx)
 			exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeChunkAnalysisWithSession, chunkAnalysisTaskID(p))
 			stop()
 			if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {

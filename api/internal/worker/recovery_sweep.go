@@ -56,7 +56,7 @@ type RecoverySweepResult struct {
 	FailedDomains []string `json:"failed_domains,omitempty"`
 }
 
-// RunRecoverySweep runs one bounded pass across all five recovery domains.
+// RunRecoverySweep runs one bounded pass across all recovery domains.
 func (w *Worker) RunRecoverySweep(ctx context.Context) RecoverySweepResult {
 	log := w.logger
 	if log == nil {

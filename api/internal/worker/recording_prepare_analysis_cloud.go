@@ -162,32 +162,35 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 		if cloudLookupBudgetExhausted(parentCtx, loopCtx) {
 			break
 		}
-		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
 		var meta db.RecordingMediaRun
-		if err := w.DB.WithContext(writeCtx).Select("id, profile_id, session_id").Where("id = ? AND version = ?", prep.RunID, db.RecordingMediaVersion).First(&meta).Error; err != nil {
-			writeCancel()
+		if err := w.DB.WithContext(loopCtx).Select("id, profile_id, session_id").Where("id = ? AND version = ?", prep.RunID, db.RecordingMediaVersion).First(&meta).Error; err != nil {
+			if loopCtx.Err() != nil && parentCtx.Err() == nil {
+				break
+			}
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		if allowed, err := w.recordingRecoveryAllowed(writeCtx, meta); !allowed {
-			writeCancel()
+		if allowed, err := w.recordingRecoveryAllowed(loopCtx, meta); !allowed {
+			if err != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
+				break
+			}
 			errs = append(errs, err)
 			continue
 		}
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareAnalysisVideo, p)
-		lookupCtx, cancel := context.WithTimeout(loopCtx, 3*time.Second)
+		lookupCtx, cancel := cloudLookupRPCContext(parentCtx, loopCtx)
 		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypePrepareAnalysisVideo, id)
 		cancel()
 		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
-			writeCancel()
 			break
 		}
 		if lookupErr != nil {
 			w.logger.Warn("Recording analysis preparation delivery lookup failed", zap.String("task_id", id), zap.Error(lookupErr))
 		}
+		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
 		if exists || (lookupErr != nil && !isPermanentCloudTaskLookupError(lookupErr)) {
 			nextCheck := time.Now().UTC().Add(prepareAnalysisCheckDelay).Truncate(time.Microsecond)
 			if err := pendingCloudPrepareAnalysis(w.DB.WithContext(writeCtx), p).
@@ -246,12 +249,12 @@ func (w *Worker) dispatchPrepareAnalysisJob(ctx context.Context, recording db.Re
 		}
 		var slot int
 		if err := tx.Raw(`
-			SELECT candidate FROM generate_series(1, 2) AS candidate
+			SELECT candidate FROM generate_series(1, ?) AS candidate
 			WHERE NOT EXISTS (
 				SELECT 1 FROM recording_media_runs
 				WHERE state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot = candidate
 			)
-			ORDER BY candidate LIMIT 1`).Scan(&slot).Error; err != nil || slot == 0 {
+			ORDER BY candidate LIMIT 1`, maxMergeJobSlots).Scan(&slot).Error; err != nil || slot == 0 {
 			return err
 		}
 		now := time.Now().UTC()

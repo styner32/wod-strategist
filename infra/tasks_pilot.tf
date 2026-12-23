@@ -8,7 +8,7 @@ resource "google_cloud_tasks_queue" "activity_review" {
 
   rate_limits {
     max_dispatches_per_second = 5
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -28,8 +28,8 @@ resource "google_cloud_tasks_queue" "sensor_telemetry" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -47,8 +47,8 @@ resource "google_cloud_tasks_queue" "analysis_summary" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -66,8 +66,8 @@ resource "google_cloud_tasks_queue" "analysis_enrichment" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -86,7 +86,7 @@ resource "google_cloud_tasks_queue" "hardsub_generate" {
 
   rate_limits {
     max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 2
   }
 
   retry_config {
@@ -104,8 +104,9 @@ resource "google_cloud_tasks_queue" "media_prepare_chunk" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 5
+    # One live FFmpeg lane per HTTP worker.
+    max_concurrent_dispatches = 2
   }
 
   retry_config {
@@ -123,8 +124,8 @@ resource "google_cloud_tasks_queue" "pass2_poll" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -142,8 +143,9 @@ resource "google_cloud_tasks_queue" "pass2_segment" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    # Allow one full set of parallel Pass 2 windows.
+    max_concurrent_dispatches = 5
   }
 
   retry_config {
@@ -161,8 +163,8 @@ resource "google_cloud_tasks_queue" "video_finalize" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -180,8 +182,8 @@ resource "google_cloud_tasks_queue" "video_analysis" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -200,7 +202,7 @@ resource "google_cloud_tasks_queue" "chunk_analysis" {
 
   rate_limits {
     max_dispatches_per_second = 5
-    max_concurrent_dispatches = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -219,7 +221,7 @@ resource "google_cloud_tasks_queue" "media_coordinate" {
 
   rate_limits {
     max_dispatches_per_second = 5
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -238,7 +240,7 @@ resource "google_cloud_tasks_queue" "media_prepare_analysis" {
 
   rate_limits {
     max_dispatches_per_second = 5
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -257,7 +259,7 @@ resource "google_cloud_tasks_queue" "injury_analysis" {
 
   rate_limits {
     max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 2
   }
 
   retry_config {
@@ -318,14 +320,14 @@ resource "google_cloud_run_v2_service" "worker_http" {
   }
 
   template {
-    # All queues share two HTTP slots and a two-connection DB pool.
+    # Overlap AI and storage calls while allowing space for videos in /tmp.
     service_account                  = google_service_account.run_sa.email
     timeout                          = "1800s"
-    max_instance_request_concurrency = 2
+    max_instance_request_concurrency = 4
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 1
+      max_instance_count = 2
     }
 
     vpc_access {
@@ -341,7 +343,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
 
       resources {
         limits = {
-          memory = "4Gi"
+          memory = "8Gi"
           cpu    = "2"
         }
         cpu_idle = true

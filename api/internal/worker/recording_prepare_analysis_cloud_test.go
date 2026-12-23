@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -151,8 +152,10 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 
 		// Confirm enqueue did not use Redis.
 		pending, err := inspector.ListPendingTasks(RecordingSessionQueueName)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
+		if !errors.Is(err, asynq.ErrQueueNotFound) {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending).To(BeEmpty())
+		}
 
 		// Simulate producer rollback: receiver still drains pinned cloud_tasks work
 		// and wakes the Cloud coordinator immediately via DispatchRecordingMedia.
@@ -244,6 +247,27 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Entry("confirmed 404 fails preparation and parent", http.StatusNotFound, "FAILED"),
 	)
 
+	It("postpones the analysis preparation check when the task lookup times out", func() {
+		run := seedMergedRun(1024, false)
+		Expect(conn.Model(&run).Update("state", "PREPARING_ANALYSIS").Error).To(Succeed())
+		prep := testhelpers.CreateAnalysisVideoPreparation(conn, &db.AnalysisVideoPreparation{
+			RunID: run.ID, Backend: "cloud_tasks",
+			SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration,
+			PresetVersion: RecordingAnalysisPreset, State: "PENDING",
+			CloudTaskCheckAt: ptr(time.Now().UTC().Add(-time.Second)),
+		})
+		p := recordingMediaTask{RunID: run.ID, PreparationID: prep.ID, DispatchVersion: prep.DispatchVersion}
+		taskID := sanitizeCloudTaskID(recordingMediaTaskID(TypePrepareAnalysisVideo, p))
+		svc := stalledCloudTaskLookup(testPrepareAnalysisQueuePath + "/" + taskID)
+		w.QueueClient = NewRoutingQueueClient(redisQueue, svc, CloudTasksConfig{PrepareAnalysisQueuePath: testPrepareAnalysisQueueName})
+
+		Expect(w.recoverCloudPrepareAnalysis(ctx)).To(Succeed())
+
+		Expect(conn.First(&prep, prep.ID).Error).To(Succeed())
+		Expect(prep.State).To(Equal("PENDING"))
+		Expect(prep.CloudTaskCheckAt).To(HaveValue(BeTemporally(">", time.Now())))
+	})
+
 	It("fails immediately on definite 403 Cloud Tasks rejection and honors the archive fence in recovery", func() {
 		run := seedMergedRun(1024, false)
 		Expect(conn.Model(&run).Update("state", "PREPARING_ANALYSIS").Error).To(Succeed())
@@ -315,7 +339,7 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 	})
 
 	DescribeTable("publishes an unsent chunk retry while a Job waits for a shared slot", func(stage string, redisOffline bool) {
-		for slot := 1; slot <= 2; slot++ {
+		for slot := 1; slot <= maxMergeJobSlots; slot++ {
 			merging := createPendingMerge(conn)
 			Expect(conn.Model(&merging).Updates(map[string]any{
 				"merge_job_slot": slot, "next_attempt_at": time.Now().Add(3 * time.Minute),
@@ -360,7 +384,7 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Entry("Redis coordinator unavailable", "PREPARING_ANALYSIS", true),
 	)
 
-	It("routes oversized files to Cloud Run Jobs, shares the 2-slot pool with merges, and wakes cloud coordinator", func() {
+	It("routes oversized files to Cloud Run Jobs, shares the 4-slot pool with merges, and wakes cloud coordinator", func() {
 		w.PrepareAnalysisJobEnabled = true
 		merging := createPendingMerge(conn)
 		Expect(conn.Model(&merging).Update("merge_job_slot", 1).Error).To(Succeed())
@@ -387,7 +411,12 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 			return p.ID
 		}())))
 
-		// Third run stays unlaunched while slots 1 (MERGING) and 2 (PREPARING_ANALYSIS) are occupied.
+		for _, slot := range []int{3, 4} {
+			extra := createPendingMerge(conn)
+			Expect(conn.Model(&extra).Update("merge_job_slot", slot).Error).To(Succeed())
+		}
+
+		// Fifth run stays unlaunched while slots 1, 3, 4 (MERGING) and 2 (PREPARING_ANALYSIS) are occupied.
 		third, thirdPrep := seedPreparingJobRun(true)
 		Expect(w.dispatchPrepareAnalysisJob(ctx, third, thirdPrep)).To(Succeed())
 		Expect(conn.First(&third, third.ID).Error).To(Succeed())
