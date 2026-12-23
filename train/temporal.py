@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.model_selection import GroupKFold
 
 PREPROCESS_VERSION = 2
@@ -402,6 +403,19 @@ def _compute_class_weights(y: np.ndarray, num_classes: int) -> torch.Tensor:
     return torch.from_numpy(weights)
 
 
+def _sample_weighted_smoothed_ce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    class_weights: torch.Tensor,
+    *,
+    label_smoothing: float = 0.05,
+) -> torch.Tensor:
+    """Apply class weights per sample outside label-smoothed CE so optimal confidence is class-invariant."""
+    per_sample = F.cross_entropy(logits, targets, label_smoothing=label_smoothing, reduction="none")
+    sample_w = class_weights[targets]
+    return (per_sample * sample_w).sum() / sample_w.sum().clamp_min(1e-6)
+
+
 def _classification_metrics(y_true: list[int], y_pred: list[int], classes: list[str]) -> dict:
     total = len(y_true)
     if total == 0:
@@ -457,7 +471,6 @@ def _fit_fold(
     pm, ps, am, asd = _compute_norm_stats(x_pose, x_acc, has_acc)
     model = TemporalMotionNet(num_classes, pm, ps, am, asd).to(device)
     class_weights = _compute_class_weights(y, num_classes).to(device)
-    criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.05)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
 
@@ -483,7 +496,7 @@ def _fit_fold(
 
             optimizer.zero_grad(set_to_none=True)
             logits = model(tp, ta, th)
-            loss = criterion(logits, ty)
+            loss = _sample_weighted_smoothed_ce(logits, ty, class_weights, label_smoothing=0.05)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
@@ -994,6 +1007,7 @@ def train_temporal(
         "lr": lr,
         "min_class_samples": min_class_samples,
         "min_coverage": min_coverage,
+        "cls_loss": "sample_weighted_smoothed_ce",
         "seed": seed,
     }
 

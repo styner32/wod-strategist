@@ -678,3 +678,79 @@ class TemporalModelTests(unittest.TestCase):
             target_coverage=np.float32(1.0),
         )
         self.assertIsNotNone(temporal.load_clip_tensors({"acc_file": ""}, self.data, "sessions/s_n04_2f/poses/ok_1f.npz"))
+
+    def test_sample_weighted_smoothed_ce_is_class_invariant_and_unbiased_on_imbalanced_fit(self):
+        # 1. Direct optimization test: both w=0.25 (majority) and w=3.0 (rare) converge to 0.95 + 0.05/24 ≈ 0.9521.
+        num_classes = 24
+        cw = torch.ones((num_classes,), dtype=torch.float32)
+        cw[0] = 0.25
+        cw[1] = 3.0
+        p_opt = {}
+        for cls_idx in (0, 1):
+            logits = torch.zeros((1, num_classes), requires_grad=True)
+            opt = torch.optim.Adam([logits], lr=0.1)
+            target = torch.tensor([cls_idx], dtype=torch.long)
+            for _ in range(500):
+                opt.zero_grad()
+                loss = temporal._sample_weighted_smoothed_ce(logits, target, cw, label_smoothing=0.05)
+                loss.backward()
+                opt.step()
+            p_opt[cls_idx] = float(torch.softmax(logits.detach(), dim=-1)[0, cls_idx])
+        self.assertGreater(p_opt[0], 0.93)
+        self.assertLess(p_opt[0], 0.97)
+        self.assertGreater(p_opt[1], 0.93)
+        self.assertLess(p_opt[1], 0.97)
+        self.assertLess(abs(p_opt[0] - p_opt[1]), 0.01)
+
+        # 2. End-to-end imbalanced _fit_fold test: majority class confidence stays well above 0.85.
+        classes = ["Deadlift", "Double-under", "Rest", "Squat"]
+        c2i = {c: i for i, c in enumerate(classes)}
+        counts = {"Double-under": 60, "Squat": 6, "Deadlift": 6, "Rest": 6}
+        xs_p, xs_a, xs_h, ys = [], [], [], []
+        seed = 900
+        for mov, cnt in counts.items():
+            for k in range(cnt):
+                if mov == "Double-under":
+                    row, meta = _write_synthetic_sample(self.data, "imb", "2026-12-10", f"du_{k}", "Squat", with_acc=False, seed=seed)
+                    # Give Double-under a distinct fast-oscillating vertical bounce pattern.
+                    p_path = self.data / meta["pose_file"]
+                    npz = np.load(p_path)
+                    kp = npz["keypoints_rel"].copy()
+                    t_arr = npz["frame_times"]
+                    bounce = np.sin(np.linspace(0.0, 8.0 * np.pi, len(t_arr), dtype=np.float32))
+                    kp[:, 15, 1] = 0.8 + 0.5 * bounce
+                    kp[:, 16, 1] = 0.8 + 0.5 * bounce
+                    kp[:, 7, 0] = -0.7 - 0.3 * np.cos(np.linspace(0.0, 8.0 * np.pi, len(t_arr), dtype=np.float32))
+                    kp[:, 8, 0] = 0.7 + 0.3 * np.cos(np.linspace(0.0, 8.0 * np.pi, len(t_arr), dtype=np.float32))
+                    np.savez_compressed(
+                        p_path,
+                        keypoints_rel=kp,
+                        target_present=npz["target_present"],
+                        frame_times=t_arr,
+                        core_offset_start=npz["core_offset_start"],
+                        core_offset_end=npz["core_offset_end"],
+                        target_coverage=npz["target_coverage"],
+                    )
+                else:
+                    row, meta = _write_synthetic_sample(self.data, "imb", "2026-12-10", f"{mov}_{k}", mov, with_acc=False, seed=seed)
+                tensors = temporal.load_clip_tensors(row, self.data, meta["pose_file"])
+                xs_p.append(tensors["x_pose"])
+                xs_a.append(tensors["x_acc"])
+                xs_h.append(float(tensors["has_acc"]))
+                ys.append(c2i[mov])
+                seed += 1
+        xp = np.stack(xs_p, axis=0)
+        xa = np.stack(xs_a, axis=0)
+        xh = np.asarray(xs_h, dtype=np.float32)
+        y = np.asarray(ys, dtype=np.int64)
+        model = temporal._fit_fold(
+            xp, xa, xh, y, len(classes),
+            epochs=25, batch_size=16, lr=3e-3, device=torch.device("cpu"), seed=42,
+        )
+        logits = temporal._predict_batch(model, xp, xa, xh, torch.device("cpu"))
+        probs = torch.softmax(torch.from_numpy(logits), dim=-1).numpy()
+        du_mask = y == c2i["Double-under"]
+        du_acc = float((probs[du_mask].argmax(axis=1) == c2i["Double-under"]).mean())
+        du_med_conf = float(np.median(probs[du_mask].max(axis=1)))
+        self.assertGreaterEqual(du_acc, 0.95)
+        self.assertGreaterEqual(du_med_conf, 0.88)

@@ -31,6 +31,8 @@ ACC_BOUNDARY_TOL_SECS = 0.05
 TRAIN_WINDOW_FRAMES = 240
 DEFAULT_MIN_CLS_PROB = 0.40
 DEFAULT_MIN_SEGMENT_CONF = 0.45
+DEFAULT_FAST_CYCLIC_MAX_REP_SEC = 1.0
+DEFAULT_FAST_CYCLIC_PEAK_RATIO = 0.65
 REST_CLASS = "Rest"
 LEFT_RIGHT_PAIRS = ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16))
 
@@ -893,10 +895,11 @@ def _fit_counter_fold(
             cm_sum = t_cm.sum()
             if float(cm_sum.item()) > 0.0:
                 ce_raw = F.cross_entropy(
-                    cls_logits, t_cls, weight=class_weights,
+                    cls_logits, t_cls,
                     reduction="none", label_smoothing=0.05,
                 )
-                loss_cls = (ce_raw * t_cm).sum() / cm_sum.clamp_min(1.0)
+                frame_weights = class_weights[t_cls] * t_cm
+                loss_cls = (ce_raw * frame_weights).sum() / frame_weights.sum().clamp_min(1e-6)
                 loss_total = loss_total + loss_cls
 
             cntm_sum = t_cntm.sum()
@@ -965,6 +968,40 @@ def _masked_box_smooth_2d(arr: np.ndarray, valid: np.ndarray, width: int) -> np.
     return np.stack([_masked_box_smooth_1d(arr_f[c], valid, width) for c in range(arr_f.shape[0])], axis=0)
 
 
+def _density_quantile_indices(
+    dens_arr: np.ndarray,
+    valid_mask: np.ndarray,
+    count: int,
+) -> list[int]:
+    """Place ``count`` rep indices at half-integer cumulative density quantiles on valid frames."""
+    if count <= 0:
+        return []
+    valid_pos = np.flatnonzero(valid_mask)
+    if len(valid_pos) == 0:
+        return []
+    masked_dens = np.where(valid_mask, np.maximum(dens_arr.astype(np.float64), 0.0), 0.0)
+    cum = np.cumsum(masked_dens, dtype=np.float64)
+    total_mass = float(cum[-1])
+    if total_mass <= 1e-6:
+        return []
+    out: list[int] = []
+    n = len(masked_dens)
+    for k in range(count):
+        target_m = (k + 0.5) * total_mass / float(count)
+        idx = int(np.searchsorted(cum, target_m, side="left"))
+        idx = min(max(idx, 0), n - 1)
+        if not valid_mask[idx]:
+            pos_i = int(np.searchsorted(valid_pos, idx))
+            cands = []
+            if pos_i > 0:
+                cands.append(int(valid_pos[pos_i - 1]))
+            if pos_i < len(valid_pos):
+                cands.append(int(valid_pos[pos_i]))
+            idx = min(cands, key=lambda j: abs(j - idx))
+        out.append(idx)
+    return out
+
+
 def decode_bout_predictions(
     cls_logits: np.ndarray,
     peak_logits: np.ndarray,
@@ -978,6 +1015,8 @@ def decode_bout_predictions(
     peak_prominence: float = 0.15,
     min_cls_prob: float = DEFAULT_MIN_CLS_PROB,
     min_segment_conf: float = DEFAULT_MIN_SEGMENT_CONF,
+    fast_cyclic_max_rep_sec: float = DEFAULT_FAST_CYCLIC_MAX_REP_SEC,
+    fast_cyclic_peak_ratio: float = DEFAULT_FAST_CYCLIC_PEAK_RATIO,
     owner_local_start: float | None = None,
     owner_local_end: float | None = None,
     end_inclusive: bool = True,
@@ -1080,7 +1119,9 @@ def decode_bout_predictions(
         valid_owned = seg_owned & valid_seg
         if has_owner and not np.any(valid_owned) and not peak_idxs:
             continue
-        dens_reps = round(float(dens[s_i:e_i][valid_owned].sum()), 2)
+        dens_arr = np.where(valid_owned, dens[s_i:e_i], 0.0)
+        dens_sum = float(dens_arr.sum())
+        dens_reps = round(dens_sum, 2)
         if not peak_idxs and dens_reps < 0.5:
             continue
         rep_times = [round(float(frame_times[s_i + idx]), 3) for idx in peak_idxs]
@@ -1089,7 +1130,21 @@ def decode_bout_predictions(
         conf = round(float(conf_vals.mean()), 4)
         if conf < min_segment_conf:
             continue
-        rep_cnt = len(peak_idxs)
+        if (
+            0.0 < ref_dur < fast_cyclic_max_rep_sec
+            and dens_sum >= 1.5
+            and len(peak_idxs) < fast_cyclic_peak_ratio * dens_sum
+            and np.any(valid_owned)
+        ):
+            weighted_peak = float((dens_arr * peak_p[s_i:e_i]).sum() / dens_sum)
+            if weighted_peak >= peak_threshold:
+                valid_dur = float(np.count_nonzero(valid_owned)) / TARGET_FPS
+                max_phys = max(len(peak_idxs), int(math.ceil(valid_dur / max(0.25, 0.45 * ref_dur))))
+                target_cnt = min(max(len(peak_idxs), int(round(dens_sum))), max_phys)
+                q_idxs = _density_quantile_indices(dens_arr, valid_owned, target_cnt)
+                if q_idxs:
+                    rep_times = [round(float(frame_times[s_i + idx]), 3) for idx in q_idxs]
+        rep_cnt = len(rep_times)
         segments.append({
             "movement": mov,
             "start_sec": round(float(frame_times[s_i]), 3),
@@ -1868,6 +1923,9 @@ def train_counter(
         "min_coverage": min_coverage,
         "min_cls_prob": DEFAULT_MIN_CLS_PROB,
         "min_segment_conf": DEFAULT_MIN_SEGMENT_CONF,
+        "fast_cyclic_max_rep_sec": DEFAULT_FAST_CYCLIC_MAX_REP_SEC,
+        "fast_cyclic_peak_ratio": DEFAULT_FAST_CYCLIC_PEAK_RATIO,
+        "cls_loss": "sample_weighted_smoothed_ce",
         "balanced_sampling": True,
         "seed": seed,
     }
@@ -2026,6 +2084,8 @@ def predict_bout(
     min_cov = float(cfg.get("min_coverage", 0.2))
     min_cls_prob = float(cfg.get("min_cls_prob", DEFAULT_MIN_CLS_PROB))
     min_segment_conf = float(cfg.get("min_segment_conf", DEFAULT_MIN_SEGMENT_CONF))
+    fast_cyclic_max_rep_sec = float(cfg.get("fast_cyclic_max_rep_sec", DEFAULT_FAST_CYCLIC_MAX_REP_SEC))
+    fast_cyclic_peak_ratio = float(cfg.get("fast_cyclic_peak_ratio", DEFAULT_FAST_CYCLIC_PEAK_RATIO))
     tensors = load_bout_tensors(bout, data_dir, pose_file, min_coverage=min_cov)
     if tensors is None:
         raise ValueError("연속 구간 포즈 파일이 없거나 타겟 커버리지가 부족합니다.")
@@ -2056,6 +2116,8 @@ def predict_bout(
         cl, pl, dn, tensors["frame_times"], tensors["target_present"], classes, median_rep_sec,
         min_cls_prob=min_cls_prob,
         min_segment_conf=min_segment_conf,
+        fast_cyclic_max_rep_sec=fast_cyclic_max_rep_sec,
+        fast_cyclic_peak_ratio=fast_cyclic_peak_ratio,
         owner_local_start=own_ls, owner_local_end=own_le, end_inclusive=end_inc,
     )
     resolved = resolve_bout_reps(bout, session_rows)
