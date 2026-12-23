@@ -52,6 +52,7 @@ app-example
 infra/.terraform/
 infra/*.tfstate
 infra/*.tfstate.backup
+infra/*.tfstate.*.backup
 infra/*.tfvars
 infra/.terraform.tfstate.lock.info
 .wrangler/
