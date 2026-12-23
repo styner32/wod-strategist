@@ -214,6 +214,47 @@ var _ = Describe("frame_grid", func() {
 	})
 
 	Describe("GenerateFrameGrids and AnalyzeVideoIntervalWithFrameGrids", func() {
+		It("samples the frames at the displayed half-second boundaries after seeking", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for GenerateFrameGrids")
+			}
+			// Flash white only at each boundary and the first frame after it.
+			path := filepath.Join(GinkgoT().TempDir(), "flashes.mp4")
+			output, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+				"color=black:s=160x120:r=30:d=2,drawbox=color=white:t=fill:enable='lte(mod(n,15),1)'",
+				"-c:v", "libx264", path).CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(output))
+
+			opts := FrameGridOptions{FPS: 2, TileWidth: 160, Cols: 2}
+			for _, start := range []time.Duration{0, 501 * time.Millisecond} {
+				sheets, err := GenerateFrameGrids(context.Background(), path, start, start+time.Second, opts)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(sheets).To(HaveLen(1))
+				Expect(sheets[0].FrameCount).To(Equal(2))
+				Expect(sheets[0].Start).To(Equal(start))
+				img, err := jpeg.Decode(bytes.NewReader(sheets[0].ImageBytes))
+				Expect(err).NotTo(HaveOccurred())
+				for _, x := range []int{80, 240 + defaultFrameGridBorderPx} {
+					pixel := color.GrayModel.Convert(img.At(x, 90)).(color.Gray)
+					Expect(pixel.Y).To(BeNumerically(">", 230), "seek %s at x=%d", start, x)
+				}
+			}
+		})
+
+		It("excludes the end timestamp when the final source frame straddles it", func() {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for GenerateFrameGrids")
+			}
+			path := filepath.Join(GinkgoT().TempDir(), "fractional-fps.mp4")
+			output, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+				"color=navy:s=160x120:r=30000/1001:d=2", "-c:v", "libx264", path).CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(output))
+			sheets, err := GenerateFrameGrids(context.Background(), path, 0, time.Second, FrameGridOptions{FPS: 2})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sheets).To(HaveLen(1))
+			Expect(sheets[0].FrameCount).To(Equal(2))
+		})
+
 		It("extracts multi-sheet frame grids with ffmpeg and sends them to Gemini inline", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg is required for GenerateFrameGrids integration test")

@@ -22,9 +22,8 @@ const playURLExpiry = time.Hour
 
 var workoutSessionPattern = regexp.MustCompile(`^(?:P\d+-)?[A-Z]+-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}`)
 
-// newLayoutPattern matches the new GCS path: videos/{profileId}/{sessionId}/{file}
-// e.g. "videos/42/WOD-20260407-01JQXYZ.../chunk_001.mp4"
-var newLayoutPattern = regexp.MustCompile(`^videos/\d+/([^/]+)/`)
+// Only direct session files are playable. Derived media lives in subfolders.
+var sessionVideoPattern = regexp.MustCompile(`^(?:videos|tmp)/\d+/([^/]+)/([^/]+)$`)
 
 var highlightVariantLabels = map[string]string{
 	"full":        "Highlight Reel",
@@ -177,31 +176,9 @@ func (ctl *Controller) collectSessionAssets(ctx context.Context, sessionID strin
 		return SessionAssetsResponse{}, err
 	}
 
-	// Try new nested layout first: videos/{profileId}/{sessionId}/
-	newPrefix := ""
-	if m := newLayoutPattern.FindStringSubmatch("videos/0/" + sessionID + "/"); len(m) > 1 {
-		// Session ID is valid for new layout — list all profile dirs
-		// For dev workbench we don't know the profileId, so we list ALL profiles
-		newPrefix = sessionID
-	}
-
-	// List old flat layout
-	objectInfos, err := ctl.storageClient.ListObjectInfos(ctx, fmt.Sprintf("videos/%s", sessionID))
+	objectInfos, err := ctl.listSessionVideos(ctx)
 	if err != nil {
 		return SessionAssetsResponse{}, err
-	}
-
-	// Also scan all profiles for the new nested layout if we got nothing
-	if len(objectInfos) == 0 && newPrefix != "" {
-		// Fall back: list all objects under videos/ and filter by session ID in the path
-		allInfos, err2 := ctl.storageClient.ListObjectInfos(ctx, "videos/")
-		if err2 == nil {
-			for _, info := range allInfos {
-				if strings.Contains(info.Name, "/"+sessionID+"/") {
-					objectInfos = append(objectInfos, info)
-				}
-			}
-		}
 	}
 
 	assets := buildVideoAssets(sessionID, ctl.bucketName, objectInfos)
@@ -221,8 +198,22 @@ func (ctl *Controller) collectSessionAssets(ctx context.Context, sessionID strin
 	}, nil
 }
 
+// The dev workbench looks up sessions without a profile ID. A session can span
+// both prefixes when a recording overlaps the change in upload paths.
+func (ctl *Controller) listSessionVideos(ctx context.Context) ([]storage.ObjectInfo, error) {
+	videos, err := ctl.storageClient.ListObjectInfos(ctx, "videos/")
+	if err != nil {
+		return nil, err
+	}
+	chunks, err := ctl.storageClient.ListObjectInfos(ctx, "tmp/")
+	if err != nil {
+		return nil, err
+	}
+	return append(videos, chunks...), nil
+}
+
 func (ctl *Controller) collectSessionCatalog(ctx context.Context) (SessionCatalogResponse, error) {
-	videoInfos, err := ctl.storageClient.ListObjectInfos(ctx, "videos/")
+	videoInfos, err := ctl.listSessionVideos(ctx)
 	if err != nil {
 		return SessionCatalogResponse{}, err
 	}
@@ -387,24 +378,27 @@ func isVideoAssetObject(objectName string) bool {
 }
 
 func buildVideoAssets(sessionID string, bucketName string, infos []storage.ObjectInfo) []sessionAsset {
+	var sessionVideos []storage.ObjectInfo
+	for _, info := range infos {
+		if isVideoAssetObject(info.Name) && sessionIDFromObjectName(info.Name) == sessionID {
+			sessionVideos = append(sessionVideos, info)
+		}
+	}
+	// Preserve chronological chunk variants across the two GCS listings.
+	sort.SliceStable(sessionVideos, func(i, j int) bool {
+		a, b := sessionVideos[i], sessionVideos[j]
+		if a.Created.Equal(b.Created) {
+			return filepath.Base(a.Name) < filepath.Base(b.Name)
+		}
+		return a.Created.Before(b.Created)
+	})
+
 	var chunkAssets []sessionAsset
 	var mergedAsset *sessionAsset
 	var hardsubbedAsset *sessionAsset
 
-	for _, info := range infos {
-		if !isVideoAssetObject(info.Name) {
-			continue
-		}
+	for _, info := range sessionVideos {
 		base := filepath.Base(info.Name)
-
-		// Check new nested layout: videos/{pid}/{sid}/{file}
-		isNewLayout := strings.Contains(info.Name, "/"+sessionID+"/")
-		isOldLayout := strings.HasPrefix(base, sessionID+"_")
-
-		if !isNewLayout && !isOldLayout {
-			continue
-		}
-
 		switch {
 		case base == "merged.mp4" || strings.Contains(base, "_merged_"):
 			asset := makeSessionAssetFromObjectInfo(sessionID, bucketName, "merged", "latest", "Merged Video", info)
@@ -433,9 +427,15 @@ func buildVideoAssets(sessionID string, bucketName string, infos []storage.Objec
 }
 
 func sessionIDFromObjectName(objectName string) string {
-	// New layout: videos/{profileId}/{sessionId}/{file}
-	if m := newLayoutPattern.FindStringSubmatch(objectName); len(m) > 1 {
+	if m := sessionVideoPattern.FindStringSubmatch(objectName); m != nil {
+		if strings.HasPrefix(objectName, "tmp/") && !isTemporaryChunkFilename(m[2]) {
+			return ""
+		}
 		return m[1]
+	}
+	flatVideo := strings.HasPrefix(objectName, "videos/") && strings.Count(objectName, "/") == 1
+	if !flatVideo && !strings.HasPrefix(objectName, "highlights/") {
+		return ""
 	}
 
 	// Old layout: videos/{sessionId}_{suffix}

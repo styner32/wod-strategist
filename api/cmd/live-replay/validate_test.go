@@ -155,12 +155,17 @@ var _ = Describe("Live replay chunk result validation", func() {
 		Expect(err).To(MatchError(ContainSubstring("duplicate")))
 	})
 
-	It("rejects a matching basename from another session's GCS prefix", func() {
+	DescribeTable("rejects a matching basename outside the expected chunk prefixes", func(uri string) {
 		row := validationRow()
-		row.FilePath = "gs://replay-bucket/tmp/10/WOD-OTHER/chunk_0001.mp4"
+		row.FilePath = uri
 		_, err := validateChunkResults(m, []db.ChunkAnalysisResult{row}, row.SessionID, false)
 		Expect(err).To(MatchError(ContainSubstring("ownership")))
-	})
+	},
+		Entry("different session", "gs://replay-bucket/tmp/10/WOD-OTHER/chunk_0001.mp4"),
+		Entry("different profile", "gs://replay-bucket/videos/1/WOD-20261026-VALIDATION/chunk_0001.mp4"),
+		Entry("different bucket", "gs://other/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4"),
+		Entry("nested object", "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/derived/chunk_0001.mp4"),
+	)
 
 	It("rejects changed peak HR or capture intervals", func() {
 		row := validationRow()
@@ -207,7 +212,7 @@ var _ = Describe("Live replay chunk result validation", func() {
 		makeRows := func(end1, start2, end2 float64) []db.ChunkAnalysisResult {
 			r1 := validationRow()
 			r1.ID = 1
-			r1.FilePath = "gs://replay-bucket/tmp/10/WOD-20261026-VALIDATION/chunk_0000.mp4"
+			r1.FilePath = "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0000.mp4"
 			r1.StartSecs, r1.EndSecs = validationNumber(0), validationNumber(10)
 			r1.MediaStartSecs, r1.MediaEndSecs = validationNumber(0), validationNumber(end1)
 			r1.HeartRateBPM = 120

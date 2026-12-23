@@ -635,7 +635,7 @@ func (w *Worker) findReusableChunkDebugGeminiFile(ctx context.Context, run *db.C
 }
 
 const (
-	debugAnalysisModeFrameGrid = "frame-grid-v1"
+	debugAnalysisModeFrameGrid = "frame-grid-v2" // v1 sampled between the displayed timestamps
 	debugAnalysisModeVideo     = "video"
 )
 

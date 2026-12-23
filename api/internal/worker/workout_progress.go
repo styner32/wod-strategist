@@ -56,14 +56,12 @@ func (w *Worker) buildWorkoutProgressFromSource(ctx context.Context, p VideoAnal
 		return workoutprogress.Build(nil, []workoutprogress.Gap{{Start: 0, End: duration, Clock: "media", Reason: "video_source_unverified"}}, "unverified:"+enrichmentHash([]string{p.SessionID, p.FilePath}))
 	}
 	gaps = subtractSkippedNonExerciseByIntervals(intervals, gaps)
-	var hardBoundaries []float64
+	var timed []db.ChunkAnalysisResult
 	if w.DB != nil {
 		var chunks []db.ChunkAnalysisResult
 		if w.DB.WithContext(ctx).Where("session_id = ? AND profile_id = ?", p.SessionID, p.ProfileID).Order("media_start_secs ASC NULLS LAST, id ASC").Find(&chunks).Error == nil {
 			intervals, gaps = mergeChunkFallbackObservations(intervals, gaps, chunks, p.WorkoutType)
-			timed := progressChunksByMediaTime(chunks)
-			hardBoundaries = captureDiscontinuityPoints(timed)
-			intervals, gaps = mapProgressCaptureTimes(intervals, gaps, timed)
+			timed = progressChunksByMediaTime(chunks)
 		}
 	}
 	intervals = append([]workoutprogress.Interval(nil), intervals...)
@@ -74,7 +72,12 @@ func (w *Worker) buildWorkoutProgressFromSource(ctx context.Context, p VideoAnal
 	}
 	// One person is followed continuously: sub-second boundary fragments join
 	// the next observation and touching same-movement windows become one interval.
-	intervals, gaps = workoutprogress.NormalizeContinuity(intervals, gaps, hardBoundaries)
+	intervals, gaps = workoutprogress.NormalizeContinuity(intervals, gaps, captureDiscontinuityPoints(timed))
+	// Joining a short gap changes the endpoints. Map the final bounds only
+	// when the verified chunks cover the entire normalized interval.
+	if len(timed) > 0 {
+		intervals, gaps = mapProgressCaptureTimes(intervals, gaps, timed)
+	}
 	return workoutprogress.Build(intervals, gaps, source)
 }
 
@@ -374,7 +377,8 @@ func progressMediaBounds(intervals []workoutprogress.Interval, gaps []workoutpro
 		from, to = math.Min(from, in.Start), math.Max(to, in.End)
 	}
 	for _, gap := range gaps {
-		if gap.Clock != "media" || assessedOnly && (gap.Reason == "not_analyzed" || gap.Reason == skippedNonExerciseReason) {
+		// Synthetic coverage gaps do not extend the attempted capture span.
+		if gap.Clock != "media" || gap.Reason == "not_analyzed" || (assessedOnly && gap.Reason == skippedNonExerciseReason) {
 			continue
 		}
 		from, to = math.Min(from, gap.Start), math.Max(to, gap.End)

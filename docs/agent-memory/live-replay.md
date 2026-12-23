@@ -127,7 +127,7 @@ make live-test ARGS='-h'
 - 영상 시간과 센서 capture 시간을 혼용하지 않는다. 실제 추출한 기본 구간(`290.0..714.7초`)은 media **424.7초**(`capture_start_ms=290345.765`, `capture_end_ms=714887.445`, 센서 footer `714890ms` 이내)에 capture 약 **424.541680초**, HR **424개**, ACC **21,750개**다. DB의 전체 정밀도를 사용한 정확한 경계는 manifest로 확인한다. capture/media 매핑과 원래 ACC `dt`·sampling rate를 보존하고, 관측되지 않은 샘플을 보간하지 않는다.
 - NDJSON의 ACC 배열은 샘플 단위로 자른다. 활성 device/stream 문맥을 0초에 복원하고 pause/gap·footer·identity·byte size/SHA256을 새 구간에 맞춘다. device nanosecond timestamp와 모르는 JSON 필드는 정확히 보존한다. 영상 조각은 오디오를 제외한다. AAC encoder padding이 worker가 사용하는 컨테이너 `format.duration`을 늘려 누적 시간 매핑을 어긋나게 하기 때문이다.
 - 영상은 `setpts=PTS-STARTPTS`로 시작 시각을 맞추고 `segment_time_delta=1/(2*FPS)`를 적용한다. 분할 지점보다 미세하게 빠른 키프레임을 놓쳐 첫 조각이 18.333초가 되던 문제를 막는다. manifest의 `chunk_seconds`(이전 자료의 기본값 10)와 각 누적 경계를 한 프레임 이내로 검증하며, 개수와 전체 길이만 맞는 자료도 불규칙한 분할이면 거부한다. 워커가 concat 정규화 시 1초 이상 조각의 선행 블랙플래시를 최대 0.22초까지 잘라낼 수 있으므로, 재생 결과의 `media_start_secs`/`media_end_secs`와 `merged.mp4` 길이 검증은 조각별 연속성과 허용된 트리밍 상한을 유지한 채 검증 완료된 `chunk_results`의 누적 media 길이를 기준으로 한 프레임 이내 일치를 확인한다.
-- 원본 세션을 재분석하거나 결과를 복제하지 않는다. `run`은 기존 사용자 인증과 공개 upload/chunk/sensor/merge API만 이용한다. profile ID를 session ID에 넣지 않으며 GCS 경로는 `videos/10/{새 session ID}/`다.
+- 원본 세션을 재분석하거나 결과를 복제하지 않는다. `run`은 기존 사용자 인증과 공개 upload/chunk/sensor/merge API만 이용한다. profile ID는 session ID와 분리한다. 청크는 `tmp/10/{새 session ID}/`와 기존 `videos/10/{새 session ID}/`를 모두 허용하되, 각 결과의 URI가 실제 업로드 URI와 일치해야 한다. 센서와 병합 영상은 `videos/10/{새 session ID}/`에 둔다.
 - 일반 회귀 검사는 `cd api && go test ./cmd/live-replay -count=1`로 실행한다. Ginkgo/Gomega, 실제 센서 parser, transport로 대체한 HTTP/GCS와 로컬 영상 검사를 사용하며 운영의 유료 재생을 실행하지 않는다.
 
 관련 계약: [인증](auth.md), [센서 timeline과 시간축](sensor-timeline.md), [backend 테스트](backend-testing.md).
