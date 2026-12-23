@@ -10,10 +10,6 @@ output "db_instance_connection_name" {
   value = google_sql_database_instance.postgres.connection_name
 }
 
-output "vpc_connector" {
-  value = google_vpc_access_connector.connector.id
-}
-
 output "worker_http_url" {
   value = google_cloud_run_v2_service.worker_http.uri
 }

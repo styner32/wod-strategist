@@ -11,15 +11,6 @@ resource "google_compute_subnetwork" "subnet" {
   network       = google_compute_network.vpc.id
 }
 
-# VPC Access Connector for Cloud Run to talk to Private IP SQL/Redis
-resource "google_vpc_access_connector" "connector" {
-  name          = "${var.app_name}-con-${var.environment}"
-  region        = var.region
-  ip_cidr_range = "10.8.0.0/28"
-  network       = google_compute_network.vpc.name
-  depends_on    = [google_project_service.apis]
-}
-
 # Private Service Access for Cloud SQL & Redis
 resource "google_compute_global_address" "private_ip_address" {
   name          = "${var.app_name}-private-ip-${var.environment}"

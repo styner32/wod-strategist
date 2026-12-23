@@ -354,6 +354,12 @@ resource "google_cloud_run_v2_service" "worker_http" {
       }
 
       startup_probe {
+        # Allow 30s for DB startup retries plus client initialization and HTTP startup.
+        initial_delay_seconds = 0
+        timeout_seconds       = 2
+        period_seconds        = 5
+        failure_threshold     = 12
+
         http_get {
           path = "/health"
           port = 8080

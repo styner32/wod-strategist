@@ -74,8 +74,11 @@ resource "google_cloud_run_v2_service" "api" {
     }
 
     vpc_access {
-      connector = google_vpc_access_connector.connector.id
-      egress    = "PRIVATE_RANGES_ONLY"
+      network_interfaces {
+        network    = google_compute_network.vpc.name
+        subnetwork = google_compute_subnetwork.subnet.name
+      }
+      egress = "PRIVATE_RANGES_ONLY"
     }
 
     containers {
@@ -88,6 +91,8 @@ resource "google_cloud_run_v2_service" "api" {
           memory = "512Mi"
           cpu    = "1"
         }
+        cpu_idle          = true
+        startup_cpu_boost = true
       }
 
       ports {
@@ -385,8 +390,11 @@ resource "google_cloud_run_v2_job" "migrate" {
     template {
       service_account = google_service_account.run_sa.email
       vpc_access {
-        connector = google_vpc_access_connector.connector.id
-        egress    = "PRIVATE_RANGES_ONLY"
+        network_interfaces {
+          network    = google_compute_network.vpc.name
+          subnetwork = google_compute_subnetwork.subnet.name
+        }
+        egress = "PRIVATE_RANGES_ONLY"
       }
 
       containers {
