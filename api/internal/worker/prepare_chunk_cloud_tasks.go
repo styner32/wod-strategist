@@ -13,6 +13,26 @@ import (
 
 const prepareChunkCheckDelay = 2 * time.Minute
 
+var (
+	cloudLookupRecoveryBudget = 5 * time.Second
+	cloudLookupMinRemaining   = 250 * time.Millisecond
+)
+
+func cloudLookupBudgetExhausted(parentCtx, loopCtx context.Context) bool {
+	if parentCtx.Err() != nil {
+		return false
+	}
+	if loopCtx.Err() != nil {
+		return true
+	}
+	deadline, ok := loopCtx.Deadline()
+	return ok && time.Until(deadline) < cloudLookupMinRemaining
+}
+
+func cloudLookupWriteContext(parentCtx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parentCtx, 3*time.Second)
+}
+
 // The preparation ID and dispatch version form a durable task name. A manual
 // retry advances the version, so an old delivery cannot claim the new attempt.
 func pendingCloudChunk(conn *gorm.DB, p recordingMediaTask) *gorm.DB {
@@ -68,10 +88,11 @@ func failCloudChunkDelivery(conn *gorm.DB, p recordingMediaTask, observedCheckAt
 // Bound lookups across all sessions so a Cloud Tasks outage cannot monopolize
 // the recording recovery loop or delay unrelated lease checks.
 func (w *Worker) recoverCloudChunks(ctx context.Context) error {
-	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	parentCtx := ctx
+	loopCtx, stop := context.WithTimeout(parentCtx, cloudLookupRecoveryBudget)
 	defer stop()
 	var due []db.ChunkMediaPreparation
-	err := w.DB.WithContext(ctx).Table("chunk_media_preparations p").
+	err := w.DB.WithContext(loopCtx).Table("chunk_media_preparations p").
 		Select("p.id, p.run_id, p.dispatch_version, p.cloud_task_check_at").
 		Joins("JOIN recording_media_runs r ON r.id = p.run_id").
 		Where("r.version = ? AND r.state IN ('RECORDING', 'WAITING_PREPARATION')", db.RecordingMediaVersion).
@@ -83,11 +104,20 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var lookupFailures []error
 	for _, prep := range due {
+		if err := parentCtx.Err(); err != nil {
+			return errors.Join(append(lookupFailures, err)...)
+		}
+		if cloudLookupBudgetExhausted(parentCtx, loopCtx) {
+			break
+		}
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareRecordingChunk, p)
-		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		lookupCtx, cancel := context.WithTimeout(loopCtx, 3*time.Second)
 		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypePrepareRecordingChunk, id)
 		cancel()
+		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
+			break
+		}
 		if lookupErr != nil {
 			w.logger.Warn("Recording chunk delivery lookup failed", zap.String("task_id", id), zap.Error(lookupErr))
 			if isPermanentCloudTaskLookupError(lookupErr) {
@@ -96,13 +126,15 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 		}
 
 		// A worker claim, another lookup or a new attempt wins over this check.
+		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
 		if exists || lookupErr != nil {
-			err = pendingCloudChunk(w.DB.WithContext(ctx), p).
+			err = pendingCloudChunk(w.DB.WithContext(writeCtx), p).
 				Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
 				Update("cloud_task_check_at", time.Now().UTC().Add(prepareChunkCheckDelay)).Error
 		} else {
-			err = failCloudChunkDelivery(w.DB.WithContext(ctx), p, prep.CloudTaskCheckAt)
+			err = failCloudChunkDelivery(w.DB.WithContext(writeCtx), p, prep.CloudTaskCheckAt)
 		}
+		writeCancel()
 		if err != nil {
 			return err
 		}

@@ -59,6 +59,14 @@ func markCloudCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
 		Updates(map[string]any{"coordinate_dirty": true, "updated_at": time.Now().UTC()}).Error
 }
 
+func markChunkPrepCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
+	return tx.Model(&db.RecordingMediaRun{}).
+		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks AND state = 'WAITING_PREPARATION'", runID, db.RecordingMediaVersion).
+		Where(`NOT EXISTS (SELECT 1 FROM recording_chunks WHERE run_id = ? AND NOT probe_ready)
+			AND NOT EXISTS (SELECT 1 FROM chunk_media_preparations WHERE run_id = ? AND state IN ('PENDING', 'RUNNING'))`, runID, runID).
+		Updates(map[string]any{"coordinate_dirty": true, "updated_at": time.Now().UTC()}).Error
+}
+
 func markPostMergeCloudCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
 	return tx.Model(&db.RecordingMediaRun{}).
 		Where("id = ? AND version = ? AND coordinate_use_cloud_tasks", runID, db.RecordingMediaVersion).
@@ -256,10 +264,11 @@ func (w *Worker) handleCloudCoordinateRecordingMedia(ctx context.Context, task *
 }
 
 func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	parentCtx := ctx
+	loopCtx, cancel := context.WithTimeout(parentCtx, cloudLookupRecoveryBudget)
 	defer cancel()
 	var due []db.RecordingMediaRun
-	err := w.DB.WithContext(ctx).
+	err := w.DB.WithContext(loopCtx).
 		Where("version = ? AND coordinate_use_cloud_tasks AND coordinate_check_at IS NOT NULL AND coordinate_check_at <= NOW()", db.RecordingMediaVersion).
 		Where("state NOT IN ('CANCELLED','COMPLETED')").
 		Order("coordinate_check_at, id").Limit(50).Find(&due).Error
@@ -269,15 +278,21 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var errs []error
 	for _, run := range due {
-		if err := ctx.Err(); err != nil {
+		if err := parentCtx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if allowed, err := w.recordingRecoveryAllowed(ctx, run); !allowed {
+		if cloudLookupBudgetExhausted(parentCtx, loopCtx) {
+			break
+		}
+		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
+		allowed, err := w.recordingRecoveryAllowed(writeCtx, run)
+		if !allowed {
+			writeCancel()
 			errs = append(errs, err)
 			continue
 		}
 		if run.CoordinateLeaseToken != "" {
-			if err := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+			if err := w.DB.WithContext(writeCtx).Model(&db.RecordingMediaRun{}).
 				Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = ? AND coordinate_check_at = ?",
 					run.ID, run.CoordinateSeq, run.CoordinateLeaseToken, run.CoordinateCheckAt).
 				Updates(map[string]any{
@@ -287,12 +302,17 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 				}).Error; err != nil {
 				errs = append(errs, err)
 			}
+			writeCancel()
 			continue
 		}
 		taskID := recordingCoordinateTaskID(run.ID, run.DispatchVersion, run.CoordinateSeq)
-		lookupCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		lookupCtx, stop := context.WithTimeout(loopCtx, 3*time.Second)
 		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeCoordinateRecordingMedia, taskID)
 		stop()
+		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
+			writeCancel()
+			break
+		}
 		if lookupErr != nil {
 			w.logger.Warn("Recording coordinate delivery lookup failed",
 				zap.Uint("run_id", run.ID), zap.String("task_id", taskID), zap.Error(lookupErr))
@@ -300,7 +320,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("lookup %s: %w", taskID, lookupErr))
 			}
 		}
-		guard := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
+		guard := w.DB.WithContext(writeCtx).Model(&db.RecordingMediaRun{}).
 			Where("id = ? AND coordinate_seq = ? AND coordinate_lease_token = '' AND coordinate_check_at = ?",
 				run.ID, run.CoordinateSeq, run.CoordinateCheckAt)
 		if exists || lookupErr != nil {
@@ -308,6 +328,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 			if err := guard.UpdateColumn("coordinate_check_at", nextCheck).Error; err != nil {
 				errs = append(errs, err)
 			}
+			writeCancel()
 			continue
 		}
 		if err := guard.Updates(map[string]any{
@@ -316,6 +337,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 		}).Error; err != nil {
 			errs = append(errs, err)
 		}
+		writeCancel()
 	}
 	return errors.Join(errs...)
 }

@@ -142,8 +142,10 @@ func DispatchRecordingMedia(ctx context.Context, database *gorm.DB, queue QueueC
 	}
 	// Cloud Run owns the merge, but unsent chunk work can still be due.
 	now := time.Now().UTC()
-	if run.State == "RECORDING" || (run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs &&
-		(!run.CoordinateDirty || !needsRecordingCoordination(run, now))) {
+	if run.State == "RECORDING" ||
+		(run.State == "WAITING_PREPARATION" && run.CoordinateUseCloudTasks && (!run.CoordinateDirty || run.CoordinateLeaseToken != "" || run.CoordinateCheckAt != nil)) ||
+		(run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs &&
+			(!run.CoordinateDirty || !needsRecordingCoordination(run, now))) {
 		var hasPending bool
 		if err := database.WithContext(ctx).Raw(`
 			SELECT EXISTS (
@@ -708,7 +710,7 @@ func (w *Worker) prepareRecordingChunk(ctx context.Context, run db.RecordingMedi
 		if result.RowsAffected != 1 {
 			return errRecordingMediaStale
 		}
-		return markCloudCoordinateDirtyTx(tx, run.ID)
+		return markChunkPrepCoordinateDirtyTx(tx, run.ID)
 	})
 }
 

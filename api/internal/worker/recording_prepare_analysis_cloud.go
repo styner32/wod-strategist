@@ -140,10 +140,11 @@ func failCloudPrepareAnalysisDelivery(conn *gorm.DB, p recordingMediaTask, obser
 }
 
 func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
-	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	parentCtx := ctx
+	loopCtx, stop := context.WithTimeout(parentCtx, cloudLookupRecoveryBudget)
 	defer stop()
 	var due []db.AnalysisVideoPreparation
-	err := w.DB.WithContext(ctx).Table("analysis_video_preparations p").
+	err := w.DB.WithContext(loopCtx).Table("analysis_video_preparations p").
 		Select("p.id, p.run_id, p.dispatch_version, p.cloud_task_check_at").
 		Joins("JOIN recording_media_runs r ON r.id = p.run_id").
 		Where("r.version = ? AND r.state = 'PREPARING_ANALYSIS'", db.RecordingMediaVersion).
@@ -155,50 +156,63 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var errs []error
 	for _, prep := range due {
-		if err := ctx.Err(); err != nil {
+		if err := parentCtx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
+		if cloudLookupBudgetExhausted(parentCtx, loopCtx) {
+			break
+		}
+		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
 		var meta db.RecordingMediaRun
-		if err := w.DB.WithContext(ctx).Select("id, profile_id, session_id").Where("id = ? AND version = ?", prep.RunID, db.RecordingMediaVersion).First(&meta).Error; err != nil {
+		if err := w.DB.WithContext(writeCtx).Select("id, profile_id, session_id").Where("id = ? AND version = ?", prep.RunID, db.RecordingMediaVersion).First(&meta).Error; err != nil {
+			writeCancel()
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		if allowed, err := w.recordingRecoveryAllowed(ctx, meta); !allowed {
+		if allowed, err := w.recordingRecoveryAllowed(writeCtx, meta); !allowed {
+			writeCancel()
 			errs = append(errs, err)
 			continue
 		}
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareAnalysisVideo, p)
-		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		lookupCtx, cancel := context.WithTimeout(loopCtx, 3*time.Second)
 		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypePrepareAnalysisVideo, id)
 		cancel()
+		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
+			writeCancel()
+			break
+		}
 		if lookupErr != nil {
 			w.logger.Warn("Recording analysis preparation delivery lookup failed", zap.String("task_id", id), zap.Error(lookupErr))
 		}
 		if exists || (lookupErr != nil && !isPermanentCloudTaskLookupError(lookupErr)) {
 			nextCheck := time.Now().UTC().Add(prepareAnalysisCheckDelay).Truncate(time.Microsecond)
-			if err := pendingCloudPrepareAnalysis(w.DB.WithContext(ctx), p).
+			if err := pendingCloudPrepareAnalysis(w.DB.WithContext(writeCtx), p).
 				Where("cloud_task_check_at = ?", prep.CloudTaskCheckAt).
 				Update("cloud_task_check_at", nextCheck).Error; err != nil {
 				errs = append(errs, err)
 			}
+			writeCancel()
 			continue
 		}
 		if lookupErr != nil {
 			errs = append(errs, fmt.Errorf("lookup %s: %w", id, lookupErr))
 		}
-		parentFailed, err := failCloudPrepareAnalysisDelivery(w.DB.WithContext(ctx), p, prep.CloudTaskCheckAt)
+		parentFailed, err := failCloudPrepareAnalysisDelivery(w.DB.WithContext(writeCtx), p, prep.CloudTaskCheckAt)
 		if err != nil {
+			writeCancel()
 			errs = append(errs, err)
 			continue
 		}
 		if parentFailed {
-			if err := w.persistRecordingMediaFailure(ctx, prep.RunID); err != nil {
+			if err := w.persistRecordingMediaFailure(writeCtx, prep.RunID); err != nil {
 				errs = append(errs, fmt.Errorf("publish failure for run %d: %w", prep.RunID, err))
 			}
 		}
+		writeCancel()
 	}
 	return errors.Join(errs...)
 }

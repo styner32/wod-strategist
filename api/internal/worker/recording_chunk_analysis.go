@@ -424,10 +424,11 @@ func finishCloudChunkAnalysis(ctx context.Context, database *gorm.DB, chunk db.R
 }
 
 func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	parentCtx := ctx
+	loopCtx, cancel := context.WithTimeout(parentCtx, cloudLookupRecoveryBudget)
 	defer cancel()
 	var due []db.RecordingChunk
-	err := w.DB.WithContext(ctx).Table("recording_chunks c").Select("c.*").
+	err := w.DB.WithContext(loopCtx).Table("recording_chunks c").Select("c.*").
 		Joins("JOIN recording_media_runs r ON r.id = c.run_id").
 		Where("r.version = ? AND r.state NOT IN ('CANCELLED','COMPLETED')", db.RecordingMediaVersion).
 		Where("c.ai_use_cloud_tasks AND c.ai_check_at <= NOW()").
@@ -438,23 +439,32 @@ func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var lookupFailures []error
 	for _, chunk := range due {
-		if err := ctx.Err(); err != nil {
-			return err
+		if err := parentCtx.Err(); err != nil {
+			return errors.Join(append(lookupFailures, err)...)
+		}
+		if cloudLookupBudgetExhausted(parentCtx, loopCtx) {
+			break
 		}
 		if chunk.AIExecutionBackend == "" {
 			p, err := recordingChunkInput(chunk)
 			if err != nil {
 				return err
 			}
-			lookupCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+			lookupCtx, stop := context.WithTimeout(loopCtx, 3*time.Second)
 			exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeChunkAnalysisWithSession, chunkAnalysisTaskID(p))
 			stop()
+			if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
+				break
+			}
 			if lookupErr != nil {
 				w.logger.Warn("Chunk AI delivery lookup failed", zap.Uint("chunk_id", chunk.ID), zap.Error(lookupErr))
 			}
 			if exists || (lookupErr != nil && !isPermanentCloudTaskLookupError(lookupErr)) {
-				if err := observedChunkAnalysis(w.DB.WithContext(ctx), chunk).
-					UpdateColumn("ai_check_at", time.Now().UTC().Add(recordingCloudCheckDelay)).Error; err != nil {
+				writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
+				err := observedChunkAnalysis(w.DB.WithContext(writeCtx), chunk).
+					UpdateColumn("ai_check_at", time.Now().UTC().Add(recordingCloudCheckDelay)).Error
+				writeCancel()
+				if err != nil {
 					return err
 				}
 				continue
@@ -463,7 +473,10 @@ func (w *Worker) recoverCloudChunkAnalysis(ctx context.Context) error {
 				lookupFailures = append(lookupFailures, fmt.Errorf("lookup chunk %d: %w", chunk.ID, lookupErr))
 			}
 		}
-		if err := finishCloudChunkAnalysis(ctx, w.DB, chunk, true); err != nil {
+		writeCtx, writeCancel := cloudLookupWriteContext(parentCtx)
+		err := finishCloudChunkAnalysis(writeCtx, w.DB, chunk, true)
+		writeCancel()
+		if err != nil {
 			return err
 		}
 	}

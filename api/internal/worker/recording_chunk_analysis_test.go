@@ -881,4 +881,56 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Expect(run.State).To(Equal("FAILED"))
 		Expect(run.FailedStage).To(Equal("chunk_analysis"))
 	})
+
+	It("stops recovery lookups cleanly when the local lookup budget expires without failing unchecked chunks", func() {
+		oldBudget, oldMin := cloudLookupRecoveryBudget, cloudLookupMinRemaining
+		cloudLookupRecoveryBudget = 160 * time.Millisecond
+		cloudLookupMinRemaining = 110 * time.Millisecond
+		DeferCleanup(func() {
+			cloudLookupRecoveryBudget = oldBudget
+			cloudLookupMinRemaining = oldMin
+		})
+
+		chunk2 := testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{
+			RunID: run.ID, AIType: TypeChunkAnalysisWithSession, AIUseCloudTasks: true, AIDispatched: true,
+		})
+		chunk2.AIPayload = recordingJSON(VideoAnalysisWithSessionPayload{SessionID: run.SessionID, ProfileID: run.ProfileID, FilePath: chunk2.SourceURI})
+		Expect(w.DB.Model(&chunk2).Update("ai_payload", chunk2.AIPayload).Error).To(Succeed())
+
+		past1 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+		past2 := time.Now().UTC().Add(-1 * time.Minute).Truncate(time.Microsecond)
+		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
+			"ai_use_cloud_tasks": true, "ai_dispatched": true, "ai_check_at": past1,
+		}).Error).To(Succeed())
+		Expect(w.DB.Model(&chunk2).UpdateColumn("ai_check_at", past2).Error).To(Succeed())
+
+		route(roundTripInspector{base: transport, onRequest: func(req *http.Request) {
+			if req.Method == http.MethodGet {
+				time.Sleep(70 * time.Millisecond)
+			}
+		}}, TypeChunkAnalysisWithSession)
+		lookup(http.StatusOK)
+
+		Expect(w.recoverCloudChunkAnalysis(ctx)).To(Succeed())
+		Expect(*load().AICheckAt).To(BeTemporally(">", time.Now().UTC()))
+		Expect(results()).To(BeEmpty())
+
+		var second db.RecordingChunk
+		Expect(w.DB.First(&second, chunk2.ID).Error).To(Succeed())
+		Expect(second.AICheckAt).To(HaveValue(BeTemporally("==", past2)))
+
+		// Next sweep with full budget finishes the deferred chunk lookup.
+		cloudLookupRecoveryBudget = 5 * time.Second
+		cloudLookupMinRemaining = 250 * time.Millisecond
+		route(transport, TypeChunkAnalysisWithSession)
+		p2, err := recordingChunkInput(chunk2)
+		Expect(err).NotTo(HaveOccurred())
+		transport.New("https://cloudtasks.googleapis.com").
+			Get("/v2/" + queuePath + "/tasks/" + sanitizeCloudTaskID(chunkAnalysisTaskID(p2))).
+			Reply(http.StatusOK).BodyString("{}")
+		Expect(w.recoverCloudChunkAnalysis(ctx)).To(Succeed())
+		Expect(w.DB.First(&second, chunk2.ID).Error).To(Succeed())
+		Expect(second.AICheckAt).To(HaveValue(BeTemporally(">", time.Now().UTC())))
+		Expect(results()).To(BeEmpty())
+	})
 })
