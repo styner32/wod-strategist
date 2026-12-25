@@ -40,7 +40,10 @@ type pass2BatchState struct {
 	Keys                 []string
 	UnknownMovement      []int
 	Jobs                 []pass2Job
-	Sync                 []int
+	Sync                 []int             // Windows still waiting for an individual observation.
+	SegmentCheckAt       map[int]time.Time `json:",omitempty"`
+	StartedSegments      map[int]time.Time `json:",omitempty"`
+	StopSegments         bool              `json:",omitempty"`
 	Reused               int
 	FirstDispatchVersion int64
 }
@@ -60,11 +63,14 @@ type pass2Job struct {
 	CancelAccepted bool
 }
 
-type pass2PollPending struct {
-	at time.Time
+// A handoff is successful work. The caller releases the lease and reserves
+// the next delivery before contacting the queue.
+type pass2Handoff struct {
+	state string
+	at    *time.Time
 }
 
-func (e *pass2PollPending) Error() string { return "Pass 2 batch pending" }
+func (e *pass2Handoff) Error() string { return "Pass 2 pending: " + e.state }
 
 func (w *Worker) planRecordingPass2(p VideoAnalysisPayload, plan *pass2BatchState, items []preparedPass2Window, completed map[string]string) {
 	plan.FirstDispatchVersion = p.MediaDispatchVersion
@@ -77,6 +83,12 @@ func (w *Worker) planRecordingPass2(p VideoAnalysisPayload, plan *pass2BatchStat
 		if plan.Windows[i].Seg.hasUnknownMovement {
 			plan.UnknownMovement = append(plan.UnknownMovement, i)
 		}
+	}
+	if _, enabled := w.segmentBatchClient(); !enabled {
+		for _, item := range pending {
+			plan.Sync = append(plan.Sync, item.index)
+		}
+		return
 	}
 	units, oversized := w.planPass2Batches(p.SessionID, pending)
 	for _, unit := range units {
@@ -91,7 +103,7 @@ func (w *Worker) planRecordingPass2(p VideoAnalysisPayload, plan *pass2BatchStat
 	}
 }
 
-func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation, plan *pass2BatchState) error {
+func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation, plan *pass2BatchState, poll bool) error {
 	completed, err := pass2CheckpointTexts(prep.Pass2Checkpoint)
 	if err != nil {
 		return err
@@ -103,12 +115,13 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 			return err
 		}
 		w.planRecordingPass2(p, plan, items, completed)
-	} else if err := plan.restore(); err != nil {
-		return fmt.Errorf("invalid Pass 2 batch: %v: %w", err, asynq.SkipRetry)
+		if len(plan.Windows) == 0 {
+			return fmt.Errorf("no Pass 2 windows: %w", asynq.SkipRetry)
+		}
 	}
 
-	// A normal poll needs no media, references, prompts or model resolution.
-	// Rebuild requests only for later waves and synchronous fallback windows.
+	// Polls never rebuild requests or submit the next wave. Those operations
+	// have a longer deadline and run under a separate video:analysis delivery.
 	prepare := func(indices []int) error {
 		if items == nil {
 			var err error
@@ -125,22 +138,43 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 		return nil
 	}
 
-	// Each active job gets at most one GET in this delivery. Completed jobs
-	// free a slot for the next model/size partition without waiting in-process.
-	for i := 0; i < min(len(plan.Jobs), maxConcurrentPass2Batches); {
+	// Bound both GETs and Creates even when jobs complete immediately.
+	processed := 0
+	for i := 0; i < min(len(plan.Jobs), maxConcurrentPass2Batches) && processed < maxConcurrentPass2Batches; {
 		job := &plan.Jobs[i]
 		var status *gemini.BatchJobStatus
 		if job.Name == "" {
 			if !job.Deadline.IsZero() {
 				return fmt.Errorf("Pass 2 submission outcome unknown: %w", asynq.SkipRetry)
 			}
+			if poll {
+				break
+			}
 			if err := prepare(job.Indices); err != nil {
 				return err
 			}
+			// Allow a minute for Create and ten seconds on either side to
+			// persist intent and identity. A short delivery defers unpaid work.
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 80*time.Second {
+				if len(prep.Pass2Batch) == 0 {
+					if err := w.savePass2Batch(ctx, p, prep, plan, nil); err != nil {
+						return err
+					}
+				}
+				return &pass2Handoff{state: recordingSubmitState}
+			}
 			status, err = w.submitPass2Job(ctx, p, prep, plan, job, items)
-		} else {
+		} else if poll {
+			// Leave enough time for GET, cancellation and checkpointing.
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 50*time.Second {
+				break
+			}
 			status, err = w.pollPass2Job(ctx, p, job)
+		} else {
+			i++
+			continue
 		}
+		processed++
 		if err != nil {
 			return err
 		}
@@ -164,7 +198,11 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 	}
 
 	if len(plan.Jobs) > 0 {
-		// The dispatch version advances exactly once per scheduled poll.
+		for _, job := range plan.Jobs[:min(len(plan.Jobs), maxConcurrentPass2Batches)] {
+			if job.Name == "" {
+				return &pass2Handoff{state: recordingSubmitState}
+			}
+		}
 		pollCount := int(p.MediaDispatchVersion - plan.FirstDispatchVersion)
 		next := time.Now().UTC().Add(batchPollDelay(pollCount))
 		for _, job := range plan.Jobs {
@@ -173,9 +211,47 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 			}
 		}
 		// Asynq stores scheduled times with second precision.
-		return &pass2PollPending{at: next.Truncate(time.Second).Add(time.Second)}
+		at := next.Truncate(time.Second).Add(time.Second)
+		return &pass2Handoff{state: recordingPass2State, at: &at}
 	}
 
+	// Legacy plans may have already checkpointed part of their sync list.
+	originalSync := slices.Clone(plan.Sync)
+	plan.Sync = slices.DeleteFunc(plan.Sync, func(index int) bool {
+		return strings.TrimSpace(completed[plan.Keys[index]]) != ""
+	})
+	slices.Sort(plan.Sync)
+	plan.Sync = slices.Compact(plan.Sync)
+	if len(prep.Pass2Batch) == 0 || !slices.Equal(originalSync, plan.Sync) {
+		if err := w.savePass2Batch(ctx, p, prep, plan, nil); err != nil {
+			return err
+		}
+	}
+	if len(plan.Sync) > 0 {
+		return &pass2Handoff{state: recordingSegmentsState}
+	}
+	return &pass2Handoff{state: recordingFinalizeState}
+}
+
+func loadRecordingPass2(prep db.AnalysisVideoPreparation) (*pass2BatchState, error) {
+	var plan pass2BatchState
+	if err := json.Unmarshal(prep.Pass2Batch, &plan); err != nil {
+		return nil, fmt.Errorf("decode Pass 2 batch: %v: %w", err, asynq.SkipRetry)
+	}
+	if err := plan.restore(); err != nil {
+		return nil, fmt.Errorf("invalid Pass 2 batch: %v: %w", err, asynq.SkipRetry)
+	}
+	return &plan, nil
+}
+
+func (w *Worker) finalizeRecordingPass2(ctx context.Context, p VideoAnalysisPayload, prep db.AnalysisVideoPreparation, plan *pass2BatchState) error {
+	if len(plan.Jobs) != 0 || len(plan.Sync) != 0 || len(plan.StartedSegments) != 0 {
+		return fmt.Errorf("outstanding Pass 2 work: %w", asynq.SkipRetry)
+	}
+	completed, err := pass2CheckpointTexts(prep.Pass2Checkpoint)
+	if err != nil {
+		return err
+	}
 	out := pass2Execution{results: make([]gemini.BatchSegmentResult, len(plan.Windows)), reused: plan.Reused}
 	for i, key := range plan.Keys {
 		if text := completed[key]; strings.TrimSpace(text) != "" {
@@ -183,19 +259,6 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 		} else {
 			out.results[i].Err = errors.New("no observation returned for Pass 2 window")
 		}
-	}
-	var fallback []preparedPass2Window
-	for _, index := range plan.Sync {
-		if out.results[index].Err == nil {
-			continue
-		}
-		if err := prepare([]int{index}); err != nil {
-			return err
-		}
-		fallback = append(fallback, items[index])
-	}
-	if err := w.runPass2Sync(ctx, p, fallback, out.results); err != nil {
-		return err
 	}
 	return w.finishVideoAnalysis(ctx, p, plan, out)
 }
@@ -238,9 +301,10 @@ func (w *Worker) savePass2Batch(ctx context.Context, p VideoAnalysisPayload, pre
 		if len(prep.Pass2Batch) == 0 {
 			// Fence older handlers and recovery sweeps before the first paid POST,
 			// including a crash between Create and the next scheduled delivery.
+			poll := w.recordingPollStage("ANALYZING")
 			claim := tx.Model(&db.RecordingMediaRun{}).
-				Where("id = ? AND state = 'ANALYZING' AND dispatch_version = ?", p.MediaRunID, p.MediaDispatchVersion).
-				Update("state", recordingPass2State)
+				Where("id = ? AND state IN ? AND dispatch_version = ?", p.MediaRunID, []string{"ANALYZING", recordingCloudAnalysisState}, p.MediaDispatchVersion).
+				Updates(map[string]any{"state": poll, "video_analysis_check_at": nil})
 			if claim.Error != nil {
 				return claim.Error
 			}
@@ -262,7 +326,9 @@ func (w *Worker) savePass2Batch(ctx context.Context, p VideoAnalysisPayload, pre
 
 func (w *Worker) submitPass2Job(ctx context.Context, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation, plan *pass2BatchState, job *pass2Job, items []preparedPass2Window) (*gemini.BatchJobStatus, error) {
 	// Preserve the original fallback reserve even across multiple deliveries.
-	budget, cancelBudget := context.WithDeadline(ctx, plan.Started.Add(videoAnalysisTaskTimeout))
+	// Only the remote job uses the full analysis budget. Its HTTP request
+	// below still inherits the submitting delivery's cancellation and deadline.
+	budget, cancelBudget := context.WithDeadline(context.WithoutCancel(ctx), plan.Started.Add(videoAnalysisTaskTimeout))
 	defer cancelBudget()
 	waves := pass2BatchRemainingWaves(0, len(plan.Jobs), maxConcurrentPass2Batches)
 	timeout, ok := pass2BatchTimeout(budget, w.geminiBatchTimeout(), waves)
@@ -273,6 +339,9 @@ func (w *Worker) submitPass2Job(ctx context.Context, p VideoAnalysisPayload, pre
 	for i, index := range job.Indices {
 		w.logPass2Window(items[index], len(items), true)
 		requests[i] = items[index].request
+	}
+	if err := checkSessionWork(ctx); err != nil {
+		return nil, err
 	}
 	job.Deadline = time.Now().UTC().Add(timeout)
 	if err := w.savePass2Batch(ctx, p, prep, plan, nil); err != nil {

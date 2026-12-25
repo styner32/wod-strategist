@@ -98,9 +98,12 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "DATABASE_URL"
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
-      env {
-        name  = "REDIS_URL"
-        value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+      dynamic "env" {
+        for_each = var.enable_redis_fallback ? [google_redis_instance.cache[0]] : []
+        content {
+          name  = "REDIS_URL"
+          value = "${env.value.host}:${env.value.port}"
+        }
       }
       env {
         name  = "GEMINI_API_KEY"
@@ -156,36 +159,16 @@ resource "google_cloud_run_v2_service" "api" {
         value = "production"
       }
       env {
+        # With two API instances, free four connections for the Redis worker on rollback.
         name  = "DB_MAX_OPEN_CONNS"
-        value = "5"
+        value = var.enable_redis_fallback ? "3" : "5"
       }
-      env {
-        name  = "CLOUD_TASKS_ENABLED_TYPES"
-        value = var.cloud_tasks_enabled_types
-      }
-      env {
-        name  = "CLOUD_TASKS_QUEUE_PATH"
-        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
-      }
-      env {
-        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
-        value = google_cloud_tasks_queue.sensor_telemetry.id
-      }
-      env {
-        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_summary.id
-      }
-      env {
-        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_enrichment.id
-      }
-      env {
-        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
-        value = google_cloud_tasks_queue.hardsub_generate.id
-      }
-      env {
-        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
-        value = google_cloud_tasks_queue.media_prepare_chunk.id
+      dynamic "env" {
+        for_each = local.cloud_tasks_queue_env
+        content {
+          name  = env.value.name
+          value = env.value.value
+        }
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"
@@ -220,16 +203,27 @@ resource "google_cloud_run_v2_service" "api" {
 }
 
 # Worker Pool (for background tasks)
+moved {
+  from = google_cloud_run_v2_worker_pool.worker
+  to   = google_cloud_run_v2_worker_pool.worker[0]
+}
+
 resource "google_cloud_run_v2_worker_pool" "worker" {
-  provider     = google-beta
-  name         = "${var.app_name}-worker-${var.environment}"
-  location     = var.region
-  launch_stage = "BETA"
+  count               = var.enable_redis_fallback ? 1 : 0
+  provider            = google-beta
+  name                = "${var.app_name}-worker-${var.environment}"
+  location            = var.region
+  launch_stage        = "BETA"
+  deletion_protection = false
 
   lifecycle {
     precondition {
       condition     = !var.merge_job_enabled || local.merge_job_provisioned
       error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
+    }
+    precondition {
+      condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
     }
   }
 
@@ -264,7 +258,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
       }
       env {
         name  = "REDIS_URL"
-        value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+        value = "${google_redis_instance.cache[0].host}:${google_redis_instance.cache[0].port}"
       }
       env {
         name  = "GEMINI_API_KEY"
@@ -346,33 +340,12 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "ENABLE_AGENTIC_HIGHLIGHTS"
         value = tostring(var.enable_agentic_highlights)
       }
-      env {
-        name  = "CLOUD_TASKS_ENABLED_TYPES"
-        value = var.cloud_tasks_enabled_types
-      }
-      env {
-        name  = "CLOUD_TASKS_QUEUE_PATH"
-        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
-      }
-      env {
-        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
-        value = google_cloud_tasks_queue.sensor_telemetry.id
-      }
-      env {
-        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_summary.id
-      }
-      env {
-        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_enrichment.id
-      }
-      env {
-        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
-        value = google_cloud_tasks_queue.hardsub_generate.id
-      }
-      env {
-        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
-        value = google_cloud_tasks_queue.media_prepare_chunk.id
+      dynamic "env" {
+        for_each = local.cloud_tasks_queue_env
+        content {
+          name  = env.value.name
+          value = env.value.value
+        }
       }
       env {
         name  = "CLOUD_TASKS_TARGET_URL"
@@ -382,13 +355,9 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
         value = google_service_account.run_sa.email
       }
-      # Keep two DB connections available while job-owned runs drain on rollback.
+      # Account for all four shared media Job slots while job-owned runs drain.
       dynamic "env" {
-        for_each = local.merge_job_provisioned ? {
-          DB_MAX_OPEN_CONNS = "4"
-          MERGE_JOB_NAME    = google_cloud_run_v2_job.media_merge[0].id
-          MERGE_JOB_ENABLED = tostring(var.merge_job_enabled)
-        } : {}
+        for_each = local.merge_job_provisioned ? merge({ DB_MAX_OPEN_CONNS = "4" }, local.media_job_env) : {}
         content {
           name  = env.key
           value = env.value
@@ -401,6 +370,7 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
     google_cloud_run_v2_job_iam_member.merge_launcher,
+    google_cloud_run_v2_job_iam_member.prepare_analysis_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

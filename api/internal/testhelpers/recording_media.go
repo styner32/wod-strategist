@@ -75,6 +75,9 @@ func CreateRecordingChunk(conn *gorm.DB, attr *db.RecordingChunk) db.RecordingCh
 	if chunk.AIType == "" {
 		chunk.AIType = "chunk:analysis"
 	}
+	if chunk.AIDispatchVersion == 0 {
+		chunk.AIDispatchVersion = 1
+	}
 	g.Expect(conn.Create(&chunk).Error).To(g.Succeed())
 	return chunk
 }

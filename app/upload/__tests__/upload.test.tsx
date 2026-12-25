@@ -5,6 +5,7 @@ import { fireEvent, render, waitFor } from "@testing-library/react-native";
 import UploadScreen from "../index";
 
 const mockCreateSession = jest.fn();
+const mockFetchLegacyProcessingEnabled = jest.fn();
 const mockFetchMovementGroups = jest.fn();
 const mockGetUploadUrl = jest.fn();
 const mockUploadToGcs = jest.fn();
@@ -46,6 +47,8 @@ jest.mock("react-native-safe-area-context", () => {
 });
 
 jest.mock("@/features/wod/api", () => ({
+  fetchLegacyProcessingEnabled: () => mockFetchLegacyProcessingEnabled(),
+  isFeaturePaused: (error: { code?: string }) => error?.code === "FEATURE_PAUSED",
   createSession: (...args: unknown[]) => mockCreateSession(...args),
   fetchMovementGroups: (...args: unknown[]) => mockFetchMovementGroups(...args),
   getUploadUrl: (...args: unknown[]) => mockGetUploadUrl(...args),
@@ -55,6 +58,7 @@ jest.mock("@/features/wod/api", () => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockFetchLegacyProcessingEnabled.mockResolvedValue(true);
   mockFetchMovementGroups.mockResolvedValue([]);
   mockLaunchImageLibraryAsync.mockResolvedValue({
     canceled: false,
@@ -74,6 +78,27 @@ beforeEach(() => {
 });
 
 describe("UploadScreen session creation", () => {
+  it("blocks direct links to upload when the feature is paused", async () => {
+    mockFetchLegacyProcessingEnabled.mockResolvedValue(false);
+    const view = render(<UploadScreen />);
+    expect(await view.findByText("upload.unavailable")).toBeTruthy();
+    expect(view.queryByText("upload.tapToSelect")).toBeNull();
+    expect(mockCreateSession).not.toHaveBeenCalled();
+  });
+
+  it("checks again before session creation and storage writes after a rollout", async () => {
+    mockFetchLegacyProcessingEnabled.mockResolvedValueOnce(true).mockResolvedValue(false);
+    const view = render(<UploadScreen />);
+    fireEvent.press(await view.findByText("upload.tapToSelect"));
+    await view.findByText("workout.mp4");
+    fireEvent.press(view.getByText("upload.analyzeWod"));
+    expect(await view.findByText("upload.unavailable")).toBeTruthy();
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockGetUploadUrl).not.toHaveBeenCalled();
+    expect(mockUploadToGcs).not.toHaveBeenCalled();
+    expect(mockNotifyUploadComplete).not.toHaveBeenCalled();
+  });
+
   it("creates a backend session without client sessionId and passes the returned ID through upload", async () => {
     const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
     try {

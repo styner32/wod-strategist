@@ -2,7 +2,7 @@ import { useIsFocused } from "expo-router/react-navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AppState } from "react-native";
 import { t } from "../i18n";
-import { fetchHighlightResults, generateHighlight } from "./api";
+import { fetchHighlightResults, generateHighlight, isFeaturePaused } from "./api";
 import type { HighlightResult } from "./history";
 
 const POLL_INTERVAL_MS = 5_000;
@@ -22,6 +22,7 @@ export function useHighlightResults(
 ) {
   const focused = useIsFocused();
   const [appState, setAppState] = useState(AppState.currentState);
+  const [generationPaused, setGenerationPaused] = useState(false);
   useEffect(() => {
     const subscription = AppState.addEventListener("change", setAppState);
     return () => subscription.remove();
@@ -130,7 +131,8 @@ export function useHighlightResults(
         } catch (error) {
           if (current()) {
             finish();
-            Alert.alert(t("common.error"), error instanceof Error ? error.message : t("historyList.generationFailedDesc"));
+            if (isFeaturePaused(error)) setGenerationPaused(true);
+            else Alert.alert(t("common.error"), error instanceof Error ? error.message : t("historyList.generationFailedDesc"));
           }
           return;
         }
@@ -164,6 +166,7 @@ export function useHighlightResults(
         : [];
   return {
     highlights: resolvedHighlights,
+    generationPaused,
     highlightLoading: scope.active && currentRun !== null && currentPhase === "loading",
     highlightPolling: scope.active && currentRun !== null && currentPhase === "polling",
     handleCreateHighlights,

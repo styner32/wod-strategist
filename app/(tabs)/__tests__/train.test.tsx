@@ -4,6 +4,7 @@ import TrainScreen from "../train";
 
 const mockRouterPush = jest.fn();
 const mockFetchAnalysisHistory = jest.fn();
+const mockUseLegacyProcessing = jest.fn();
 let mockProfileId: number | undefined = undefined;
 
 jest.mock("expo-router", () => ({
@@ -37,6 +38,9 @@ jest.mock("@/store/useProfileStore", () => ({
 jest.mock("@/features/wod/history", () => ({
   fetchAnalysisHistory: (...args: unknown[]) => mockFetchAnalysisHistory(...args),
 }));
+jest.mock("@/features/wod/useLegacyProcessing", () => ({
+  useLegacyProcessing: () => mockUseLegacyProcessing(),
+}));
 
 jest.mock("@/features/wod/archiveStates", () => ({
   subscribeHistoryChanges: () => () => {},
@@ -50,7 +54,18 @@ jest.mock("@/store/useVideoQueue", () => ({
 describe("TrainScreen (Phase 2 Light Bento)", () => {
   beforeEach(() => {
     mockProfileId = undefined;
+    mockUseLegacyProcessing.mockReturnValue(true);
     jest.clearAllMocks();
+  });
+
+  it("keeps recording and local video management when direct upload is paused", () => {
+    mockUseLegacyProcessing.mockReturnValue(false);
+    const view = render(<TrainScreen />);
+    expect(view.queryByTestId("train-upload-card")).toBeNull();
+    fireEvent.press(view.getByTestId("train-start-workout-card"));
+    expect(mockRouterPush).toHaveBeenCalledWith("/workout/setup");
+    fireEvent.press(view.getByTestId("train-queue-card"));
+    expect(mockRouterPush).toHaveBeenCalledWith("/queue");
   });
 
   it("renders Tactical Top Bar, Bento action cards, live queue count badge, and routes cleanly", () => {

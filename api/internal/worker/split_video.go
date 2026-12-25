@@ -303,7 +303,7 @@ func (w *Worker) analyzeChunkInline(ctx context.Context, localPath, gcsURI strin
 
 	if err != nil {
 		if errors.Is(err, video_analysis.ErrChunkAnalysisEmpty) {
-			return fmt.Errorf("chunk analysis returned empty")
+			return fmt.Errorf("chunk analysis returned empty: %w", video_analysis.ErrChunkAnalysisEmpty)
 		}
 		return fmt.Errorf("chunk analysis failed: %w", err)
 	}

@@ -62,6 +62,7 @@ func SetupRouter(appEnv string, allowedOrigins []string,
 		protected.DELETE("/auth/account", authCtl.DeleteAccount)
 	}
 
+	protected.GET("/processing-capabilities", ctl.GetProcessingCapabilities)
 	protected.POST("/upload-url", ctl.CreateUploadURL)
 	protected.POST("/upload-complete", ctl.CompleteUpload)
 	protected.POST("/upload", ctl.Upload)
@@ -121,6 +122,8 @@ func SetupRouter(appEnv string, allowedOrigins []string,
 	protected.GET("/sessions/:session_id/agentic-highlights", ctl.GetAgenticHighlights)
 	protected.POST("/sessions/:session_id/agentic-highlights", ctl.CreateAgenticHighlights)
 	protected.POST("/sessions/:session_id/analysis-summary", ctl.CreateAnalysisSummary)
+	protected.GET("/sessions/:session_id/injury-status", ctl.GetInjuryAnalysisStatus)
+	protected.POST("/sessions/:session_id/injury-analysis/resume", ctl.ResumeInjuryAnalysis)
 	protected.POST("/sessions/:session_id/sensor-upload", ctl.PrepareSensorUpload)
 	protected.POST("/sessions/:session_id/sensor-complete", ctl.CompleteSensorUpload)
 	protected.GET("/sessions/:session_id/sensor-status", ctl.GetSensorStatus)

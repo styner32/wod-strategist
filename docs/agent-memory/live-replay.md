@@ -64,11 +64,26 @@ make live-test WOD=grace ARGS='--analysis-timeout=45m'
 # 같은 세션에서 일반 영상 분석과 Agentic 하이라이트의 Helium 사용을 검증
 LIVE_TEST_LIGHT_MODEL=gemini-helium make test-live WOD=grace
 
+# 녹화 중 원본 청크별 AI 실행 워커 검증
+LIVE_TEST_CHUNK_ANALYSIS_BACKEND=cloud_tasks make test-live WOD=grace
+
 # 모든 원본 청크와 병합용 변환 작업의 Cloud Tasks 처리 확인
 LIVE_TEST_PREPARE_CHUNK_BACKEND=cloud_tasks make test-live WOD=grace
 
 # Cloud Run Jobs 병합 경로 확인
 LIVE_TEST_MERGE_BACKEND=cloud_run_jobs make test-live WOD=grace
+
+# 녹화 영상 초기 분석을 실행한 워커 확인
+LIVE_TEST_VIDEO_ANALYSIS_BACKEND=cloud_tasks make test-live WOD=grace
+
+# Pass 2 배치 폴링을 실행한 워커 확인
+LIVE_TEST_PASS2_POLL_BACKEND=cloud_tasks make test-live WOD=grace
+
+# 개별 구간 분석 검증. dev에서 video:segment 배치를 끈 경우 폴링 검증 옵션은 생략
+LIVE_TEST_PASS2_SEGMENT_BACKEND=cloud_tasks make test-live WOD=grace
+
+# 구간별 결과를 종합하고 최종 분석을 저장한 워커 확인
+LIVE_TEST_FINALIZE_BACKEND=cloud_tasks make test-live WOD=grace
 
 # 요약을 처리한 워커가 Cloud Tasks HTTP 워커인지 함께 검증
 LIVE_TEST_SUMMARY_BACKEND=cloud_tasks make test-live WOD=grace
@@ -86,9 +101,14 @@ make live-test ARGS='-h'
 
 - 입력 재생은 선택한 fixture의 capture 길이를 그대로 따른다(`grace` 약 5분, `diane` 약 7분 5초). 각 조각의 capture 종료 시각까지 기다린 뒤 영상과 quality-filtered peak BPM을 전송한다. 마지막 조각 뒤 `calculation_version:3` 센서를 업로드하고, 완료된 timeline을 확인한 다음 merge를 요청한다. 이 순서는 센서 처리가 끝나기 전에 `activity:review`가 실행되는 경합을 막는다.
 - 기본 polling 간격은 5초, 센서 완료 대기는 5분이다. merge 이후 본 분석과 후속 요약, 선택한 자막 생성 대기가 30분을 공유한다. `--poll-interval`, `--sensor-timeout`, `--analysis-timeout`, `--output-dir`로 조절한다.
-- 청크 준비 또는 병합 백엔드를 지정하면 본 분석 완료 후 `chunk_preparation` 단계에서 `GET /sessions/:id/analysis`를 한 번 호출한다. 두 옵션은 독립적으로 검증하며 둘 다 생략하면 추가 조회를 건너뛴다.
+- 청크 준비, 병합, 영상 초기 분석, Pass 2 폴링, 개별 구간 분석, 최종 분석 저장 중 하나라도 백엔드를 지정하면 본 분석 완료 후 `chunk_preparation` 단계에서 `GET /sessions/:id/analysis`를 한 번 호출한다. 각 옵션은 독립적으로 검증하며 모두 생략하면 추가 조회를 건너뛴다.
+- `LIVE_TEST_CHUNK_ANALYSIS_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `chunk_preparation.ai_cloud_tasks`와 `ai_redis` 중 지정한 워커가 실제로 선점한 청크 수가 업로드 영수증 수와 일치하고 다른 쪽이 0이어야 한다. 원본별로 한 번만 집계한다. [Phase 2E·3A 통합 검증 및 복구 절차](../cloud-tasks-migration-handoff.md)도 참고한다.
 - `LIVE_TEST_PREPARE_CHUNK_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 원본 준비 완료 수(`native_ready`)는 업로드 영수증 수와 일치해야 하며 병합용 변환을 포함한 전체 작업(`total`)이 지정한 백엔드에서 완료되어야 한다. 보고서에는 두 수치와 `cloud_tasks_ready`, `redis_ready`를 기록한다.
 - `LIVE_TEST_MERGE_BACKEND=cloud_run_jobs` 또는 `redis`를 지정하면 실제 병합 워커가 기록한 `chunk_preparation.merge_execution_backend`가 누락되거나 기대값과 다를 때 실패한다. 이 값은 `report.json`의 같은 경로에 저장된다. 실행 경로는 배포한 워커 설정으로 결정된다.
+- `LIVE_TEST_VIDEO_ANALYSIS_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 녹화 영상의 초기 `video:analysis`를 실행한 워커가 기록한 `chunk_preparation.video_analysis_execution_backend`를 확인하고 `report.json`에 저장한다. 값이 누락되거나 기대값과 다르면 실패한다. 수동 재시도 시 이전 실행 기록을 초기화한다.
+- `LIVE_TEST_PASS2_POLL_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `video:pass2_poll`을 실행한 워커가 기록한 `chunk_preparation.pass2_poll_execution_backend`를 확인하고 `report.json`에 저장한다. 기대값이 다르거나 실행 기록이 없으면 실패한다. 배치를 끄거나 제출 즉시 완료되어 폴링을 건너뛴 경우에도 실행 기록이 없다.
+- `LIVE_TEST_PASS2_SEGMENT_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `chunk_preparation.pass2_segment_execution_backend`가 기대값과 일치해야 한다. 모든 구간이 배치에서 완료되어 개별 분석을 건너뛰면 이 옵션은 실패한다. 개별 분석을 확실히 검증하려면 dev의 `gemini_batch_enabled_tasks`를 일시적으로 `activity:review`로 설정하고 `LIVE_TEST_PASS2_POLL_BACKEND`를 생략한다. 검증 후 기존 배치 설정으로 복원한다.
+- `LIVE_TEST_FINALIZE_BACKEND=cloud_tasks` 또는 `redis`를 지정하면 `video:finalize`를 실행한 워커가 기록한 `chunk_preparation.finalize_execution_backend`를 확인하고 `report.json`에 저장한다. 값이 누락되거나 기대값과 다르면 실패한다. 폴링을 건너뛴 세션에서도 최종 저장 경로를 단독으로 확인할 수 있다.
 - `analysis_summary` 단계는 `GET /sessions/:id/agentic-highlights`에서 완료된 요약의 `run_id`와 `result.overview`를 확인한다. Agentic 추가 분석이 진행 중이면 후속 요약까지 기다리고 `report.json`의 `analysis.analysis_summary`를 최신 결과로 갱신한다. `failed`와 `interrupted`는 즉시 실패한다.
 - `LIVE_TEST_LIGHT_MODEL=gemini-helium`은 이미 배포된 모델을 검증한다. 워커의 선택을 바꾸지 않는다. 로컬 빌드의 `gemini.DefaultLightModel`과 다른 값을 주면 유료 작업을 시작하기 전에 중단한다. API, worker, worker_http를 같은 코드로 배포한 뒤 실행한다. 큐 검증 옵션과 조합할 수 있다.
 - 이 옵션은 Agentic 실행과 후속 요약의 연결, 전체 하이라이트 완료와 정리, 모델·MEDIUM·LOW, 항목별 AGENTIC 모드, 한 항목 이상에서 실제 영상 도구 호출과 응답을 요구한다. 하이라이트가 없거나 도구를 쓰지 않으면 검증에 실패한다.

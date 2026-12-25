@@ -398,6 +398,7 @@
   },
   "upload": {
     "title": "Upload Video",
+    "unavailable": "Direct video uploads are currently unavailable. Record a workout in the app for analysis.",
     "tapToSelect": "Tap to select video",
     "selectMovements": "Select Movements",
     "movementsHint": "Optional, but recommended to improve coaching accuracy.",
@@ -462,6 +463,8 @@
     "videoKindEncoded": "Encoded",
     "retryAnalysis": "🔄 Retry Analysis",
     "retryStarted": "Analysis retry started!",
+    "retryPaused": "Analysis retries for this video are currently paused.",
+    "highlightPaused": "New highlight generation is currently paused.",
     "retryFailed": "Failed to retry analysis. Please try again.",
     "remerge": "Re-merge",
     "remergeConfirmTitle": "Re-merge Video",

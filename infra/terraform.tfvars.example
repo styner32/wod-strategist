@@ -1,5 +1,6 @@
 project_id           = "your-gcp-project-id"
 region               = "asia-northeast3"
+cloud_sql_tier       = "db-g1-small" # Optional downsizing to db-f1-micro after the worker rollout.
 db_password          = "secure-db-password"
 gemini_api_key       = "your-gemini-api-key"
 openai_api_key       = "" # Optional. Leave empty for Gemini only.
@@ -35,12 +36,33 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,media:prepare_chunk" for all six.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate" for all fourteen.
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 # Add media:prepare_chunk after migration 000068, queue provisioning and the API and both worker rollouts.
+# Add video:pass2_poll after migration 000074, queue provisioning and rollout of the API and both worker modes.
+# Before adding video:finalize, apply migration 000075 and provision the queue.
+# Build both API and worker images and finish deploying the API, worker pool and HTTP worker first.
+# For video:analysis, apply 000076_recording_cloud_analysis first. Provision the queue and deploy
+# updated API, worker pool and HTTP worker images with CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH.
+# Then add video:analysis for recording v1 initial analysis and batch submissions. Legacy analysis uses Redis.
+# Add video:pass2_segment after migration 000077, dedicated queue provisioning and deployment
+# of the API and both worker modes with CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH.
+# Add chunk:analysis-with-session after migration 000078, dedicated queue provisioning and
+# deployment of the API and both worker modes with CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH.
+# Add media:coordinate after migration 000079, dedicated queue provisioning, MERGE_JOB_* on worker_http,
+# and deployment of the API and both worker modes with CLOUD_TASKS_COORDINATE_QUEUE_PATH.
+# Add media:prepare_analysis after migration 000081, dedicated queue provisioning, PREPARE_ANALYSIS_JOB_*
+# on worker and worker_http, and deployment of the API and both worker modes with CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH.
+# Add injury:analysis after migration 000082, dedicated queue provisioning and deployment
+# of the API and both worker modes with CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH.
 cloud_tasks_enabled_types = ""
 
-# Set the short SHA pushed by make -C api update-image-worker to provision the job.
-# Enable new merges after the job and workers are ready. Keep the tag on rollback.
-merge_job_image_tag = ""
-merge_job_enabled   = false
+# Set the short SHA pushed by make -C api update-image-worker to provision the media Jobs.
+# Enable new merges / oversized encodings after the Jobs and workers are ready. Keep the tag on rollback.
+merge_job_image_tag          = ""
+merge_job_enabled            = false
+prepare_analysis_job_enabled = false
+
+# Disable after deploying the Cloud-only API, HTTP worker and both media Jobs.
+# The Redis worker scales to zero and recovery closes unfinished Redis work.
+enable_redis_fallback = true

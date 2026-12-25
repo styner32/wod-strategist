@@ -117,7 +117,7 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 		correctionsUpdatedAt = &updatedAt
 	}
 
-	preparation, err := chunkPreparationStatus(ctl.db.WithContext(ctx), profileID, sessionID, &analysis)
+	preparation, err := chunkPreparationStatus(ctl.db.WithContext(ctx), profileID, sessionID, &analysis, worker.RedisQueueDisabled(ctl.queueClient))
 	if err != nil {
 		logger.Log.Error("load chunk preparation failed", zap.String("session_id", sessionID), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
@@ -143,26 +143,43 @@ const readyRecordingAnalysisSQL = `av.run_id = r.id AND r.merged_generation > 0
 	AND av.preset_version = ? AND av.state = 'READY'
 	AND av.output_object <> '' AND av.output_generation > 0`
 
-// Count published artifacts by the worker that produced them. Old workers
-// did not record a backend, so they cannot satisfy a live routing check.
-func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, analysis *db.AnalysisResult) (*ChunkPreparationStatus, error) {
+// Count AI claims per source, independently of native and normalized outputs.
+// Older workers left the backend empty and cannot satisfy a live routing check.
+func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, analysis *db.AnalysisResult, cloudOnly bool) (*ChunkPreparationStatus, error) {
 	var status ChunkPreparationStatus
 	err := conn.Raw(`
 		SELECT COUNT(*) AS total,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.profile_key = 'native') AS native_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'cloud_tasks') AS cloud_tasks_ready,
 		       COUNT(*) FILTER (WHERE p.state = 'READY' AND p.execution_backend = 'redis') AS redis_ready,
-		       r.merge_execution_backend, r.failed_stage AS retry_stage,
-		       av.pass2_batch IS NOT NULL OR av.pass2_cleanup IS NOT NULL AS retry_pending,
+		       (SELECT COUNT(*) FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_execution_backend = 'cloud_tasks') AS ai_cloud_tasks,
+		       (SELECT COUNT(*) FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_execution_backend = 'redis') AS ai_redis,
+		       r.coordinate_execution_backend,
+		       r.merge_execution_backend,
+		       COALESCE((SELECT avp.execution_backend FROM analysis_video_preparations avp
+		                 WHERE avp.run_id = r.id AND r.merged_generation > 0
+		                   AND avp.source_object = r.merged_object AND avp.source_generation = r.merged_generation
+		                   AND avp.preset_version = ?
+		                 ORDER BY avp.id DESC LIMIT 1), '') AS analysis_preparation_execution_backend,
+		       r.video_analysis_execution_backend,
+		       r.pass2_poll_execution_backend, r.pass2_segment_execution_backend, r.finalize_execution_backend,
+		       r.failed_stage AS retry_stage,
+		       av.pass2_batch IS NOT NULL OR av.pass2_cleanup IS NOT NULL OR
+		           (r.failed_stage = 'redis' AND EXISTS (SELECT 1 FROM analysis_video_preparations p2
+		               WHERE p2.run_id = r.id AND (p2.pass2_batch IS NOT NULL OR p2.pass2_cleanup IS NOT NULL))) AS retry_pending,
 		       r.state = 'FAILED' AND r.manifest_hash <> '' AND (
-		           (r.failed_stage = 'chunk_preparation' AND BOOL_OR(p.use_cloud_tasks AND p.state = 'FAILED'))
-		           OR (r.failed_stage = 'merge' AND r.merge_backend = ?)
-		           OR av.id IS NOT NULL
+		           r.failed_stage = 'redis'
+		           OR (r.failed_stage = 'chunk_preparation' AND BOOL_OR((p.use_cloud_tasks OR ?) AND p.state = 'FAILED'))
+		           OR (r.failed_stage = 'analysis_preparation' AND r.merged_generation > 0)
+		           OR (r.failed_stage = 'merge' AND (r.merge_backend = ? OR ?))
+		           OR (r.failed_stage = 'analysis' AND av.id IS NOT NULL)
+		           OR (r.failed_stage = 'chunk_analysis' AND av.id IS NOT NULL AND NOT r.analysis_dispatched
+		               AND EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = r.id AND `+db.FailedCloudChunkAnalysisSQL+`))
 		       ) AS can_retry
 		  FROM recording_media_runs r JOIN chunk_media_preparations p ON p.run_id = r.id
-		  LEFT JOIN analysis_video_preparations av ON r.failed_stage = 'analysis' AND `+readyRecordingAnalysisSQL+`
+		  LEFT JOIN analysis_video_preparations av ON r.failed_stage IN ('analysis', 'chunk_analysis') AND `+readyRecordingAnalysisSQL+`
 		 WHERE r.profile_id = ? AND r.session_id = ? AND r.version = ?
-		 GROUP BY r.id, av.id`, db.MergeBackendCloudRunJobs, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
+		 GROUP BY r.id, av.id`, worker.RecordingAnalysisPreset, cloudOnly, db.MergeBackendCloudRunJobs, cloudOnly, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
 	if err != nil || status.Total == 0 {
 		return nil, err
 	}

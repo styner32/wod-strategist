@@ -379,6 +379,10 @@ func (ctl *Controller) setHistoryArchived(c *gin.Context, archive bool) {
 				CASE WHEN hardsub_processing->>'status' IN ('pending', 'running')
 				     THEN (hardsub_processing - 'next_check_at') || '{"status":"failed","safe_error":"SESSION_ARCHIVED"}'::jsonb
 				     ELSE hardsub_processing END`)
+			updates["injury_processing"] = gorm.Expr(`
+				CASE WHEN injury_processing->>'status' IN ('pending', 'running')
+				     THEN (injury_processing - 'next_check_at') || '{"status":"failed","safe_error":"SESSION_ARCHIVED"}'::jsonb
+				     ELSE injury_processing END`)
 			if err := tx.Model(&db.AnalysisResult{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 				return err
 			}
@@ -477,7 +481,12 @@ func hasActiveSessionProcessing(tx *gorm.DB, row *db.AnalysisResult) (bool, erro
 		return true, nil
 	}
 	var activeMedia int64
-	if err := tx.Model(&db.RecordingMediaRun{}).Where("profile_id = ? AND session_id = ? AND version = ? AND state NOT IN ('COMPLETED','FAILED','CANCELLED')", row.ProfileID, row.SessionID, db.RecordingMediaVersion).Limit(1).Count(&activeMedia).Error; err != nil {
+	// A preparation failure can leave a previously accepted AI delivery in flight.
+	if err := tx.Table("recording_media_runs r").
+		Where("r.profile_id = ? AND r.session_id = ? AND r.version = ?", row.ProfileID, row.SessionID, db.RecordingMediaVersion).
+		Where(`r.state NOT IN ('COMPLETED','CANCELLED') AND (r.state <> 'FAILED' OR EXISTS (
+			SELECT 1 FROM recording_chunks c WHERE c.run_id = r.id AND c.ai_use_cloud_tasks AND c.ai_check_at IS NOT NULL
+		))`).Limit(1).Count(&activeMedia).Error; err != nil {
 		return false, err
 	}
 	if activeMedia > 0 {
@@ -630,6 +639,21 @@ func writeSessionProcessingConflict(c *gin.Context, err error) bool {
 		return false
 	}
 	c.JSON(http.StatusConflict, gin.H{"error": "session is archived or processing was cancelled", "error_code": "SESSION_PROCESSING_CANCELLED"})
+	return true
+}
+
+// requireRedisQueue rejects legacy Redis-only creation endpoints with a
+// non-retryable 409 FEATURE_PAUSED when the API runs without Redis fallback.
+// Call only after auth, ownership, and session archive/cancellation checks,
+// and before creating DB run rows or issuing storage/queue requests.
+func (ctl *Controller) requireRedisQueue(c *gin.Context, message string) bool {
+	if worker.RedisQueueDisabled(ctl.queueClient) {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":      message,
+			"error_code": "FEATURE_PAUSED",
+		})
+		return false
+	}
 	return true
 }
 

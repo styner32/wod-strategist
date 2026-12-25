@@ -21,6 +21,13 @@ variable "environment" {
   default     = "dev"
 }
 
+variable "cloud_sql_tier" {
+  description = "Cloud SQL machine tier. Resize separately after the previous HTTP worker revision drains."
+  type        = string
+  default     = "db-g1-small"
+  nullable    = false
+}
+
 variable "db_password" {
   description = "The password for the PostgreSQL database user"
   type        = string
@@ -173,7 +180,7 @@ variable "enable_agentic_highlights" {
 }
 
 variable "cloud_tasks_enabled_types" {
-  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate and media:prepare_chunk routed to Cloud Tasks. Empty or none sends new runs to Redis Asynq."
+  description = "Comma-separated subset of activity:review, sensor:telemetry, analysis:summary, analysis:enrichment, hardsub:generate, injury:analysis, media:prepare_chunk, media:prepare_analysis, video:pass2_poll, video:pass2_segment, video:finalize, video:analysis, chunk:analysis-with-session and media:coordinate routed to Cloud Tasks. The media:prepare_analysis flag covers recording v1 analysis video preparations <= 1000 MiB (oversized files use the prepare_analysis Cloud Run Job when enabled). The video:analysis flag covers recording v1 initial analysis and batch submissions. The chunk:analysis-with-session flag covers recording v1 live chunk analysis. The media:coordinate flag covers recording v1 coordination and media Job launching from worker_http. The injury:analysis flag covers post-completion injury supplement analysis via durable outbox. Legacy analysis uses Redis Asynq. Empty or none sends new runs to Redis Asynq."
   type        = string
   default     = ""
 }
@@ -189,5 +196,19 @@ variable "merge_job_enabled" {
   description = "Route new recording merges to the provisioned Cloud Run job."
   type        = bool
   default     = false
+  nullable    = false
+}
+
+variable "prepare_analysis_job_enabled" {
+  description = "Route oversized (> 1000 MiB) recording analysis video encodings to the provisioned Cloud Run job."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "enable_redis_fallback" {
+  description = "Provision Memorystore Redis and the Asynq worker pool, and inject REDIS_URL into api and worker_http. Setting false destroys both resources, retires unfinished Redis work, and requires all Cloud Tasks types and both media Jobs."
+  type        = bool
+  default     = true
   nullable    = false
 }

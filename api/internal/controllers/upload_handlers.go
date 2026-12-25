@@ -68,6 +68,9 @@ func (ctl *Controller) CompleteUpload(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, req.SessionID, req.ProfileID, true) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "direct video upload is paused; please record via the mobile app") {
+		return
+	}
 
 	if !isValidGCSURI(req.GCSURI) {
 		logger.Log.Error("invalid GCS URI: must be a valid gs:// URI with a bucket", zap.String("uri", req.GCSURI))

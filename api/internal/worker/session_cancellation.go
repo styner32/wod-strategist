@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
@@ -150,11 +151,10 @@ func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *asynq.Task) err
 	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
 		return asynq.SkipRetry
 	}
-	isPoll := t.Type() == TypeRecordingPass2Poll
 	if p.MediaRunID > 0 {
-		return w.handleRecordingVideoAnalysisTask(ctx, p, isPoll)
+		return w.handleRecordingVideoAnalysisTask(ctx, p, t.Type(), false)
 	}
-	if isPoll {
+	if t.Type() != TypeVideoAnalysis {
 		return asynq.SkipRetry
 	}
 
@@ -172,12 +172,46 @@ func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return asynq.SkipRetry
 	}
 
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
+	// A Redis worker can finish after the cutover or after a manual Cloud
+	// retry. Check ownership on claim and again inside result publication.
+	var current func(context.Context) (bool, error)
+	if p.RecordingChunkID != 0 || p.MediaRunID != 0 {
+		current = func(checkCtx context.Context) (bool, error) {
+			conn := w.DB
+			if tx, ok := checkCtx.Value(sessionPublicationTransactionKey{}).(*gorm.DB); ok {
+				conn = tx
+			}
+			var count int64
+			err := recordingChunkIdentity(conn.WithContext(checkCtx), p).
+				Where("NOT ai_use_cloud_tasks").
+				Where("EXISTS (SELECT 1 FROM recording_media_runs WHERE id = ? AND failed_stage <> 'redis')", p.MediaRunID).
+				Count(&count).Error
+			return count == 1, err
+		}
+	}
+	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, current)
 	if err != nil {
 		return sessionWorkResult(workCtx, err)
 	}
 	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisWithSessionTask(workCtx, t))
+	if p.RecordingChunkID != 0 || p.MediaRunID != 0 {
+		// A Redis enqueue survives rollback of the dispatch transaction.
+		// A matching Redis receipt proves ownership even if its marker was lost.
+		result := recordingChunkIdentity(w.DB.WithContext(workCtx), p).
+			Where("NOT ai_use_cloud_tasks").
+			UpdateColumns(map[string]any{"ai_dispatched": true, "ai_execution_backend": "redis"})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+	}
+	err = sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleChunkAnalysisWithSessionTask(workCtx, t))
+	if p.MediaRunID > 0 && (err == nil || errors.Is(err, asynq.SkipRetry)) {
+		dirtyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = markPostMergeCloudCoordinateDirtyTx(w.DB.WithContext(dirtyCtx), p.MediaRunID)
+		cancel()
+		w.kickPostMergeRecordingCoordinator(ctx, p.MediaRunID)
+	}
+	return err
 }
 
 func (w *Worker) HandleActivityReviewTask(ctx context.Context, t *asynq.Task) error {
@@ -219,17 +253,7 @@ func (w *Worker) executeActivityReview(ctx context.Context, t *asynq.Task, cloud
 }
 
 func (w *Worker) HandleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) error {
-	var p InjuryAnalysisPayload
-	if t == nil || json.Unmarshal(t.Payload(), &p) != nil {
-		return asynq.SkipRetry
-	}
-
-	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-	if err != nil {
-		return sessionWorkResult(workCtx, err)
-	}
-	defer done()
-	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleInjuryAnalysisTask(workCtx, t))
+	return w.executeInjuryAnalysis(ctx, t, "redis")
 }
 
 func (w *Worker) HandleGenerateHighlightTask(ctx context.Context, t *asynq.Task) error {

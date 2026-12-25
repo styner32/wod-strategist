@@ -32,7 +32,6 @@ import (
 	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 )
 
 var GitCommit = "dev"
@@ -64,45 +63,23 @@ func main() {
 		db.StartPoolStatsReporter(poolCtx, sqlDB, logger.Log, "api", db.PoolStatsReportInterval)
 	}
 
-	// Initialize Redis Connection for Asynq Client
-	redisAddr := cfg.RedisURL
-
-	logger.Log.Info("Redis connection established", zap.String("redis_addr", redisAddr))
-
-	redisOpt := asynq.RedisClientOpt{Addr: redisAddr, DB: 5} // Use DB 5 for Asynq tasks
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
-
-	var queueClient controllers.QueueClient = client
-	// Outstanding Cloud Tasks can still need reconciliation after rollback.
-	if len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksQueuePath != "" ||
-		cfg.CloudTasksSummaryQueuePath != "" || cfg.CloudTasksEnrichmentQueuePath != "" ||
-		cfg.CloudTasksHardSubQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" {
-		ctService, ctErr := cloudtasks.NewService(context.Background())
-		if ctErr != nil {
-			logger.Log.Error("Failed to create Cloud Tasks client for API; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(ctErr))
-		}
-		queueClient = worker.NewRoutingQueueClient(client, ctService, worker.CloudTasksConfig{
-			EnabledTypes:          cfg.CloudTasksEnabledTypes,
-			QueuePath:             cfg.CloudTasksQueuePath,
-			SensorQueuePath:       cfg.CloudTasksSensorQueuePath,
-			SummaryQueuePath:      cfg.CloudTasksSummaryQueuePath,
-			EnrichmentQueuePath:   cfg.CloudTasksEnrichmentQueuePath,
-			HardSubQueuePath:      cfg.CloudTasksHardSubQueuePath,
-			PrepareChunkQueuePath: cfg.CloudTasksPrepareChunkQueuePath,
-			TargetURL:             cfg.CloudTasksTargetURL,
-			ServiceAccount:        cfg.CloudTasksServiceAccount,
-			Logger:                logger.Log,
-		})
-		logger.Log.Info("Cloud Tasks routing configured for API",
-			zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
-			zap.String("queue_path", cfg.CloudTasksQueuePath),
-			zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
-			zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
-			zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
-			zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
-			zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
-			zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
+	// Initialize optional Redis Connection for Asynq Client (omitted in zero-Redis Cloud Tasks mode).
+	// Keep fallbackQueue untyped-nil when disabled so RoutingQueueClient never holds a typed nil.
+	var fallbackQueue worker.QueueClient
+	var queueClient controllers.QueueClient
+	if cfg.RedisURL != "" {
+		redisOpt := asynq.RedisClientOpt{Addr: cfg.RedisURL, DB: 5} // Use DB 5 for Asynq tasks
+		client := asynq.NewClient(redisOpt)
+		defer client.Close()
+		fallbackQueue = client
+		queueClient = client
+		logger.Log.Info("Redis connection established", zap.String("redis_addr", cfg.RedisURL))
+	} else {
+		logger.Log.Info("Starting API without Redis (Cloud Tasks only)")
+	}
+	// The API also reconciles activity review and hardsub deliveries after rollback.
+	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
+		queueClient = worker.NewCloudTasksRouter(context.Background(), fallbackQueue, cfg.Common, logger.Log)
 	}
 
 	// Initialize Storage Client
@@ -155,7 +132,7 @@ func main() {
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")
 	}
-	if client == nil {
+	if queueClient == nil {
 		logger.Log.Fatal("Queue client is required")
 	}
 	if storageClient == nil {

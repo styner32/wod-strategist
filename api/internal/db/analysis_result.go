@@ -12,6 +12,7 @@ type AnalysisResult struct {
 	AnalysisSummary          JSONDocument `json:"analysis_summary"`
 	AgenticHighlightAnalysis JSONDocument `json:"-"`
 	HardSubProcessing        JSONDocument `gorm:"column:hardsub_processing" json:"-"`
+	InjuryProcessing         JSONDocument `gorm:"column:injury_processing" json:"-"`
 	ID                       uint         `gorm:"primaryKey" json:"id"`
 	SessionID                string       `gorm:"uniqueIndex;not null" json:"session_id"`
 	ProfileID                uint         `gorm:"index;not null" json:"profile_id"`

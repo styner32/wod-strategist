@@ -27,6 +27,7 @@ jest.mock("@/store/useMergeStatus", () => ({
     subscribe: () => () => {},
   }),
 }));
+jest.mock("../useLegacyProcessing", () => ({ useLegacyProcessing: () => true }));
 jest.mock("../api", () => ({
   fetchHighlightResults: jest.fn().mockResolvedValue([]),
   generateHighlight: jest.fn(),

@@ -29,43 +29,46 @@ func (w *Worker) RunHardSubRecovery(ctx context.Context) {
 }
 
 func (w *Worker) recoverHardSubs(ctx context.Context) error {
-	var analyses []db.AnalysisResult
 	// Keep the active-state predicate in sync with the partial index in migration 67.
-	if err := w.DB.WithContext(ctx).Select("id, hardsub_processing").
+	redisDisabled := RedisQueueDisabled(recordingBaseQueue(w.QueueClient))
+	query := w.DB.WithContext(ctx).Model(&db.AnalysisResult{}).
+		Select("id, archived_at, hardsub_processing").
 		Where("hardsub_processing->>'status' IN ('pending', 'running')").
-		Where("(hardsub_processing->>'next_check_at')::timestamptz <= ?", time.Now()).
-		Order("id").Limit(50).Find(&analyses).Error; err != nil {
-		return err
-	}
-	for _, analysis := range analyses {
+		Where("(hardsub_processing->>'next_check_at')::timestamptz <= ? OR (? AND COALESCE(hardsub_processing->>'queue_backend', '') IN ('', 'redis'))", time.Now(), redisDisabled).
+		Where("archived_at IS NOT NULL OR hardsub_processing->>'status' = 'running' OR ? OR hardsub_processing->>'queue_backend' = 'cloud_tasks'", redisDisabled || w.QueueInspector != nil)
+	return scanRecoveryPages(ctx, query, func(a db.AnalysisResult) uint { return a.ID }, func(analysis db.AnalysisResult) error {
 		var run HardSubProcessing
 		if err := json.Unmarshal(analysis.HardSubProcessing, &run); err != nil {
 			return err
 		}
+		var lookupErr error
 		run.NextCheckAt = nil
-		if run.Status == "pending" {
-			exists, err := w.hardSubTaskExists(ctx, run)
-			if err != nil {
-				w.logger.Warn("Hardsub task lookup failed", zap.String("run_id", run.RunID), zap.Error(err))
+		switch {
+		case analysis.ArchivedAt != nil:
+			run.Status, run.SafeError = "failed", "SESSION_ARCHIVED"
+		case redisDisabled && (run.QueueBackend == "" || run.QueueBackend == "redis"):
+			run.Status, run.SafeError = "failed", RedisQueueDisabledCode
+		case run.Status == "pending":
+			var exists bool
+			exists, lookupErr = w.hardSubTaskExists(ctx, run)
+			if lookupErr != nil {
+				w.logger.Warn("Hardsub task lookup failed", zap.String("run_id", run.RunID), zap.Error(lookupErr))
 			}
-			if exists || err != nil {
+			if exists || lookupErr != nil {
 				next := time.Now().UTC().Add(hardSubCheckDelay)
 				run.NextCheckAt = &next
 			} else {
 				run.Status, run.SafeError = "failed", "DELIVERY_MISSING"
 			}
-		} else {
+		default:
 			run.Status, run.SafeError = "failed", "GENERATION_TIMEOUT"
 		}
 		// Queue lookup is outside the transaction. A claim, retry or completion
 		// during that lookup always wins over this observed deadline.
-		query := w.DB.WithContext(ctx).Model(&analysis).
+		saveQuery := w.DB.WithContext(ctx).Model(&analysis).
 			Where("hardsub_processing = ?", analysis.HardSubProcessing)
-		if err := saveHardSubProcessing(query, run); err != nil {
-			return err
-		}
-	}
-	return nil
+		return errors.Join(lookupErr, saveHardSubProcessing(saveQuery, run))
+	})
 }
 
 func (w *Worker) hardSubTaskExists(ctx context.Context, run HardSubProcessing) (bool, error) {

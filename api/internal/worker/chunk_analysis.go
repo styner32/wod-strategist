@@ -5,14 +5,81 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/session"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 )
+
+type chunkAnalysisStage string
+
+const (
+	chunkAnalysisStagePrepare chunkAnalysisStage = "prepare"
+	chunkAnalysisStageModel   chunkAnalysisStage = "model"
+	chunkAnalysisStageParse   chunkAnalysisStage = "parse"
+	chunkAnalysisStagePersist chunkAnalysisStage = "persist"
+)
+
+type chunkAnalysisStageError struct {
+	stage chunkAnalysisStage
+	err   error
+}
+
+func (e *chunkAnalysisStageError) Error() string { return e.err.Error() }
+func (e *chunkAnalysisStageError) Unwrap() error { return e.err }
+
+func isRetryableChunkPersistError(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, asynq.SkipRetry) || errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return strings.HasPrefix(pgErr.Code, "08") || pgErr.Code == "57P01" || pgErr.Code == "40001"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"unexpected eof", "connection reset", "broken pipe", "bad connection", "connection refused"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryChunkPersist(ctx context.Context, op func() error) error {
+	err := op()
+	for _, delay := range []time.Duration{100 * time.Millisecond, 250 * time.Millisecond} {
+		if !isRetryableChunkPersistError(ctx, err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+			err = op()
+		}
+	}
+	return err
+}
 
 func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) (*asynq.Task, error) {
 	payload := VideoAnalysisWithSessionPayload{
@@ -60,7 +127,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		if isChunkValidationError(err) {
 			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
 		}
-		return fmt.Errorf("failed to validate chunk data: %w", err)
+		return &chunkAnalysisStageError{stage: chunkAnalysisStagePrepare, err: fmt.Errorf("failed to validate chunk data: %w", err)}
 	}
 
 	retryCount := getRetryCount(ctx)
@@ -73,14 +140,12 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		w.logger.Error("Max retries reached for chunk analysis with session. Marking chunk as FAILED.",
 			zap.String("session_id", p.SessionID),
 			zap.String("file_path", p.FilePath))
-		return w.markChunkAsFailed(ctx, p.SessionID, p.FilePath,
-			p.ProfileID, p.StartSecs, p.EndSecs,
-			p.HeartRateBPM, p.WorkoutConfidence)
+		return w.markChunkAsFailed(ctx, p)
 	}
 
 	localFilePath, err := createTempFile("chunk", ".mp4")
 	if err != nil {
-		return err
+		return &chunkAnalysisStageError{stage: chunkAnalysisStagePrepare, err: err}
 	}
 	defer func() {
 		os.Remove(localFilePath)
@@ -102,7 +167,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 			zap.String("session_id", p.SessionID),
 			zap.String("file_path", p.FilePath),
 			zap.Int("retry_count", int(retryCount)))
-		return fmt.Errorf("failed to analyze chunk video: %w", err)
+		return &chunkAnalysisStageError{stage: chunkAnalysisStagePrepare, err: fmt.Errorf("failed to analyze chunk video: %w", err)}
 	}
 	defer prepared.WaitMotionScore()
 
@@ -121,7 +186,11 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 
 	// Save token usage regardless of analysis outcome.
 	if usage != nil {
-		w.saveTokenUsage(p.SessionID, p.ProfileID, "chunk:analysis", usage)
+		requestKey := ""
+		if p.MediaDispatchVersion > 0 {
+			requestKey = chunkAnalysisTaskID(p)
+		}
+		w.saveTokenUsageForRequest(p.SessionID, p.ProfileID, "chunk:analysis", requestKey, usage)
 	}
 
 	if err != nil {
@@ -130,14 +199,14 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 				zap.String("session_id", p.SessionID),
 				zap.String("file_path", p.FilePath),
 				zap.Int("retry_count", int(retryCount)))
-			return fmt.Errorf("chunk analysis is empty")
+			return &chunkAnalysisStageError{stage: chunkAnalysisStageModel, err: err}
 		}
 		w.logger.Error("Chunk analysis failed",
 			zap.Error(err),
 			zap.String("session_id", p.SessionID),
 			zap.String("file_path", p.FilePath),
 			zap.Int("retry_count", int(retryCount)))
-		return fmt.Errorf("failed to analyze chunk video: %w", err)
+		return &chunkAnalysisStageError{stage: chunkAnalysisStageModel, err: fmt.Errorf("failed to analyze chunk video: %w", err)}
 	}
 
 	motionScore := prepared.WaitMotionScore()
@@ -156,7 +225,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 			zap.String("session_id", p.SessionID),
 			zap.String("file_path", p.FilePath),
 			zap.Int("retry_count", int(retryCount)))
-		return fmt.Errorf("failed to parse chunk analysis response: %w", err)
+		return &chunkAnalysisStageError{stage: chunkAnalysisStageParse, err: fmt.Errorf("failed to parse chunk analysis response: %w", err)}
 	}
 
 	chunkResult := &db.ChunkAnalysisResult{
@@ -182,14 +251,18 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		chunkResult.EndSecs = &p.EndSecs
 	}
 
-	if err := w.persistChunkAnalysisResult(ctx, chunkResult); err != nil {
-		return fmt.Errorf("failed to save chunk analysis result: %w", err)
+	if err := retryChunkPersist(ctx, func() error {
+		return w.persistChunkAnalysisResult(ctx, chunkResult)
+	}); err != nil {
+		return &chunkAnalysisStageError{stage: chunkAnalysisStagePersist, err: fmt.Errorf("failed to save chunk analysis result: %w", err)}
 	}
 	// Tracking channel for the next chunk; never fails this chunk.
 	video_analysis.SaveTrackingReference(ctx, w.DB, w.MediaRunner, w.StorageClient, localFilePath, chunkResult)
 
-	if err := w.refreshLiveActivity(ctx, chunkResult); err != nil {
-		return err
+	if err := retryChunkPersist(ctx, func() error {
+		return w.refreshLiveActivity(ctx, chunkResult)
+	}); err != nil {
+		return &chunkAnalysisStageError{stage: chunkAnalysisStagePersist, err: err}
 	}
 	// Bounded recent-window coaching is a separate post-observation result.
 	w.addContextualCoaching(ctx, chunkResult)
@@ -208,21 +281,26 @@ func isChunkValidationError(err error) bool {
 		errors.Is(err, video_analysis.ErrInvalidSessionProfile)
 }
 
-func (w *Worker) markChunkAsFailed(ctx context.Context, sessionID string, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) error {
+func failedChunkAnalysisResult(p VideoAnalysisWithSessionPayload, message string) *db.ChunkAnalysisResult {
 	chunkFailed := &db.ChunkAnalysisResult{
-		SessionID:         sessionID,
-		FilePath:          filePath,
+		SessionID:         p.SessionID,
+		ProfileID:         p.ProfileID,
+		FilePath:          p.FilePath,
 		Status:            "FAILED",
-		Output:            "Chunk analysis failed after max retries.",
-		HeartRateBPM:      heartRateBPM,
-		WorkoutConfidence: workoutConfidence,
+		Output:            message,
+		HeartRateBPM:      p.HeartRateBPM,
+		WorkoutConfidence: p.WorkoutConfidence,
 	}
-	chunkFailed.ProfileID = profileID
-	if startSecs > 0 || endSecs > 0 {
-		chunkFailed.StartSecs = &startSecs
-		chunkFailed.EndSecs = &endSecs
+	if p.StartSecs > 0 || p.EndSecs > 0 {
+		chunkFailed.StartSecs = &p.StartSecs
+		chunkFailed.EndSecs = &p.EndSecs
 	}
-	w.failedLiveObservations(chunkFailed)
+	failedLiveObservations(chunkFailed)
+	return chunkFailed
+}
+
+func (w *Worker) markChunkAsFailed(ctx context.Context, p VideoAnalysisWithSessionPayload) error {
+	chunkFailed := failedChunkAnalysisResult(p, "Chunk analysis failed after max retries.")
 	if err := w.persistChunkAnalysisResult(ctx, chunkFailed); err != nil {
 		return fmt.Errorf("failed to record failed chunk analysis result: %w", err)
 	}

@@ -8,7 +8,7 @@ resource "google_cloud_tasks_queue" "activity_review" {
 
   rate_limits {
     max_dispatches_per_second = 5
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -28,8 +28,8 @@ resource "google_cloud_tasks_queue" "sensor_telemetry" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -47,8 +47,8 @@ resource "google_cloud_tasks_queue" "analysis_summary" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -66,8 +66,8 @@ resource "google_cloud_tasks_queue" "analysis_enrichment" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
   }
 
   retry_config {
@@ -86,7 +86,7 @@ resource "google_cloud_tasks_queue" "hardsub_generate" {
 
   rate_limits {
     max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_concurrent_dispatches = 2
   }
 
   retry_config {
@@ -104,8 +104,9 @@ resource "google_cloud_tasks_queue" "media_prepare_chunk" {
   location = var.region
 
   rate_limits {
-    max_dispatches_per_second = 1
-    max_concurrent_dispatches = 1
+    max_dispatches_per_second = 5
+    # One live FFmpeg lane per HTTP worker.
+    max_concurrent_dispatches = 2
   }
 
   retry_config {
@@ -118,20 +119,215 @@ resource "google_cloud_tasks_queue" "media_prepare_chunk" {
   depends_on = [google_project_service.apis]
 }
 
+resource "google_cloud_tasks_queue" "pass2_poll" {
+  name     = "${var.app_name}-pass2-poll-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "pass2_segment" {
+  name     = "${var.app_name}-pass2-segment-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 2
+    # Allow one full set of parallel Pass 2 windows.
+    max_concurrent_dispatches = 5
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "video_finalize" {
+  name     = "${var.app_name}-video-finalize-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "video_analysis" {
+  name     = "${var.app_name}-video-analysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 4
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "chunk_analysis" {
+  name     = "${var.app_name}-chunk-analysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 5
+    max_concurrent_dispatches = 4
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "media_coordinate" {
+  name     = "${var.app_name}-media-coordinate-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 5
+    max_concurrent_dispatches = 4
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "media_prepare_analysis" {
+  name     = "${var.app_name}-media-prepare-analysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 5
+    max_concurrent_dispatches = 4
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_tasks_queue" "injury_analysis" {
+  name     = "${var.app_name}-injury-analysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 1
+    max_concurrent_dispatches = 2
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+locals {
+  cloud_only_task_types = toset([
+    "activity:review", "sensor:telemetry", "analysis:summary", "analysis:enrichment",
+    "hardsub:generate", "injury:analysis", "media:prepare_chunk", "media:prepare_analysis",
+    "video:pass2_poll", "video:pass2_segment", "video:finalize", "video:analysis",
+    "chunk:analysis-with-session", "media:coordinate",
+  ])
+  enabled_task_types = toset([for name in split(",", var.cloud_tasks_enabled_types) : trimspace(name) if trimspace(name) != ""])
+  cloud_tasks_queue_env = [
+    { name = "CLOUD_TASKS_ENABLED_TYPES", value = var.cloud_tasks_enabled_types },
+    { name = "CLOUD_TASKS_QUEUE_PATH", value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}" },
+    { name = "CLOUD_TASKS_SENSOR_QUEUE_PATH", value = google_cloud_tasks_queue.sensor_telemetry.id },
+    { name = "CLOUD_TASKS_SUMMARY_QUEUE_PATH", value = google_cloud_tasks_queue.analysis_summary.id },
+    { name = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", value = google_cloud_tasks_queue.analysis_enrichment.id },
+    { name = "CLOUD_TASKS_HARDSUB_QUEUE_PATH", value = google_cloud_tasks_queue.hardsub_generate.id },
+    { name = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", value = google_cloud_tasks_queue.media_prepare_chunk.id },
+    { name = "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.media_prepare_analysis.id },
+    { name = "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", value = google_cloud_tasks_queue.pass2_poll.id },
+    { name = "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", value = google_cloud_tasks_queue.pass2_segment.id },
+    { name = "CLOUD_TASKS_FINALIZE_QUEUE_PATH", value = google_cloud_tasks_queue.video_finalize.id },
+    { name = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.video_analysis.id },
+    { name = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_analysis.id },
+    { name = "CLOUD_TASKS_COORDINATE_QUEUE_PATH", value = google_cloud_tasks_queue.media_coordinate.id },
+    { name = "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.injury_analysis.id },
+  ]
+}
+
 resource "google_cloud_run_v2_service" "worker_http" {
   name     = "${var.app_name}-worker-http-${var.environment}"
   location = var.region
   ingress  = "INGRESS_TRAFFIC_ALL"
 
+  lifecycle {
+    precondition {
+      condition     = var.enable_redis_fallback || (var.merge_job_enabled && var.prepare_analysis_job_enabled && local.enabled_task_types == local.cloud_only_task_types)
+      error_message = "To disable Redis, enable both media Jobs and configure cloud_tasks_enabled_types with all 14 supported task types."
+    }
+    precondition {
+      condition     = !var.merge_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
+    }
+    precondition {
+      condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
+      error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
+    }
+  }
+
   template {
-    # All queues share two HTTP slots and a two-connection DB pool.
+    # Overlap AI and storage calls while allowing space for videos in /tmp.
     service_account                  = google_service_account.run_sa.email
     timeout                          = "1800s"
-    max_instance_request_concurrency = 2
+    max_instance_request_concurrency = 4
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 1
+      max_instance_count = 2
     }
 
     vpc_access {
@@ -147,7 +343,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
 
       resources {
         limits = {
-          memory = "4Gi"
+          memory = "8Gi"
           cpu    = "2"
         }
         cpu_idle = true
@@ -180,33 +376,19 @@ resource "google_cloud_run_v2_service" "worker_http" {
         name  = "DB_MAX_IDLE_CONNS"
         value = "1"
       }
-      env {
-        name  = "CLOUD_TASKS_ENABLED_TYPES"
-        value = var.cloud_tasks_enabled_types
+      dynamic "env" {
+        for_each = local.cloud_tasks_queue_env
+        content {
+          name  = env.value.name
+          value = env.value.value
+        }
       }
-      env {
-        name  = "CLOUD_TASKS_QUEUE_PATH"
-        value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}"
-      }
-      env {
-        name  = "CLOUD_TASKS_SENSOR_QUEUE_PATH"
-        value = google_cloud_tasks_queue.sensor_telemetry.id
-      }
-      env {
-        name  = "CLOUD_TASKS_SUMMARY_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_summary.id
-      }
-      env {
-        name  = "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"
-        value = google_cloud_tasks_queue.analysis_enrichment.id
-      }
-      env {
-        name  = "CLOUD_TASKS_HARDSUB_QUEUE_PATH"
-        value = google_cloud_tasks_queue.hardsub_generate.id
-      }
-      env {
-        name  = "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"
-        value = google_cloud_tasks_queue.media_prepare_chunk.id
+      dynamic "env" {
+        for_each = local.media_job_env
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
       env {
         name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
@@ -216,9 +398,12 @@ resource "google_cloud_run_v2_service" "worker_http" {
         name  = "DATABASE_URL"
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
-      env {
-        name  = "REDIS_URL"
-        value = "${google_redis_instance.cache.host}:${google_redis_instance.cache.port}"
+      dynamic "env" {
+        for_each = var.enable_redis_fallback ? [google_redis_instance.cache[0]] : []
+        content {
+          name  = "REDIS_URL"
+          value = "${env.value.host}:${env.value.port}"
+        }
       }
       env {
         name  = "GEMINI_API_KEY"
@@ -308,6 +493,8 @@ resource "google_cloud_run_v2_service" "worker_http" {
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
     google_cloud_tasks_queue_iam_member.run_sa_task_lookup,
+    google_cloud_run_v2_job_iam_member.merge_launcher,
+    google_cloud_run_v2_job_iam_member.prepare_analysis_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

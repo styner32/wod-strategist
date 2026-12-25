@@ -23,7 +23,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { historyPollInterval, historyPollingStopped, resetHistoryPolling } from "./historyPolling";
 import { refreshSensorVideoMetadata, type SensorMetadataRefresh } from "./sensorTimelineRecovery";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ApiError } from "../api/client";
+import { ApiError, isFeaturePaused } from "../api/client";
+import { requestChunkReanalyses, type BulkReanalysisResult } from "./bulkReanalysis";
+import { useLegacyProcessing } from "./useLegacyProcessing";
 import {
   historyApi,
   type AnalysisFeedback,
@@ -55,6 +57,7 @@ import { formatDurationMs, SessionCostCard } from "./components/SessionCostCard"
 import { SessionReanalysisPanel } from "./components/SessionReanalysisPanel";
 import { VideoTransportBar } from "./components/VideoTransportBar";
 import { GuidedVideoStatus } from "./components/GuidedVideoStatus";
+import { InjuryAnalysisPanel } from "./components/InjuryAnalysisPanel";
 import { VideoFeedbackList } from "./components/VideoFeedbackList";
 import { TrackingBoxOverlay } from "./components/TrackingBoxOverlay";
 import { WorkoutFatiguePanel } from "./components/WorkoutFatiguePanel";
@@ -123,24 +126,6 @@ async function loadTargetVideo(
 }
 
 const BULK_REANALYSIS_LIMIT = 20;
-
-interface BulkReanalysisFailure {
-  chunkId: number;
-  message: string;
-}
-
-interface BulkQueuedRun {
-  chunkId: number;
-  runId: number;
-  taskId: string;
-  status: ReanalysisStatus;
-}
-
-interface BulkReanalysisResult {
-  requestedChunkIds: number[];
-  queuedRuns: BulkQueuedRun[];
-  failures: BulkReanalysisFailure[];
-}
 
 interface FeedbackDialogState {
   targetType: "session" | "chunk";
@@ -218,6 +203,7 @@ export function SessionDetailPage() {
     : undefined;
   const { user } = useAuth();
   const queryClient = useQueryClient();
+  const legacyProcessing = useLegacyProcessing();
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const inspectorRef = useRef<HTMLDivElement>(null);
@@ -505,6 +491,9 @@ export function SessionDetailPage() {
     onSuccess: invalidateFeedback,
   });
 
+  const handleReanalysisError = (error: Error) => {
+    if (isFeaturePaused(error)) legacyProcessing.markPaused();
+  };
   const reanalysisMutation = useMutation({
     mutationFn: (chunk: ChunkAnalysisResult) =>
       historyApi.createChunkReanalysis(
@@ -512,6 +501,7 @@ export function SessionDetailPage() {
         chunk.id,
         crypto.randomUUID(),
       ),
+    onError: handleReanalysisError,
     onSuccess: async (_result, chunk) => {
       resetHistoryPolling(queryClient, ["chunk-reanalyses", sessionId, chunk.id]);
       await queryClient.invalidateQueries({
@@ -521,79 +511,11 @@ export function SessionDetailPage() {
   });
 
   const bulkReanalysisMutation = useMutation({
-    mutationFn: async (
-      selectedChunks: ChunkAnalysisResult[],
-    ): Promise<BulkReanalysisResult> => {
-      const requestedChunkIds = selectedChunks.map((chunk) => chunk.id);
-      const queuedRuns: BulkQueuedRun[] = [];
-      const failures: BulkReanalysisFailure[] = [];
-
-      try {
-        const batchResponse = await historyApi.createBatchChunkReanalysis(
-          sessionId!,
-          requestedChunkIds,
-          crypto.randomUUID(),
-          undefined,
-          true,
-        );
-        for (const item of batchResponse.queued_runs ?? []) {
-          queuedRuns.push({
-            chunkId: item.chunk_id,
-            runId: item.run_id,
-            taskId: item.task_id,
-            status: item.status,
-          });
-        }
-        for (const item of batchResponse.failures ?? []) {
-          failures.push({
-            chunkId: item.chunk_id,
-            message: item.error,
-          });
-        }
-        return { requestedChunkIds, queuedRuns, failures };
-      } catch {
-        // Fallback to sequential per-chunk requests if batch endpoint is unavailable.
-      }
-
-      for (const [index, chunk] of selectedChunks.entries()) {
-        try {
-          const response = await historyApi.createChunkReanalysis(
-            sessionId!,
-            chunk.id,
-            crypto.randomUUID(),
-          );
-          queuedRuns.push({
-            chunkId: chunk.id,
-            runId: response.run_id,
-            taskId: response.task_id,
-            status: response.status,
-          });
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : "Request failed.";
-          failures.push({
-            chunkId: chunk.id,
-            message,
-          });
-
-          if (
-            error instanceof ApiError &&
-            (error.status === 429 || error.status === 503)
-          ) {
-            for (const notAttempted of selectedChunks.slice(index + 1)) {
-              failures.push({
-                chunkId: notAttempted.id,
-                message: `Not attempted: ${message}`,
-              });
-            }
-            break;
-          }
-        }
-      }
-
-      return { requestedChunkIds, queuedRuns, failures };
-    },
+    mutationFn: (selectedChunks: ChunkAnalysisResult[]) =>
+      requestChunkReanalyses(sessionId!, selectedChunks.map(chunk => chunk.id)),
+    onError: handleReanalysisError,
     onSuccess: async (result) => {
+      if (result.paused) legacyProcessing.markPaused();
       resetHistoryPolling(queryClient, ["chunk-reanalyses", sessionId]);
       await Promise.all(
         result.requestedChunkIds.map((chunkId) =>
@@ -627,8 +549,11 @@ export function SessionDetailPage() {
   const preparation = sessionAnalysis?.chunk_preparation;
   const retryLabel = {
     chunk_preparation: "영상 준비",
+    chunk_analysis: "청크 분석",
     merge: "영상 병합",
+    analysis_preparation: "분석 영상 준비",
     analysis: "영상 분석",
+    redis: "중단된 영상 처리",
   }[preparation?.retry_stage ?? "chunk_preparation"];
   const failedSession = sessionId && sessionId === analysis?.session_id && profileId === analysis.profile_id &&
     analysis.status === "FAILED" && !isArchived && !analysis.automatic_processing_cancelled_at;
@@ -804,6 +729,7 @@ export function SessionDetailPage() {
   };
 
   const requestReanalysis = (chunk: ChunkAnalysisResult) => {
+    if (!legacyProcessing.enabled) return;
     showInspector(chunk);
     const confirmed = window.confirm(
       "Re-analyze this exact video interval with the current AI analyzer? This incurs an AI call and will not change the original result.",
@@ -843,7 +769,7 @@ export function SessionDetailPage() {
   };
 
   const requestBulkReanalysis = () => {
-    if (selectedChunksForReanalysis.length === 0) return;
+    if (!legacyProcessing.enabled || selectedChunksForReanalysis.length === 0) return;
     const count = selectedChunksForReanalysis.length;
     const confirmed = window.confirm(
       `Queue exact-interval re-analysis for ${count} selected ${count === 1 ? "chunk" : "chunks"}? ` +
@@ -1209,6 +1135,14 @@ export function SessionDetailPage() {
     : [];
   const hasVideo = !!videoUrl?.download_url;
   const isOriginalVideo = effectiveVideoKind === "merged";
+  const injuryPanel = isCompleted && analysis && (analysis.analysis_type ?? "wod") === "wod" &&
+    analysis.session_id === sessionId && analysis.profile_id === profileId && (
+      <InjuryAnalysisPanel
+        key={`${sessionId}:${profileId}`}
+        analysis={analysis}
+        onSeek={hasVideo && isOriginalVideo ? handleAnalysisSeek : undefined}
+      />
+    );
   const hasGuidedVideo =
     (hardsubState?.sessionKey === hardsubSessionKey && hardsubState.available) ||
     Boolean(analysis?.available_videos?.includes("hardsubbed"));
@@ -1257,7 +1191,7 @@ export function SessionDetailPage() {
       </div>
 
       {isArchived && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">보관한 기록입니다. 피로도·훈련 부하·운동 비교에서 제외되며, 분석과 수정은 복원 후 사용할 수 있습니다. 영상과 저장된 결과, 스트레칭은 보존됩니다.</p>}
-      {!isArchived && analysis?.automatic_processing_cancelled_at && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">자동 분석이 중단된 기록입니다. 복원으로 분석이 자동 재개되지는 않습니다. 필요한 경우 새 재분석을 직접 실행할 수 있습니다.</p>}
+      {!isArchived && analysis?.automatic_processing_cancelled_at && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">자동 분석이 중단된 기록입니다. 복원으로 분석이 자동 재개되지는 않습니다.{legacyProcessing.enabled && " 필요한 경우 새 재분석을 직접 실행할 수 있습니다."}</p>}
 
       {failedSession && preparation?.retry_pending && (
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">
@@ -1281,7 +1215,9 @@ export function SessionDetailPage() {
           <p role="alert">
             {retryingThisSession && retryPreparation.isError
               ? `${retryLabel} 재시도를 요청하지 못했습니다.`
-              : `${retryLabel} 중에 오류가 발생했습니다.`}
+              : preparation.retry_stage === "redis"
+                ? "이전 대기열의 작업이 중단되었습니다. 영상 처리를 다시 시작할 수 있습니다."
+                : `${retryLabel} 중에 오류가 발생했습니다.`}
           </p>
           <button
             type="button"
@@ -1446,7 +1382,10 @@ export function SessionDetailPage() {
             />
           )}
         </>}
-        panels={isArchived && analysis ? [{ id: "archived", label: "보관 기록", content: <ArchivedSessionContent analysis={analysis} chunks={chunks} seek={handleAnalysisSeek} seekHighlight={handleHighlightSeek} canSeek={!!videoUrl?.download_url} /> }] : [
+        panels={isArchived && analysis ? [{ id: "archived", label: "보관 기록", content: <>
+          <ArchivedSessionContent analysis={analysis} chunks={chunks} seek={handleAnalysisSeek} seekHighlight={handleHighlightSeek} canSeek={!!videoUrl?.download_url} />
+          {injuryPanel}
+        </> }] : [
           { id: "summary", label: "요약", group: "primary", content: <>
           {isCompleted && analysis && (
             <section
@@ -1626,6 +1565,7 @@ export function SessionDetailPage() {
             </section>
           )}
 
+          {injuryPanel}
           {/* WOD Description summary card */}
           <div
             data-testid="session-summary-wod-description"
@@ -1959,6 +1899,7 @@ export function SessionDetailPage() {
             group: "tools",
             badge: chunks.length > 0 ? String(chunks.length) : undefined,
             content: <>
+            {legacyProcessing.paused && <p role="status" className="text-sm text-warning">구간 재분석 요청이 일시 중지되었습니다.</p>}
             <GuidanceTimeline
               chunks={chunks}
               currentTime={currentTime}
@@ -1967,7 +1908,7 @@ export function SessionDetailPage() {
               selectedReanalysisChunkIds={selectedReanalysisChunkIds}
               bulkRunStatusByChunk={bulkRunStatusByChunk}
               reanalysisBusy={
-                bulkReanalysisMutation.isPending || reanalysisMutation.isPending
+                !legacyProcessing.enabled || bulkReanalysisMutation.isPending || reanalysisMutation.isPending
               }
               reanalysisSelectionLimitReached={
                 selectedReanalysisChunkIds.size >= BULK_REANALYSIS_LIMIT
@@ -1981,7 +1922,7 @@ export function SessionDetailPage() {
               onToggleReanalysisSelection={toggleReanalysisSelection}
             />
 
-            <details className="rounded-xl border border-border bg-bg-elevated p-4">
+            {legacyProcessing.enabled && <details className="rounded-xl border border-border bg-bg-elevated p-4">
               <summary className="min-h-10 flex cursor-pointer items-center justify-between gap-3">
                 <span
                   id="bulk-reanalysis-heading"
@@ -2041,6 +1982,9 @@ export function SessionDetailPage() {
               </div>
 
               <div className="mt-3 text-xs" role="status" aria-live="polite">
+                {bulkReanalysisMutation.isError && (
+                  <p role="alert" className="text-error">{bulkReanalysisMutation.error.message}</p>
+                )}
                 {bulkReanalysisMutation.isPending && (
                   <p className="text-warning">
                     선택한 {selectedChunksForReanalysis.length}개 구간 재분석을 순차 요청하고 있습니다…
@@ -2078,7 +2022,7 @@ export function SessionDetailPage() {
                     </ul>
                   </details>
                 )}
-            </details>
+            </details>}
 
             {chunkPollingStopped && <p role="status" className="text-sm text-warning">
               Automatic status updates are paused. The analysis continues on the server.{" "}
@@ -2104,7 +2048,7 @@ export function SessionDetailPage() {
                       ? feedbackError(reanalysisMutation.error)
                       : undefined
                   }
-                  onCreateRun={() => requestReanalysis(selectedChunk)}
+                  onCreateRun={legacyProcessing.enabled ? () => requestReanalysis(selectedChunk) : undefined}
                   onCorrect={() => openCorrection(selectedChunk)}
                   onUndoCorrection={
                     feedbackByChunk.has(selectedChunk.id)

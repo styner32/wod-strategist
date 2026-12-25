@@ -70,11 +70,12 @@ var _ = Describe("continueRecordingPass2", Ordered, ContinueOnFailure, func() {
 			var current db.AnalysisVideoPreparation
 			Expect(conn.First(&current, prep.ID).Error).To(Succeed())
 			if len(current.Pass2Batch) > 0 {
-				plan = pass2BatchState{}
-				Expect(json.Unmarshal(current.Pass2Batch, &plan)).To(Succeed())
+				saved, err := loadRecordingPass2(current)
+				Expect(err).NotTo(HaveOccurred())
+				plan = *saved
 			}
-			err := w.continueRecordingPass2(ctx, payload, &current, &plan)
-			Expect(err).To(BeAssignableToTypeOf(&pass2PollPending{}))
+			err := w.continueRecordingPass2(ctx, payload, &current, &plan, len(current.Pass2Batch) != 0)
+			Expect(err).To(BeAssignableToTypeOf(&pass2Handoff{}))
 			Expect(transport.Verify()).To(Succeed())
 			Expect(plan.Windows[1].Seg.hasUnknownMovement).To(BeTrue())
 		}

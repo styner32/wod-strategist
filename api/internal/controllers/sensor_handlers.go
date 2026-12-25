@@ -658,10 +658,8 @@ func (ctl *Controller) GetSensorStatus(c *gin.Context) {
 		_ = json.Unmarshal(row.SensorProcessing, &processing)
 	}
 
-	retryable := false
-	if row.SensorState == db.SensorStateFailed && processing.Attempts < 5 {
-		retryable = true
-	}
+	redisRetired := processing.LastErrorCode != nil && *processing.LastErrorCode == worker.RedisQueueDisabledCode
+	retryable := row.SensorState == db.SensorStateFailed && (processing.Attempts < 5 || redisRetired)
 
 	c.JSON(http.StatusOK, SensorStatusResponse{
 		RequestID:     processing.RequestID,

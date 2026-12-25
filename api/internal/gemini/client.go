@@ -100,6 +100,47 @@ type retryAfterCapture struct {
 	retryAfter time.Duration
 }
 
+// Sentinel errors returned when generateContent succeeds without usable parts.
+// Both messages preserve "no content generated" for existing callers/tests.
+var (
+	ErrEmptyResponse   = errors.New("no content generated")
+	ErrResponseBlocked = errors.New("no content generated: response blocked")
+)
+
+func validateVideoResponse(resp *genai.GenerateContentResponse) error {
+	if resp == nil {
+		return ErrEmptyResponse
+	}
+	if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" && resp.PromptFeedback.BlockReason != genai.BlockedReasonUnspecified {
+		return fmt.Errorf("%w (prompt block_reason=%s)", ErrResponseBlocked, resp.PromptFeedback.BlockReason)
+	}
+	if len(resp.Candidates) == 0 || resp.Candidates[0] == nil {
+		return ErrEmptyResponse
+	}
+	// A blocked candidate can still contain partial text or thought parts.
+	candidate := resp.Candidates[0]
+	reason := candidate.FinishReason
+	switch reason {
+	case genai.FinishReasonSafety,
+		genai.FinishReasonRecitation,
+		genai.FinishReasonLanguage,
+		genai.FinishReasonBlocklist,
+		genai.FinishReasonProhibitedContent,
+		genai.FinishReasonSPII,
+		genai.FinishReasonImageSafety,
+		genai.FinishReasonImageProhibitedContent,
+		genai.FinishReasonImageRecitation:
+		return fmt.Errorf("%w (finish_reason=%s)", ErrResponseBlocked, reason)
+	}
+	if candidate.Content != nil && len(candidate.Content.Parts) > 0 {
+		return nil
+	}
+	if reason != "" && reason != genai.FinishReasonUnspecified {
+		return fmt.Errorf("%w (finish_reason=%s)", ErrEmptyResponse, reason)
+	}
+	return ErrEmptyResponse
+}
+
 // RetryAfterError wraps an upstream Gemini HTTP error with any parsed Retry-After
 // delay and HTTP status code while preserving Unwrap() for errors.As/errors.Is.
 type RetryAfterError struct {
@@ -686,8 +727,8 @@ func (c *Client) analyzeVideoWithParts(ctx context.Context, filePath string, pro
 		return "", uploadResult.Name, usage, fmt.Errorf("failed to generate content: %w", err)
 	}
 
-	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil || len(resp.Candidates[0].Content.Parts) == 0 {
-		return "", uploadResult.Name, usage, fmt.Errorf("no content generated")
+	if err := validateVideoResponse(resp); err != nil {
+		return "", uploadResult.Name, usage, err
 	}
 
 	c.logger.Info("Gemini response", zap.Any("response", resp))

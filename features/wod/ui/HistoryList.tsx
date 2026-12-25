@@ -44,12 +44,14 @@ import { useProfileId } from "@/store/useProfileStore";
 import { useVideoQueue } from "@/store/useVideoQueue";
 import { useShallow } from "zustand/shallow";
 import { useHighlightResults } from "../useHighlightResults";
+import { useLegacyProcessing } from "../useLegacyProcessing";
 import {
   archiveHistory,
   fetchHighlightDownloadURL,
   fetchRelatedWods,
   fetchVideoDownloadURL,
   generateHardSub,
+  isFeaturePaused,
   mergeChunks,
   retryAnalysis,
 } from "../api";
@@ -183,6 +185,7 @@ export type HistoryDetailTab = "summary" | "confirm" | "metrics";
 
 function HistoryCard({
   item,
+  legacyProcessing,
   onArchive,
   focusSessionId,
   scrollViewRef,
@@ -191,6 +194,7 @@ function HistoryCard({
   initialTab = "summary",
 }: {
   item: AnalysisResult;
+  legacyProcessing?: boolean;
   onArchive?: (id: number) => void;
   focusSessionId?: string;
   scrollViewRef?: React.RefObject<ScrollView | null>;
@@ -244,6 +248,21 @@ function HistoryCard({
 
   const [downloading, setDownloading] = useState<string | null>(null); // 'merged' | 'hardsubbed'
   const [retrying, setRetrying] = useState(false);
+  const [retryPausedSession, setRetryPausedSession] = useState<string>();
+  const retryPaused = retryPausedSession === item.session_id;
+  const handleRetryAnalysis = async () => {
+    if (!item.profile_id || retrying || retryPaused) return;
+    try {
+      setRetrying(true);
+      await retryAnalysis(item.session_id, item.profile_id);
+      Alert.alert(t("upload.success"), t("historyList.retryStarted"));
+    } catch (error) {
+      if (isFeaturePaused(error)) setRetryPausedSession(item.session_id);
+      else Alert.alert(t("common.error"), t("historyList.retryFailed"));
+    } finally {
+      setRetrying(false);
+    }
+  };
   const [shareVisible, setShareVisible] = useState(false);
   const [generatingHardsub, setGeneratingHardsub] = useState(false);
   const statusConfig = getStatusConfig(item.status);
@@ -261,12 +280,15 @@ function HistoryCard({
   // ---------------------
   // Highlight state
   // ---------------------
-  const { highlights, highlightLoading, highlightPolling, handleCreateHighlights } = useHighlightResults(
+  const { highlights, highlightLoading, highlightPolling, handleCreateHighlights, generationPaused } = useHighlightResults(
     item.session_id,
     item.profile_id ?? 0,
     isCompleted && item.analysis_type === "wod" && hasHighlightSegments,
     item.highlights,
   );
+  const canGenerateHighlights = legacyProcessing && !generationPaused;
+  const showGenerationPaused = generationPaused ||
+    (legacyProcessing === false && !highlightPolling && highlights.length === 0);
   const [highlightDownloading, setHighlightDownloading] = useState<
     number | null
   >(null);
@@ -842,21 +864,12 @@ function HistoryCard({
                 </Text>
               </View>
             )}
-            {item.status === "FAILED" && item.profile_id && (
+            {item.status === "FAILED" && retryPaused && <Text style={styles.failedText}>{t("historyList.retryPaused")}</Text>}
+            {item.status === "FAILED" && item.profile_id && !retryPaused && (
               <TouchableOpacity
                 style={[styles.retryBtn, retrying && { opacity: 0.5 }]}
                 disabled={retrying}
-                onPress={async () => {
-                  try {
-                    setRetrying(true);
-                    await retryAnalysis(item.session_id, item.profile_id!);
-                    Alert.alert(t("upload.success"), t("historyList.retryStarted"));
-                  } catch {
-                    Alert.alert(t("common.error"), t("historyList.retryFailed"));
-                  } finally {
-                    setRetrying(false);
-                  }
-                }}
+                onPress={handleRetryAnalysis}
                 activeOpacity={0.8}
               >
                 {retrying ? (
@@ -1131,7 +1144,10 @@ function HistoryCard({
                       </Text>
                     </View>
                   )}
-                  {highlights.length === 0 && !highlightPolling && (
+                  {showGenerationPaused && (
+                    <Text style={styles.highlightPollingText}>{t("historyList.highlightPaused")}</Text>
+                  )}
+                  {canGenerateHighlights && highlights.length === 0 && !highlightPolling && (
                     <TouchableOpacity
                       style={styles.createHighlightBtn}
                       onPress={handleCreateHighlights}
@@ -1146,7 +1162,7 @@ function HistoryCard({
                       )}
                     </TouchableOpacity>
                   )}
-                  {highlights.length > 0 && !highlightPolling && (
+                  {canGenerateHighlights && highlights.length > 0 && !highlightPolling && (
                     <TouchableOpacity
                       style={styles.regenerateBtn}
                       onPress={handleCreateHighlights}
@@ -1659,21 +1675,12 @@ function HistoryCard({
         )}
 
         {/* Retry button for failed analysis */}
-        {item.status === "FAILED" && item.profile_id && (
+        {item.status === "FAILED" && retryPaused && <Text style={styles.failedText}>{t("historyList.retryPaused")}</Text>}
+        {item.status === "FAILED" && item.profile_id && !retryPaused && (
           <TouchableOpacity
             style={[styles.retryBtn, retrying && { opacity: 0.5 }]}
             disabled={retrying}
-            onPress={async () => {
-              try {
-                setRetrying(true);
-                await retryAnalysis(item.session_id, item.profile_id!);
-                Alert.alert(t("upload.success"), t("historyList.retryStarted"));
-              } catch (err) {
-                Alert.alert(t("common.error"), t("historyList.retryFailed"));
-              } finally {
-                setRetrying(false);
-              }
-            }}
+            onPress={handleRetryAnalysis}
             activeOpacity={0.8}
           >
             {retrying ? (
@@ -1917,7 +1924,10 @@ function HistoryCard({
               )}
 
               {/* Create button (shown when no highlights and not polling) */}
-              {highlights.length === 0 && !highlightPolling && (
+              {showGenerationPaused && (
+                <Text style={styles.highlightPollingText}>{t("historyList.highlightPaused")}</Text>
+              )}
+              {canGenerateHighlights && highlights.length === 0 && !highlightPolling && (
                 <TouchableOpacity
                   style={styles.createHighlightBtn}
                   onPress={handleCreateHighlights}
@@ -1934,7 +1944,7 @@ function HistoryCard({
               )}
 
               {/* Regenerate button (shown when highlights already exist) */}
-              {highlights.length > 0 && !highlightPolling && (
+              {canGenerateHighlights && highlights.length > 0 && !highlightPolling && (
                 <TouchableOpacity
                   style={styles.regenerateBtn}
                   onPress={handleCreateHighlights}
@@ -2617,9 +2627,11 @@ export function HistorySessionDetail({
   initialTab?: HistoryDetailTab;
   onArchived?: (id: number) => void;
 }) {
+  const legacyProcessing = useLegacyProcessing();
   return (
     <HistoryCard
       item={item}
+      legacyProcessing={legacyProcessing}
       detailMode
       initialTab={initialTab}
       onArchive={onArchived}
@@ -2929,6 +2941,7 @@ export function HistoryList({
   onClearMissingFilter,
   variant = "inline",
 }: HistoryListProps) {
+  const legacyProcessing = useLegacyProcessing(variant !== "compact" && data.length > 0);
   // Split pending items into processing section vs completed list
   const pendingItems = data.filter((item) => item.status === "PENDING");
   const nonPendingItems = data.filter((item) => item.status !== "PENDING");
@@ -2976,6 +2989,7 @@ export function HistoryList({
         ) : (
           <HistoryCard
             key={item.id}
+            legacyProcessing={legacyProcessing}
             item={item}
             onArchive={onArchive}
             focusSessionId={focusSessionId}
@@ -2986,7 +3000,7 @@ export function HistoryList({
       );
       return <>{nodes}</>;
     },
-    [variant, onArchive, focusSessionId, scrollViewRef, currentOffsetRef],
+    [variant, onArchive, focusSessionId, scrollViewRef, currentOffsetRef, legacyProcessing],
   );
 
   const renderSectionHeader = useCallback(

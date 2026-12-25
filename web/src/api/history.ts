@@ -148,6 +148,7 @@ export interface AnalysisResult {
   status: string;
   workout_type: string;
   output: string;
+  injury_output?: string;
   highlight_segments?: string;
   session_score?: string;
   session_fatigue?: SessionFatigue;
@@ -213,8 +214,16 @@ export interface SessionAnalysisResponse {
   chunk_preparation?: {
     can_retry: boolean;
     retry_pending?: boolean;
-    retry_stage?: "chunk_preparation" | "merge" | "analysis";
+    retry_stage?: "chunk_preparation" | "chunk_analysis" | "merge" | "analysis_preparation" | "analysis" | "redis";
+    ai_cloud_tasks?: number;
+    ai_redis?: number;
+    coordinate_execution_backend?: "redis" | "cloud_tasks";
     merge_execution_backend?: "redis" | "cloud_run_jobs";
+    analysis_preparation_execution_backend?: "redis" | "cloud_tasks" | "cloud_run_jobs";
+    video_analysis_execution_backend?: "redis" | "cloud_tasks";
+    pass2_poll_execution_backend?: "redis" | "cloud_tasks";
+    pass2_segment_execution_backend?: "redis" | "cloud_tasks";
+    finalize_execution_backend?: "redis" | "cloud_tasks";
   };
   chunks?: ChunkAnalysisResult[];
   feedback?: AnalysisFeedback[];
@@ -453,6 +462,15 @@ export interface HardsubStatus {
   error?: string;
 }
 
+export interface InjuryAnalysisStatus {
+  status: "none" | "pending" | "running" | "failed" | "completed";
+  run_id: string;
+  execution_backend?: "" | "cloud_tasks" | "redis";
+  available: boolean;
+  injuries: string[];
+  error?: string;
+}
+
 export const historyApi = {
   getWorkoutShareContext: (sessionId: string, profileId: number, timezone: string, signal?: AbortSignal) =>
     api.get<WorkoutShareContext>(`/sessions/${encodeURIComponent(sessionId)}/share-context?${new URLSearchParams({ profile_id: String(profileId), timezone })}`, { signal }),
@@ -637,6 +655,17 @@ export const historyApi = {
     api.post<{ task_id: string; session_id: string; message: string }>(
       "/generate-hardsub",
       { session_id: sessionId, profile_id: profileId, enable_tts: enableTts },
+    ),
+
+  getInjuryStatus: (sessionId: string, profileId: number) =>
+    api.get<InjuryAnalysisStatus>(
+      `/sessions/${encodeURIComponent(sessionId)}/injury-status?profile_id=${profileId}`,
+    ),
+
+  resumeInjuryAnalysis: (sessionId: string, profileId: number, expectedRunId: string) =>
+    api.post<{ task_id: string; session_id: string; message: string }>(
+      `/sessions/${encodeURIComponent(sessionId)}/injury-analysis/resume`,
+      { profile_id: profileId, expected_run_id: expectedRunId },
     ),
 
   getRelatedWods: (sessionId: string, profileId: number) =>

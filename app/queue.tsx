@@ -1,6 +1,7 @@
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { Fonts, TacticalTheme } from "@/constants/theme";
 import { t, useLocale } from "@/features/i18n";
+import { useLegacyProcessing } from "@/features/wod/useLegacyProcessing";
 import { useOrphanedVideos } from "@/store/useOrphanedVideos";
 import {
   useVideoQueue,
@@ -64,7 +65,7 @@ function formatTime(ts: number): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function VideoItemRow({ item }: { item: VideoItem }) {
+function VideoItemRow({ item, canUpload }: { item: VideoItem; canUpload: boolean }) {
   const {
     startEncoding,
     startUpload,
@@ -144,7 +145,7 @@ function VideoItemRow({ item }: { item: VideoItem }) {
 
         {item.status === "ENCODED" && (
           <>
-            <TouchableOpacity
+            {canUpload && <TouchableOpacity
               style={styles.actionBtnPrimary}
               onPress={() => startUpload(item.id)}
             >
@@ -159,7 +160,7 @@ function VideoItemRow({ item }: { item: VideoItem }) {
                   ? ` (${formatBytes(item.compressedSize)})`
                   : ""}
               </Text>
-            </TouchableOpacity>
+            </TouchableOpacity>}
             <TouchableOpacity
               style={styles.actionBtnSecondary}
               onPress={() => startEncoding(item.id)}
@@ -195,14 +196,14 @@ function VideoItemRow({ item }: { item: VideoItem }) {
 
         {item.status === "UPLOADED" && (
           <>
-            <TouchableOpacity
+            {canUpload && <TouchableOpacity
               style={styles.actionBtnSecondary}
               onPress={() => startUpload(item.id)}
             >
               <Text style={styles.actionBtnSecondaryText}>
                 {t("queue.reUpload")}
               </Text>
-            </TouchableOpacity>
+            </TouchableOpacity>}
             <TouchableOpacity
               style={styles.actionBtnSecondary}
               onPress={() => startEncoding(item.id)}
@@ -254,6 +255,7 @@ function formatBytes(bytes: number): string {
 export default function QueueScreen() {
   useLocale();
   const items = useVideoQueue((s) => s.items);
+  const canUpload = useLegacyProcessing(items.length > 0);
   const { orphans, scanning, scan, deleteFile, saveToGallery, deleteAll } =
     useOrphanedVideos();
   const [showOrphans, setShowOrphans] = useState(true);
@@ -285,6 +287,9 @@ export default function QueueScreen() {
         contentContainerStyle={styles.list}
         showsVerticalScrollIndicator={false}
       >
+        {items.length > 0 && canUpload === false && (
+          <Text style={styles.emptySubtext}>{t("upload.unavailable")}</Text>
+        )}
         {items.length === 0 ? (
           <View style={styles.emptyState}>
             <Text style={styles.emptyIcon}>📭</Text>
@@ -292,7 +297,7 @@ export default function QueueScreen() {
             <Text style={styles.emptySubtext}>{t("queue.emptyDesc")}</Text>
           </View>
         ) : (
-          items.map((item) => <VideoItemRow key={item.id} item={item} />)
+          items.map((item) => <VideoItemRow key={item.id} item={item} canUpload={canUpload === true} />)
         )}
 
         {/* Orphaned Files Section */}

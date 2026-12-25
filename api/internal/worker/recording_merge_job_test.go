@@ -113,25 +113,30 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 		}`, recording.ID)))
 	})
 
-	It("leaves a third recording pending until a slot is released", func() {
+	It("leaves a fifth recording pending until a slot is released", func() {
 		first := createPendingMerge(conn)
 		second := createPendingMerge(conn)
 		third := createPendingMerge(conn)
-		accepted()
-		accepted()
-		accepted()
+		fourth := createPendingMerge(conn)
+		fifth := createPendingMerge(conn)
+		for range 5 {
+			accepted()
+		}
 		w.recoverRecordingMedia(ctx)
-		Expect(transport.Requests()).To(HaveLen(2))
+		Expect(transport.Requests()).To(HaveLen(4))
+		Expect(conn.First(&first, first.ID).Error).To(Succeed())
 		Expect(conn.First(&second, second.ID).Error).To(Succeed())
-		Expect(second.MergeJobSlot).To(Equal(2))
 		Expect(conn.First(&third, third.ID).Error).To(Succeed())
-		Expect(third.MergeJobSlot).To(BeZero())
-		Expect(third.Attempts).To(BeZero())
+		Expect(conn.First(&fourth, fourth.ID).Error).To(Succeed())
+		Expect([]int{first.MergeJobSlot, second.MergeJobSlot, third.MergeJobSlot, fourth.MergeJobSlot}).To(ConsistOf(1, 2, 3, 4))
+		Expect(conn.First(&fifth, fifth.ID).Error).To(Succeed())
+		Expect(fifth.MergeJobSlot).To(BeZero())
+		Expect(fifth.Attempts).To(BeZero())
 		Expect(conn.Model(&first).Update("state", "CANCELLED").Error).To(Succeed())
 		w.recoverRecordingMedia(ctx)
 		Expect(transport.Verify()).To(Succeed())
-		Expect(conn.First(&third, third.ID).Error).To(Succeed())
-		Expect(third.MergeJobSlot).To(Equal(1))
+		Expect(conn.First(&fifth, fifth.ID).Error).To(Succeed())
+		Expect(fifth.MergeJobSlot).To(Equal(1))
 	})
 
 	It("admits both profiles exactly once when coordinators and recovery race", func() {

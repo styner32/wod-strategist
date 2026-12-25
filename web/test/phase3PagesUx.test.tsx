@@ -50,21 +50,10 @@ jest.mock("../src/api/stretches", () => ({
   },
 }));
 
-jest.mock("../src/api/upload", () => ({
-  validateFileSize: () => null,
-  uploadApi: {
-    createSession: jest.fn(),
-    getUploadUrl: jest.fn(),
-    completeUpload: jest.fn(),
-  },
-  uploadToGCS: jest.fn(),
-}));
-
 import { createElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { historyApi, type AnalysisResult } from "../src/api/history";
 import { stretchesApi } from "../src/api/stretches";
-import { SELECTED_PROFILE_STORAGE_KEY } from "../src/auth/selectedProfile";
 import {
   historyLocation,
   historyScrollKey,
@@ -75,7 +64,6 @@ import {
   groupHistoryByDate,
 } from "../src/history/sessionPresentation";
 import { StretchesPage } from "../src/stretches/StretchesPage";
-import { UploadPage } from "../src/upload/UploadPage";
 
 const { act, create } = require("react-test-renderer");
 const wait = () => new Promise((resolve) => setTimeout(resolve, 25));
@@ -361,10 +349,10 @@ describe("phase 3 list, stretches, and upload UX improvements", () => {
 
     const text = plainText(tree!.toJSON());
     expect(text).toContain("아직 기록된 운동이 없습니다");
-    expect(text).toContain("1. 운동 영상 업로드");
+    expect(text).toContain("1. 모바일 앱에서 촬영");
     expect(text).toContain("2. 수행 구간 확정");
     expect(text).toContain("3. 코칭·스트레칭 확인");
-    expect(tree!.root.findAllByType("a").map((a: any) => a.props.href)).toContain(
+    expect(tree!.root.findAllByType("a").map((a: any) => a.props.href)).not.toContain(
       "/upload",
     );
   });
@@ -450,28 +438,5 @@ describe("phase 3 list, stretches, and upload UX improvements", () => {
       chestBtn!.props.onClick();
     });
     expect(plainText(tree!.toJSON())).toContain("내 운동 분석 기반 추천 (0)");
-  });
-
-  it("localizes UploadPage, provides 16px controls and collapsible optional metadata, and inherits selected profile", async () => {
-    window.localStorage.setItem(SELECTED_PROFILE_STORAGE_KEY, "2");
-
-    await act(async () => {
-      tree = create(createElement(UploadPage));
-    });
-
-    const text = plainText(tree!.toJSON());
-    expect(text).toContain("운동 영상 업로드");
-    expect(text).toContain("탭해서 운동 영상 선택");
-    expect(text).toContain("선택 입력 · WOD 설명 및 복장 힌트");
-    expect(text).toContain("업로드 및 분석 시작");
-
-    const profileSelect = tree!.root.findByProps({ id: "upload-profile" });
-    expect(profileSelect.props.value).toBe(2);
-    expect(profileSelect.props.className).toContain("text-base");
-
-    const wodInput = tree!.root.findByProps({ id: "upload-wod-description" });
-    const appearanceInput = tree!.root.findByProps({ id: "upload-target-appearance" });
-    expect(wodInput.props.className).toContain("text-base");
-    expect(appearanceInput.props.className).toContain("text-base");
   });
 });

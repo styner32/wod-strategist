@@ -25,17 +25,17 @@ func (w *Worker) resumeLiveChunk(ctx context.Context, p VideoAnalysisPayload) (b
 		return false, nil
 	}
 	if err != nil {
-		return true, err
+		return true, &chunkAnalysisStageError{stage: chunkAnalysisStagePrepare, err: err}
 	}
 	if err = w.refreshLiveActivity(ctx, &existing); err != nil {
-		return true, err
+		return true, &chunkAnalysisStageError{stage: chunkAnalysisStagePersist, err: err}
 	}
 	// Resume only optional coaching; the saved video observation stays unchanged.
 	w.addContextualCoaching(ctx, &existing)
 	return true, nil
 }
 
-func (w *Worker) failedLiveObservations(row *db.ChunkAnalysisResult) {
+func failedLiveObservations(row *db.ChunkAnalysisResult) {
 	duration := 0.0
 	if activity.Timed(*row) {
 		duration = *row.EndSecs - *row.StartSecs
@@ -203,6 +203,32 @@ func stripJSONFence(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
+func refreshLiveActivityTx(tx *gorm.DB, result *db.ChunkAnalysisResult) (bool, error) {
+	var session db.Session
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ? AND profile_id = ?", result.SessionID, result.ProfileID).First(&session).Error; err != nil {
+		return false, fmt.Errorf("activity session: %w", err)
+	}
+
+	var rows []db.ChunkAnalysisResult
+	if err := tx.Where("profile_id = ? AND session_id = ?", result.ProfileID, result.SessionID).Find(&rows).Error; err != nil {
+		return false, err
+	}
+
+	var stored activity.Summary
+	_ = json.Unmarshal(session.ActivitySummary, &stored)
+	summary := activity.Build(rows, &stored)
+	reviewNeeded := stored.MediaGeneration != "" && stored.SourceVersion != summary.SourceVersion
+	data, _ := json.Marshal(summary)
+
+	if err := tx.Model(&session).Updates(map[string]any{
+		"activity_summary":               db.JSONDocument(data),
+		"activity_summary_cache_version": activity.SummaryCacheVersion,
+	}).Error; err != nil {
+		return false, err
+	}
+	return reviewNeeded, nil
+}
+
 // The generic recording route may predate a sessions row. Create only the
 // missing session, carrying its original planning context for later chunks.
 func (w *Worker) refreshLiveActivity(ctx context.Context, result *db.ChunkAnalysisResult) error {
@@ -211,26 +237,9 @@ func (w *Worker) refreshLiveActivity(ctx context.Context, result *db.ChunkAnalys
 	}
 	reviewNeeded := false
 	err := w.withSessionPublication(ctx, result.ProfileID, result.SessionID, func(tx *gorm.DB) error {
-		var session db.Session
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ? AND profile_id = ?", result.SessionID, result.ProfileID).First(&session).Error; err != nil {
-			return fmt.Errorf("activity session: %w", err)
-		}
-
-		var rows []db.ChunkAnalysisResult
-		if err := tx.Where("profile_id = ? AND session_id = ?", result.ProfileID, result.SessionID).Find(&rows).Error; err != nil {
-			return err
-		}
-
-		var stored activity.Summary
-		_ = json.Unmarshal(session.ActivitySummary, &stored)
-		summary := activity.Build(rows, &stored)
-		reviewNeeded = stored.MediaGeneration != "" && stored.SourceVersion != summary.SourceVersion
-		data, _ := json.Marshal(summary)
-
-		return tx.Model(&session).Updates(map[string]any{
-			"activity_summary":               db.JSONDocument(data),
-			"activity_summary_cache_version": activity.SummaryCacheVersion,
-		}).Error
+		var txErr error
+		reviewNeeded, txErr = refreshLiveActivityTx(tx, result)
+		return txErr
 	})
 	if err != nil {
 		return err

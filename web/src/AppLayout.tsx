@@ -30,10 +30,9 @@ function NavLink({ to, children }: { to: string; children: React.ReactNode }) {
 }
 
 const MOBILE_TABS = [
-  { to: '/', label: '기록', icon: '📋', emphasize: false },
-  { to: '/upload', label: '업로드', icon: '＋', emphasize: true },
-  { to: '/stretches', label: '스트레칭', icon: '🧘', emphasize: false },
-  { to: '/more', label: '더보기', icon: '☰', emphasize: false },
+  { to: '/', label: '기록', icon: '📋' },
+  { to: '/stretches', label: '스트레칭', icon: '🧘' },
+  { to: '/more', label: '더보기', icon: '☰' },
 ] as const;
 
 export function AppLayout() {
@@ -54,7 +53,6 @@ export function AppLayout() {
             </Link>
             <nav aria-label="데스크톱 메뉴" className="hidden md:flex items-center gap-1">
               <NavLink to="/">기록</NavLink>
-              <NavLink to="/upload">업로드</NavLink>
               <NavLink to="/stretches">스트레칭</NavLink>
               <NavLink to="/more">더보기</NavLink>
             </nav>
@@ -102,7 +100,7 @@ export function AppLayout() {
         aria-label="주요 메뉴"
         className="md:hidden fixed inset-x-0 bottom-0 z-40 border-t border-border bg-bg-secondary/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-4">
+        <div className="grid grid-cols-3">
           {MOBILE_TABS.map((tab) => {
             const active = isNavActive(location.pathname, tab.to);
             return (
@@ -114,22 +112,9 @@ export function AppLayout() {
                   active ? 'text-accent' : 'text-text-secondary hover:text-text-primary'
                 }`}
               >
-                {tab.emphasize ? (
-                  <span
-                    aria-hidden="true"
-                    className={`inline-flex h-7 w-10 items-center justify-center rounded-full text-sm font-bold ${
-                      active
-                        ? 'bg-accent text-white'
-                        : 'bg-accent/15 text-accent border border-accent/30'
-                    }`}
-                  >
-                    {tab.icon}
-                  </span>
-                ) : (
-                  <span aria-hidden="true" className="text-base leading-none">
-                    {tab.icon}
-                  </span>
-                )}
+                <span aria-hidden="true" className="text-base leading-none">
+                  {tab.icon}
+                </span>
                 <span>{tab.label}</span>
               </Link>
             );

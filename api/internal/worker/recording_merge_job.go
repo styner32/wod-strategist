@@ -15,7 +15,10 @@ import (
 	"gorm.io/gorm"
 )
 
-const mergeJobStartTimeout = 5 * time.Minute
+const (
+	mergeJobStartTimeout = 5 * time.Minute
+	maxMergeJobSlots     = 4
+)
 
 // RunMergeJob is the single-execution entry point. A delayed container can
 // never take over a newer manual retry with the same recording ID.
@@ -42,7 +45,7 @@ func (w *Worker) dispatchMergeJob(ctx context.Context, recording db.RecordingMed
 	}
 
 	var reserved bool
-	err := db.WithSessionAutomaticWork(ctx, w.DB, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {
+	err := w.withSessionPublication(ctx, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {
 		// Serialize just the slot selection across profiles. The HTTP call is
 		// outside this transaction and the partial unique index fences old writers.
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('media:merge:slots', 0))").Error; err != nil {
@@ -50,12 +53,12 @@ func (w *Worker) dispatchMergeJob(ctx context.Context, recording db.RecordingMed
 		}
 		var slot int
 		if err := tx.Raw(`
-			SELECT candidate FROM generate_series(1, 2) AS candidate
+			SELECT candidate FROM generate_series(1, ?) AS candidate
 			WHERE NOT EXISTS (
 				SELECT 1 FROM recording_media_runs
-				WHERE state = 'MERGING' AND merge_job_slot = candidate
+				WHERE state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot = candidate
 			)
-			ORDER BY candidate LIMIT 1`).Scan(&slot).Error; err != nil || slot == 0 {
+			ORDER BY candidate LIMIT 1`, maxMergeJobSlots).Scan(&slot).Error; err != nil || slot == 0 {
 			return err
 		}
 		now := time.Now().UTC()
@@ -110,13 +113,14 @@ func pendingMergeJob(tx *gorm.DB, recording db.RecordingMediaRun) *gorm.DB {
 }
 
 func (w *Worker) failPendingMergeJob(ctx context.Context, recording db.RecordingMediaRun, message string) error {
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 10*time.Second)
 	defer cancel()
 	var failed bool
 	err := db.WithSessionAutomaticWork(saveCtx, w.DB, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {
 		result := pendingMergeJob(tx, recording).Updates(map[string]any{
 			"state": "FAILED", "failed_stage": "merge", "safe_error": message,
 			"merge_job_slot": 0, "next_attempt_at": nil, "dispatch_version": gorm.Expr("dispatch_version + 1"),
+			"coordinate_dirty": false,
 		})
 		failed = result.RowsAffected == 1
 		return result.Error

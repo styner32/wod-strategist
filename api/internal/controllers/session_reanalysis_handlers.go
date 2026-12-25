@@ -67,6 +67,9 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sessionID, profileID, false) {
 		return
 	}
+	if !ctl.requireRedisQueue(c, "session re-analysis is temporarily paused") {
+		return
+	}
 
 	req, err := decodeCreateSessionReanalysisRequest(c.Request.Body)
 	if err != nil {
@@ -592,6 +595,8 @@ func (ctl *Controller) loadSessionReanalysisReadiness(ctx context.Context, sessi
 	}
 
 	switch {
+	case worker.RedisQueueDisabled(ctl.queueClient):
+		readiness.BlockedReason = "whole-workout re-analysis is temporarily paused"
 	case readiness.ActiveSessionRunID != nil:
 		readiness.BlockedReason = "a whole-workout re-analysis is already active"
 	case readiness.ActiveChunkRuns > 0:

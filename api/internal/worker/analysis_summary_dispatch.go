@@ -13,7 +13,7 @@ import (
 )
 
 // Pin the queue to the run in the outbox transaction. Existing pending rows
-// without a Cloud Task ID stay with the original Redis enrichment handler.
+// without a Cloud Task ID belong to Redis until it is disabled.
 func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *SummaryContent) AnalysisSummary {
 	s := AnalysisSummary{
 		Status: "pending", RunID: uuid.NewString(), Fingerprint: fingerprint,
@@ -26,9 +26,10 @@ func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *
 	return s
 }
 
-// Both outboxes reserve one CreateTask before releasing the row lock. After
-// an ambiguous result or a crash, only look up the reserved name.
-func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id string, p enrichmentTask, lookup bool) bool {
+// Each publisher reserves one CreateTask under its own row lock. After an
+// ambiguous result or a crash, only look up the reserved name. A definite
+// rejection or missing task ends the delivery; RPC errors also fail the sweep.
+func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id string, p enrichmentTask, lookup bool) (bool, error) {
 	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	if lookup {
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -36,27 +37,31 @@ func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id str
 		exists, err := router.CloudTaskExists(lookupCtx, kind, id)
 		if err != nil {
 			w.logger.Warn("cannot verify pending Cloud Task", zap.String("task_id", id), zap.Error(err))
-			return false
+			return false, err
 		}
-		return !exists
+		return !exists, nil
 	}
 	opts := []asynq.Option{asynq.TaskID(id), asynq.MaxRetry(0), asynq.Timeout(enrichmentTaskTimeout)}
 	if delay := p.cleanupDelay(); delay > 0 {
 		opts = append(opts, asynq.ProcessIn(delay))
 	}
-	_, err := router.enqueueCloudTask(asynq.NewTask(kind, enrichmentJSON(p)), opts...)
-	return err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) && !IsUncertainEnqueueError(err)
+	_, err := router.enqueueCloudTaskContext(ctx, asynq.NewTask(kind, enrichmentJSON(p)), opts...)
+	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) {
+		return false, nil
+	}
+	return !errors.Is(err, context.Canceled) && !IsUncertainEnqueueError(err), err
 }
 
-func (w *Worker) publishCloudSummary(ctx context.Context, sessionID string, s AnalysisSummary) {
+func (w *Worker) publishCloudSummary(ctx context.Context, sessionID string, s AnalysisSummary) error {
 	p := enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"}
-	if !w.cloudEnrichmentDispatchFailed(ctx, TypeAnalysisSummary, s.CloudTaskID, p, s.CloudTaskCheckAt != nil) {
-		return
+	failed, dispatchErr := w.cloudEnrichmentDispatchFailed(ctx, TypeAnalysisSummary, s.CloudTaskID, p, s.CloudTaskCheckAt != nil)
+	if !failed {
+		return dispatchErr
 	}
 
 	// A delivery, cancellation or regeneration can win the race with the RPC.
 	// Update just the failed dispatch, preserving the last good summary.
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	saveCtx, cancel := recordingCleanupContext(ctx, 5*time.Second)
 	defer cancel()
 	failure := enrichmentJSON(map[string]any{
 		"status": "failed", "updated_at": time.Now().UTC(),
@@ -70,4 +75,5 @@ func (w *Worker) publishCloudSummary(ctx context.Context, sessionID string, s An
 	if err != nil {
 		w.logger.Error("could not mark summary dispatch failed", zap.String("task_id", s.CloudTaskID), zap.Error(err))
 	}
+	return errors.Join(dispatchErr, err)
 }

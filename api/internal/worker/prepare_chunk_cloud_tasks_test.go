@@ -344,7 +344,12 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		Expect(w.DB.Model(&prep).Update("cloud_task_check_at", time.Now().Add(-time.Second)).Error).To(Succeed())
 		route(transport)
 		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(taskID)).Reply(status).BodyString("{}")
-		w.recoverRecordingMedia(ctx)
+		err := w.recoverRecordingMediaOnce(ctx)
+		if status == http.StatusForbidden {
+			Expect(err).To(MatchError(ContainSubstring("403")))
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
 		w.recoverRecordingMedia(ctx)
 		Expect(load().State).To(Equal(want))
 		Expect(transport.Requests()).To(HaveLen(2))
@@ -362,5 +367,164 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		w.recoverRecordingMedia(ctx)
 		Expect(load().State).To(Equal("FAILED"))
 		Expect(transport.Requests()).To(BeEmpty())
+	})
+
+	It("stops recovery lookups cleanly when the local lookup budget expires and still returns parent cancellation", func() {
+		oldBudget, oldMin := cloudLookupRecoveryBudget, cloudLookupMinRemaining
+		cloudLookupRecoveryBudget = 160 * time.Millisecond
+		cloudLookupMinRemaining = 110 * time.Millisecond
+		DeferCleanup(func() {
+			cloudLookupRecoveryBudget = oldBudget
+			cloudLookupMinRemaining = oldMin
+		})
+
+		chunk2 := testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		prep2 := testhelpers.CreateChunkMediaPreparation(w.DB, &db.ChunkMediaPreparation{
+			RunID: run.ID, ChunkID: chunk2.ID, UseCloudTasks: true, DispatchVersion: 1,
+		})
+		payload2 := recordingMediaTask{run.ID, prep2.ID, prep2.DispatchVersion}
+		taskID2 := recordingMediaTaskID(TypePrepareRecordingChunk, payload2)
+
+		past1 := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
+		past2 := time.Now().UTC().Add(-1 * time.Minute).Truncate(time.Microsecond)
+		Expect(w.DB.Model(&prep).Update("cloud_task_check_at", past1).Error).To(Succeed())
+		Expect(w.DB.Model(&prep2).Update("cloud_task_check_at", past2).Error).To(Succeed())
+
+		route(roundTripInspector{base: transport, onRequest: func(req *http.Request) {
+			if req.Method == http.MethodGet {
+				time.Sleep(70 * time.Millisecond)
+			}
+		}}, TypePrepareRecordingChunk)
+		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(taskID)).Reply(http.StatusOK).BodyString("{}")
+
+		Expect(w.recoverCloudChunks(ctx)).To(Succeed())
+
+		first := load()
+		Expect(first.State).To(Equal("PENDING"))
+		Expect(first.CloudTaskCheckAt).To(HaveValue(BeTemporally(">", time.Now().UTC())))
+
+		var second db.ChunkMediaPreparation
+		Expect(w.DB.First(&second, prep2.ID).Error).To(Succeed())
+		Expect(second.State).To(Equal("PENDING"))
+		Expect(second.CloudTaskCheckAt).To(HaveValue(BeTemporally("==", past2)))
+
+		// Mid-RPC expiration of loopCtx also exits cleanly without failing the item.
+		cloudLookupRecoveryBudget = 50 * time.Millisecond
+		cloudLookupMinRemaining = 10 * time.Millisecond
+		Expect(w.recoverCloudChunks(ctx)).To(Succeed())
+		Expect(w.DB.First(&second, prep2.ID).Error).To(Succeed())
+		Expect(second.State).To(Equal("PENDING"))
+		Expect(second.CloudTaskCheckAt).To(HaveValue(BeTemporally("==", past2)))
+
+		// Next sweep with full budget advances the deferred preparation.
+		cloudLookupRecoveryBudget = 5 * time.Second
+		cloudLookupMinRemaining = 250 * time.Millisecond
+		route(transport, TypePrepareRecordingChunk)
+		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(taskID2)).Reply(http.StatusOK).BodyString("{}")
+		Expect(w.recoverCloudChunks(ctx)).To(Succeed())
+		Expect(w.DB.First(&second, prep2.ID).Error).To(Succeed())
+		Expect(second.State).To(Equal("PENDING"))
+		Expect(second.CloudTaskCheckAt).To(HaveValue(BeTemporally(">", time.Now().UTC())))
+
+		// Parent cancellation is still surfaced.
+		Expect(w.DB.Model(&prep2).Update("cloud_task_check_at", past2).Error).To(Succeed())
+		cancelledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		Expect(w.recoverCloudChunks(cancelledCtx)).To(MatchError(context.Canceled))
+	})
+
+	It("only marks WAITING_PREPARATION dirty for coordination when the final chunk preparation completes", func() {
+		if !hasFfmpeg() {
+			Skip("ffmpeg required for the recording fixture")
+		}
+		const coordQueue = "projects/test/locations/as/queues/media-coordinate"
+		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
+		Expect(err).NotTo(HaveOccurred())
+		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
+			EnabledTypes:          []string{TypePrepareRecordingChunk, TypeCoordinateRecordingMedia},
+			PrepareChunkQueuePath: queuePath,
+			CoordinateQueuePath:   coordQueue,
+			TargetURL:             "https://worker.run.app/tasks",
+		})
+
+		chunk2 := testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		prep2 := testhelpers.CreateChunkMediaPreparation(w.DB, &db.ChunkMediaPreparation{
+			RunID: run.ID, ChunkID: chunk2.ID, UseCloudTasks: true, DispatchVersion: 1,
+		})
+		payload2 := recordingMediaTask{run.ID, prep2.ID, prep2.DispatchVersion}
+		taskID2 := recordingMediaTaskID(TypePrepareRecordingChunk, payload2)
+
+		Expect(w.DB.Model(&run).Updates(map[string]any{
+			"state":                     "WAITING_PREPARATION",
+			"manifest_hash":             "sealed",
+			"manifest":                  recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}, {ChunkID: chunk2.ID, SourceGeneration: chunk2.SourceGeneration}}),
+			"coordinate_use_cloud_tasks": true,
+			"coordinate_dirty":          false,
+		}).Error).To(Succeed())
+
+		create(http.StatusOK)
+		create(http.StatusOK)
+		Expect(kick()).To(Succeed())
+
+		var body1, body2 []byte
+		for _, req := range transport.Requests() {
+			var ctReq cloudtasks.CreateTaskRequest
+			Expect(json.Unmarshal(req.Body, &ctReq)).To(Succeed())
+			decoded, err := base64.StdEncoding.DecodeString(ctReq.Task.HttpRequest.Body)
+			Expect(err).NotTo(HaveOccurred())
+			switch ctReq.Task.Name {
+			case queuePath + "/tasks/" + sanitizeCloudTaskID(taskID):
+				body1 = decoded
+			case queuePath + "/tasks/" + sanitizeCloudTaskID(taskID2):
+				body2 = decoded
+			}
+		}
+		Expect(body1).NotTo(BeEmpty())
+		Expect(body2).NotTo(BeEmpty())
+
+		path := integrityTestVideo(ctx, GinkgoT().TempDir(), "source", "color=c=red:size=96x64:rate=30:duration=1")
+		source, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/%s?generation=%d", chunk.SourceObject, chunk.SourceGeneration)).
+			Reply(http.StatusOK).Body(source)
+		transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/%s?generation=%d", chunk2.SourceObject, chunk2.SourceGeneration)).
+			Reply(http.StatusOK).Body(source)
+		w.StorageClient, err = testhelpers.NewStorageClient(w.BucketName, roundTripInspector{base: transport, onRequest: func(req *http.Request) {
+			var target db.ChunkMediaPreparation
+			switch req.URL.Path {
+			case "/test-bucket/" + chunk.SourceObject:
+				target.ID = prep.ID
+			case "/test-bucket/" + chunk2.SourceObject:
+				target.ID = prep2.ID
+			default:
+				return
+			}
+			Expect(w.DB.WithContext(req.Context()).First(&target, target.ID).Error).To(Succeed())
+			object := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, target.ID, target.LeaseToken)
+			attrs := map[string]any{"name": object, "bucket": w.BucketName, "generation": "42", "size": "1024"}
+			transport.New(testhelpers.GCSBaseURL).Post("/upload/storage/v1/b/test-bucket/o").
+				MatchBodyContains(object).Reply(http.StatusOK).JSON(attrs)
+			transport.New(testhelpers.GCSBaseURL).Get("/storage/v1/b/test-bucket/o/" + object).Reply(http.StatusOK).JSON(attrs)
+		}})
+		Expect(err).NotTo(HaveOccurred())
+
+		// First chunk completion must NOT mark coordinate_dirty or enqueue media:coordinate.
+		deliver(body1)
+		var afterFirst db.RecordingMediaRun
+		Expect(w.DB.First(&afterFirst, run.ID).Error).To(Succeed())
+		Expect(afterFirst.CoordinateDirty).To(BeFalse())
+		Expect(afterFirst.CoordinateSeq).To(BeZero())
+
+		// Final chunk completion flips coordinate_dirty=true and dispatches media:coordinate once.
+		coordTaskID := recordingCoordinateTaskID(run.ID, afterFirst.DispatchVersion, 1)
+		transport.New(api).Post("/v2/" + coordQueue + "/tasks").
+			MatchBodyContains(sanitizeCloudTaskID(coordTaskID)).
+			Reply(http.StatusOK).BodyString("{}")
+		deliver(body2)
+		var afterSecond db.RecordingMediaRun
+		Expect(w.DB.First(&afterSecond, run.ID).Error).To(Succeed())
+		Expect(afterSecond.CoordinateDirty).To(BeTrue())
+		Expect(afterSecond.CoordinateSeq).To(Equal(int64(1)))
+		Expect(afterSecond.CoordinateCheckAt).NotTo(BeNil())
 	})
 })

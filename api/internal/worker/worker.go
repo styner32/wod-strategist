@@ -124,6 +124,7 @@ type VideoAnalysisPayload struct {
 	RecordingChunkID      uint  `json:"recording_chunk_id,omitempty"`
 	SourceGeneration      int64 `json:"source_generation,omitempty"`
 	AnalysisPreparationID uint  `json:"analysis_preparation_id,omitempty"`
+	Pass2WindowIndex      *int  `json:"pass2_window_index,omitempty"`
 
 	SessionID         string
 	FilePath          string
@@ -142,8 +143,10 @@ type VideoAnalysisPayload struct {
 
 // VideoAnalysisWithSessionPayload is used when session_id is available (when user has selected a session to upload)
 type VideoAnalysisWithSessionPayload struct {
-	RecordingChunkID uint  `json:"recording_chunk_id,omitempty"`
-	SourceGeneration int64 `json:"source_generation,omitempty"`
+	MediaRunID           uint  `json:"media_run_id,omitempty"`
+	MediaDispatchVersion int64 `json:"media_dispatch_version,omitempty"`
+	RecordingChunkID     uint  `json:"recording_chunk_id,omitempty"`
+	SourceGeneration     int64 `json:"source_generation,omitempty"`
 
 	SessionID         string
 	FilePath          string
@@ -189,10 +192,12 @@ type QueueClient interface {
 
 // Worker holds all dependencies shared across task handlers.
 type Worker struct {
-	AgenticHighlightsEnabled bool
-	MergeJobEnabled          bool
-	MergeJobName             string
-	MergeJobClient           *run.Service
+	AgenticHighlightsEnabled  bool
+	MergeJobEnabled           bool
+	MergeJobName              string
+	PrepareAnalysisJobEnabled bool
+	PrepareAnalysisJobName    string
+	MergeJobClient            *run.Service
 
 	DB                             *gorm.DB
 	StorageClient                  *storage.Client

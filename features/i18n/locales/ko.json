@@ -398,6 +398,7 @@
   },
   "upload": {
     "title": "영상 업로드",
+    "unavailable": "현재 영상 파일을 직접 업로드할 수 없습니다. 분석하려면 앱에서 운동을 촬영해 주세요.",
     "tapToSelect": "탭하여 영상 선택",
     "selectMovements": "동작 선택",
     "movementsHint": "선택사항이지만, 코칭 정확도 향상을 위해 권장됩니다.",
@@ -462,6 +463,8 @@
     "videoKindEncoded": "인코딩",
     "retryAnalysis": "🔄 분석 재시도",
     "retryStarted": "분석 재시도가 시작되었습니다!",
+    "retryPaused": "이 영상의 분석 재시도가 일시 중지되었습니다.",
+    "highlightPaused": "새 하이라이트 생성이 일시 중지되었습니다.",
     "retryFailed": "분석 재시도에 실패했습니다. 다시 시도해주세요.",
     "remerge": "재병합",
     "remergeConfirmTitle": "영상 재병합",
