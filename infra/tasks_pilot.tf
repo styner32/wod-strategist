@@ -317,6 +317,11 @@ resource "google_cloud_run_v2_service" "worker_http" {
       condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
       error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
     }
+    ignore_changes = [
+      client,
+      client_version,
+      scaling,
+    ]
   }
 
   template {

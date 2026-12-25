@@ -76,6 +76,13 @@ resource "google_cloud_run_v2_job" "media_merge" {
     }
   }
 
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+    ]
+  }
+
   depends_on = [
     google_project_service.apis["run.googleapis.com"],
     google_storage_bucket_iam_member.merge_job_objects,
@@ -128,6 +135,13 @@ resource "google_cloud_run_v2_job" "media_prepare_analysis" {
         }
       }
     }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+    ]
   }
 
   depends_on = [

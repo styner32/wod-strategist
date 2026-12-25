@@ -198,6 +198,14 @@ resource "google_cloud_run_v2_service" "api" {
     }
   }
 
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+      scaling,
+    ]
+  }
+
   depends_on = [
     google_sql_database_instance.postgres,
     google_redis_instance.cache,
@@ -382,9 +390,8 @@ resource "google_cloud_run_v2_worker_pool" "worker" {
 
 # Migration Job
 resource "google_cloud_run_v2_job" "migrate" {
-  name         = "${var.app_name}-migrate-${var.environment}"
-  location     = var.region
-  launch_stage = "BETA"
+  name     = "${var.app_name}-migrate-${var.environment}"
+  location = var.region
 
   template {
     template {
@@ -402,6 +409,13 @@ resource "google_cloud_run_v2_job" "migrate" {
         args  = ["-database", "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable", "up"]
       }
     }
+  }
+
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+    ]
   }
 
   depends_on = [
