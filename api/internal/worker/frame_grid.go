@@ -88,7 +88,7 @@ type FrameGridOptions struct {
 	// FilterIsolatedBlackFrames omits strictly interior isolated pure-black
 	// frames (bounded on both sides by non-black frames) when composing contact
 	// sheets. Keep disabled outside Activity Review so live 2 FPS chunk analysis
-	// and reanalysis caches (frame-grid-v1) remain unchanged.
+	// and reanalysis use the full sequence.
 	FilterIsolatedBlackFrames bool
 	// OnFallbackUsage records primary-provider usage when falling back after an error.
 	OnFallbackUsage func(*gemini.TokenUsage)
@@ -213,7 +213,7 @@ func FrameGridImageBytes(sheets []FrameGridSheet) [][]byte {
 	return out
 }
 
-// GenerateFrameGrids extracts frames from videoPath over [start, end] at opts.FPS,
+// GenerateFrameGrids extracts frames from videoPath over [start, end) at opts.FPS,
 // burns the exact media timestamp (HH:MM:SS.mmm) into the top-left corner of each
 // frame, and tiles them into one or more Cols x Rows contact-sheet JPEG images.
 // If the interval produces more than Cols*Rows frames (default 32 frames / 8s at 4 FPS),
@@ -236,11 +236,17 @@ func GenerateFrameGrids(ctx context.Context, videoPath string, start, end time.D
 
 	framePattern := filepath.Join(tmpDir, "frame_%05d.jpg")
 	if _, err := runMediaExec(ctx, "frame_grid_ffmpeg", func(execCtx context.Context) error {
+		// A fractional-rate source frame can straddle the end and produce
+		// one extra tile. Ignore floating-point noise at whole frame counts.
+		frameLimit := max(1, int(math.Ceil(duration.Seconds()*opts.FPS-1e-9)))
+		// Anchor the first decoded frame at zero after a seek. Rounding source
+		// PTS up selects the frame at each badge time instead of mid-period.
 		args := []string{
 			"-ss", formatFFmpegSeconds(start),
 			"-t", formatFFmpegSeconds(duration),
 			"-i", videoPath,
-			"-vf", fmt.Sprintf("fps=%.4f,scale=%d:-2", opts.FPS, opts.TileWidth),
+			"-vf", fmt.Sprintf("setpts=PTS-STARTPTS,fps=%.9f:round=up,scale=%d:-2", opts.FPS, opts.TileWidth),
+			"-frames:v", fmt.Sprint(frameLimit),
 			"-q:v", "2",
 		}
 		if mediaThreadsLimited(execCtx) {

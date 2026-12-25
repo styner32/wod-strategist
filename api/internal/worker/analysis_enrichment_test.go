@@ -67,6 +67,24 @@ var _ = Describe("validateAgenticObservation", func() {
 	)
 })
 
+var _ = Describe("nextHighlight", func() {
+	DescribeTable("limits concurrent claims", func(dispatch *agenticCloudDispatch, running, want int) {
+		b := AgenticHighlights{CloudDispatch: dispatch}
+		for range running {
+			b.Items = append(b.Items, AgenticHighlight{Status: "running"})
+		}
+		b.Items = append(b.Items, AgenticHighlight{Status: "pending"})
+		next, finished := b.nextHighlight()
+		Expect(next).To(Equal(want))
+		Expect(finished).To(BeFalse())
+	},
+		Entry("waits for Redis", nil, 1, -1),
+		Entry("drains runs prepared before item-scoped saves", &agenticCloudDispatch{}, 1, -1),
+		Entry("offers a second Cloud Task", &agenticCloudDispatch{ItemScoped: true}, 1, 1),
+		Entry("holds back the third Cloud Task", &agenticCloudDispatch{ItemScoped: true}, 2, -1),
+	)
+})
+
 var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, func() {
 	var conn *gorm.DB
 	var w *Worker
@@ -479,6 +497,119 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(s.ExecutionBackend).To(Equal("cloud_tasks"))
 			Expect(s.Status).To(Equal("completed"))
 			expectNoRedis()
+		})
+		It("keeps two highlight tasks in flight and merges out-of-order results before the final summary", func() {
+			Expect(conn.Model(&a).UpdateColumn("highlight_segments", `[
+				{"start":"00:10","end":"00:15","type":"best_form"},
+				{"start":"00:20","end":"00:25","type":"worst_form"},
+				{"start":"00:30","end":"00:35","type":"best_form"}
+			]`).Error).To(Succeed())
+			create(http.StatusOK)
+			run := start()
+			s, _ := load()
+			summary(`{"overview":"base"}`)
+			deliver(TypeAnalysisSummary, s.RunID, "summary", 0)
+			transport.New(base).Get("/v1beta/files/shared").Reply(200).BodyString(`{
+				"name":"files/shared","state":"ACTIVE","videoMetadata":{"videoDuration":"60s"}
+			}`)
+			create(http.StatusOK)
+			deliver(TypeAnalysisEnrichment, run, "prepare", 0)
+
+			// Hold the first response while the other worker finishes two items.
+			first := *w
+			requested := make(chan struct{})
+			release, resume := context.WithCancel(ctx)
+			first.GeminiClient = newTestGeminiClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				response, err := transport.RoundTrip(req)
+				close(requested)
+				<-release.Done()
+				return response, err
+			}))
+			const valid = `{
+				"target_status":"confirmed","activity":"none",
+				"direct_observation":"standing","continuity":"continuous"
+			}`
+			create(http.StatusOK) // reserve item 1 as item 0 starts
+			stream(gemini.ModelHelium, valid)
+			done := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				defer close(done)
+				done <- first.handleAnalysisEnrichmentTask(ctx, enrichmentTask{
+					SessionID: sid, RunID: run, Phase: "highlight", Index: 0,
+				}, true)
+			}()
+			defer func() {
+				resume()
+				Eventually(done, 5*time.Second).Should(BeClosed())
+			}()
+			Eventually(requested, 5*time.Second).Should(BeClosed())
+			_, b := load()
+			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-" + run + "-highlight-1"))
+			deliver(TypeAnalysisEnrichment, run, "highlight", 0) // duplicate
+			stream(gemini.ModelHelium, `{}`)
+			create(http.StatusOK)
+			deliver(TypeAnalysisEnrichment, run, "highlight", 1)
+			_, b = load()
+			Expect(b.Items[0].Status).To(Equal("running"))
+			Expect(b.Items[1].Status).To(Equal("failed"))
+			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-" + run + "-highlight-2"))
+			stream(gemini.ModelHelium, valid)
+			deliver(TypeAnalysisEnrichment, run, "highlight", 2)
+			s, b = load()
+			Expect(s.Stage).To(Equal("base"))
+			Expect(b.Status).To(Equal("running"))
+			Expect(b.Items[2].Status).To(Equal("completed"))
+
+			transport.New(cloudAPI).Post("/v2/" + summaryPath + "/tasks").Reply(http.StatusOK).BodyString("{}")
+			resume()
+			Eventually(done, 5*time.Second).Should(Receive(BeNil()))
+			w.recoverEnrichments(ctx)
+			s, b = load()
+			Expect(b.Status).To(Equal("partial"))
+			Expect(b.Items[0].Result).NotTo(BeNil())
+			Expect(b.Items[1].Status).To(Equal("failed"))
+			Expect(b.Items[2].Result).NotTo(BeNil())
+			Expect(s.Stage).To(Equal("agentic"))
+			Expect(s.Succeeded).To(Equal(2))
+			Expect(s.Failed).To(Equal(1))
+			expectNoRedis()
+		})
+		It("drains both readers of a superseded source before scheduling shared file cleanup", func() {
+			run, err := w.scheduleEnrichment(ctx, sid, true, false)
+			Expect(err).NotTo(HaveOccurred())
+			s, b := load()
+			s.Status = "completed"
+			b.Status, b.CloudDispatch.ItemScoped = "running", true
+			b.FileName, b.OwnedUpload = "files/owned", true
+			now := time.Now().UTC()
+			for i := range b.Items {
+				b.Items[i].Status = "running"
+				b.Items[i].StartedAt = &now
+			}
+			Expect(conn.Model(&a).UpdateColumns(map[string]any{
+				"analysis_summary":           enrichmentJSON(s),
+				"agentic_highlight_analysis": enrichmentJSON(b),
+				"highlight_segments":         "[]",
+			}).Error).To(Succeed())
+			finish := func(index int) AgenticHighlights {
+				item := b.Items[index]
+				item.Status, item.Result = "completed", &AgenticObservation{Activity: "none"}
+				Expect(w.saveAgenticHighlight(ctx, a.ID, run, index, item)).To(Succeed())
+				Expect(w.reconcileEnrichment(ctx, sid)).To(Succeed())
+				_, latest := load()
+				return latest
+			}
+			first := finish(0)
+			Expect(first.Items[0].Result).To(BeNil())
+			Expect(first.Items[1].Status).To(Equal("running"))
+			Expect(first.CleanupPending).To(BeFalse())
+			Expect(transport.Requests()).To(BeEmpty())
+			create(http.StatusOK)
+			last := finish(1)
+			Expect(last.Items[1].Result).To(BeNil())
+			Expect(last.Status).To(Equal("stale"))
+			Expect(last.CloudDispatch.TaskID).To(Equal("enrichment-" + run + "-cleanup-0"))
 		})
 		It("keeps disabled summaries on Redis and allows a manual rerun after prepare is rejected", func() {
 			setRouting(TypeAnalysisEnrichment)

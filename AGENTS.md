@@ -10,7 +10,7 @@
 - Reuse existing helpers, clients, and package boundaries.
 
 ## Live verification & deployment
-- Backend and worker changes that need live verification target the deployed dev Cloud Run environment via `make test-live`. Deploy affected dev targets first (`worker` + `worker_http` for worker/pipeline changes, `api` for server changes, `terraform -chdir=infra apply` for env/config changes), then hand off the `make test-live` command to the user to run manually. Only local-only CLI edits under `api/cmd/live-replay/` skip Cloud Run redeployment.
+- Backend and worker changes that need live verification target the deployed dev Cloud Run environment via `make test-live`. Deploy affected dev targets first (`worker_http` — plus media Cloud Run Jobs when merge/prepare-analysis job code changes — for worker/pipeline changes, `api` for server changes, `terraform -chdir=infra apply` for env/config changes), then hand off the `make test-live` command to the user to run manually. Only local-only CLI edits under `api/cmd/live-replay/` skip Cloud Run redeployment.
 - **User-executed live replay:** `make test-live` / `make live-test` / `go run ./cmd/live-replay run` incurs real paid AI API costs. Do **NOT** execute it autonomously; wait for the user to run it and share the `session_id` (or explicitly instruct you to run it in the current request) before auditing `token_usages` and Cloud Logging.
 - When changing media merge/trim rules in `api/internal/worker/merge_chunks.go`, update `api/cmd/live-replay/validate.go` in the same change so `make test-live` stays in sync.
 
@@ -34,7 +34,9 @@
 - **Backward compatibility:** Must always handle the old format (`P{id}-WOD-YYYY-MM-DD-HH-MM`).
 
 ## GCS storage layout
-- **Path pattern:** `videos/{profileId}/{sessionId}/{filename}`
+- **Permanent session assets:** `videos/{profileId}/{sessionId}/{filename}` (no lifecycle expiry; `merged.mp4`, `hardsubbed.mp4`, `hl_*`, `sensor_telemetry*`, `apple_ai_*`, `environment_*`, `h10_memory_*`, `tracking/*`, non-chunk uploads).
+- **Ephemeral recording/media intermediates:** `tmp/{profileId}/{sessionId}/` (7-day GCS Lifecycle auto-delete via `matches_prefix = ["tmp/"]`; `chunk_*.{mp4,mov}`, `derived/chunks/*`, `derived/merge/*`, `derived/analysis/*`).
+- **Backward compatibility:** Validators accept both `tmp/{pid}/{sid}/` and legacy `videos/{pid}/{sid}/`.
 - **API `profile_id` requirements:**
   - Must be included in JSON body for `POST /upload-url`, `POST /chunk-complete`, `POST /merge-chunks`.
   - Must be included as a query parameter for `GET /video-download/:session_id`.
@@ -49,9 +51,10 @@ Never do these unless explicitly requested:
 
 ## 🚫 CRITICAL CONSTRAINTS
 - **NEVER** embed the `profile_id` directly inside the Session ID string — use it only as a GCS path prefix.
-- **NEVER** place new session file types in a separate top-level prefix — always under `videos/{pid}/{sid}/`.
+- **NEVER** place permanent assets under `tmp/` and **NEVER** add any top-level prefix other than `videos/{pid}/{sid}/` (permanent) and `tmp/{pid}/{sid}/` (7-day ephemeral recording chunks and `derived/*` intermediates).
 - **NEVER** write Go tests in `api/` as `func TestXxx(t *testing.T)`. Use Ginkgo/Gomega specs; only the `RunSpecs` runner in `*_suite_test.go` is allowed. See [api/AGENTS.md](api/AGENTS.md#testing-philosophy).
 - **NEVER** run `make test-live`, `make live-test`, or `go run ./cmd/live-replay run` autonomously (it incurs real paid AI API costs). Always let the user execute live replay manually unless explicitly instructed to run it in the current request.
+- **NEVER** run `make -C api deploy-worker` or `gcloud beta run worker-pools deploy`. The legacy `wod-strategist-worker-dev` Cloud Run Worker Pool is retired under Zero-Redis; `worker-pools deploy` silently recreates a missing pool with empty env vars and `manualInstanceCount=1`, causing a 2-second crash loop and runaway instance-based billing.
 
 ## Scoped rules
 - [api/AGENTS.md](api/AGENTS.md) — Backend Go rules (testing, migrations, error handling, video analysis)

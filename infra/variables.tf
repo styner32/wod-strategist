@@ -212,3 +212,24 @@ variable "enable_redis_fallback" {
   default     = true
   nullable    = false
 }
+
+variable "alert_email" {
+  description = "Email address for Cloud Monitoring alert notifications. Leave empty to disable alert policies."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "alert_daily_cloud_run_vcpu_seconds" {
+  description = "24-hour rolling Cloud Run service CPU allocation threshold (vCPU-seconds) that triggers a usage spike alert."
+  type        = number
+  default     = 40000
+  nullable    = false
+}
+
+variable "alert_daily_gemini_generate_requests" {
+  description = "24-hour rolling Gemini API GenerateContent/StreamGenerateContent/BatchGenerateContent request count threshold that triggers a usage spike alert."
+  type        = number
+  default     = 300
+  nullable    = false
+}

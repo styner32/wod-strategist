@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -43,7 +42,10 @@ func main() {
 }
 
 func runWorker(cfg config.Worker) error {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	// Service clients must remain usable while in-flight work drains on shutdown.
+	clientCtx := context.Background()
 	process := "worker"
 	if cfg.WorkerMode == config.WorkerModeMergeJob || cfg.WorkerMode == config.WorkerModePrepareAnalysisJob {
 		// Leave time for failure publication before Cloud Run's timeout cutoff (60m merge, 45m prepare_analysis).
@@ -51,29 +53,27 @@ func runWorker(cfg config.Worker) error {
 		if cfg.WorkerMode == config.WorkerModePrepareAnalysisJob {
 			deadline = 43 * time.Minute
 		}
-		signalCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
-		jobCtx, cancel := context.WithTimeout(signalCtx, deadline)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, deadline)
 		defer cancel()
-		ctx = jobCtx
+		clientCtx = ctx
 		process = cfg.WorkerMode
 	}
 
 	// Initialize Database
-	dbConn, err := db.ConnectWithPool(cfg.DatabaseURL, db.PoolConfig{
-		MaxOpenConns: cfg.DBMaxOpenConns,
-		MaxIdleConns: cfg.DBMaxIdleConns,
+	dbConn, err := db.ConnectWithPoolContext(ctx, cfg.DatabaseURL, db.PoolConfig{
+		MaxOpenConns:       cfg.DBMaxOpenConns,
+		MaxIdleConns:       cfg.DBMaxIdleConns,
+		ConnectRetryBudget: db.DefaultStartupConnectBudget,
 	})
 	if err != nil {
 		return fmt.Errorf("connect to database: %w", err)
 	}
-	poolCtx, cancelPoolReporter := context.WithCancel(ctx)
-	defer cancelPoolReporter()
 	if sqlDB, sqlErr := dbConn.DB(); sqlErr == nil {
 		defer sqlDB.Close()
-		db.StartPoolStatsReporter(poolCtx, sqlDB, logger.Log, process, db.PoolStatsReportInterval)
+		db.StartPoolStatsReporter(ctx, sqlDB, logger.Log, process, db.PoolStatsReportInterval)
 	}
-	storageClient, err := storage.NewClient(ctx, cfg.GCSBucketName)
+	storageClient, err := storage.NewClient(clientCtx, cfg.GCSBucketName)
 	if err != nil {
 		return fmt.Errorf("create storage client: %w", err)
 	}
@@ -126,7 +126,7 @@ func runWorker(cfg config.Worker) error {
 
 	// The worker also reconciles sensor and hardsub deliveries after rollback.
 	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksSensorQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
-		queueClient = worker.NewCloudTasksRouter(ctx, fallbackQueue, cfg.Common, logger.Log)
+		queueClient = worker.NewCloudTasksRouter(clientCtx, fallbackQueue, cfg.Common, logger.Log)
 	}
 
 	if dbConn == nil {
@@ -186,12 +186,9 @@ func runWorker(cfg config.Worker) error {
 	w.OpenAIFrameGridModel = cfg.OpenAIFrameGridModel
 	w.OpenAIFrameGridReasoningEffort = cfg.OpenAIFrameGridReasoningEffort
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
 	// Previously routed media Jobs still need the Job client after producer rollback.
 	if cfg.MergeJobName != "" || cfg.PrepareAnalysisJobName != "" {
-		w.MergeJobClient, err = run.NewService(ctx)
+		w.MergeJobClient, err = run.NewService(clientCtx)
 		if err != nil {
 			return fmt.Errorf("create Cloud Run Jobs client: %w", err)
 		}
@@ -202,17 +199,17 @@ func runWorker(cfg config.Worker) error {
 	}
 
 	if cfg.WorkerMode == config.WorkerModeHTTP {
-		runHTTPWorker(cfg, w, quit)
+		runHTTPWorker(cfg, w, ctx.Done())
 		logger.Log.Info("Worker exiting")
 		return nil
 	}
 
-	runAsynqWorker(cfg, redisOpt, w, queueClient, quit)
+	runAsynqWorker(cfg, redisOpt, w, queueClient, ctx.Done())
 	logger.Log.Info("Worker exiting")
 	return nil
 }
 
-func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
+func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan struct{}) {
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           w.NewHTTPTaskHandler(),
@@ -252,7 +249,7 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan os.Signal) {
 	}
 }
 
-func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.Worker, queueClient worker.QueueClient, quit <-chan os.Signal) {
+func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.Worker, queueClient worker.QueueClient, quit <-chan struct{}) {
 	srv := asynq.NewServer(
 		redisOpt,
 		asynq.Config{

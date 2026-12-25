@@ -1077,3 +1077,105 @@ class CounterModelTests(unittest.TestCase):
         self.assertEqual(res["trained_state"], "unknown")
         self.assertEqual(res["pending_reps"], 1)
         self.assertFalse(res["review_complete"])
+
+    def test_fast_cyclic_density_quantile_fallback_and_safety_invariants(self):
+        fps = counter.TARGET_FPS
+        t_grid = np.arange(0.0, 14.0, 1.0 / fps, dtype=np.float32)
+        T = len(t_grid)
+        classes = ["Rest", "Double-under", "Wallball Shot"]
+
+        def _make_logits(cls_idx: int, active_mask: np.ndarray, peak_val: float, dens_total: float):
+            cls_logits = np.full((3, T), -4.0, dtype=np.float32)
+            cls_logits[0, :] = 4.0
+            cls_logits[0, active_mask] = -4.0
+            cls_logits[cls_idx, active_mask] = 4.0
+            peak_logits = np.full((T,), peak_val, dtype=np.float32)
+            density = np.zeros((T,), dtype=np.float32)
+            n_act = int(active_mask.sum())
+            if n_act > 0:
+                density[active_mask] = float(dens_total) / float(n_act)
+            return cls_logits, peak_logits, density
+
+        # 1. Fast-cyclic plateau recovery (Double-under, ref_dur=0.57s, peak_p≈0.62, dens≈22.4).
+        active = (t_grid >= 0.5) & (t_grid <= 13.5)
+        cl, pl, dn = _make_logits(1, active, peak_val=0.49, dens_total=22.4)
+        present = np.ones((T,), dtype=np.float32)
+        dec_fast = counter.decode_bout_predictions(
+            cl, pl, dn, t_grid, present, classes, {"Double-under": 0.57, "Wallball Shot": 1.8},
+        )
+        self.assertEqual(dec_fast["total_reps"], 22)
+        self.assertEqual(len(dec_fast["segments"]), 1)
+        seg_times = dec_fast["segments"][0]["rep_times"]
+        self.assertEqual(len(seg_times), 22)
+        self.assertTrue(all(0.5 - 1e-3 <= rt <= 13.5 + 1e-3 for rt in seg_times))
+        # Evaluate against 22 evenly spaced true reps inside [0.5, 13.5].
+        edges = np.linspace(0.5, 13.5, 23)
+        true_reps = [
+            dict(movement="Double-under", decision="accept", local_start_sec=float(edges[i]), local_end_sec=float(edges[i + 1]))
+            for i in range(22)
+        ]
+        ev = counter.evaluate_bout_prediction(
+            dec_fast, true_reps, np.ones((T,), dtype=np.int64), np.ones((T,), dtype=np.int64),
+            active.astype(np.float32), classes, {"Double-under": 0.57},
+        )
+        self.assertEqual(ev["abs_err"], 0)
+        self.assertGreaterEqual(ev["timing_hits"], 20)
+
+        # 2. Anti-FP peak-energy guard: low peak logits suppress density-quantile fallback.
+        cl_lowp, pl_lowp, dn_lowp = _make_logits(1, active, peak_val=-4.0, dens_total=10.0)
+        dec_lowp = counter.decode_bout_predictions(
+            cl_lowp, pl_lowp, dn_lowp, t_grid, present, classes, {"Double-under": 0.57},
+        )
+        self.assertEqual(dec_lowp["total_reps"], 0)
+
+        # 3. Slow movement unchanged (Wallball Shot, ref_dur=1.8s >= 1.0s): stays on peak decoding (1 peak).
+        cl_slow, pl_slow, dn_slow = _make_logits(2, active, peak_val=0.49, dens_total=10.0)
+        dec_slow = counter.decode_bout_predictions(
+            cl_slow, pl_slow, dn_slow, t_grid, present, classes, {"Wallball Shot": 1.8},
+        )
+        self.assertEqual(dec_slow["total_reps"], 1)
+
+        # 4. E10 occluded gap invariant: zero rep_times inside occluded [4.0, 6.0], fully occluded -> 0 reps.
+        pres_gap = present.copy()
+        pres_gap[(t_grid >= 4.0) & (t_grid <= 6.0)] = 0.0
+        dec_gap = counter.decode_bout_predictions(
+            cl, pl, dn, t_grid, pres_gap, classes, {"Double-under": 0.57},
+        )
+        self.assertGreater(dec_gap["total_reps"], 0)
+        gap_times = dec_gap["segments"][0]["rep_times"]
+        self.assertTrue(all(rt < 4.0 - 1e-6 or rt > 6.0 + 1e-6 for rt in gap_times))
+        dec_zero = counter.decode_bout_predictions(
+            cl, pl, dn, t_grid, np.zeros((T,), dtype=np.float32), classes, {"Double-under": 0.57},
+        )
+        self.assertEqual(dec_zero["total_reps"], 0)
+
+        # 5. N02 split bout ownership invariant: [0, 6.0) and [6.0, 14.0] do not double-count.
+        d_b1 = counter.decode_bout_predictions(
+            cl, pl, dn, t_grid, present, classes, {"Double-under": 0.57},
+            owner_local_start=0.0, owner_local_end=6.0, end_inclusive=False,
+        )
+        d_b2 = counter.decode_bout_predictions(
+            cl, pl, dn, t_grid, present, classes, {"Double-under": 0.57},
+            owner_local_start=6.0, owner_local_end=14.0, end_inclusive=True,
+        )
+        self.assertTrue(all(rt < 6.0 for seg in d_b1["segments"] for rt in seg["rep_times"]))
+        self.assertTrue(all(rt >= 6.0 for seg in d_b2["segments"] for rt in seg["rep_times"]))
+        combined_dens = d_b1["density_total_reps"] + d_b2["density_total_reps"]
+        self.assertAlmostEqual(combined_dens, 22.4, places=1)
+        self.assertLessEqual(abs((d_b1["total_reps"] + d_b2["total_reps"]) - round(combined_dens)), 1)
+
+        # 6. Clear distinct peaks (len(peak_idxs) >= 0.65 * dens_sum) preserve exact peak timestamps.
+        pl_sharp = np.full((T,), -5.0, dtype=np.float32)
+        expected_times = [2.0, 4.0, 6.0, 8.0]
+        for center in expected_times:
+            idx = int(round(center * fps))
+            pl_sharp[max(0, idx - 1):min(T, idx + 2)] = 4.0
+        dn_sharp = np.zeros((T,), dtype=np.float32)
+        for center in expected_times:
+            dn_sharp[int(round(center * fps))] = 1.25  # dens_sum=5.0, 4 peaks >= 0.65*5.0=3.25
+        dec_sharp = counter.decode_bout_predictions(
+            cl, pl_sharp, dn_sharp, t_grid, present, classes, {"Double-under": 0.57},
+        )
+        self.assertEqual(dec_sharp["total_reps"], 4)
+        for got, exp in zip(dec_sharp["segments"][0]["rep_times"], expected_times):
+            self.assertAlmostEqual(got, exp, delta=1.0 / fps + 1e-3)

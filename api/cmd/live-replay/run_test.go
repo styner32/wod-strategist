@@ -100,7 +100,12 @@ func runTestRows(m FixtureManifest) []db.ChunkAnalysisResult {
 	for i, chunk := range m.Chunks {
 		row := validationRow()
 		row.ID, row.SessionID = uint(i+1), runTestSessionID
-		row.FilePath = "gs://" + m.Bucket + "/videos/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)
+		// A rolling deployment can issue both paths during one recording.
+		prefix := "tmp"
+		if i == 0 {
+			prefix = "videos"
+		}
+		row.FilePath = fmt.Sprintf("gs://%s/%s/10/%s/%s", m.Bucket, prefix, runTestSessionID, filepath.Base(chunk.File))
 		row.HeartRateBPM = chunk.HeartRateBPM
 		row.StartSecs, row.EndSecs = validationNumber(chunk.CaptureStartSecs), validationNumber(chunk.CaptureEndSecs)
 		row.MediaStartSecs, row.MediaEndSecs = validationNumber(chunk.MediaStartSecs), validationNumber(chunk.MediaEndSecs)
@@ -128,10 +133,14 @@ func runTestPUT(transport *testhelpers.MockTransport, path string) {
 }
 
 func runTestChunkUpload(transport *testhelpers.MockTransport, m FixtureManifest) {
+	rows := runTestRows(m)
 	for i, chunk := range m.Chunks {
-		transport.New(runTestAPI).Post("/api/v1/upload-url").MatchBodyContains(`"filename":"` + filepath.Base(chunk.File) + `"`).Reply(200).JSON(map[string]string{"upload_url": fmt.Sprintf("%s/chunk-%d?signature=private-signature", runTestStorage, i), "gcs_uri": "gs://" + m.Bucket + "/videos/10/" + runTestSessionID + "/" + filepath.Base(chunk.File)})
+		transport.New(runTestAPI).Post("/api/v1/upload-url").MatchBodyContains(`"filename":"` + filepath.Base(chunk.File) + `"`).Reply(200).JSON(map[string]string{
+			"upload_url": fmt.Sprintf("%s/chunk-%d?signature=private-signature", runTestStorage, i),
+			"gcs_uri":    rows[i].FilePath,
+		})
 		runTestPUT(transport, fmt.Sprintf("/chunk-%d", i))
-		transport.New(runTestAPI).Post("/api/v1/chunk-complete").MatchBodyContains(`"gcs_uri":"gs://` + m.Bucket + `/videos/10/` + runTestSessionID + `/` + filepath.Base(chunk.File) + `"`).Reply(202).JSON(map[string]any{
+		transport.New(runTestAPI).Post("/api/v1/chunk-complete").MatchBodyContains(`"gcs_uri":"` + rows[i].FilePath + `"`).Reply(202).JSON(map[string]any{
 			"session_id":        runTestSessionID,
 			"task_id":           fmt.Sprintf("chunk-%d", i),
 			"chunk_id":          fmt.Sprintf("%d", i+1),
@@ -139,7 +148,7 @@ func runTestChunkUpload(transport *testhelpers.MockTransport, m FixtureManifest)
 		})
 	}
 	// One observation occurs between the two fixed capture deadlines.
-	transport.New(runTestAPI).Get("/api/v1/chunk-analysis/" + runTestSessionID).Reply(200).JSON(runTestRows(m)[:1])
+	transport.New(runTestAPI).Get("/api/v1/chunk-analysis/" + runTestSessionID).Reply(200).JSON(rows[:1])
 }
 
 func runTestSensorUpload(transport *testhelpers.MockTransport) {
@@ -1119,6 +1128,22 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		Expect(report.EndedAt.Sub(report.StartedAt)).To(Equal(4 * time.Second))
 		Expect(report.Status).To(Equal("failed"))
 		Expect(runTestRequestIndex(transport.Requests(), http.MethodPost, "/api/v1/merge-chunks")).To(Equal(-1))
+	})
+
+	It("rejects a result that switches the prefix of an already uploaded chunk", func() {
+		dir, manifest, _ := runTestFixture(false)
+		opts := runTestOptions(dir, &runTestClock{now: time.Now()})
+		runTestPreflight(transport)
+		runTestCreateSession(transport)
+		runTestChunkUpload(transport, manifest)
+		runTestSensorUpload(transport)
+		rows := runTestRows(manifest)
+		rows[0].FilePath = strings.Replace(rows[0].FilePath, "/videos/", "/tmp/", 1)
+		transport.New(runTestAPI).Get("/api/v1/chunk-analysis/" + runTestSessionID).Reply(200).JSON(rows)
+
+		err := runReplay(context.Background(), opts, &http.Client{Transport: transport}, io.Discard)
+		Expect(err).To(MatchError(ContainSubstring("does not match an uploaded object")))
+		Expect(transport.Verify()).To(Succeed())
 	})
 
 	It("records a late submission while preserving the following capture deadline", func() {

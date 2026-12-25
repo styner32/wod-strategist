@@ -214,7 +214,7 @@ func (w *Worker) handleCloudChunkAnalysis(ctx context.Context, task *asynq.Task)
 		automatic: true, stillCurrent: current,
 	})
 	defer cancel()
-	err = w.scopedSessionWorker(workCtx).processChunkAnalysis(workCtx, p)
+	err = w.scopedSessionWorker(workCtx).processChunkAnalysis(workCtx, p, chunk.CreatedAt)
 	if err != nil && chunk.AIAttempts < chunkAnalysisMaxAttempts && isRetryableCloudChunkAnalysisError(ctx, err) {
 		delay := cloudChunkAnalysisRetryDelay(chunk.AIAttempts, err)
 		retryAt := time.Now().UTC().Add(delay).Truncate(time.Microsecond)

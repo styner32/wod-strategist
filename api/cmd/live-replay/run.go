@@ -183,6 +183,7 @@ type replayRun struct {
 	client   *replayClient
 	report   *RunReport
 	receipts []chunkReceipt
+	uploaded map[string]int // exact GCS URI to report chunk index
 	dir      string
 	out      io.Writer
 }
@@ -499,6 +500,7 @@ func (r *replayRun) workoutBody() map[string]any {
 }
 
 func (r *replayRun) uploadChunks(ctx context.Context, start time.Time) error {
+	r.uploaded = make(map[string]int, len(r.report.Fixture.Chunks))
 	for _, chunk := range r.report.Fixture.Chunks {
 		due := start.Add(time.Duration(chunk.CaptureEndSecs * float64(time.Second)))
 		for r.opts.Now().Before(due) {
@@ -522,11 +524,11 @@ func (r *replayRun) uploadChunks(ctx context.Context, start time.Time) error {
 			URL    string `json:"upload_url"`
 			GCSURI string `json:"gcs_uri"`
 		}
-		if err := r.client.json(ctx, http.MethodPost, "/upload-url", map[string]any{"session_id": r.report.SessionID, "profile_id": targetProfileID, "filename": filepath.Base(chunk.File)}, &upload); err != nil {
+		name := filepath.Base(chunk.File)
+		if err := r.client.json(ctx, http.MethodPost, "/upload-url", map[string]any{"session_id": r.report.SessionID, "profile_id": targetProfileID, "filename": name}, &upload); err != nil {
 			return err
 		}
-		wantURI := "gs://" + r.report.Fixture.Bucket + "/videos/10/" + r.report.SessionID + "/" + filepath.Base(chunk.File)
-		if upload.GCSURI != wantURI {
+		if !validReplayChunkURI(upload.GCSURI, r.report.Fixture.Bucket, r.report.SessionID, name) {
 			return fmt.Errorf("upload URL returned unexpected object path")
 		}
 		data, err := checkedFile(r.opts.FixtureDir, chunk.File, chunk.SHA256, chunk.SizeBytes)
@@ -550,6 +552,7 @@ func (r *replayRun) uploadChunks(ctx context.Context, start time.Time) error {
 			return fmt.Errorf("chunk-complete returned incomplete receipt for chunk %d", i+1)
 		}
 		r.receipts = append(r.receipts, receipt)
+		r.uploaded[upload.GCSURI] = i
 		r.report.Chunks[i].SubmittedAt = r.opts.Now()
 		r.report.Chunks[i].SubmissionDelayMs = r.opts.Now().Sub(due).Milliseconds()
 		fmt.Fprintf(r.out, "  chunk %d/%d submitted, peak HR %d, delay %dms\n", i+1, len(r.report.Fixture.Chunks), chunk.HeartRateBPM, r.report.Chunks[i].SubmissionDelayMs)
@@ -569,15 +572,14 @@ func (r *replayRun) observeChunks(ctx context.Context, requireMedia bool) error 
 	if _, err := validateChunkResults(r.report.Fixture, rows, r.report.SessionID, requireMedia); err != nil {
 		return err
 	}
-	for i := range r.report.Chunks {
-		if r.report.Chunks[i].CompletedAt != nil {
-			continue
+	for _, row := range rows {
+		i, ok := r.uploaded[row.FilePath]
+		if !ok {
+			return fmt.Errorf("chunk result does not match an uploaded object: %s", filepath.Base(row.FilePath))
 		}
-		for _, row := range rows {
-			if filepath.Base(row.FilePath) == filepath.Base(r.report.Chunks[i].File) && row.Status == "COMPLETED" {
-				t := r.opts.Now()
-				r.report.Chunks[i].CompletedAt = &t
-			}
+		if row.Status == "COMPLETED" && r.report.Chunks[i].CompletedAt == nil {
+			t := r.opts.Now()
+			r.report.Chunks[i].CompletedAt = &t
 		}
 	}
 	return nil

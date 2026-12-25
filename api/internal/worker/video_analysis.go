@@ -602,7 +602,8 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	mergedAvailable = w.ensureMergedPlaybackVideo(ctx, p, localFilePath)
 
 	// ── Hard duration guardrail (before FFmpeg re-encode & Gemini upload) ──
-	if probedDurationSecs := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath); probedDurationSecs > maxAnalysisVideoDuration.Seconds() {
+	probedDurationSecs := w.MediaRunner.ProbeVideoDuration(ctx, localFilePath)
+	if probedDurationSecs > maxAnalysisVideoDuration.Seconds() {
 		w.logger.Error("Video duration exceeds maximum analysis limit",
 			zap.String("session_id", p.SessionID),
 			zap.Float64("duration_secs", probedDurationSecs),
@@ -702,20 +703,25 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 	// remaining segments get analyzed. Verified non-exercise chunks (skippedSegments)
 	// also count as indexed chunk data so rest-only mobile sessions do not re-split.
 	hasIndexedChunks := len(segments) > 0 || len(skippedSegments) > 0
-	var videoDuration, maxEndSecs float64
-	if hasIndexedChunks {
-		videoDuration = w.MediaRunner.ProbeVideoDuration(ctx, geminiInputPath)
-		if videoDuration > 0 {
-			maxEndSecs = w.queryMaxChunkEndSecs(p.SessionID)
+	if hasIndexedChunks && (geminiInputPath != localFilePath || probedDurationSecs <= 0) {
+		probedDurationSecs = w.MediaRunner.ProbeVideoDuration(ctx, geminiInputPath)
+	}
+	var maxEndSecs float64
+	if hasIndexedChunks && probedDurationSecs > 0 {
+		maxEndSecs = w.queryMaxChunkEndSecs(p.SessionID)
+		// Rounded upload metadata creates a subsecond gap that would extend
+		// the last interval past the media and erase its capture timestamps.
+		if upload.VideoDuration.Seconds() == math.Ceil(probedDurationSecs) {
+			upload.VideoDuration = secondsDuration(probedDurationSecs)
 		}
 	}
-	needsSplit := shouldSplitVideoForPass1(segments, skippedSegments, videoDuration, maxEndSecs)
+	needsSplit := shouldSplitVideoForPass1(segments, skippedSegments, probedDurationSecs, maxEndSecs)
 	if needsSplit && hasIndexedChunks {
 		w.logger.Warn("Pass 1: Existing chunks appear incomplete, will re-split",
 			zap.String("session_id", p.SessionID),
 			zap.Float64("max_chunk_end_secs", maxEndSecs),
-			zap.Float64("video_duration_secs", videoDuration),
-			zap.Float64("gap_secs", videoDuration-maxEndSecs),
+			zap.Float64("video_duration_secs", probedDurationSecs),
+			zap.Float64("gap_secs", probedDurationSecs-maxEndSecs),
 			zap.Int("existing_segments", len(segments)),
 			zap.Int("skipped_segments", len(skippedSegments)))
 	}

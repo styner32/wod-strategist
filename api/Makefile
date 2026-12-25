@@ -66,10 +66,10 @@ update-image-migrate: ## Build and push Migration image
 deploy-api: ## Deploy API to Cloud Run
 	gcloud run deploy $(API_SERVICE_NAME) --image $(IMAGE_REPO)/api:latest --max-instances=2 --concurrency=20 --memory=512Mi --region $(REGION) --project $(PROJECT_ID)
 
-deploy-worker: ## Deploy Worker to Cloud Run Worker Pools
-	gcloud beta run worker-pools deploy $(WORKER_SERVICE_NAME) --image $(IMAGE_REPO)/worker:latest --region $(REGION) --project $(PROJECT_ID)
+deploy-worker: ## [RETIRED] Fails closed; use deploy-worker-http instead
+	$(error deploy-worker is retired under Zero-Redis. Do NOT run gcloud beta run worker-pools deploy (it recreates an unconfigured crash-looping Worker Pool). Use `make -C api deploy-worker-http` and update media Cloud Run Jobs when needed)
 
-deploy-worker-http: ## Deploy HTTP Worker (Cloud Tasks pilot) to Cloud Run
+deploy-worker-http: ## Deploy HTTP Worker (Cloud Tasks) to Cloud Run
 ifndef WORKER_HTTP_SERVICE_NAME
 	$(error WORKER_HTTP_SERVICE_NAME is not set)
 endif

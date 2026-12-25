@@ -561,6 +561,18 @@ var _ = Describe("progressChunksByMediaTime", func() {
 })
 
 var _ = Describe("mapProgressCaptureTimes", func() {
+	It("ignores capture conflicts outside the observed span when coverage adds a trailing gap", func() {
+		chunks := []db.ChunkAnalysisResult{
+			{StartSecs: ptr(0.0), EndSecs: ptr(10.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0)},
+			{StartSecs: ptr(9.0), EndSecs: ptr(19.0), MediaStartSecs: ptr(10.0), MediaEndSecs: ptr(20.0)},
+		}
+		items := []workoutprogress.Interval{{Start: 0, End: 10}}
+		missing := missingProgressCoverage(items, nil, 20, true)
+		mapped, gaps := mapProgressCaptureTimes(items, missing, chunks)
+		Expect(mapped[0].CaptureEnd).To(HaveValue(Equal(10.0)))
+		Expect(gaps).To(Equal(missing))
+	})
+
 	It("does not interpolate across an unmapped chunk or discard later verified footage", func() {
 		chunks := progressChunksByMediaTime([]db.ChunkAnalysisResult{
 			{StartSecs: ptr(0.0), EndSecs: ptr(10.0), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(10.0)},

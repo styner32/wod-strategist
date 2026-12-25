@@ -15,9 +15,9 @@ export function useEnvironmentRecorder(enabled: boolean) {
     if (current.current === recorder) current.current = null;
   }, []);
   useEffect(() => () => { void stop('unmounted').catch(() => {}); }, [stop]);
-  return { ...state, start, stop,
+  const event = useCallback((name: string, data?: Record<string, unknown>) => current.current?.event(name, data), []);
+  return { ...state, start, stop, event,
     offerChunk: (chunk: SourceChunk) => current.current?.offerChunk(chunk),
     pause: () => current.current?.suspend(), resume: () => current.current?.resume(),
-    event: (event: string, data?: Record<string, unknown>) => current.current?.event(event, data),
   };
 }

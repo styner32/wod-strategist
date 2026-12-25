@@ -20,10 +20,11 @@ Follow these steps whenever `api/` server/worker code or `infra/` runtime config
 
 ## 2. Deploy Affected Dev Targets Before User Runs `make test-live`
 - **Worker / Pipeline changes (`api/internal/worker/`, `api/cmd/worker/`, `api/internal/openai/`, etc.)**:
-  Deploy **both** worker targets because `activity:review` runs on `worker_http` via Cloud Tasks while chunk/merge tasks run on `worker`:
+  Deploy `worker_http` (all Cloud Tasks run on `worker_http` under Zero-Redis; update media Cloud Run Jobs if merge/prepare-analysis job code changed):
   - `make -C api update-image-worker`
-  - `make -C api deploy-worker`
   - `make -C api deploy-worker-http` (requires `WORKER_HTTP_SERVICE_NAME`)
+  - If merge or prepare-analysis job code changed, refresh the Cloud Run Jobs (`wod-strategist-media-merge-dev`, `wod-strategist-media-prepare-analysis-dev`) with `worker:latest`.
+  - **Do NOT run `make -C api deploy-worker` or `gcloud beta run worker-pools deploy`** — the legacy `wod-strategist-worker-dev` Worker Pool is retired and `worker-pools deploy` silently recreates an unconfigured crash-looping pool.
 - **API Server changes (`api/cmd/server/`, handlers, etc.)**:
   - `make -C api update-image-api`
   - `make -C api deploy-api`
@@ -40,5 +41,5 @@ Follow these steps whenever `api/` server/worker code or `infra/` runtime config
 ## 4. Audit Provider Usage, Fallbacks & Logs (After User Runs `make test-live`)
 - `make test-live` only checks pipeline completion and data integrity. Once the user completes the run and shares the `session_id` (or asks to inspect the latest run), audit telemetry by `session_id`:
   1. **Cloud SQL (`token_usages`)**: verify `task_type`, `model`, token counts, cached tokens, and absence of unexpected `*:fallback-primary` rows.
-  2. **Cloud Logging (`worker`, `worker_http`)**: check for `severity >= WARNING` or `"falling back"` / schema `400` errors around the run timestamp.
+  2. **Cloud Logging (`worker_http`, media Cloud Run Jobs)**: check for `severity >= WARNING` or `"falling back"` / schema `400` errors around the run timestamp.
   3. **Output Quality**: inspect `activity_summary`, `analysis_results`, `target_cues` (`box_2d`), and `api/tmp/live-replay/runs/{session_id}/report.json`.

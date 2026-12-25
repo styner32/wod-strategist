@@ -81,6 +81,7 @@ import {
   processWorkoutChunk,
   is4xxError,
   getErrorStatusCode,
+  type ProcessWorkoutChunkOptions,
   type RecordingMediaChunkIdentity,
   type RecordingMediaManifestChunk,
   type UploadResult,
@@ -124,6 +125,7 @@ type OriginalCapture = {
   completedUploads: number;
   mediaChunkCount: number;
   mediaReceipts: Map<number, RecordingMediaManifestChunk>;
+  receivedFeedback: Set<number>;
   sessionIdempotencyKey: string;
   sessionCreated: boolean;
   sessionCreationFailedPermanently?: boolean;
@@ -625,6 +627,30 @@ function WorkoutRecordContent() {
   const activeRecordingProfile = useRef(profileId); activeRecordingProfile.current = profileId;
   const liveFeedback = useLiveWorkoutFeedback(isRecording, profileId ?? 0, liveFeedbackSessionIdRef, recordingStartTime);
   const { feedbackItems } = liveFeedback;
+  const { event: recordEvent } = environment;
+  const recordTiming = useCallback((capture: OriginalCapture, name: string, data: Record<string, unknown>) => {
+    if (!environmentEnabled || originalCapture.current !== capture) return;
+    try {
+      recordEvent(name, data);
+    } catch {
+      // Optional diagnostics must never turn an accepted upload into a retry.
+    }
+  }, [environmentEnabled, recordEvent]);
+
+  useEffect(() => {
+    const capture = originalCapture.current;
+    if (!environmentEnabled || !isRecording || !capture || capture.ref.sessionId !== liveFeedback.sessionId) return;
+    const receivedAt = Date.now();
+    for (const item of feedbackItems) {
+      if (capture.receivedFeedback.has(item.id)) continue;
+      capture.receivedFeedback.add(item.id);
+      recordTiming(capture, "analysis_feedback_received", {
+        chunkResultId: item.id,
+        captureEndToFeedbackMs: receivedAt - capture.startedAt - Math.round(item.endSecs * 1000),
+      });
+    }
+  }, [environmentEnabled, isRecording, liveFeedback.sessionId, feedbackItems, recordTiming]);
+
   const [isFeedbackCollapsed, setIsFeedbackCollapsed] = useState(false);
   const telemetryScroll = useRef<ScrollView>(null);
   const showLatestFeedback = useCallback(() => {
@@ -997,6 +1023,22 @@ function WorkoutRecordContent() {
     }
   };
 
+  const uploadAnalysisChunk = useCallback(async (
+    capture: OriginalCapture,
+    uri: string,
+    options: ProcessWorkoutChunkOptions & { endSecs: number },
+  ) => {
+    const startedAt = Date.now();
+    const result = await processWorkoutChunk(uri, capture.ref.sessionId, options);
+    acceptMediaReceipt(capture, options, result);
+    recordTiming(capture, "analysis_upload_accepted", {
+      captureOrder: options.captureOrder,
+      recordingChunkId: result.chunkId,
+      captureEndToUploadMs: startedAt - capture.startedAt - Math.round(options.endSecs * 1000),
+      uploadMs: Date.now() - startedAt,
+    });
+  }, [recordTiming]);
+
   const retryFailedChunks = async (capture: OriginalCapture, finalPass = false): Promise<void> => {
     if (capture.recoveringChunks) {
       await capture.recoveringChunks;
@@ -1024,7 +1066,7 @@ function WorkoutRecordContent() {
       while (capture.failedChunks.length > 0) {
         const item = capture.failedChunks.shift()!;
         try {
-          const result = await processWorkoutChunk(item.path, capture.ref.sessionId, {
+          await uploadAnalysisChunk(capture, item.path, {
             movements: movements ? movements.split(", ") : [],
             injuries: injuries ? injuries.split(", ") : [],
             workoutType,
@@ -1037,7 +1079,6 @@ function WorkoutRecordContent() {
             maxRetries: 2,
             retryDelayMs: 2000,
           });
-          acceptMediaReceipt(capture, item.mediaChunk, result);
           capture.failedUploads = Math.max(0, capture.failedUploads - 1);
           capture.completedUploads += 1;
           clearRetryBanner();
@@ -1143,7 +1184,7 @@ function WorkoutRecordContent() {
               return;
             }
           }
-          const result = await processWorkoutChunk(uri, capture.ref.sessionId, {
+          await uploadAnalysisChunk(capture, uri, {
             movements: movements ? movements.split(", ") : [],
             injuries: injuries ? injuries.split(", ") : [],
             workoutType, profileId: capture.ref.profileId, startSecs, endSecs,
@@ -1161,7 +1202,6 @@ function WorkoutRecordContent() {
               });
             },
           });
-          acceptMediaReceipt(capture, mediaChunk, result);
           capture.completedUploads += 1;
           clearRetryBanner();
           if (capture.failedChunks.length > 0 && !capture.recoveryFinished) {
@@ -1431,7 +1471,7 @@ function WorkoutRecordContent() {
       originalCapture.current = {
         ref, startedAt, setupSnapshot: recordingSetup, order: 0, complete: true,
         failedUploads: 0, pendingUploads: 0, completedUploads: 0, failedChunks: [], drains: [],
-        mediaChunkCount: 0, mediaReceipts: new Map(),
+        mediaChunkCount: 0, mediaReceipts: new Map(), receivedFeedback: new Set(),
         sessionIdempotencyKey: ulid(), sessionCreated: false,
         release: holdOriginalFiles(ref),
       };

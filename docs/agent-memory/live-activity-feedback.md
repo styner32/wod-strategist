@@ -131,9 +131,11 @@ after the user's acceptance of final assessment; see [workout-progress.md](worko
 - For each source chunk, include one neighboring chunk on either side only
   when both capture and verified media clocks are continuous (1 ms rounding
   tolerance). Actual pauses/camera cooldown are hard evidence boundaries.
+- `GenerateFrameGrids` uses `setpts=PTS-STARTPTS` and `fps` with `round=up`
+  to align samples to the displayed timestamps after seeking. The default
+  rounding sampled frame 7 for the 0s badge at 30 FPS input and 2 FPS output.
 - `FilterIsolatedBlackFrames` is opt-in and enabled only in
-  `activityReviewFrameGridOptions()` so live 2 FPS chunk analysis and
-  `frame-grid-v1` reanalysis caches stay unchanged. `filterIsolatedBlackFrames`
+  `activityReviewFrameGridOptions()`. `filterIsolatedBlackFrames`
   drops only strictly interior isolated pure-black frames (`0 < i < n-1`, both
   neighbors non-black, `>= 98%` sampled pixels with `R,G,B <= 16` and BT.601
   `Y <= 13`), preserving exact media timestamps on kept tiles as well as

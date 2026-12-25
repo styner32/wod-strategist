@@ -49,9 +49,9 @@ func ClassifyObjectCategory(objectName string) ObjectCategory {
 	trimmed := strings.TrimSpace(objectName)
 	lower := strings.ToLower(trimmed)
 	parts := strings.Split(trimmed, "/")
-	// Expected canonical layout: videos/{pid}/{sid}/{rest...}
+	// Expected canonical layouts: videos/{pid}/{sid}/{rest...} or tmp/{pid}/{sid}/{rest...}
 	var rel string
-	if len(parts) >= 4 && parts[0] == "videos" {
+	if len(parts) >= 4 && (parts[0] == "videos" || parts[0] == "tmp") {
 		rel = strings.Join(parts[3:], "/")
 	} else {
 		rel = trimmed
@@ -59,9 +59,12 @@ func ClassifyObjectCategory(objectName string) ObjectCategory {
 	relLower := strings.ToLower(rel)
 
 	switch {
-	case strings.HasPrefix(relLower, "prepared/") || strings.Contains(lower, "/prepared/"):
+	case strings.HasPrefix(relLower, "prepared/") || strings.Contains(lower, "/prepared/") ||
+		strings.HasPrefix(relLower, "derived/chunks/") || strings.HasPrefix(relLower, "derived/analysis/"):
 		return CategoryPrepared
-	case strings.HasPrefix(relLower, "staging/") || strings.Contains(lower, "/staging/") || strings.Contains(relLower, "merge-staging") || strings.Contains(relLower, "merge_staging") || strings.Contains(relLower, "merged.staging"):
+	case strings.HasPrefix(relLower, "staging/") || strings.Contains(lower, "/staging/") ||
+		strings.HasPrefix(relLower, "derived/merge/") ||
+		strings.Contains(relLower, "merge-staging") || strings.Contains(relLower, "merge_staging") || strings.Contains(relLower, "merged.staging"):
 		return CategoryMergeStaging
 	case strings.Contains(relLower, "hardsub"):
 		return CategoryHardsub
@@ -76,7 +79,7 @@ func ClassifyObjectCategory(objectName string) ObjectCategory {
 
 func parseVideosSessionKey(objectName string) (uint, string, string, bool) {
 	parts := strings.Split(strings.TrimSpace(objectName), "/")
-	if len(parts) < 4 || parts[0] != "videos" {
+	if len(parts) < 4 || (parts[0] != "videos" && parts[0] != "tmp") {
 		return 0, "", "", false
 	}
 	pid64, err := strconv.ParseUint(parts[1], 10, 32)

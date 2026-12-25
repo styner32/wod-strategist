@@ -680,7 +680,7 @@ func (w *Worker) prepareRecordingChunk(ctx context.Context, run db.RecordingMedi
 	if err != nil {
 		return err
 	}
-	object := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, token)
+	object := fmt.Sprintf("tmp/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, token)
 	defer w.cleanupRecordingAttemptObject(ctx, object, "chunk_media_preparations", prep.ID, "output_object")
 	if _, err := w.StorageClient.UploadFromFile(ctx, prepared.normPath, object); err != nil {
 		return err
@@ -1003,7 +1003,7 @@ func (w *Worker) stageRecordingMerge(ctx context.Context, run *db.RecordingMedia
 	if err := verifyMergedDurationMatchesIntervals(ctx, merged, intervals); err != nil {
 		return err
 	}
-	object := fmt.Sprintf("videos/%d/%s/derived/merge/%d/%s.mp4", run.ProfileID, run.SessionID, run.ID, run.LeaseToken)
+	object := fmt.Sprintf("tmp/%d/%s/derived/merge/%d/%s.mp4", run.ProfileID, run.SessionID, run.ID, run.LeaseToken)
 	defer w.cleanupRecordingAttemptObject(ctx, object, "recording_media_runs", run.ID, "merged_staging_object")
 	if _, err := w.StorageClient.UploadFromFile(ctx, merged, object); err != nil {
 		return err

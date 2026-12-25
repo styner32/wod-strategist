@@ -261,6 +261,28 @@ var _ = Describe("POST /api/v1/upload-url", func() {
 		Expect(w.Code).To(Equal(http.StatusInternalServerError))
 		Expect(decodeMapBody(w)["error"]).To(Equal("failed to generate upload URL"))
 	})
+
+	It("routes profile-scoped chunk videos to tmp/ while keeping other assets under videos/", func() {
+		req := newAuthorizedJSONRequest(
+			http.MethodPost,
+			"/api/v1/upload-url",
+			`{"session_id":"WOD-20261223-01ABC","profile_id":1,"filename":"chunk_abc_01DEF.mp4"}`,
+		)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		Expect(w.Code).To(Equal(http.StatusOK))
+		Expect(decodeMapBody(w)["gcs_uri"]).To(Equal("gs://test-bucket/tmp/1/WOD-20261223-01ABC/chunk_abc_01DEF.mp4"))
+
+		req2 := newAuthorizedJSONRequest(
+			http.MethodPost,
+			"/api/v1/upload-url",
+			`{"session_id":"WOD-20261223-01ABC","profile_id":1,"filename":"apple_ai_01DEF.json"}`,
+		)
+		w2 := httptest.NewRecorder()
+		router.ServeHTTP(w2, req2)
+		Expect(w2.Code).To(Equal(http.StatusOK))
+		Expect(decodeMapBody(w2)["gcs_uri"]).To(Equal("gs://test-bucket/videos/1/WOD-20261223-01ABC/apple_ai_01DEF.json"))
+	})
 })
 
 var _ = Describe("POST /api/v1/upload-complete", func() {
@@ -875,16 +897,38 @@ var _ = Describe("GET /api/v1/subtitles/:session_id", func() {
 	})
 })
 
-var _ = Describe("GET /api/v1/dev/sessions", func() {
-	BeforeEach(func() {
-		resetControllerTestState()
+var _ = Describe("GET /api/v1/dev/sessions", Ordered, ContinueOnFailure, func() {
+	var (
+		transport *testhelpers.MockTransport
+		router    *gin.Engine
+	)
+
+	BeforeAll(func() {
+		ensureTestDB()
+		transport = testhelpers.NewMockTransport()
+		storageClient, err := testhelpers.NewStorageClientWithSigning("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		router = newTestRouter(controllers.Config{
+			StorageClient: storageClient,
+			BucketName:    "test-bucket",
+		})
 	})
 
-	It("lists existing sessions discovered from stored assets", func() {
-		transport := testhelpers.NewMockTransport()
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
+	BeforeEach(func() {
+		resetControllerTestState()
+		transport.Reset()
+	})
 
+	get := func(path string) *httptest.ResponseRecorder {
+		GinkgoHelper()
+		req := newAuthorizedJSONRequest(http.MethodGet, "/api/v1/dev/sessions"+path, "")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		Expect(transport.Verify()).To(Succeed())
+		return w
+	}
+
+	It("lists existing sessions discovered from stored assets", func() {
 		transport.New("https://storage.googleapis.com").
 			Get(gcsListObjectsURL("test-bucket", "videos/")).
 			Reply(http.StatusOK).
@@ -903,6 +947,13 @@ var _ = Describe("GET /api/v1/dev/sessions", func() {
 				},
 			})
 
+		testhelpers.MockGCSListObjects(transport, "test-bucket", "tmp/", []string{
+			"tmp/7/session-1/chunk_0002.MOV",
+			"tmp/7/session-2/chunk_0001.mp4",
+			"tmp/7/session-2/derived/chunks/abc/chunk_0001.mp4",
+			"tmp/7/session-2/merged.mp4",
+			"tmp/7/session-3/derived/analysis/abc/token.mp4",
+		})
 		transport.New("https://storage.googleapis.com").
 			Get(gcsListObjectsURL("test-bucket", "highlights/")).
 			Reply(http.StatusOK).
@@ -914,21 +965,12 @@ var _ = Describe("GET /api/v1/dev/sessions", func() {
 				},
 			})
 
-		router := newTestRouter(controllers.Config{
-			StorageClient: storageClient,
-			BucketName:    "test-bucket",
-		})
-
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/dev/sessions", nil)
-		authorizeRequest(req)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-
+		w := get("")
 		Expect(w.Code).To(Equal(http.StatusOK))
 
 		var response controllers.SessionCatalogResponse
 		Expect(json.Unmarshal(w.Body.Bytes(), &response)).To(Succeed())
-		Expect(response.Sessions).To(HaveLen(2))
+		Expect(response.Sessions).To(HaveLen(3))
 
 		Expect(response.Sessions[0].SessionID).To(Equal("WOD-2026-03-30-10-34"))
 		Expect(response.Sessions[0].ChunkCount).To(Equal(1))
@@ -938,18 +980,18 @@ var _ = Describe("GET /api/v1/dev/sessions", func() {
 		Expect(response.Sessions[0].LatestCreatedAt).To(Equal("2026-03-30T11:20:00Z"))
 
 		Expect(response.Sessions[1].SessionID).To(Equal("session-1"))
-		Expect(response.Sessions[1].ChunkCount).To(Equal(1))
+		Expect(response.Sessions[1].ChunkCount).To(Equal(2))
 		Expect(response.Sessions[1].HasMerged).To(BeFalse())
 		Expect(response.Sessions[1].HasHardsubbed).To(BeTrue())
 		Expect(response.Sessions[1].HighlightCount).To(Equal(0))
 		Expect(response.Sessions[1].LatestCreatedAt).To(Equal("2026-03-30T10:05:00Z"))
+
+		Expect(response.Sessions[2].SessionID).To(Equal("session-2"))
+		Expect(response.Sessions[2].ChunkCount).To(Equal(1))
+		Expect(response.Sessions[2].HasMerged).To(BeFalse())
 	})
 
 	It("returns internal error when storage listing fails", func() {
-		transport := testhelpers.NewMockTransport()
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
-
 		transport.New("https://storage.googleapis.com").
 			Get(gcsListObjectsURL("test-bucket", "videos/")).
 			Reply(http.StatusInternalServerError).
@@ -957,18 +999,59 @@ var _ = Describe("GET /api/v1/dev/sessions", func() {
 				"error": map[string]any{"code": 500, "message": "Internal Server Error"},
 			})
 
-		router := newTestRouter(controllers.Config{
-			StorageClient: storageClient,
-			BucketName:    "test-bucket",
-		})
-
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/dev/sessions", nil)
-		authorizeRequest(req)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-
+		w := get("")
 		Expect(w.Code).To(Equal(http.StatusInternalServerError))
 		Expect(decodeMapBody(w)["error"]).To(Equal("failed to list sessions"))
+	})
+
+	Context("with source chunks across upload layouts", func() {
+		BeforeEach(func() {
+			transport.New("https://storage.googleapis.com").
+				Get(gcsListObjectsURL("test-bucket", "videos/")).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"items": []map[string]any{
+						{"name": "videos/session-1_chunk_0002.mp4", "timeCreated": "2026-03-30T10:02:00Z"},
+						{"name": "videos/7/session-1/chunk_0003.mp4", "timeCreated": "2026-03-30T10:03:00Z"},
+						{"name": "videos/7/session-1/derived/merge/run/staged.mp4"},
+						{"name": "videos/7/session-2/session-1_chunk_0000.mp4"},
+					},
+				})
+			transport.New("https://storage.googleapis.com").
+				Get(gcsListObjectsURL("test-bucket", "tmp/")).
+				Reply(http.StatusOK).
+				JSON(map[string]any{
+					"items": []map[string]any{
+						{"name": "tmp/7/session-1/chunk_0001.MOV", "timeCreated": "2026-03-30T10:01:00Z"},
+						{"name": "tmp/7/session-1/derived/chunks/abc/chunk_0000.mp4"},
+						{"name": "tmp/7/session-2/chunk_0000.mp4"},
+					},
+				})
+		})
+
+		Describe("/:session_id/assets", func() {
+			It("lists only this session's direct uploads in creation order", func() {
+				w := get("/session-1/assets")
+				Expect(w.Code).To(Equal(http.StatusOK), w.Body.String())
+				var response controllers.SessionAssetsResponse
+				Expect(json.Unmarshal(w.Body.Bytes(), &response)).To(Succeed())
+				Expect(response.Assets).To(HaveLen(3))
+				Expect(response.Assets[0].ObjectName).To(Equal("tmp/7/session-1/chunk_0001.MOV"))
+				Expect(response.Assets[1].ObjectName).To(Equal("videos/session-1_chunk_0002.mp4"))
+				Expect(response.Assets[2].ObjectName).To(Equal("videos/7/session-1/chunk_0003.mp4"))
+			})
+		})
+
+		Describe("/:session_id/play-url", func() {
+			It("signs the temporary source at the same chunk variant", func() {
+				w := get("/session-1/play-url?kind=chunk&variant=0")
+				Expect(w.Code).To(Equal(http.StatusOK), w.Body.String())
+				var response controllers.PlayURLResponse
+				Expect(json.Unmarshal(w.Body.Bytes(), &response)).To(Succeed())
+				Expect(response.GCSURI).To(Equal("gs://test-bucket/tmp/7/session-1/chunk_0001.MOV"))
+				Expect(response.SignedURL).To(ContainSubstring("/tmp/7/session-1/chunk_0001.MOV"))
+			})
+		})
 	})
 })
 

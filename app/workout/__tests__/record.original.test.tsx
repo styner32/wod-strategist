@@ -3,6 +3,7 @@ import { Alert } from "react-native";
 import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
 
 import WorkoutRecordPage from "../record";
+import type { LiveFeedbackItem } from "@/features/wod/liveFeedback";
 import type { RecentSetupSnapshot } from "@/features/wod/recentWorkoutSetup";
 
 const mockRef = { ownerUserId: 7, profileId: 3, sessionId: "WOD-20260929-LIFECYCLE" };
@@ -25,6 +26,8 @@ const mockCancelCompression = jest.fn();
 const mockMergeChunks = jest.fn();
 let capturedLiveSessionRef: { current: string } | undefined;
 let mockContinuousRecording = true;
+let mockEnvironmentEnabled = false;
+let mockFeedbackItems: LiveFeedbackItem[] = [];
 let mockSkipCompression = true;
 let mockRecordingSetupParam: string | string[] | undefined = "launch-snapshot";
 const mockEnvironment = {
@@ -42,7 +45,10 @@ jest.mock("@react-native-async-storage/async-storage", () => require("@react-nat
 jest.mock("expo-router", () => ({
   router: { replace: (...args: unknown[]) => mockReplace(...args), back: jest.fn(), push: jest.fn() },
   useFocusEffect: () => {},
-  useLocalSearchParams: () => ({ recordingSetup: mockRecordingSetupParam, autoRecord: "true", continuousRecording: String(mockContinuousRecording), showSkeleton: "false", skipCompression: String(mockSkipCompression) }),
+  useLocalSearchParams: () => ({
+    recordingSetup: mockRecordingSetupParam, autoRecord: "true", continuousRecording: String(mockContinuousRecording),
+    showSkeleton: "false", skipCompression: String(mockSkipCompression), environmentObservation: String(mockEnvironmentEnabled),
+  }),
 }));
 jest.mock("expo-router/react-navigation", () => ({ useIsFocused: () => true }));
 jest.mock("react-native-vision-camera", () => {
@@ -95,7 +101,7 @@ jest.mock("@/features/environment/EnvironmentCard", () => ({ EnvironmentLiveCard
 jest.mock("@/features/wod/useLiveWorkoutFeedback", () => ({
   useLiveWorkoutFeedback: (_recording: boolean, _profileId: number, sessionRef: { current: string }) => {
     capturedLiveSessionRef = sessionRef;
-    return {};
+    return { sessionId: sessionRef.current, feedbackItems: mockFeedbackItems };
   },
 }));
 jest.mock("@/features/wod/ui/ActivitySummaryCard", () => ({ ActivitySummaryContent: () => null }));
@@ -152,6 +158,8 @@ let logs: jest.SpyInstance;
 let warnings: jest.SpyInstance;
 beforeEach(() => {
   jest.clearAllMocks();
+  mockEnvironmentEnabled = false;
+  mockFeedbackItems = [];
   mockStartCamera.mockReset();
   mockValidateRecordingSetup.mockReset().mockResolvedValue(undefined);
   mockFetchArchiveStates.mockReset().mockRejectedValue(new Error("unexpected_archive_check"));
@@ -573,6 +581,35 @@ it("does not publish a partial server video when one upload succeeds and the nex
   await waitFor(() => expect(mockReleases.every(release => release.mock.calls.length === 1)).toBe(true));
   view.unmount();
   notice.mockRestore();
+});
+
+it("records upload timing and the first receipt of a coaching cue only once", async () => {
+  mockEnvironmentEnabled = true;
+  const view = render(<WorkoutRecordPage />);
+  await waitFor(() => expect(capturedLiveSessionRef?.current).toBe(mockRef.sessionId));
+  const start = mockEnvironment.start.mock.calls[0][0].startedAt;
+  const clock = jest.spyOn(Date, "now").mockReturnValue(start + 11000);
+  try {
+    await act(async () => {
+      mockStartCamera.mock.calls[0][0].onRecordingSegment({
+        status: "ready", path: "file:///documents/run-1/analysis/part-1.mp4",
+        captureStartTimeMs: start, captureEndTimeMs: start + 10000,
+      });
+    });
+    await waitFor(() => expect(mockEnvironment.event).toHaveBeenCalledWith("analysis_upload_accepted", {
+      captureOrder: 1, recordingChunkId: "1", captureEndToUploadMs: 1000, uploadMs: 0,
+    }));
+    clock.mockReturnValue(start + 23000);
+    mockFeedbackItems = [{ id: 42, startSecs: 0, endSecs: 10, text: "first cue" }];
+    view.rerender(<WorkoutRecordPage />);
+    mockFeedbackItems = [{ ...mockFeedbackItems[0], text: "updated cue" }];
+    view.rerender(<WorkoutRecordPage />);
+    const receipts = mockEnvironment.event.mock.calls.filter(([name]) => name === "analysis_feedback_received");
+    expect(receipts).toEqual([["analysis_feedback_received", { chunkResultId: 42, captureEndToFeedbackMs: 13000 }]]);
+  } finally {
+    clock.mockRestore();
+    view.unmount();
+  }
 });
 
 it("recovers a failed chunk via deferred recovery queue and completes server merge", async () => {

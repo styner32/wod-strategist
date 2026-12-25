@@ -48,7 +48,7 @@ func validationManifest(raw []byte) FixtureManifest {
 }
 
 func validationRow() db.ChunkAnalysisResult {
-	return db.ChunkAnalysisResult{ID: 1, SessionID: "WOD-20261026-VALIDATION", ProfileID: 10, FilePath: "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4", Status: "COMPLETED", HeartRateBPM: 125, StartSecs: validationNumber(0), EndSecs: validationNumber(2), MediaStartSecs: validationNumber(0), MediaEndSecs: validationNumber(2), MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":2,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`)}
+	return db.ChunkAnalysisResult{ID: 1, SessionID: "WOD-20261026-VALIDATION", ProfileID: 10, FilePath: "gs://replay-bucket/tmp/10/WOD-20261026-VALIDATION/chunk_0001.mp4", Status: "COMPLETED", HeartRateBPM: 125, StartSecs: validationNumber(0), EndSecs: validationNumber(2), MediaStartSecs: validationNumber(0), MediaEndSecs: validationNumber(2), MovementObservations: db.NullableJSONDocument(`{"version":1,"duration_secs":2,"target_state":"identified","activity_state":"rest","events":[],"unassessed":[]}`)}
 }
 
 func validationSensor(raw []byte) (*sensor.SensorSummaryResult, *sensor.SensorTimelineData) {
@@ -155,12 +155,17 @@ var _ = Describe("Live replay chunk result validation", func() {
 		Expect(err).To(MatchError(ContainSubstring("duplicate")))
 	})
 
-	It("rejects a matching basename from another session's GCS prefix", func() {
+	DescribeTable("rejects a matching basename outside the expected chunk prefixes", func(uri string) {
 		row := validationRow()
-		row.FilePath = "gs://replay-bucket/videos/10/WOD-OTHER/chunk_0001.mp4"
+		row.FilePath = uri
 		_, err := validateChunkResults(m, []db.ChunkAnalysisResult{row}, row.SessionID, false)
 		Expect(err).To(MatchError(ContainSubstring("ownership")))
-	})
+	},
+		Entry("different session", "gs://replay-bucket/tmp/10/WOD-OTHER/chunk_0001.mp4"),
+		Entry("different profile", "gs://replay-bucket/videos/1/WOD-20261026-VALIDATION/chunk_0001.mp4"),
+		Entry("different bucket", "gs://other/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4"),
+		Entry("nested object", "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/derived/chunk_0001.mp4"),
+	)
 
 	It("rejects changed peak HR or capture intervals", func() {
 		row := validationRow()
@@ -214,7 +219,7 @@ var _ = Describe("Live replay chunk result validation", func() {
 
 			r2 := validationRow()
 			r2.ID = 2
-			r2.FilePath = "gs://replay-bucket/videos/10/WOD-20261026-VALIDATION/chunk_0001.mp4"
+			r2.FilePath = "gs://replay-bucket/tmp/10/WOD-20261026-VALIDATION/chunk_0001.mp4"
 			r2.StartSecs, r2.EndSecs = validationNumber(10), validationNumber(20)
 			r2.MediaStartSecs, r2.MediaEndSecs = validationNumber(start2), validationNumber(end2)
 			r2.HeartRateBPM = 125

@@ -1,14 +1,18 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/logger"
 	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
@@ -287,19 +291,23 @@ const (
 	// max 2 API instances (2 * 6 = 12) + 1 Worker instance (6) so minimal
 	// PostgreSQL tiers (e.g. db-f1-micro: 25 max_connections, ~22 usable)
 	// retain headroom.
-	DefaultMaxOpenConns       = 18
-	DefaultServerMaxOpenConns = 6
-	DefaultWorkerMaxOpenConns = 6
-	DefaultMaxIdleConns       = 2
-	DefaultConnMaxIdleTime    = 30 * time.Second
-	DefaultConnMaxLifetime    = 30 * time.Minute
+	DefaultMaxOpenConns          = 18
+	DefaultServerMaxOpenConns    = 6
+	DefaultWorkerMaxOpenConns    = 6
+	DefaultMaxIdleConns          = 2
+	DefaultConnMaxIdleTime       = 30 * time.Second
+	DefaultConnMaxLifetime       = 30 * time.Minute
+	DefaultStartupConnectBudget  = 30 * time.Second
+	DefaultConnectAttemptTimeout = 5 * time.Second
 )
 
 type PoolConfig struct {
-	MaxOpenConns    int
-	MaxIdleConns    int
-	ConnMaxIdleTime time.Duration
-	ConnMaxLifetime time.Duration
+	MaxOpenConns          int
+	MaxIdleConns          int
+	ConnMaxIdleTime       time.Duration
+	ConnMaxLifetime       time.Duration
+	ConnectRetryBudget    time.Duration // <= 0 performs a single attempt without retries
+	ConnectAttemptTimeout time.Duration // <= 0 uses DefaultConnectAttemptTimeout when retrying
 }
 
 func normalizePoolConfig(pool PoolConfig) PoolConfig {
@@ -337,6 +345,13 @@ func Connect(databaseURL string) (*gorm.DB, error) {
 }
 
 func ConnectWithPool(databaseURL string, pool PoolConfig) (*gorm.DB, error) {
+	return ConnectWithPoolContext(context.Background(), databaseURL, pool)
+}
+
+func ConnectWithPoolContext(ctx context.Context, databaseURL string, pool PoolConfig) (*gorm.DB, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dsn, err := normalizeDatabaseURL(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid database configuration: %w", err)
@@ -345,18 +360,23 @@ func ConnectWithPool(databaseURL string, pool PoolConfig) (*gorm.DB, error) {
 		return nil, fmt.Errorf("DATABASE_URL is not set")
 	}
 
+	// Bound startup pings without changing the pool's DSN for later connections.
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: NewGormLogger(logger.Log, SlowSQLThreshold),
+		Logger:               NewGormLogger(logger.Log, SlowSQLThreshold),
+		DisableAutomaticPing: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
-
 	sqlDB, err := db.DB()
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure database pool: %w", err)
 	}
 	resolved := applyPoolConfig(sqlDB, pool)
+	if err := pingWithRetry(ctx, resolved, sqlDB.PingContext, sleepWithContext); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("failed to connect to database: %w", err)
+	}
 
 	if logger.Log != nil {
 		logger.Log.Info("Database connection established",
@@ -367,6 +387,82 @@ func ConnectWithPool(databaseURL string, pool PoolConfig) (*gorm.DB, error) {
 		)
 	}
 	return db, nil
+}
+
+func isTransientConnectError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	// pgx can wrap permanent PostgreSQL failures in a ConnectError.
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return strings.HasPrefix(pgErr.Code, "08") || pgErr.Code == "57P03" || pgErr.Code == "53300"
+	}
+	_, networkError := errors.AsType[net.Error](err)
+	_, connectError := errors.AsType[*pgconn.ConnectError](err)
+	return networkError || connectError || errors.Is(err, driver.ErrBadConn)
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
+}
+
+func pingWithRetry(
+	ctx context.Context,
+	pool PoolConfig,
+	ping func(context.Context) error,
+	sleep func(context.Context, time.Duration) error,
+) error {
+	if pool.ConnectRetryBudget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, pool.ConnectRetryBudget)
+		defer cancel()
+		if pool.ConnectAttemptTimeout <= 0 {
+			pool.ConnectAttemptTimeout = DefaultConnectAttemptTimeout
+		}
+	}
+
+	delay := time.Second
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := pingOnce(ctx, pool.ConnectAttemptTimeout, ping)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if pool.ConnectRetryBudget <= 0 || !isTransientConnectError(err) {
+			return err
+		}
+		if logger.Log != nil {
+			logger.Log.Warn("Database connection attempt failed; retrying",
+				zap.Int("attempt", attempt),
+				zap.Duration("retry_in", delay),
+				zap.Error(err),
+			)
+		}
+		if waitErr := sleep(ctx, delay); waitErr != nil {
+			return errors.Join(waitErr, err)
+		}
+		delay = min(delay*2, 4*time.Second)
+	}
+}
+
+func pingOnce(ctx context.Context, timeout time.Duration, ping func(context.Context) error) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	err := ping(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func normalizeDatabaseURL(raw string) (string, error) {

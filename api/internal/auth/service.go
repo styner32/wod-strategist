@@ -238,7 +238,7 @@ func (s *Service) DeleteAccount(ctx context.Context, userID uint, password strin
 
 			// 3. Collect GCS prefixes for async cleanup
 			for _, pid := range profileIDs {
-				gcsPrefixes = append(gcsPrefixes, fmt.Sprintf("videos/%d/", pid))
+				gcsPrefixes = append(gcsPrefixes, fmt.Sprintf("videos/%d/", pid), fmt.Sprintf("tmp/%d/", pid))
 			}
 
 			// 4. Delete profiles

@@ -151,6 +151,10 @@ func (w *Worker) downloadAnalysisInput(ctx context.Context, p VideoAnalysisPaylo
 }
 
 func recordingAnalysisPrefix(run db.RecordingMediaRun, preparationID uint) string {
+	return fmt.Sprintf("tmp/%d/%s/derived/analysis/%d/", run.ProfileID, run.SessionID, preparationID)
+}
+
+func legacyRecordingAnalysisPrefix(run db.RecordingMediaRun, preparationID uint) string {
 	return fmt.Sprintf("videos/%d/%s/derived/analysis/%d/", run.ProfileID, run.SessionID, preparationID)
 }
 
@@ -158,7 +162,8 @@ func recordingAnalysisPrefix(run db.RecordingMediaRun, preparationID uint) strin
 // Rebuild a missing or replaced artifact, but retry a transient metadata error.
 func (w *Worker) reusableRecordingAnalysisVideo(ctx context.Context, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) (bool, error) {
 	if prep.OutputGeneration <= 0 || prep.OutputBytes <= 0 || prep.OutputBytes > maxAnalysisFileSizeBytes ||
-		!strings.HasPrefix(prep.OutputObject, recordingAnalysisPrefix(run, prep.ID)) {
+		(!strings.HasPrefix(prep.OutputObject, recordingAnalysisPrefix(run, prep.ID)) &&
+			!strings.HasPrefix(prep.OutputObject, legacyRecordingAnalysisPrefix(run, prep.ID))) {
 		return false, nil
 	}
 	attrs, err := w.StorageClient.ObjectAttrs(ctx, prep.OutputObject)

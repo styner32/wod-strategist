@@ -949,6 +949,55 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			}}))
 		})
 
+		DescribeTable("preserves the last capture endpoint when upload metadata rounds up to a whole second", func(observedEnd float64) {
+			if !hasFfmpeg() {
+				Skip("ffmpeg is required for a fractional duration fixture")
+			}
+			const sessionID = "sess-fractional-end"
+			testhelpers.CreateSession(dbConn, &db.Session{
+				SessionID: sessionID, ProfileID: profileID, WorkoutType: WorkoutTypeWOD,
+			})
+			testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+				SessionID: sessionID, ProfileID: profileID, Status: "COMPLETED",
+				FilePath:     fmt.Sprintf("gs://test-bucket/tmp/%d/%s/chunk_001.mp4", profileID, sessionID),
+				ExerciseType: "Snatch", ObservedSignals: `{"movement":"Snatch","activity_state":"exercise"}`,
+				StartSecs: ptr(1.0), EndSecs: ptr(10.5), MediaStartSecs: ptr(0.0), MediaEndSecs: ptr(9.5),
+			})
+			path := filepath.Join(GinkgoT().TempDir(), "fractional.mp4")
+			output, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+				"color=navy:s=64x64:r=2:d=9.5", "-c:v", "libx264", path).CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(output))
+			video, err := os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+			merged := fmt.Sprintf("videos/%d/%s/merged.mp4", profileID, sessionID)
+			source := "gs://test-bucket/" + merged
+			transport := storageTransport
+			testhelpers.MockGCSDownloadWithBody(transport, source, video)
+			testhelpers.MockGCSListObjects(transport, "test-bucket", merged, []string{merged})
+			w.GeminiClient = newTestGeminiClient(transport)
+			mockGeminiFileUpload(transport, "files/rounded", "10s")
+			mockGeminiGenerateContent(transport, gemini.ModelCarbon4, "Snatch"+observationFence("Snatch", 0, observedEnd, false))
+			mockGeminiGenerateContent(transport, gemini.ModelHelium,
+				`{"overall":80,"form":80,"intensity":80,"consistency":80,"movements":{"Snatch":{"form":80,"intensity":80}},"summary":"Snatch"}`)
+
+			task := makeVideoAnalysisTask(VideoAnalysisPayload{
+				SessionID: sessionID, ProfileID: profileID, FilePath: source, WorkoutType: WorkoutTypeWOD,
+			})
+			Expect(w.HandleVideoAnalysisTask(context.Background(), task)).To(Succeed())
+			Expect(transport.Verify()).To(Succeed())
+			var result db.AnalysisResult
+			Expect(dbConn.Where("session_id = ?", sessionID).First(&result).Error).NotTo(HaveOccurred())
+			progress, err := workoutprogress.Decode(result.WorkoutProgress)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(progress.Intervals).To(HaveLen(1))
+			Expect(progress.Intervals[0].End).To(Equal(9.5))
+			Expect(progress.Intervals[0].CaptureStart).To(HaveValue(Equal(1.0)))
+			Expect(progress.Intervals[0].CaptureEnd).To(HaveValue(Equal(10.5)))
+		},
+			Entry("exact terminal observation", 9.5),
+			Entry("subsecond tail joined to the terminal observation", 9.4),
+		)
+
 		It("persists COMPLETED result using chunk-based segments (no injuries)", func() {
 			testhelpers.CreateSession(dbConn, &db.Session{
 				SessionID:            "sess-twopass-001",

@@ -13,10 +13,13 @@ import (
 )
 
 // A non-nil dispatch pins the run to Cloud Tasks, even between phases.
-// Only one prepare, highlight or cleanup may be outstanding per run.
+// One delivery can await a claim while an earlier highlight is running.
 type agenticCloudDispatch struct {
 	TaskID  string    `json:"task_id"`
 	CheckAt time.Time `json:"check_at"`
+	// Set at prepare time. Runs prepared by older workers finish serially
+	// because those workers replace the whole run on completion.
+	ItemScoped bool `json:"item_scoped,omitempty"`
 }
 
 type agenticDelivery struct {
@@ -35,6 +38,31 @@ func (p enrichmentTask) cleanupDelay() time.Duration {
 	return time.Duration(p.Index) * time.Minute
 }
 
+// nextHighlight is evaluated under the analysis row lock. A queued task still
+// counts as pending until claimed, so concurrent publishers pick the same ID.
+func (b AgenticHighlights) nextHighlight() (index int, finished bool) {
+	limit := 1
+	if b.CloudDispatch != nil && b.CloudDispatch.ItemScoped {
+		limit = 2
+	}
+	index = -1
+	running := 0
+	for i := range b.Items {
+		switch b.Items[i].Status {
+		case "running":
+			running++
+			if running >= limit {
+				return -1, false
+			}
+		case "pending":
+			if index < 0 {
+				index = i
+			}
+		}
+	}
+	return index, index < 0 && running == 0
+}
+
 func (p enrichmentTask) matchesAgentic(b AgenticHighlights) bool {
 	if p.RunID != b.RunID {
 		return false
@@ -43,7 +71,8 @@ func (p enrichmentTask) matchesAgentic(b AgenticHighlights) bool {
 	case "prepare":
 		return b.Status == "pending"
 	case "highlight":
-		return b.Status == "running" && p.Index >= 0 && p.Index < len(b.Items) && b.Items[p.Index].Status == "pending"
+		next, _ := b.nextHighlight()
+		return b.Status == "running" && p.Index >= 0 && p.Index == next
 	case "cleanup":
 		return b.CleanupPending && !activeEnrichment(b.Status) && p.Index == b.CleanupAttempts && b.CleanupStartedAt == nil
 	}
@@ -52,6 +81,11 @@ func (p enrichmentTask) matchesAgentic(b AgenticHighlights) bool {
 
 func (d agenticCloudDispatch) due(p enrichmentTask, now time.Time) bool {
 	return d.TaskID != p.cloudTaskID() || !now.Before(d.CheckAt)
+}
+
+func (d *agenticCloudDispatch) clearReservation() {
+	d.TaskID = ""
+	d.CheckAt = time.Time{}
 }
 
 func (d *agenticCloudDispatch) reserve(p enrichmentTask, now time.Time) *agenticDelivery {
@@ -146,7 +180,7 @@ func (w *Worker) publishCloudAgentic(ctx context.Context, delivery agenticDelive
 			b.CleanupAttempts++
 			b.finishCleanupAttempt(false)
 		}
-		*b.CloudDispatch = agenticCloudDispatch{}
+		b.CloudDispatch.clearReservation()
 		b.UpdatedAt = now
 		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
 	})

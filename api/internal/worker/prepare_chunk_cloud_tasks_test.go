@@ -176,7 +176,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 			}
 			var current db.ChunkMediaPreparation
 			Expect(w.DB.WithContext(req.Context()).First(&current, prep.ID).Error).To(Succeed())
-			object := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, current.LeaseToken)
+			object := fmt.Sprintf("tmp/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, prep.ID, current.LeaseToken)
 			attrs := map[string]any{"name": object, "bucket": w.BucketName, "generation": "42", "size": "1024"}
 			transport.New(testhelpers.GCSBaseURL).Post("/upload/storage/v1/b/test-bucket/o").
 				MatchBodyContains(object).Reply(http.StatusOK).JSON(attrs)
@@ -500,7 +500,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 				return
 			}
 			Expect(w.DB.WithContext(req.Context()).First(&target, target.ID).Error).To(Succeed())
-			object := fmt.Sprintf("videos/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, target.ID, target.LeaseToken)
+			object := fmt.Sprintf("tmp/%d/%s/derived/chunks/%d/%s.mp4", run.ProfileID, run.SessionID, target.ID, target.LeaseToken)
 			attrs := map[string]any{"name": object, "bucket": w.BucketName, "generation": "42", "size": "1024"}
 			transport.New(testhelpers.GCSBaseURL).Post("/upload/storage/v1/b/test-bucket/o").
 				MatchBodyContains(object).Reply(http.StatusOK).JSON(attrs)
