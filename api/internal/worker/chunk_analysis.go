@@ -34,6 +34,14 @@ type chunkAnalysisStageError struct {
 	err   error
 }
 
+// A live run selects the realtime model deadline and shares the frame-grid
+// probe with the response parser. Server-side video splits use the batch policy.
+type liveChunkRun struct {
+	durationSecs float64
+	framePrep    time.Duration
+	openAI       time.Duration
+}
+
 func (e *chunkAnalysisStageError) Error() string { return e.err.Error() }
 func (e *chunkAnalysisStageError) Unwrap() error { return e.err }
 
@@ -110,10 +118,11 @@ func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asyn
 		return fmt.Errorf("invalid session ID: %w", asynq.SkipRetry)
 	}
 
-	return w.processChunkAnalysis(ctx, p)
+	return w.processChunkAnalysis(ctx, p, time.Time{})
 }
 
-func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSessionPayload) error {
+func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSessionPayload, receivedAt time.Time) error {
+	started := time.Now()
 	if handled, err := w.resumeLiveChunk(ctx, VideoAnalysisPayload{
 		ProfileID: p.ProfileID,
 		SessionID: p.SessionID,
@@ -171,7 +180,8 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 	}
 	defer prepared.WaitMotionScore()
 
-	var probedDuration float64
+	preparedAt := time.Now()
+	var live liveChunkRun
 	analysis, usage, err := w.analyzeChunkWithFrameGridOrGeminiSplit(
 		ctx,
 		p.SessionID,
@@ -181,8 +191,9 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 		prepared.StaticPrompt,
 		prepared.Prompt,
 		prepared.TrackingImages,
-		&probedDuration,
+		&live,
 	)
+	analyzedAt := time.Now()
 
 	// Save token usage regardless of analysis outcome.
 	if usage != nil {
@@ -211,7 +222,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 
 	motionScore := prepared.WaitMotionScore()
 
-	duration := probedDuration
+	duration := live.durationSecs
 	if duration <= 0 {
 		duration = w.effectiveMediaRunner().ProbeVideoDuration(ctx, localFilePath)
 	}
@@ -256,6 +267,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 	}); err != nil {
 		return &chunkAnalysisStageError{stage: chunkAnalysisStagePersist, err: fmt.Errorf("failed to save chunk analysis result: %w", err)}
 	}
+	persistedAt := time.Now()
 	// Tracking channel for the next chunk; never fails this chunk.
 	video_analysis.SaveTrackingReference(ctx, w.DB, w.MediaRunner, w.StorageClient, localFilePath, chunkResult)
 
@@ -267,10 +279,26 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 	// Bounded recent-window coaching is a separate post-observation result.
 	w.addContextualCoaching(ctx, chunkResult)
 
-	w.logger.Info("Chunk analysis completed",
+	fields := []zap.Field{
 		zap.String("session_id", p.SessionID),
+		zap.Uint("chunk_result_id", chunkResult.ID),
 		zap.String("detected_exercise", parsed.ExerciseType),
-		zap.String("observed_signals", parsed.ObservedSignals))
+		zap.String("observed_signals", parsed.ObservedSignals),
+		zap.Int64("prepare_ms", preparedAt.Sub(started).Milliseconds()),
+		zap.Int64("download_ms", prepared.DownloadDuration.Milliseconds()),
+		zap.Int64("inference_ms", analyzedAt.Sub(preparedAt).Milliseconds()),
+		zap.Int64("frame_prep_ms", live.framePrep.Milliseconds()),
+		zap.Int64("openai_ms", live.openAI.Milliseconds()),
+		zap.Int64("parse_persist_ms", persistedAt.Sub(analyzedAt).Milliseconds()),
+		zap.Int64("postprocess_ms", time.Since(persistedAt).Milliseconds()),
+	}
+	if !receivedAt.IsZero() {
+		fields = append(fields,
+			zap.Uint("recording_chunk_id", p.RecordingChunkID),
+			zap.Int64("receipt_to_worker_ms", started.Sub(receivedAt).Milliseconds()),
+			zap.Int64("receipt_to_result_ms", persistedAt.Sub(receivedAt).Milliseconds()))
+	}
+	w.logger.Info("Chunk analysis completed", fields...)
 	return nil
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/prompt"
+	"github.com/wod-strategist/api/internal/storage"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
@@ -188,7 +189,23 @@ var _ = Describe("drawTrackingBox", func() {
 	})
 })
 
-var _ = Describe("BuildTrackingInputs", func() {
+var _ = Describe("BuildTrackingInputs", Ordered, ContinueOnFailure, func() {
+	var (
+		transport *testhelpers.MockTransport
+		store     *storage.Client
+	)
+
+	BeforeAll(func() {
+		transport = testhelpers.NewMockTransport()
+		var err error
+		store, err = testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	BeforeEach(func() {
+		transport.Reset()
+	})
+
 	It("returns output-only on initial or empty chunks, and handoff with prior chunks", func() {
 		firstPrompt, firstImgs := BuildTrackingInputs(nil, nil, []db.ChunkAnalysisResult{{ID: 1}}, TrackingInputParams{
 			WorkoutType: "wod", CaptureStart: 0,
@@ -221,9 +238,6 @@ var _ = Describe("BuildTrackingInputs", func() {
 		var jpegBuf bytes.Buffer
 		Expect(jpeg.Encode(&jpegBuf, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil)).To(Succeed())
 
-		transport := testhelpers.NewMockTransport()
-		store, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
 		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+activeObj, jpegBuf.Bytes())
 
 		activeRow := db.ChunkAnalysisResult{
@@ -263,6 +277,36 @@ var _ = Describe("BuildTrackingInputs", func() {
 			Expect(r.URL).NotTo(ContainSubstring(restObj))
 		}
 		Expect(withRestPrompt).NotTo(ContainSubstring(`"activity_state":"rest"`))
+	})
+
+	Context("when both recent and anchor references are available", func() {
+		rows := []db.ChunkAnalysisResult{
+			{EndSecs: floatPtr(10), ExerciseType: "Row", TargetCues: `{"reference_image":"anchor.jpg"}`},
+			{EndSecs: floatPtr(90), ExerciseType: "Row", TargetCues: `{"reference_image":"recent.jpg"}`},
+		}
+		input := TrackingInputParams{WorkoutType: "wod", CaptureStart: 90}
+
+		BeforeEach(func() {
+			testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/anchor.jpg", []byte("anchor"))
+		})
+
+		It("keeps images in prompt order across concurrent downloads", func() {
+			testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/recent.jpg", []byte("recent"))
+			text, images := BuildTrackingInputs(context.Background(), store, rows, input)
+			Expect(transport.Verify()).To(Succeed())
+			Expect(images).To(Equal([][]byte{[]byte("recent"), []byte("anchor")}))
+			Expect(text).To(ContainSubstring("Reference image 1: previous-chunk"))
+			Expect(text).To(ContainSubstring("Reference image 2: session-anchor"))
+		})
+
+		It("renumbers the anchor when the recent reference fails to download", func() {
+			transport.New(testhelpers.GCSBaseURL).Get("/test-bucket/recent.jpg").Reply(http.StatusNotFound).BodyString("missing")
+			text, images := BuildTrackingInputs(context.Background(), store, rows, input)
+			Expect(transport.Verify()).To(Succeed())
+			Expect(images).To(Equal([][]byte{[]byte("anchor")}))
+			Expect(text).To(ContainSubstring("Reference image 1: session-anchor"))
+			Expect(text).NotTo(ContainSubstring("Reference image 2:"))
+		})
 	})
 
 	It("emits a single unified target_person instruction in prompt.BuildChunkAnalysis without forcing confidence 0.5", func() {

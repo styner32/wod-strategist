@@ -881,7 +881,7 @@ var _ = Describe("frame_grid", func() {
 			}
 		}`
 
-		newChunkGeminiClient := func(gemTransport *testhelpers.MockTransport, responseJSON string) *gemini.Client {
+		mockChunkGemini := func(gemTransport *testhelpers.MockTransport, responseJSON string) {
 			gemTransport.New(gemBase).
 				Post("/upload/v1beta/files").
 				Reply(http.StatusOK).
@@ -929,6 +929,9 @@ var _ = Describe("frame_grid", func() {
 				Delete("/v1beta/files/mock-chunk").
 				Reply(http.StatusOK).
 				JSON(map[string]any{})
+		}
+
+		newChunkGeminiClient := func(gemTransport *testhelpers.MockTransport) *gemini.Client {
 			return newTestGeminiClient(gemTransport, func(opts *gemini.Options) {
 				opts.APIKey = gemKey
 				opts.BaseURL = gemBase
@@ -984,7 +987,7 @@ var _ = Describe("frame_grid", func() {
 				logger:                         zap.NewNop(),
 			}
 
-			var probedDuration float64
+			var live liveChunkRun
 			analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
 				context.Background(),
 				"WARMUP-20261216-01M9TESTCHUNK00000000000",
@@ -993,10 +996,12 @@ var _ = Describe("frame_grid", func() {
 				videoPath,
 				"Analyze warmup chunk.",
 				nil,
-				&probedDuration,
+				&live,
 			)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(probedDuration).To(BeNumerically("~", 10.0, 0.25))
+			Expect(live.durationSecs).To(BeNumerically("~", 10.0, 0.25))
+			Expect(live.framePrep).To(BeNumerically(">", 0))
+			Expect(live.openAI).To(BeNumerically(">", 0))
 			Expect(usage.Model).To(Equal(openai.ModelGPT62Sol))
 			Expect(oaTransport.Verify()).To(Succeed())
 			Expect(gemTransport.Requests()).To(BeEmpty())
@@ -1035,7 +1040,8 @@ var _ = Describe("frame_grid", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			gemTransport := testhelpers.NewMockTransport()
-			gemClient := newChunkGeminiClient(gemTransport, validChunkJSON)
+			mockChunkGemini(gemTransport, validChunkJSON)
+			gemClient := newChunkGeminiClient(gemTransport)
 
 			w := &Worker{
 				GeminiClient:         gemClient,
@@ -1061,52 +1067,91 @@ var _ = Describe("frame_grid", func() {
 			Expect(gemTransport.Verify()).To(Succeed())
 		})
 
-		It("falls back to Gemini AnalyzeChunkVideo when OpenAI warmup chunk call fails", func() {
-			if !hasFfmpeg() {
-				Skip("ffmpeg is required for warmup chunk fallback test")
-			}
-
-			videoPath := makeChunkVideo()
-			oaTransport := testhelpers.NewMockTransport()
-			oaTransport.New(oaBase).
-				Post("/v1/responses").
-				Reply(http.StatusInternalServerError).
-				JSON(map[string]any{
-					"error": map[string]any{"message": "openai temporary failure"},
-				})
-			oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
-				APIKey:     "sk-test",
-				BaseURL:    oaBase,
-				HTTPClient: &http.Client{Transport: oaTransport},
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			gemTransport := testhelpers.NewMockTransport()
-			gemClient := newChunkGeminiClient(gemTransport, validChunkJSON)
-
-			w := &Worker{
-				GeminiClient:         gemClient,
-				OpenAIClient:         oaClient,
-				ChunkFPS:             2.0,
-				OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
-				logger:               zap.NewNop(),
-			}
-
-			analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
-				context.Background(),
-				"WARMUP-20261216-01M9TESTFALLBACK00000000",
-				1,
-				WorkoutTypeWarmup,
-				videoPath,
-				"Analyze warmup chunk.",
-				nil,
-				nil,
+		Context("OpenAI primary and Gemini fallback", Ordered, ContinueOnFailure, func() {
+			var (
+				w                         *Worker
+				videoPath                 string
+				oaTransport, gemTransport *testhelpers.MockTransport
+				budget                    time.Duration
 			)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(usage.Model).To(Equal(gemini.ModelHelium))
-			Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
-			Expect(oaTransport.Verify()).To(Succeed())
-			Expect(gemTransport.Verify()).To(Succeed())
+
+			BeforeAll(func() {
+				if !hasFfmpeg() {
+					Skip("ffmpeg is required for chunk fallback tests")
+				}
+				videoPath = makeChunkVideo()
+				oaTransport = testhelpers.NewMockTransport()
+				gemTransport = testhelpers.NewMockTransport()
+				oaClient, err := openai.NewClient(zap.NewNop(), openai.Options{
+					APIKey:  "sk-test",
+					BaseURL: oaBase,
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						deadline, ok := req.Context().Deadline()
+						Expect(ok).To(BeTrue())
+						budget = time.Until(deadline)
+						if w.openAIFrameGridPrimaryTimeout > 0 {
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						}
+						return oaTransport.RoundTrip(req)
+					})},
+				})
+				Expect(err).NotTo(HaveOccurred())
+				w = &Worker{
+					GeminiClient:         newChunkGeminiClient(gemTransport),
+					OpenAIClient:         oaClient,
+					OpenAIFrameGridTasks: map[string]bool{config.OpenAIFrameGridTaskChunkAnalysisWarmup: true},
+					logger:               zap.NewNop(),
+				}
+			})
+
+			BeforeEach(func() {
+				budget = 0
+				w.openAIFrameGridPrimaryTimeout = 0
+				oaTransport.Reset()
+				gemTransport.Reset()
+				mockChunkGemini(gemTransport, validChunkJSON)
+			})
+
+			expectFallback := func(live *liveChunkRun) {
+				parent, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+				defer cancel()
+				analysis, usage, err := w.analyzeChunkWithFrameGridOrGemini(
+					parent, "WARMUP-20261216-01M9TESTFALLBACK00000000", 1,
+					WorkoutTypeWarmup, videoPath, "Analyze warmup chunk.", nil, live,
+				)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(parent.Err()).NotTo(HaveOccurred())
+				Expect(usage.Model).To(Equal(gemini.ModelHelium))
+				Expect(analysis).To(ContainSubstring("Shoulder Pass-through"))
+				Expect(oaTransport.Verify()).To(Succeed())
+				Expect(gemTransport.Verify()).To(Succeed())
+			}
+
+			It("uses a 20 second primary budget for live chunks and discards incomplete output", func() {
+				oaTransport.New(oaBase).Post("/v1/responses").Reply(http.StatusOK).
+					JSON(map[string]any{
+						"status":             "incomplete",
+						"incomplete_details": map[string]any{"reason": "max_output_tokens"},
+						"output_text":        "truncated",
+					})
+				expectFallback(&liveChunkRun{})
+				Expect(budget).To(BeNumerically("~", 20*time.Second, time.Second))
+			})
+
+			It("reserves the normal primary budget for server split chunks before fallback", func() {
+				oaTransport.New(oaBase).Post("/v1/responses").Reply(http.StatusInternalServerError).
+					JSON(map[string]any{"error": map[string]any{"message": "openai temporary failure"}})
+				expectFallback(nil)
+				Expect(budget).To(BeNumerically("~", 90*time.Second, time.Second))
+			})
+
+			It("runs Gemini on the live parent after the OpenAI child deadline expires", func() {
+				w.openAIFrameGridPrimaryTimeout = 40 * time.Millisecond
+				expectFallback(&liveChunkRun{})
+				Expect(budget).To(BeNumerically(">", 0))
+				Expect(budget).To(BeNumerically("<=", 40*time.Millisecond))
+			})
 		})
 
 		It("attaches session-scoped prompt_cache_key on OpenAI chunk frame-grid requests", func() {
@@ -1357,7 +1402,8 @@ var _ = Describe("frame_grid", func() {
 			}
 
 			staticPrefix := "## Static Chunk Session Instructions"
-			dynamicSuffix := "\n\n## Chunk Heart Rate Reference\n- Received HR: 155 bpm"
+			dynamicSuffix := "\n\n## Chunk Heart Rate Reference\n- Received HR: 155 bpm" +
+				video_analysis.TrackingOutputPrompt + "\n- Prior reference: green shirt"
 			sessionID := "WARMUP-20261218-01MA3SPLITCACHE0000000"
 			_, _, err = w.analyzeChunkWithFrameGridOrGeminiSplit(
 				context.Background(),
@@ -1368,7 +1414,7 @@ var _ = Describe("frame_grid", func() {
 				staticPrefix,
 				staticPrefix+dynamicSuffix,
 				nil,
-				nil,
+				&liveChunkRun{},
 			)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(oaTransport.Verify()).To(Succeed())
@@ -1380,9 +1426,14 @@ var _ = Describe("frame_grid", func() {
 			inputArr := sent["input"].([]any)
 			Expect(inputArr).To(HaveLen(2))
 			Expect(inputArr[0].(map[string]any)["role"]).To(Equal("developer"))
-			Expect(inputArr[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]).To(Equal(staticPrefix))
+			devText := inputArr[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+			Expect(devText).To(HavePrefix(staticPrefix))
+			Expect(devText).To(ContainSubstring("at most one box"))
+			Expect(devText).NotTo(ContainSubstring("green shirt"))
 			userText := inputArr[1].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 			Expect(userText).To(ContainSubstring("Received HR: 155 bpm"))
+			Expect(userText).To(ContainSubstring("Prior reference: green shirt"))
+			Expect(userText).NotTo(ContainSubstring("1-3 bounding boxes"))
 			Expect(userText).NotTo(ContainSubstring("## Static Chunk Session Instructions"))
 		})
 	})

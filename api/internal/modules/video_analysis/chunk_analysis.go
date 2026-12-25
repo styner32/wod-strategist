@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -39,7 +40,10 @@ func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, ses
 	}
 
 	var session db.Session
-	if err := dbConn.WithContext(ctx).Where("session_id = ?", sessionID).First(&session).Error; err != nil {
+	// The activity summary grows throughout the recording and is not a prompt input.
+	if err := dbConn.WithContext(ctx).
+		Select("id, session_id, profile_id, workout_type, wod_description, movement_hints").
+		Where("session_id = ?", sessionID).First(&session).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			logger.Log.Error("No session found", zap.String("session_id", sessionID))
 			return nil, nil, ErrSessionNotFound
@@ -59,6 +63,7 @@ func ValidateChunkData(ctx context.Context, dbConn *gorm.DB, profileID uint, ses
 func loadCompletedPriorChunks(ctx context.Context, dbConn *gorm.DB, profileID uint, sessionID, filePath string) []db.ChunkAnalysisResult {
 	var rows []db.ChunkAnalysisResult
 	if err := dbConn.WithContext(ctx).
+		Select("id, start_secs, end_secs, exercise_type, target_confidence, target_cues, observed_signals, movement_observations").
 		Where("session_id = ? AND profile_id = ? AND status = ? AND file_path <> ? AND start_secs IS NOT NULL AND end_secs IS NOT NULL",
 			sessionID, profileID, "COMPLETED", filePath).
 		Order("start_secs ASC, id ASC").
@@ -73,10 +78,11 @@ func loadCompletedPriorChunks(ctx context.Context, dbConn *gorm.DB, profileID ui
 // reference images, and background motion-probe waiter shared across Gemini
 // and OpenAI Frame-Grid chunk inference.
 type PreparedChunkInputs struct {
-	Prompt          string
-	StaticPrompt    string
-	TrackingImages  [][]byte
-	WaitMotionScore func() *float64
+	Prompt           string
+	StaticPrompt     string
+	TrackingImages   [][]byte
+	WaitMotionScore  func() *float64
+	DownloadDuration time.Duration
 }
 
 // PrepareChunkInputs downloads the chunk from GCS, starts motion probing in the
@@ -94,9 +100,11 @@ func PrepareChunkInputs(
 	startSecs float64,
 	heartRateBPM int,
 ) (*PreparedChunkInputs, error) {
+	started := time.Now()
 	if err := storageClient.DownloadFileWithGeneration(ctx, filePath, sourceGeneration, localFilePath); err != nil {
 		return nil, fmt.Errorf("failed to download chunk file from GCS: %w", err)
 	}
+	downloadDuration := time.Since(started)
 
 	waitMotionScore := startMotionProbe(ctx, mediaRunner, localFilePath)
 
@@ -115,10 +123,11 @@ func PrepareChunkInputs(
 	)
 
 	return &PreparedChunkInputs{
-		Prompt:          staticPrompt + dynamicPrompt,
-		StaticPrompt:    staticPrompt,
-		TrackingImages:  trackingImages,
-		WaitMotionScore: waitMotionScore,
+		Prompt:           staticPrompt + dynamicPrompt,
+		StaticPrompt:     staticPrompt,
+		TrackingImages:   trackingImages,
+		WaitMotionScore:  waitMotionScore,
+		DownloadDuration: downloadDuration,
 	}, nil
 }
 

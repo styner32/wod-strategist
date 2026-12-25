@@ -24,7 +24,18 @@ const (
 	chunkFrameGridSheets        = 2
 	chunkKeyframeMaxWidth       = 512
 	chunkKeyframeExtractTimeout = 15 * time.Second
+	liveChunkOpenAITimeout      = 20 * time.Second
 )
+
+// Live grids have one standalone frame. Cache its tracking rules with the
+// session instead of asking for three boxes from the original video.
+const liveGridTrackingPrompt = `
+
+## Live target_person
+- Track the same target through inversions and floor work, including rest. Never switch to a bystander. List only verified appearance cues in matched_cues.
+- For a clear TARGET match or unique foreground athlete use confidence 0.85-0.95 and ambiguous=false. If absent or uncertain use ambiguous=true, confidence <=0.5, boxes=[], frame_region=null and station="".
+- Give frame_region (left/center/right or null) and station (equipment/area or ""). Return at most one box, full-body, only if identified in the standalone raw frame. Otherwise use boxes=[].
+- Use compact JSON and short numeric values. Keep every distinct rep, timestamp, evidence and unassessed span. Avoid repeating timestamps in prose. When coaching is required give one short sentence, prioritizing visible safety risks.`
 
 func buildChunkFrameGridOptions(fps float64) FrameGridOptions {
 	if fps < minReanalysisFrameGridFPS || math.IsNaN(fps) || math.IsInf(fps, 0) {
@@ -127,7 +138,7 @@ func (w *Worker) analyzeChunkWithFrameGridOrGemini(
 	localPath string,
 	prompt string,
 	trackingImages [][]byte,
-	probedDuration *float64,
+	live *liveChunkRun,
 ) (string, *gemini.TokenUsage, error) {
 	return w.analyzeChunkWithFrameGridOrGeminiSplit(
 		ctx,
@@ -138,7 +149,7 @@ func (w *Worker) analyzeChunkWithFrameGridOrGemini(
 		"",
 		prompt,
 		trackingImages,
-		probedDuration,
+		live,
 	)
 }
 
@@ -151,7 +162,7 @@ func (w *Worker) analyzeChunkWithFrameGridOrGeminiSplit(
 	staticPrompt string,
 	prompt string,
 	trackingImages [][]byte,
-	probedDuration *float64,
+	live *liveChunkRun,
 ) (string, *gemini.TokenUsage, error) {
 	if w == nil {
 		return "", nil, errors.New("worker is nil")
@@ -164,7 +175,7 @@ func (w *Worker) analyzeChunkWithFrameGridOrGeminiSplit(
 
 	if w.useOpenAIFrameGridForChunk(workoutType) {
 		if analysis, usage, handled, err := w.tryChunkFrameGridOpenAI(
-			callCtx, sessionID, profileID, workoutType, localPath, staticPrompt, prompt, trackingImages, schema, probedDuration,
+			callCtx, sessionID, profileID, workoutType, localPath, staticPrompt, prompt, trackingImages, schema, live,
 		); handled {
 			return analysis, usage, err
 		}
@@ -206,11 +217,12 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 	prompt string,
 	trackingImages [][]byte,
 	schema *genai.Schema,
-	probedDuration *float64,
+	live *liveChunkRun,
 ) (string, *gemini.TokenUsage, bool, error) {
+	prepStart := time.Now()
 	duration := w.effectiveMediaRunner().ProbeVideoDuration(ctx, localPath)
-	if probedDuration != nil && duration > 0 {
-		*probedDuration = duration
+	if live != nil && duration > 0 {
+		live.durationSecs = duration
 	}
 	end := time.Duration(math.Round(duration * float64(time.Second)))
 	if duration <= 0 || end <= 0 {
@@ -260,6 +272,10 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 	)
 	if devPrompt != "" && strings.HasPrefix(prompt, staticPrompt) {
 		dynPrompt := strings.TrimPrefix(prompt, staticPrompt)
+		if live != nil {
+			devPrompt += liveGridTrackingPrompt
+			dynPrompt = strings.Replace(dynPrompt, video_analysis.TrackingOutputPrompt, "", 1)
+		}
 		var rawUser string
 		images, rawUser = buildChunkFrameGridPayload(sheets, resolvedOpts, dynPrompt, keyframe, keyframeAt, trackingImages)
 		userPrompt = strings.TrimLeft(rawUser, "\n")
@@ -269,8 +285,13 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 	}
 	oaModel := w.openAIFrameGridModel()
 	effort := w.openAIFrameGridReasoningEffort()
+	timeout := w.effectiveOpenAIFrameGridPrimaryTimeout()
+	if live != nil {
+		live.framePrep = time.Since(prepStart)
+		timeout = min(timeout, liveChunkOpenAITimeout)
+	}
 	oaStart := time.Now()
-	oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, w.effectiveOpenAIFrameGridPrimaryTimeout())
+	oaCtx, oaCancel := openAIPrimaryCallContext(ctx, w.GeminiClient != nil, timeout)
 	analysis, usage, err := w.OpenAIClient.AnalyzeFrameGrids(oaCtx, images, "image/jpeg", userPrompt, openai.FrameGridOptions{
 		Model:           oaModel,
 		ReasoningEffort: effort,
@@ -282,6 +303,10 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 		DeveloperPrompt: devPrompt,
 	})
 	oaCancel()
+	elapsed := time.Since(oaStart)
+	if live != nil {
+		live.openAI = elapsed
+	}
 	if err == nil && strings.TrimSpace(analysis) != "" {
 		return analysis, usage, true, nil
 	}
@@ -302,7 +327,7 @@ func (w *Worker) tryChunkFrameGridOpenAI(
 			zap.String("openai_model", oaModel),
 			zap.String("reasoning_effort", effort),
 			zap.Int32("max_output_tokens", video_analysis.ChunkMaxOutputTokens),
-			zap.Int64("elapsed_ms", time.Since(oaStart).Milliseconds()),
+			zap.Int64("elapsed_ms", elapsed.Milliseconds()),
 			zap.Bool("empty_output", err == nil),
 		}
 		fields = append(fields, openAIFallbackUsageFields(usage)...)

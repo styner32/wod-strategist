@@ -549,8 +549,6 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 			scheduleAgentic("prepare", 0)
 		}
 		if b.Status == "running" {
-			running := false
-			next := -1
 			for i := range b.Items {
 				it := &b.Items[i]
 				if it.Status == "running" && it.StartedAt != nil && now.Sub(*it.StartedAt) > 13*time.Minute {
@@ -558,17 +556,12 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 					it.Error = "생성 중단: 자동 재호출하지 않습니다."
 					it.CompletedAt = &now
 				}
-				if it.Status == "running" {
-					running = true
-				}
-				if next < 0 && it.Status == "pending" {
-					next = i
-				}
 			}
-			if !running && next >= 0 && w.AgenticHighlightsEnabled {
+			next, finished := b.nextHighlight()
+			if next >= 0 && w.AgenticHighlightsEnabled {
 				scheduleAgentic("highlight", next)
 			}
-			if !running && next < 0 && b.Fingerprint == afp {
+			if finished && b.Fingerprint == afp {
 				b.Status = "completed"
 				b.CompletedAt = &now
 				b.CleanupPending = b.OwnedUpload
@@ -692,20 +685,17 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 			claimed = true
 			return tx.Model(&a).UpdateColumn("analysis_summary", enrichmentJSON(s)).Error
 		}
-		if b.RunID != p.RunID || cloudDelivery != (b.CloudDispatch != nil) {
+		if !p.matchesAgentic(b) || cloudDelivery != (b.CloudDispatch != nil) {
 			return nil
 		}
 		if cloudDelivery {
 			if b.CloudDispatch.TaskID != p.cloudTaskID() {
 				return nil
 			}
-			*b.CloudDispatch = agenticCloudDispatch{}
+			b.CloudDispatch.clearReservation()
 		}
 		if p.Phase == "cleanup" {
 			// Index is the attempt number, so each attempt is claimed once.
-			if !b.CleanupPending || activeEnrichment(b.Status) || p.Index != b.CleanupAttempts || b.CleanupStartedAt != nil {
-				return nil
-			}
 			b.CleanupAttempts++
 			b.CleanupStartedAt = &now
 			claimed = true
@@ -716,23 +706,13 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		}
 		switch p.Phase {
 		case "prepare":
-			if b.Status != "pending" {
-				return nil
-			}
 			b.Status = "preparing"
 			b.ExecutionBackend = "redis"
 			if cloudDelivery {
 				b.ExecutionBackend = "cloud_tasks"
+				b.CloudDispatch.ItemScoped = true
 			}
 		case "highlight":
-			if b.Status != "running" || p.Index < 0 || p.Index >= len(b.Items) || b.Items[p.Index].Status != "pending" {
-				return nil
-			}
-			for _, it := range b.Items {
-				if it.Status == "running" {
-					return nil
-				}
-			}
 			b.Items[p.Index].Status = "running"
 			b.Items[p.Index].StartedAt = &now
 			if b.ExecutionBackend == "" {
@@ -761,12 +741,27 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 	if p.Phase == "cleanup" {
 		return w.runClaimedEnrichment(ctx, p, a, s, b)
 	}
+	// Fill the second slot after releasing the claim connection. Each item
+	// keeps its own Cloud Task, deadline and recovery record.
+	if cloudDelivery && p.Phase == "highlight" {
+		if next, _ := b.nextHighlight(); next >= 0 {
+			sibling := p
+			sibling.Index = next
+			if err := w.dispatchCloudAgentic(ctx, sibling); err != nil && w.logger != nil {
+				w.logger.Warn("cannot dispatch parallel highlight", zap.String("task_id", sibling.cloudTaskID()), zap.Error(err))
+			}
+		}
+	}
 
 	// The locked row authorized this delivery. Subsequent outbound calls must
 	// recheck the exact phase using the pool after the claim connection returns.
 	current := func(probe context.Context) (bool, error) {
 		var row db.AnalysisResult
-		if err := w.DB.WithContext(probe).Select("analysis_summary, agentic_highlight_analysis").First(&row, a.ID).Error; err != nil {
+		columns := "analysis_summary, agentic_highlight_analysis"
+		if p.Phase == "highlight" {
+			columns = "output, highlight_segments, agentic_highlight_analysis"
+		}
+		if err := w.DB.WithContext(probe).Select(columns).First(&row, a.ID).Error; err != nil {
 			return false, err
 		}
 		summary, agentic := decodeEnrichment(row)
@@ -779,7 +774,8 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		if p.Phase == "prepare" {
 			return agentic.Status == "preparing", nil
 		}
-		return agentic.Status == "running" && p.Index >= 0 && p.Index < len(agentic.Items) && agentic.Items[p.Index].Status == "running", nil
+		return agentic.Status == "running" && agentic.Fingerprint == agenticFingerprint(row) &&
+			p.Index >= 0 && p.Index < len(agentic.Items) && agentic.Items[p.Index].Status == "running", nil
 	}
 	workCtx, done := w.bindSessionWorkContext(ctx, &sessionWorkGuard{
 		database:     w.DB,
@@ -1155,8 +1151,36 @@ func (w *Worker) generateAgenticHighlight(ctx context.Context, a db.AnalysisResu
 		it.Result = result
 		it.LastSuccess = result
 	}
-	_, saveErr := w.saveAgenticState(context.WithoutCancel(ctx), a, b, true)
-	return saveErr
+	return w.saveAgenticHighlight(context.WithoutCancel(ctx), a.ID, b.RunID, index, *it)
+}
+
+// A sibling may have completed or reserved another delivery since this claim.
+// Merge just the claimed item into the latest row, including on failure.
+func (w *Worker) saveAgenticHighlight(ctx context.Context, analysisID uint, runID string, index int, item AgenticHighlight) error {
+	return w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var a db.AnalysisResult
+		if err := tx.Select("id, archived_at, output, highlight_segments, agentic_highlight_analysis").
+			Clauses(clause.Locking{Strength: "UPDATE"}).First(&a, analysisID).Error; err != nil {
+			return err
+		}
+		_, b := decodeEnrichment(a)
+		if a.ArchivedAt != nil || b.RunID != runID || b.Status != "running" || index < 0 || index >= len(b.Items) {
+			return nil
+		}
+		claimed := &b.Items[index]
+		if claimed.Status != "running" || claimed.Key != item.Key {
+			return nil
+		}
+		b.UpdatedAt = time.Now().UTC()
+		if b.Fingerprint != agenticFingerprint(a) {
+			// Reconciliation will retire this run once all readers have drained.
+			claimed.Status = "stale"
+			claimed.CompletedAt = &b.UpdatedAt
+		} else {
+			*claimed = item
+		}
+		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
+	})
 }
 
 func sanitizeSummaryContent(c *SummaryContent) {

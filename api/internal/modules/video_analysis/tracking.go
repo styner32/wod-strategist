@@ -13,6 +13,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
@@ -341,6 +342,12 @@ func selectTrackingContext(rows []db.ChunkAnalysisResult, workoutType string, ca
 	recentActiveObject, recentFallbackObject := "", ""
 	anchorActiveObject, anchorFallbackObject := "", ""
 	for i := range rows {
+		end := rows[i].EndSecs
+		recent := end != nil && *end <= captureStart+trackingCaptureToleranceSecs && *end >= captureStart-trackingFallbackWindowSecs
+		// Once the first active anchor is known, only recent rows can affect the choice.
+		if anchorActiveObject != "" && !recent {
+			continue
+		}
 		tp, ok := ParseStoredTargetPerson(rows[i].TargetCues)
 		if !ok || tp.ReferenceImage == "" {
 			continue
@@ -353,11 +360,7 @@ func selectTrackingContext(rows []db.ChunkAnalysisResult, workoutType string, ca
 		if isActive && anchorActiveObject == "" {
 			anchorActiveObject = tp.ReferenceImage
 		}
-		if rows[i].EndSecs == nil {
-			continue
-		}
-		end := *rows[i].EndSecs
-		if end <= captureStart+trackingCaptureToleranceSecs && end >= captureStart-trackingFallbackWindowSecs {
+		if recent {
 			recentFallbackObject = tp.ReferenceImage
 			if isActive {
 				recentActiveObject = tp.ReferenceImage
@@ -567,15 +570,25 @@ func BuildTrackingInputs(ctx context.Context, storageClient *storage.Client, pri
 	}
 
 	tc := selectTrackingContext(priorChunks, in.WorkoutType, in.CaptureStart)
+	var anchor []byte
+	var wg sync.WaitGroup
+	if tc.AnchorObject != "" {
+		wg.Go(func() {
+			anchor = DownloadTrackingReference(ctx, storageClient, "", tc.AnchorObject)
+		})
+	}
+	recent := DownloadTrackingReference(ctx, storageClient, "", tc.RecentObject)
+	wg.Wait()
+
+	// Attachment order must match the reference numbers even if one fetch failed.
 	var images [][]byte
-	hasPrevious, hasAnchor := false, false
-	if img := DownloadTrackingReference(ctx, storageClient, "", tc.RecentObject); img != nil {
-		images, hasPrevious = append(images, img), true
+	if recent != nil {
+		images = append(images, recent)
 	}
-	if img := DownloadTrackingReference(ctx, storageClient, "", tc.AnchorObject); img != nil {
-		images, hasAnchor = append(images, img), true
+	if anchor != nil {
+		images = append(images, anchor)
 	}
-	return TrackingOutputPrompt + buildTrackingInputPrompt(tc.Handoff, hasPrevious, hasAnchor), images
+	return TrackingOutputPrompt + buildTrackingInputPrompt(tc.Handoff, recent != nil, anchor != nil), images
 }
 
 // SaveTrackingReference renders and stores the marked target frame for subsequent chunks.
