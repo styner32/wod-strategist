@@ -50,6 +50,7 @@ resource "google_cloud_tasks_queue_iam_member" "run_sa_task_lookup" {
     video_finalize         = google_cloud_tasks_queue.video_finalize.name
     video_analysis         = google_cloud_tasks_queue.video_analysis.name
     chunk_analysis         = google_cloud_tasks_queue.chunk_analysis.name
+    chunk_debug_reanalysis = google_cloud_tasks_queue.chunk_debug_reanalysis.name
     media_coordinate       = google_cloud_tasks_queue.media_coordinate.name
     injury_analysis        = google_cloud_tasks_queue.injury_analysis.name
   }

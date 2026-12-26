@@ -272,6 +272,25 @@ resource "google_cloud_tasks_queue" "injury_analysis" {
   depends_on = [google_project_service.apis]
 }
 
+resource "google_cloud_tasks_queue" "chunk_debug_reanalysis" {
+  name     = "${var.app_name}-chunk-debug-reanalysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 2
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 locals {
   cloud_only_task_types = toset([
     "activity:review", "sensor:telemetry", "analysis:summary", "analysis:enrichment",
@@ -294,6 +313,7 @@ locals {
     { name = "CLOUD_TASKS_FINALIZE_QUEUE_PATH", value = google_cloud_tasks_queue.video_finalize.id },
     { name = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.video_analysis.id },
     { name = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_analysis.id },
+    { name = "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_debug_reanalysis.id },
     { name = "CLOUD_TASKS_COORDINATE_QUEUE_PATH", value = google_cloud_tasks_queue.media_coordinate.id },
     { name = "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.injury_analysis.id },
   ]
@@ -306,7 +326,7 @@ resource "google_cloud_run_v2_service" "worker_http" {
 
   lifecycle {
     precondition {
-      condition     = var.enable_redis_fallback || (var.merge_job_enabled && var.prepare_analysis_job_enabled && local.enabled_task_types == local.cloud_only_task_types)
+      condition     = var.enable_redis_fallback || (var.merge_job_enabled && var.prepare_analysis_job_enabled && length(setsubtract(local.cloud_only_task_types, local.enabled_task_types)) == 0)
       error_message = "To disable Redis, enable both media Jobs and configure cloud_tasks_enabled_types with all 14 supported task types."
     }
     precondition {

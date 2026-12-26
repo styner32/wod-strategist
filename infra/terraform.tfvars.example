@@ -36,7 +36,7 @@ gemini_batch_timeout       = "30m"
 # whatever this flag is. It only gates additional paid highlight observations.
 enable_agentic_highlights = false
 
-# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate" for all fourteen.
+# Enable a subset or set "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,chunk:debug-reanalysis,media:coordinate" for all fifteen.
 # Keep the empty default until the HTTP receiver and reconciliation support are deployed.
 # Add media:prepare_chunk after migration 000068, queue provisioning and the API and both worker rollouts.
 # Add video:pass2_poll after migration 000074, queue provisioning and rollout of the API and both worker modes.
