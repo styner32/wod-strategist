@@ -35,24 +35,25 @@ const (
 	OpenAIFrameGridTaskChunkAnalysisWarmup = "chunk:analysis:warmup"
 	OpenAIFrameGridTaskChunkAnalysis       = "chunk:analysis"
 
-	WorkerModeAsynq                  = "asynq"
-	WorkerModeHTTP                   = "http"
-	WorkerModeMergeJob               = "merge_job"
-	WorkerModePrepareAnalysisJob     = "prepare_analysis_job"
-	CloudTasksTaskActivityReview     = "activity:review"
-	CloudTasksTaskSensorTelemetry    = "sensor:telemetry"
-	CloudTasksTaskAnalysisSummary    = "analysis:summary"
-	CloudTasksTaskAnalysisEnrichment = "analysis:enrichment"
-	CloudTasksTaskGenerateHardSub    = "hardsub:generate"
-	CloudTasksTaskInjuryAnalysis     = "injury:analysis"
-	CloudTasksTaskPrepareChunk       = "media:prepare_chunk"
-	CloudTasksTaskPrepareAnalysis    = "media:prepare_analysis"
-	CloudTasksTaskPass2Poll          = "video:pass2_poll"
-	CloudTasksTaskPass2Segment       = "video:pass2_segment"
-	CloudTasksTaskFinalize           = "video:finalize"
-	CloudTasksTaskVideoAnalysis      = "video:analysis"
-	CloudTasksTaskChunkAnalysis      = "chunk:analysis-with-session"
-	CloudTasksTaskCoordinate         = "media:coordinate"
+	WorkerModeAsynq                    = "asynq"
+	WorkerModeHTTP                     = "http"
+	WorkerModeMergeJob                 = "merge_job"
+	WorkerModePrepareAnalysisJob       = "prepare_analysis_job"
+	CloudTasksTaskActivityReview       = "activity:review"
+	CloudTasksTaskSensorTelemetry      = "sensor:telemetry"
+	CloudTasksTaskAnalysisSummary      = "analysis:summary"
+	CloudTasksTaskAnalysisEnrichment   = "analysis:enrichment"
+	CloudTasksTaskGenerateHardSub      = "hardsub:generate"
+	CloudTasksTaskInjuryAnalysis       = "injury:analysis"
+	CloudTasksTaskPrepareChunk         = "media:prepare_chunk"
+	CloudTasksTaskPrepareAnalysis      = "media:prepare_analysis"
+	CloudTasksTaskPass2Poll            = "video:pass2_poll"
+	CloudTasksTaskPass2Segment         = "video:pass2_segment"
+	CloudTasksTaskFinalize             = "video:finalize"
+	CloudTasksTaskVideoAnalysis        = "video:analysis"
+	CloudTasksTaskChunkAnalysis        = "chunk:analysis-with-session"
+	CloudTasksTaskChunkDebugReanalysis = "chunk:debug-reanalysis"
+	CloudTasksTaskCoordinate           = "media:coordinate"
 )
 
 var defaultDevAllowedOrigins = []string{
@@ -675,6 +676,7 @@ type CloudTaskQueue struct {
 	TaskType string
 	EnvName  string
 
+	optional             bool // May be disabled in a deployment without Redis.
 	lookupOnlyOnRollback bool // Existing deliveries only need lookup once the producer is disabled.
 }
 
@@ -694,6 +696,7 @@ func CloudTaskQueues() []CloudTaskQueue {
 		{TaskType: CloudTasksTaskFinalize, EnvName: "CLOUD_TASKS_FINALIZE_QUEUE_PATH"},
 		{TaskType: CloudTasksTaskVideoAnalysis, EnvName: "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"},
 		{TaskType: CloudTasksTaskChunkAnalysis, EnvName: "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskChunkDebugReanalysis, EnvName: "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", optional: true},
 		{TaskType: CloudTasksTaskCoordinate, EnvName: "CLOUD_TASKS_COORDINATE_QUEUE_PATH"},
 	}
 }
@@ -721,7 +724,7 @@ func validateZeroRedisCloudTasks(cfg Common) error {
 	}
 	var missing []string
 	for _, queue := range CloudTaskQueues() {
-		if !slices.Contains(cfg.CloudTasksEnabledTypes, queue.TaskType) {
+		if !queue.optional && !slices.Contains(cfg.CloudTasksEnabledTypes, queue.TaskType) {
 			missing = append(missing, queue.TaskType)
 		}
 	}

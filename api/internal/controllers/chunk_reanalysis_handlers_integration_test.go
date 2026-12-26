@@ -1,6 +1,7 @@
 package controllers_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
+	"google.golang.org/api/cloudtasks/v2"
+	"google.golang.org/api/option"
 )
 
 var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses", func() {
@@ -311,5 +314,165 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/batch-reanalyses", Or
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pending).To(HaveLen(1))
 		Expect(pending[0].ID).To(Equal(first.QueuedRuns[0].TaskID))
+	})
+})
+
+var _ = Describe("chunk debug re-analysis over Cloud Tasks (Zero-Redis)", Ordered, ContinueOnFailure, func() {
+	const (
+		ctAPI    = "https://cloudtasks.googleapis.com"
+		ctQueue  = "projects/test/locations/as/queues/chunk-debug-reanalysis"
+		ctTarget = "https://worker-http.run.app/tasks"
+	)
+
+	var (
+		transport *testhelpers.MockTransport
+		service   *cloudtasks.Service
+		profile   db.Profile
+		user      db.User
+		session   db.Session
+		chunk     db.ChunkAnalysisResult
+	)
+
+	BeforeAll(func() {
+		ensureTestDB()
+		transport = testhelpers.NewMockTransport()
+		var err error
+		service, err = cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	BeforeEach(func() {
+		transport.Reset()
+		testhelpers.CleanupDB(dbConn)
+		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
+		Expect(dbConn.First(&user, profile.UserID).Error).To(Succeed())
+		session = testhelpers.CreateSession(dbConn, &db.Session{
+			SessionID:   "WOD-20261225-01JCHUNKCLOUD00000000000",
+			ProfileID:   profile.ID,
+			WorkoutType: "wod",
+		})
+		start, end := 10.0, 20.0
+		chunk = testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID:      session.SessionID,
+			ProfileID:      profile.ID,
+			Status:         "COMPLETED",
+			ExerciseType:   "Burpee",
+			MediaStartSecs: &start,
+			MediaEndSecs:   &end,
+		})
+	})
+
+	AfterEach(func() {
+		Expect(transport.Verify()).To(Succeed())
+	})
+
+	newCloudRouter := func(queuePath string) *gin.Engine {
+		return newTestRouterWithAuthService(controllers.Config{
+			EnableChunkReanalysis: true,
+			QueueClient: worker.NewRoutingQueueClient(nil, service, worker.CloudTasksConfig{
+				EnabledTypes:   []string{worker.TypeChunkDebugReanalysis},
+				QueuePaths:     map[string]string{worker.TypeChunkDebugReanalysis: queuePath},
+				TargetURL:      ctTarget,
+				ServiceAccount: "run-sa@test.iam.gserviceaccount.com",
+			}),
+		})
+	}
+
+	singlePath := func() string {
+		return fmt.Sprintf("/api/v1/sessions/%s/chunks/%d/reanalyses", session.SessionID, chunk.ID)
+	}
+
+	It("enqueues single and batch runs to Cloud Tasks with durable ownership and handles ALREADY_EXISTS idempotently", func() {
+		router := newCloudRouter(ctQueue)
+		transport.New(ctAPI).Post("/v2/" + ctQueue + "/tasks").Reply(http.StatusOK).BodyString(`{"name":"` + ctQueue + `/tasks/created"}`)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodPost, singlePath(), `{"client_request_id":"ct-single-1"}`, &user))
+		Expect(rec.Code).To(Equal(http.StatusAccepted), rec.Body.String())
+
+		var created controllers.CreateChunkReanalysisResponse
+		Expect(json.Unmarshal(rec.Body.Bytes(), &created)).To(Succeed())
+
+		var row db.ChunkReanalysisRun
+		Expect(dbConn.First(&row, created.RunID).Error).To(Succeed())
+		Expect(row.QueueBackend).To(Equal("cloud_tasks"))
+		Expect(row.NextCheckAt).NotTo(BeNil())
+
+		// Idempotent replay when task already exists in Cloud Tasks succeeds.
+		transport.New(ctAPI).Post("/v2/" + ctQueue + "/tasks").Reply(http.StatusConflict).BodyString(`{"error":{"code":409,"status":"ALREADY_EXISTS"}}`)
+		replay := httptest.NewRecorder()
+		router.ServeHTTP(replay, newAuthorizedJSONRequest(http.MethodPost, singlePath(), `{"client_request_id":"ct-single-1"}`, &user))
+		Expect(replay.Code).To(Equal(http.StatusAccepted), replay.Body.String())
+
+		// Batch enqueue on a second chunk creates a Cloud Tasks run too.
+		start2, end2 := 20.0, 30.0
+		chunk2 := testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID: session.SessionID, ProfileID: profile.ID, Status: "COMPLETED",
+			ExerciseType: "Squat", MediaStartSecs: &start2, MediaEndSecs: &end2,
+		})
+		transport.New(ctAPI).Post("/v2/" + ctQueue + "/tasks").Reply(http.StatusOK).BodyString(`{"name":"` + ctQueue + `/tasks/batch-1"}`)
+		batchPath := fmt.Sprintf("/api/v1/sessions/%s/chunks/batch-reanalyses", session.SessionID)
+		batchRec := httptest.NewRecorder()
+		router.ServeHTTP(batchRec, newAuthorizedJSONRequest(http.MethodPost, batchPath, fmt.Sprintf(`{"client_request_id":"ct-batch-1","chunk_ids":[%d]}`, chunk2.ID), &user))
+		Expect(batchRec.Code).To(Equal(http.StatusAccepted), batchRec.Body.String())
+		var batchResp controllers.CreateBatchChunkReanalysisResponse
+		Expect(json.Unmarshal(batchRec.Body.Bytes(), &batchResp)).To(Succeed())
+		Expect(batchResp.Failures).To(BeEmpty())
+		Expect(batchResp.QueuedRuns).To(HaveLen(1))
+	})
+
+	It("keeps a QUEUED row on uncertain enqueue (504) and fails a new row on definitive rejection (403)", func() {
+		router := newCloudRouter(ctQueue)
+		transport.New(ctAPI).Post("/v2/" + ctQueue + "/tasks").Reply(http.StatusGatewayTimeout).BodyString(`{"error":{"code":504}}`)
+
+		uncertain := httptest.NewRecorder()
+		router.ServeHTTP(uncertain, newAuthorizedJSONRequest(http.MethodPost, singlePath(), `{"client_request_id":"ct-504"}`, &user))
+		Expect(uncertain.Code).To(Equal(http.StatusAccepted), uncertain.Body.String())
+		var uncertainResp controllers.CreateChunkReanalysisResponse
+		Expect(json.Unmarshal(uncertain.Body.Bytes(), &uncertainResp)).To(Succeed())
+		var kept db.ChunkReanalysisRun
+		Expect(dbConn.First(&kept, uncertainResp.RunID).Error).To(Succeed())
+		Expect(kept.Status).To(Equal(db.ChunkReanalysisStatusQueued))
+		Expect(kept.NextCheckAt).NotTo(BeNil())
+
+		start2, end2 := 20.0, 30.0
+		chunk2 := testhelpers.CreateChunkAnalysisResult(dbConn, &db.ChunkAnalysisResult{
+			SessionID: session.SessionID, ProfileID: profile.ID, Status: "COMPLETED",
+			ExerciseType: "Squat", MediaStartSecs: &start2, MediaEndSecs: &end2,
+		})
+		transport.New(ctAPI).Post("/v2/" + ctQueue + "/tasks").Reply(http.StatusForbidden).BodyString(`{"error":{"code":403}}`)
+		path2 := fmt.Sprintf("/api/v1/sessions/%s/chunks/%d/reanalyses", session.SessionID, chunk2.ID)
+		denied := httptest.NewRecorder()
+		router.ServeHTTP(denied, newAuthorizedJSONRequest(http.MethodPost, path2, `{"client_request_id":"ct-403"}`, &user))
+		Expect(denied.Code).To(Equal(http.StatusInternalServerError), denied.Body.String())
+		var failed db.ChunkReanalysisRun
+		Expect(dbConn.Where("client_request_id = ?", "ct-403").First(&failed).Error).To(Succeed())
+		Expect(failed.Status).To(Equal(db.ChunkReanalysisStatusFailed))
+		Expect(failed.NextCheckAt).To(BeNil())
+	})
+
+	It("returns 503 when queue path is missing and 409 FEATURE_PAUSED when retrying a legacy Redis run", func() {
+		missingRouter := newCloudRouter("")
+		rec := httptest.NewRecorder()
+		missingRouter.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodPost, singlePath(), `{"client_request_id":"ct-no-queue"}`, &user))
+		Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
+
+		legacy := testhelpers.CreateChunkReanalysisRun(dbConn, &db.ChunkReanalysisRun{
+			SessionID:             session.SessionID,
+			ProfileID:             profile.ID,
+			ChunkAnalysisResultID: chunk.ID,
+			ClientRequestID:       "legacy-redis-row",
+			TaskID:                "legacy-task-id",
+			QueueBackend:          "redis",
+			Status:                db.ChunkReanalysisStatusQueued,
+		})
+		router := newCloudRouter(ctQueue)
+		replay := httptest.NewRecorder()
+		router.ServeHTTP(replay, newAuthorizedJSONRequest(http.MethodPost, singlePath(), `{"client_request_id":"legacy-redis-row"}`, &user))
+		Expect(replay.Code).To(Equal(http.StatusConflict), replay.Body.String())
+		Expect(replay.Body.String()).To(ContainSubstring("FEATURE_PAUSED"))
+		var stillQueued db.ChunkReanalysisRun
+		Expect(dbConn.First(&stillQueued, legacy.ID).Error).To(Succeed())
+		Expect(stillQueued.Status).To(Equal(db.ChunkReanalysisStatusQueued))
 	})
 })

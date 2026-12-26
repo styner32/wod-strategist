@@ -95,6 +95,7 @@ func (w *Worker) RunRecoverySweep(ctx context.Context) RecoverySweepResult {
 		{name: "enrichment", run: w.recoverEnrichmentsOnce},
 		{name: "hardsub", run: w.recoverHardSubs},
 		{name: "injury", run: w.recoverInjuryAnalyses},
+		{name: "chunk_debug_reanalysis", run: w.recoverChunkDebugReanalyses},
 		{name: "legacy_redis", run: w.retireRedisOnlyRuns},
 	}
 	ctx, stop := context.WithTimeout(ctx, recoverySweepTimeout)

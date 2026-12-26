@@ -72,6 +72,7 @@ func (w *Worker) NewHTTPTaskHandler() http.Handler {
 		TypePrepareAnalysisVideo:     w.handleCloudPrepareAnalysisVideo,
 		TypeCoordinateRecordingMedia: w.handleCloudCoordinateRecordingMedia,
 		TypeChunkAnalysisWithSession: w.handleCloudChunkAnalysis,
+		TypeChunkDebugReanalysis:     w.handleCloudChunkDebugReanalysisTask,
 		TypeVideoAnalysis:            w.handleCloudRecordingAnalysis,
 		TypeRecordingPass2Poll:       w.handleCloudRecordingAnalysis,
 		TypeRecordingPass2Segment:    w.handleCloudRecordingAnalysis,

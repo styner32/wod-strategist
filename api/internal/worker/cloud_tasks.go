@@ -150,6 +150,12 @@ func RoutesToCloudTasks(queue QueueClient, taskType string) bool {
 	return ok && router.RoutesToCloudTasks(taskType)
 }
 
+// RoutesToCloudTasksWithQueue reports whether taskType routes to Cloud Tasks and has a configured queue path.
+func RoutesToCloudTasksWithQueue(queue QueueClient, taskType string) bool {
+	router, ok := recordingBaseQueue(queue).(*RoutingQueueClient)
+	return ok && router.RoutesToCloudTasks(taskType) && router.HasCloudTasksQueue(taskType)
+}
+
 // HasCloudTasksQueue reports whether this task type has a queue to drain after rollback.
 func (r *RoutingQueueClient) HasCloudTasksQueue(taskType string) bool {
 	return r != nil && r.queuePaths[taskType] != ""
@@ -244,7 +250,7 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	// Only reserved recording v1 deliveries send these tasks directly to
 	// Cloud Tasks. Legacy uploads and existing Redis plans keep their owner.
 	switch task.Type() {
-	case TypeVideoAnalysis, TypeRecordingPass2Segment, TypeChunkAnalysisWithSession, TypeCoordinateRecordingMedia, TypePrepareAnalysisVideo, TypeInjuryAnalysis:
+	case TypeVideoAnalysis, TypeRecordingPass2Segment, TypeChunkAnalysisWithSession, TypeChunkDebugReanalysis, TypeCoordinateRecordingMedia, TypePrepareAnalysisVideo, TypeInjuryAnalysis:
 		return r.enqueueFallback(task, opts...)
 	default:
 		return r.enqueueCloudTask(task, opts...)

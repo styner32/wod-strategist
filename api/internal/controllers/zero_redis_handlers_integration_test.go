@@ -49,11 +49,29 @@ var _ = Describe("GET /api/v1/processing-capabilities", func() {
 		router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodGet, path, ""))
 		Expect(rec.Code).To(Equal(http.StatusOK))
 		Expect(rec.Header().Get("Cache-Control")).To(Equal("no-store"))
-		Expect(decodeMapBody(rec)["legacy_processing_enabled"]).To(Equal(enabled))
+		body := decodeMapBody(rec)
+		Expect(body["legacy_processing_enabled"]).To(Equal(enabled))
+		Expect(body["chunk_reanalysis_enabled"]).To(BeFalse())
 	},
 		Entry("with Redis", true),
 		Entry("without Redis", false),
 	)
+
+	It("reports chunk_reanalysis_enabled independently when routed to Cloud Tasks without Redis", func() {
+		router := newTestRouter(controllers.Config{
+			EnableChunkReanalysis: true,
+			QueueClient: worker.NewRoutingQueueClient(nil, nil, worker.CloudTasksConfig{
+				EnabledTypes: []string{worker.TypeChunkDebugReanalysis},
+				QueuePaths:   map[string]string{worker.TypeChunkDebugReanalysis: "projects/test/locations/as/queues/chunk-debug-reanalysis"},
+			}),
+		})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodGet, path, ""))
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		body := decodeMapBody(rec)
+		Expect(body["legacy_processing_enabled"]).To(BeFalse())
+		Expect(body["chunk_reanalysis_enabled"]).To(BeTrue())
+	})
 })
 
 var _ = Describe("Zero-Redis controller guards", func() {

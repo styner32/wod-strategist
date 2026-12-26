@@ -338,7 +338,7 @@ var _ = Describe("InitServer", func() {
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
-			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,media:coordinate")
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,chunk:debug-reanalysis,media:coordinate")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
 			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
 			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/p/locations/l/queues/summary")
@@ -352,6 +352,7 @@ var _ = Describe("InitServer", func() {
 			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "projects/p/locations/l/queues/finalize")
 			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/video-analysis")
 			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/chunk-analysis")
+			setEnv("CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", "projects/p/locations/l/queues/chunk-debug-reanalysis")
 			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "projects/p/locations/l/queues/media-coordinate")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -371,6 +372,7 @@ var _ = Describe("InitServer", func() {
 			Entry("video finalization queue", "CLOUD_TASKS_FINALIZE_QUEUE_PATH"),
 			Entry("recording analysis queue", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"),
 			Entry("chunk analysis queue", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"),
+			Entry("chunk debug reanalysis queue", "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH"),
 			Entry("coordinate queue", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
 			Entry("OIDC service account", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("target URL", "CLOUD_TASKS_TARGET_URL"),
@@ -503,10 +505,12 @@ var _ = Describe("InitServer", func() {
 			Entry("finalizer target URL", "CLOUD_TASKS_FINALIZE_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("recording analysis OIDC service account", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("chunk analysis OIDC service account", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
+			Entry("chunk debug reanalysis OIDC service account", "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("coordinate OIDC service account", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("injury analysis OIDC service account", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_SERVICE_ACCOUNT"),
 			Entry("recording analysis target URL", "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("chunk analysis target URL", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
+			Entry("chunk debug reanalysis target URL", "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("coordinate target URL", "CLOUD_TASKS_COORDINATE_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 			Entry("injury analysis target URL", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_TARGET_URL"),
 		)
@@ -527,6 +531,7 @@ var _ = Describe("InitServer", func() {
 			Entry("chunk analysis and coordinate", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_COORDINATE_QUEUE_PATH"),
 			Entry("prepare chunk and prepare analysis", "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH"),
 			Entry("hardsub and injury analysis", "CLOUD_TASKS_HARDSUB_QUEUE_PATH", "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH"),
+			Entry("chunk analysis and chunk debug reanalysis", "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH"),
 		)
 
 		It("rejects invalid Cloud Tasks settings on InitServer", func() {
@@ -1142,6 +1147,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", " "+prefix+"media-coordinate ")
 			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", prefix+"injury")
 			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", prefix+"prepare-analysis")
+			setEnv("CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", prefix+"chunk-debug-reanalysis")
 			setEnv("CLOUD_TASKS_QUEUE_PATH", prefix+"activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -1159,20 +1165,21 @@ var _ = Describe("InitWorker", func() {
 				config.CloudTasksTaskCoordinate,
 			}))
 			Expect(cfg.CloudTasksQueuePaths).To(Equal(map[string]string{
-				config.CloudTasksTaskSensorTelemetry:    prefix + "sensor",
-				config.CloudTasksTaskAnalysisSummary:    prefix + "summary",
-				config.CloudTasksTaskAnalysisEnrichment: prefix + "enrichment",
-				config.CloudTasksTaskGenerateHardSub:    prefix + "hardsub",
-				config.CloudTasksTaskPrepareChunk:       prefix + "prepare-chunk",
-				config.CloudTasksTaskPass2Poll:          prefix + "pass2-poll",
-				config.CloudTasksTaskPass2Segment:       prefix + "pass2-segment",
-				config.CloudTasksTaskFinalize:           prefix + "finalize",
-				config.CloudTasksTaskVideoAnalysis:      prefix + "video-analysis",
-				config.CloudTasksTaskChunkAnalysis:      prefix + "chunk-analysis",
-				config.CloudTasksTaskCoordinate:         prefix + "media-coordinate",
-				config.CloudTasksTaskActivityReview:     prefix + "activity-review",
-				config.CloudTasksTaskInjuryAnalysis:     prefix + "injury",
-				config.CloudTasksTaskPrepareAnalysis:    prefix + "prepare-analysis",
+				config.CloudTasksTaskSensorTelemetry:      prefix + "sensor",
+				config.CloudTasksTaskAnalysisSummary:      prefix + "summary",
+				config.CloudTasksTaskAnalysisEnrichment:   prefix + "enrichment",
+				config.CloudTasksTaskGenerateHardSub:      prefix + "hardsub",
+				config.CloudTasksTaskPrepareChunk:         prefix + "prepare-chunk",
+				config.CloudTasksTaskPass2Poll:            prefix + "pass2-poll",
+				config.CloudTasksTaskPass2Segment:         prefix + "pass2-segment",
+				config.CloudTasksTaskFinalize:             prefix + "finalize",
+				config.CloudTasksTaskVideoAnalysis:        prefix + "video-analysis",
+				config.CloudTasksTaskChunkAnalysis:        prefix + "chunk-analysis",
+				config.CloudTasksTaskCoordinate:           prefix + "media-coordinate",
+				config.CloudTasksTaskActivityReview:       prefix + "activity-review",
+				config.CloudTasksTaskInjuryAnalysis:       prefix + "injury",
+				config.CloudTasksTaskPrepareAnalysis:      prefix + "prepare-analysis",
+				config.CloudTasksTaskChunkDebugReanalysis: prefix + "chunk-debug-reanalysis",
 			}))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
@@ -1234,12 +1241,20 @@ var _ = Describe("InitWorker", func() {
 			setAll14CloudTasks()
 		})
 
-		It("allows InitServer without REDIS_URL when all 14 Cloud Tasks types and target URL are configured", func() {
+		It("allows InitServer without REDIS_URL when all 14 core Cloud Tasks types are configured, and accepts optional chunk:debug-reanalysis", func() {
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			cfg, err := config.InitServer()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.RedisURL).To(BeEmpty())
 			Expect(cfg.CloudTasksEnabledTypes).To(HaveLen(14))
+
+			setEnv("CLOUD_TASKS_ENABLED_TYPES",
+				"activity:review,sensor:telemetry,analysis:summary,analysis:enrichment,hardsub:generate,injury:analysis,media:prepare_chunk,media:prepare_analysis,video:pass2_poll,video:pass2_segment,video:finalize,video:analysis,chunk:analysis-with-session,chunk:debug-reanalysis,media:coordinate")
+			setEnv("CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/chunk-debug-reanalysis")
+			cfg, err = config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.CloudTasksEnabledTypes).To(HaveLen(15))
+			Expect(cfg.CloudTasksQueuePaths[config.CloudTasksTaskChunkDebugReanalysis]).To(Equal("projects/my-proj/locations/asia-northeast3/queues/chunk-debug-reanalysis"))
 		})
 
 		It("rejects InitServer without REDIS_URL when a Cloud Tasks type or target URL is missing", func() {

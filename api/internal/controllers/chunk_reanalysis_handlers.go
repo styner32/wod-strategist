@@ -114,7 +114,7 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sessionID, target.ProfileID, false) {
 		return
 	}
-	if !ctl.requireRedisQueue(c, "chunk re-analysis is temporarily paused") {
+	if !ctl.requireTaskQueue(c, worker.TypeChunkDebugReanalysis, "chunk re-analysis is temporarily paused") {
 		return
 	}
 
@@ -149,6 +149,10 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 	}
 	if existing != nil {
 		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), existing); err != nil {
+			if errors.Is(err, worker.ErrRedisQueueDisabled) {
+				c.JSON(http.StatusConflict, gin.H{"error": "chunk re-analysis is temporarily paused", "error_code": "FEATURE_PAUSED"})
+				return
+			}
 			logger.Log.Error("failed to recover idempotent chunk re-analysis task", zap.Uint("run_id", existing.ID), zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue re-analysis"})
 			return
@@ -181,6 +185,10 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 	}
 
 	if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), run); err != nil {
+		if errors.Is(err, worker.ErrRedisQueueDisabled) {
+			c.JSON(http.StatusConflict, gin.H{"error": "chunk re-analysis is temporarily paused", "error_code": "FEATURE_PAUSED"})
+			return
+		}
 		if !idempotentExisting {
 			ctl.markReanalysisEnqueueFailed(c.Request.Context(), run.ID)
 		}
@@ -234,12 +242,21 @@ func (ctl *Controller) createOrReuseChunkReanalysisRun(
 	reusePrevious bool,
 	originalSnapshot []byte,
 ) (*db.ChunkReanalysisRun, bool, error) {
+	queueBackend := "redis"
+	var nextCheckAt *time.Time
+	if worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeChunkDebugReanalysis) {
+		queueBackend = "cloud_tasks"
+		checkAt := time.Now().UTC().Add(worker.ChunkDebugCheckDelay).Truncate(time.Microsecond)
+		nextCheckAt = &checkAt
+	}
 	run := &db.ChunkReanalysisRun{
 		SessionID:                  target.SessionID,
 		ProfileID:                  target.ProfileID,
 		ChunkAnalysisResultID:      target.ID,
 		ClientRequestID:            clientRequestID,
 		TaskID:                     uuid.NewString(),
+		QueueBackend:               queueBackend,
+		NextCheckAt:                nextCheckAt,
 		Status:                     db.ChunkReanalysisStatusQueued,
 		SourceContextSnapshot:      initialChunkReanalysisContextSnapshot(reusePrevious),
 		OriginalPredictionSnapshot: db.JSONDocument(originalSnapshot),
@@ -320,7 +337,7 @@ func (ctl *Controller) CreateBatchChunkReanalysis(c *gin.Context) {
 	if !ctl.assertOwnsSession(c, sessionID) || !ctl.requireSessionProcessing(c, sessionID, 0, false) {
 		return
 	}
-	if !ctl.requireRedisQueue(c, "chunk re-analysis is temporarily paused") {
+	if !ctl.requireTaskQueue(c, worker.TypeChunkDebugReanalysis, "chunk re-analysis is temporarily paused") {
 		return
 	}
 	req, err := decodeCreateBatchChunkReanalysisRequest(c.Request.Body)
@@ -391,6 +408,10 @@ func (ctl *Controller) CreateBatchChunkReanalysis(c *gin.Context) {
 		}
 
 		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), run); err != nil {
+			if errors.Is(err, worker.ErrRedisQueueDisabled) {
+				failures = append(failures, BatchChunkReanalysisFailureItem{ChunkID: chunkID, Error: "chunk re-analysis is temporarily paused"})
+				continue
+			}
 			if !idempotentExisting {
 				ctl.markReanalysisEnqueueFailed(c.Request.Context(), run.ID)
 			}
@@ -634,9 +655,10 @@ func chunkReanalysisRunResponse(run db.ChunkReanalysisRun) ChunkReanalysisRunRes
 	response := ChunkReanalysisRunResponse{
 		ID:             run.ID,
 		SessionID:      run.SessionID,
-		ChunkID:        run.ChunkAnalysisResultID,
-		TaskID:         run.TaskID,
-		Status:         run.Status,
+		ChunkID:          run.ChunkAnalysisResultID,
+		TaskID:           run.TaskID,
+		ExecutionBackend: run.ExecutionBackend,
+		Status:           run.Status,
 		SourceKind:     run.SourceKind,
 		MediaStartSecs: run.MediaStartSecs,
 		MediaEndSecs:   run.MediaEndSecs,
@@ -670,28 +692,59 @@ func chunkReanalysisRunResponse(run db.ChunkReanalysisRun) ChunkReanalysisRunRes
 // enqueue the same task after a server crash. A task-ID conflict means the
 // queue already has that exact task.
 func (ctl *Controller) ensureChunkReanalysisTask(ctx context.Context, run *db.ChunkReanalysisRun) error {
-	return ctl.ensureQueuedReanalysisTask(
+	if run.Status != db.ChunkReanalysisStatusQueued {
+		return nil
+	}
+	if run.TaskID == "" {
+		candidate := uuid.NewString()
+		result := ctl.db.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).
+			Where("id = ? AND task_id = ''", run.ID).Update("task_id", candidate)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected > 0 {
+			run.TaskID = candidate
+		} else {
+			var row struct {
+				TaskID       string `gorm:"column:task_id"`
+				Status       string `gorm:"column:status"`
+				QueueBackend string `gorm:"column:queue_backend"`
+			}
+			if err := ctl.db.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).
+				Select("task_id", "status", "queue_backend").
+				Where("id = ?", run.ID).Take(&row).Error; err != nil {
+				return err
+			}
+			run.TaskID = row.TaskID
+			run.Status = row.Status
+			run.QueueBackend = row.QueueBackend
+		}
+		if run.Status != db.ChunkReanalysisStatusQueued {
+			return nil
+		}
+	}
+	return worker.DispatchChunkDebugReanalysis(
 		ctx,
-		&db.ChunkReanalysisRun{},
+		ctl.queueClient,
 		run.ID,
-		&run.Status,
-		&run.TaskID,
-		db.ChunkReanalysisStatusQueued,
-		worker.NewChunkDebugReanalysisTask,
+		run.TaskID,
+		run.QueueBackend,
 		chunkReanalysisTaskMaxTry,
 		chunkReanalysisTaskTimeout,
 	)
 }
 
 func (ctl *Controller) markReanalysisEnqueueFailed(ctx context.Context, runID uint) {
-	ctl.markQueuedReanalysisEnqueueFailed(
-		ctx,
-		&db.ChunkReanalysisRun{},
-		runID,
-		"QUEUED",
-		db.ChunkReanalysisStatusFailed,
-		"The re-analysis task could not be queued.",
-	)
+	now := time.Now().UTC()
+	_ = ctl.db.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).
+		Where("id = ? AND status = ?", runID, db.ChunkReanalysisStatusQueued).
+		Updates(map[string]any{
+			"status":        db.ChunkReanalysisStatusFailed,
+			"safe_error":    "The re-analysis task could not be queued.",
+			"next_check_at": nil,
+			"completed_at":  now,
+			"updated_at":    now,
+		}).Error
 }
 
 func isChunkReanalysisUniqueConflict(err error) bool {

@@ -534,7 +534,7 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			Expect(rec.Code).To(Equal(http.StatusInternalServerError), rec.Body.String())
 			var result RecoverySweepResult
 			Expect(json.Unmarshal(rec.Body.Bytes(), &result)).To(Succeed())
-			Expect(result.FailedDomains).To(Equal([]string{"sensor", "recording_media", "enrichment", "hardsub", "injury", "legacy_redis"}))
+			Expect(result.FailedDomains).To(Equal([]string{"sensor", "recording_media", "enrichment", "hardsub", "injury", "chunk_debug_reanalysis", "legacy_redis"}))
 		})
 	})
 

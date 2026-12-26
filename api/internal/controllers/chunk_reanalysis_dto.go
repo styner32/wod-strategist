@@ -54,8 +54,9 @@ type ChunkReanalysisRunResponse struct {
 	ID             uint                               `json:"id"`
 	SessionID      string                             `json:"session_id"`
 	ChunkID        uint                               `json:"chunk_id"`
-	TaskID         string                             `json:"task_id,omitempty"`
-	Status         string                             `json:"status"`
+	TaskID           string                             `json:"task_id,omitempty"`
+	ExecutionBackend string                             `json:"execution_backend,omitempty"`
+	Status           string                             `json:"status"`
 	SourceKind     string                             `json:"source_kind,omitempty"`
 	MediaStartSecs *float64                           `json:"media_start_secs,omitempty"`
 	MediaEndSecs   *float64                           `json:"media_end_secs,omitempty"`

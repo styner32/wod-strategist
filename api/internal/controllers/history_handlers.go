@@ -635,6 +635,31 @@ func writeSessionProcessingConflict(c *gin.Context, err error) bool {
 	return true
 }
 
+// canEnqueueTaskType reports whether new manual runs for taskType can be enqueued
+// through either Cloud Tasks (with its dedicated queue path) or Redis fallback.
+func (ctl *Controller) canEnqueueTaskType(taskType string) bool {
+	if ctl.queueClient == nil {
+		return false
+	}
+	if worker.RoutesToCloudTasks(ctl.queueClient, taskType) {
+		return worker.RoutesToCloudTasksWithQueue(ctl.queueClient, taskType)
+	}
+	return !worker.RedisQueueDisabled(ctl.queueClient)
+}
+
+// requireTaskQueue checks Cloud Tasks readiness when taskType is enabled on Cloud Tasks,
+// or delegates to requireRedisQueue (409 FEATURE_PAUSED) when falling back to Redis.
+func (ctl *Controller) requireTaskQueue(c *gin.Context, taskType, pausedMsg string) bool {
+	if worker.RoutesToCloudTasks(ctl.queueClient, taskType) {
+		if !worker.RoutesToCloudTasksWithQueue(ctl.queueClient, taskType) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task queue unavailable"})
+			return false
+		}
+		return true
+	}
+	return ctl.requireRedisQueue(c, pausedMsg)
+}
+
 // requireRedisQueue rejects legacy Redis-only creation endpoints with a
 // non-retryable 409 FEATURE_PAUSED when the API runs without Redis fallback.
 // Call only after auth, ownership, and session archive/cancellation checks,
