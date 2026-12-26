@@ -29,7 +29,7 @@ func SelectPrepareAnalysisBackend(mergedBytes int64, queue QueueClient, jobEnabl
 		}
 		return db.MergeBackendRedis
 	}
-	if router, _ := recordingBaseQueue(queue).(*RoutingQueueClient); router.RoutesToCloudTasks(TypePrepareAnalysisVideo) {
+	if RoutesToCloudTasks(queue, TypePrepareAnalysisVideo) {
 		return "cloud_tasks"
 	}
 	return db.MergeBackendRedis

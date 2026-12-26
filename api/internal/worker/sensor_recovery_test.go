@@ -62,7 +62,9 @@ var _ = Describe("SensorRecovery", func() {
 		service, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		// Inspect persisted tasks even after the producer flag has been rolled back.
-		router := worker.NewRoutingQueueClient(mockQueue, service, worker.CloudTasksConfig{SensorQueuePath: queue})
+		router := worker.NewRoutingQueueClient(mockQueue, service, worker.CloudTasksConfig{
+			QueuePaths: map[string]string{worker.TypeSensorTelemetry: queue},
+		})
 		mgr := worker.NewSensorRecoveryManager(dbConn, router, zap.NewNop())
 
 		if state == db.SensorStatePending {

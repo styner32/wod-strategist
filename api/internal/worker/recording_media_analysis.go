@@ -66,8 +66,7 @@ func freshRecordingAnalysis(run db.RecordingMediaRun) bool {
 // Commit the initial cloud handoff before making the remote request. A second
 // coordinator with a stale snapshot cannot switch owners or issue another task.
 func (w *Worker) dispatchInitialRecordingAnalysis(ctx context.Context, p VideoAnalysisPayload, run db.RecordingMediaRun, prep db.AnalysisVideoPreparation) error {
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	cloud := freshRecordingAnalysis(run) && router.RoutesToCloudTasks(TypeVideoAnalysis)
+	cloud := freshRecordingAnalysis(run) && RoutesToCloudTasks(w.QueueClient, TypeVideoAnalysis)
 	if cloud {
 		run.State = recordingCloudAnalysisState
 	}

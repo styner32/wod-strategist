@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
@@ -27,8 +28,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const TypeAnalysisEnrichment = "analysis:enrichment"
-const TypeAnalysisSummary = "analysis:summary"
+const TypeAnalysisEnrichment = config.CloudTasksTaskAnalysisEnrichment
+const TypeAnalysisSummary = config.CloudTasksTaskAnalysisSummary
 const enrichmentTaskTimeout = 12 * time.Minute
 const enrichmentPromptVersion = "highlight-observation-v4"
 const maxEnrichmentCleanupAttempts = 5
@@ -291,8 +292,7 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 					Resolution:       "LOW",
 					PromptVersion:    enrichmentPromptVersion,
 				}
-				router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-				if router.RoutesToCloudTasks(TypeAnalysisEnrichment) {
+				if RoutesToCloudTasks(w.QueueClient, TypeAnalysisEnrichment) {
 					b.CloudDispatch = &agenticCloudDispatch{}
 				}
 				for _, h := range highlights {

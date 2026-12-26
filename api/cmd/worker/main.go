@@ -125,7 +125,9 @@ func runWorker(cfg config.Worker) error {
 	}
 
 	// The worker also reconciles sensor and hardsub deliveries after rollback.
-	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksSensorQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
+	if cfg.RequiresCloudTasksDispatch() ||
+		cfg.CloudTasksQueuePaths[worker.TypeSensorTelemetry] != "" ||
+		cfg.CloudTasksQueuePaths[worker.TypeGenerateHardSub] != "" {
 		queueClient = worker.NewCloudTasksRouter(clientCtx, fallbackQueue, cfg.Common, logger.Log)
 	}
 

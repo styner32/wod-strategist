@@ -80,7 +80,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 
 		routing := NewRoutingQueueClient(queue, ctService, CloudTasksConfig{
 			EnabledTypes:   []string{TypeActivityReview},
-			QueuePath:      testQueuePath,
+			QueuePaths:     map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:      testTargetURL,
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 			Logger:         zap.NewNop(),

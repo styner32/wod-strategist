@@ -135,7 +135,7 @@ func (w *Worker) prepareInjuryOutbox(tx *gorm.DB, p VideoAnalysisPayload, result
 			return saveInjuryProcessing(query, InjuryProcessing{})
 		}
 		backend := "redis"
-		if router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient); router.RoutesToCloudTasks(TypeInjuryAnalysis) {
+		if RoutesToCloudTasks(w.QueueClient, TypeInjuryAnalysis) {
 			backend = "cloud_tasks"
 		}
 		checkAt := time.Now().UTC().Add(injuryCheckDelay).Truncate(time.Microsecond)
@@ -226,7 +226,7 @@ func ResumeInjuryAnalysis(ctx context.Context, database *gorm.DB, queue QueueCli
 			return ErrInjuryNotApplicable
 		}
 		backend := "redis"
-		if router, _ := recordingBaseQueue(queue).(*RoutingQueueClient); router.RoutesToCloudTasks(TypeInjuryAnalysis) {
+		if RoutesToCloudTasks(queue, TypeInjuryAnalysis) {
 			backend = "cloud_tasks"
 		}
 		focus := existing.FocusTimestamps

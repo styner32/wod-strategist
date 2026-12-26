@@ -65,11 +65,13 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		w.QueueClient = NewRoutingQueueClient(redis, ctSvc, CloudTasksConfig{
-			EnabledTypes:           types,
-			CoordinateQueuePath:    coordQueue,
-			VideoAnalysisQueuePath: analysisQueue,
-			ChunkAnalysisQueuePath: chunkAIQueue,
-			TargetURL:              "https://worker.run.app/tasks",
+			EnabledTypes: types,
+			QueuePaths: map[string]string{
+				TypeCoordinateRecordingMedia: coordQueue,
+				TypeVideoAnalysis:            analysisQueue,
+				TypeChunkAnalysisWithSession: chunkAIQueue,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 	}
 
@@ -184,8 +186,12 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		DeferCleanup(func() { w.QueueClient, w.QueueInspector = oldQueue, oldInspector })
 		w.QueueInspector = nil
 		w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:        []string{TypeCoordinateRecordingMedia, TypeVideoAnalysis, TypeChunkAnalysisWithSession},
-			CoordinateQueuePath: coordQueue, VideoAnalysisQueuePath: analysisQueue, ChunkAnalysisQueuePath: chunkAIQueue,
+			EnabledTypes: []string{TypeCoordinateRecordingMedia, TypeVideoAnalysis, TypeChunkAnalysisWithSession},
+			QueuePaths: map[string]string{
+				TypeCoordinateRecordingMedia: coordQueue,
+				TypeVideoAnalysis:            analysisQueue,
+				TypeChunkAnalysisWithSession: chunkAIQueue,
+			},
 			TargetURL: "https://worker.run.app/tasks",
 		})
 		run, chunk, _ := newSealedRun("READY_FOR_ANALYSIS", true)
@@ -586,7 +592,9 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(w.DB.Model(&run).UpdateColumn("coordinate_check_at", time.Now().UTC().Add(-time.Second)).Error).To(Succeed())
 		taskID := sanitizeCloudTaskID(recordingCoordinateTaskID(run.ID, 0, 1))
 		svc := stalledCloudTaskLookup("/v2/" + coordQueue + "/tasks/" + taskID)
-		w.QueueClient = NewRoutingQueueClient(redis, svc, CloudTasksConfig{CoordinateQueuePath: coordQueue})
+		w.QueueClient = NewRoutingQueueClient(redis, svc, CloudTasksConfig{
+			QueuePaths: map[string]string{TypeCoordinateRecordingMedia: coordQueue},
+		})
 		return run.ID
 	}
 

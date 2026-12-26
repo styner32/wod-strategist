@@ -101,9 +101,8 @@ func reserveHardSub(tx *gorm.DB, queue QueueClient, p *HardSubPayload) (bool, er
 		p.RunID = existing.RunID
 		return false, nil
 	}
-	router, _ := recordingBaseQueue(queue).(*RoutingQueueClient)
 	backend := "redis"
-	if router.RoutesToCloudTasks(TypeGenerateHardSub) {
+	if RoutesToCloudTasks(queue, TypeGenerateHardSub) {
 		backend = "cloud_tasks"
 	}
 	p.RunID = "hardsub-" + uuid.NewString()

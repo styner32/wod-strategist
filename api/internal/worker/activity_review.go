@@ -23,7 +23,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const TypeActivityReview = "activity:review"
+const TypeActivityReview = config.CloudTasksTaskActivityReview
 
 var errActivityReviewEnqueueFailed = errors.New("activity review enqueue failed")
 
@@ -66,14 +66,6 @@ func NewActivityReviewTask(payload ActivityReviewPayload, maxRetry int) (*asynq.
 		maxRetry = 0
 	}
 	return asynq.NewTask(TypeActivityReview, data, asynq.MaxRetry(maxRetry), asynq.Timeout(activity.ReviewTaskTimeout), asynq.Retention(24*time.Hour)), nil
-}
-
-func (w *Worker) routesActivityReviewToCloudTasks() bool {
-	if w == nil || w.QueueClient == nil {
-		return false
-	}
-	rq, ok := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	return ok && rq.RoutesToCloudTasks(TypeActivityReview)
 }
 
 func (w *Worker) activityRows(ctx context.Context, profileID uint, sessionID string) ([]db.ChunkAnalysisResult, error) {
@@ -308,7 +300,7 @@ func (w *Worker) enqueueActivityReview(ctx context.Context, p VideoAnalysisPaylo
 		enqueueErr = errors.New("queue client is nil")
 	} else {
 		maxRetry := 2
-		if w.routesActivityReviewToCloudTasks() {
+		if RoutesToCloudTasks(w.QueueClient, TypeActivityReview) {
 			maxRetry = 0
 		}
 		task, taskErr := NewActivityReviewTask(payload, maxRetry)

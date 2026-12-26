@@ -19,8 +19,7 @@ const recordingCloudCheckDelay = 2 * time.Minute
 func (w *Worker) recordingPollStage(state string) string {
 	switch state {
 	case "ANALYZING", recordingCloudAnalysisState:
-		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-		if router.RoutesToCloudTasks(TypeRecordingPass2Poll) {
+		if RoutesToCloudTasks(w.QueueClient, TypeRecordingPass2Poll) {
 			return recordingCloudPollState
 		}
 	case recordingCloudPollState, recordingCloudSubmitState, recordingCloudSubmitCloudPollState:
@@ -32,13 +31,11 @@ func (w *Worker) recordingPollStage(state string) string {
 func (w *Worker) nextRecordingStage(run db.RecordingMediaRun, next string) string {
 	switch next {
 	case recordingSegmentsState:
-		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-		if router.RoutesToCloudTasks(TypeRecordingPass2Segment) {
+		if RoutesToCloudTasks(w.QueueClient, TypeRecordingPass2Segment) {
 			return recordingCloudSegmentsState
 		}
 	case recordingFinalizeState:
-		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-		if router.RoutesToCloudTasks(TypeRecordingFinalize) {
+		if RoutesToCloudTasks(w.QueueClient, TypeRecordingFinalize) {
 			return recordingCloudFinalizeState
 		}
 	case recordingPass2State:

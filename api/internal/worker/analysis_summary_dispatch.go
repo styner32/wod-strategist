@@ -19,8 +19,7 @@ func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *
 		Status: "pending", RunID: uuid.NewString(), Fingerprint: fingerprint,
 		Stage: stage, UpdatedAt: now, Result: last, LastSuccess: last,
 	}
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	if router.RoutesToCloudTasks(TypeAnalysisSummary) {
+	if RoutesToCloudTasks(w.QueueClient, TypeAnalysisSummary) {
 		s.CloudTaskID = "summary-" + s.RunID
 	}
 	return s

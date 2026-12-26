@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"go.uber.org/zap"
@@ -24,9 +25,9 @@ import (
 const (
 	LegacyRecordingPass2QueueName      = "video:pass2"
 	RecordingPass2QueueName            = "video:stages"
-	TypeRecordingPass2Poll             = "video:pass2_poll"
-	TypeRecordingPass2Segment          = "video:pass2_segment"
-	TypeRecordingFinalize              = "video:finalize"
+	TypeRecordingPass2Poll             = config.CloudTasksTaskPass2Poll
+	TypeRecordingPass2Segment          = config.CloudTasksTaskPass2Segment
+	TypeRecordingFinalize              = config.CloudTasksTaskFinalize
 	recordingLegacyBatchState          = "PASS2_BATCH"
 	recordingCloudAnalysisState        = "CLOUD_ANALYZING"
 	recordingCloudSubmitRedisPollState = "CLOUD_SUBMIT_REDIS_POLL"
@@ -41,10 +42,10 @@ const (
 	recordingCloudFinalizeState        = "CLOUD_FINALIZING"
 	RecordingChunkQueueName            = "media:chunk"
 	RecordingSessionQueueName          = "media:session"
-	TypePrepareRecordingChunk          = "media:prepare_chunk"
-	TypeCoordinateRecordingMedia       = "media:coordinate"
+	TypePrepareRecordingChunk          = config.CloudTasksTaskPrepareChunk
+	TypeCoordinateRecordingMedia       = config.CloudTasksTaskCoordinate
 	TypeMergeRecordingMedia            = "media:merge"
-	TypePrepareAnalysisVideo           = "media:prepare_analysis"
+	TypePrepareAnalysisVideo           = config.CloudTasksTaskPrepareAnalysis
 	recordingConcatRecipe              = "concat-v1"
 	RecordingAnalysisPreset            = "h264-720w30-crf28-aac64-v1"
 	recordingMediaLeaseDuration        = 2 * time.Minute

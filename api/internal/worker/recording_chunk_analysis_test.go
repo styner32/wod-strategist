@@ -46,9 +46,9 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: rt}))
 		Expect(err).NotTo(HaveOccurred())
 		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			EnabledTypes:           types,
-			ChunkAnalysisQueuePath: queuePath,
-			TargetURL:              "https://worker.run.app/tasks",
+			EnabledTypes: types,
+			QueuePaths:   map[string]string{TypeChunkAnalysisWithSession: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 	}
 

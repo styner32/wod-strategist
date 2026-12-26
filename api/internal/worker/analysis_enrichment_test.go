@@ -157,7 +157,11 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		service, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		w.QueueClient = NewRoutingQueueClient(queue, service, CloudTasksConfig{
-			EnabledTypes: types, SummaryQueuePath: summaryPath, EnrichmentQueuePath: agenticPath,
+			EnabledTypes: types,
+			QueuePaths: map[string]string{
+				TypeAnalysisSummary:    summaryPath,
+				TypeAnalysisEnrichment: agenticPath,
+			},
 			TargetURL: "https://worker.run.app/tasks",
 		})
 	}

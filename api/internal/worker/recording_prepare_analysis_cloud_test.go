@@ -44,12 +44,14 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: ctTransport}))
 		Expect(err).NotTo(HaveOccurred())
 		return NewRoutingQueueClient(redisQueue, svc, CloudTasksConfig{
-			EnabledTypes:             enabled,
-			PrepareAnalysisQueuePath: testPrepareAnalysisQueueName,
-			CoordinateQueuePath:      testPrepareCoordQueueName,
-			ChunkAnalysisQueuePath:   testPrepareAIQueueName,
-			TargetURL:                "https://worker.run.app/tasks",
-			ServiceAccount:           "run-sa@test.iam.gserviceaccount.com",
+			EnabledTypes: enabled,
+			QueuePaths: map[string]string{
+				TypePrepareAnalysisVideo:     testPrepareAnalysisQueueName,
+				TypeCoordinateRecordingMedia: testPrepareCoordQueueName,
+				TypeChunkAnalysisWithSession: testPrepareAIQueueName,
+			},
+			TargetURL:      "https://worker.run.app/tasks",
+			ServiceAccount: "run-sa@test.iam.gserviceaccount.com",
 		})
 	}
 
@@ -259,7 +261,9 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		p := recordingMediaTask{RunID: run.ID, PreparationID: prep.ID, DispatchVersion: prep.DispatchVersion}
 		taskID := sanitizeCloudTaskID(recordingMediaTaskID(TypePrepareAnalysisVideo, p))
 		svc := stalledCloudTaskLookup(testPrepareAnalysisQueuePath + "/" + taskID)
-		w.QueueClient = NewRoutingQueueClient(redisQueue, svc, CloudTasksConfig{PrepareAnalysisQueuePath: testPrepareAnalysisQueueName})
+		w.QueueClient = NewRoutingQueueClient(redisQueue, svc, CloudTasksConfig{
+			QueuePaths: map[string]string{TypePrepareAnalysisVideo: testPrepareAnalysisQueueName},
+		})
 
 		Expect(w.recoverCloudPrepareAnalysis(ctx)).To(Succeed())
 

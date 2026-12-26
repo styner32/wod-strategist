@@ -75,23 +75,10 @@ type Common struct {
 	GCSBucketName            string
 	AppEnv                   string
 
-	CloudTasksEnabledTypes             []string // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
-	CloudTasksQueuePath                string   // CLOUD_TASKS_QUEUE_PATH — projects/<project>/locations/<location>/queues/<queue>
-	CloudTasksSensorQueuePath          string   // CLOUD_TASKS_SENSOR_QUEUE_PATH — dedicated sensor:telemetry queue
-	CloudTasksSummaryQueuePath         string   // CLOUD_TASKS_SUMMARY_QUEUE_PATH — dedicated analysis:summary queue
-	CloudTasksEnrichmentQueuePath      string   // CLOUD_TASKS_ENRICHMENT_QUEUE_PATH — dedicated analysis:enrichment queue
-	CloudTasksHardSubQueuePath         string   // CLOUD_TASKS_HARDSUB_QUEUE_PATH — dedicated hardsub:generate queue
-	CloudTasksInjuryAnalysisQueuePath  string   // CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH — dedicated injury:analysis queue
-	CloudTasksPrepareChunkQueuePath    string   // CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH — dedicated media:prepare_chunk queue
-	CloudTasksPrepareAnalysisQueuePath string   // CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH — dedicated media:prepare_analysis queue
-	CloudTasksPass2PollQueuePath       string   // CLOUD_TASKS_PASS2_POLL_QUEUE_PATH — dedicated video:pass2_poll queue
-	CloudTasksPass2SegmentQueuePath    string   // CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH — dedicated video:pass2_segment queue
-	CloudTasksFinalizeQueuePath        string   // CLOUD_TASKS_FINALIZE_QUEUE_PATH — dedicated video:finalize queue
-	CloudTasksVideoAnalysisQueuePath   string   // CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH — recording v1 analysis and batch submission
-	CloudTasksChunkAnalysisQueuePath   string   // CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH — recording v1 live chunk analysis
-	CloudTasksCoordinateQueuePath      string   // CLOUD_TASKS_COORDINATE_QUEUE_PATH — recording v1 coordination
-	CloudTasksTargetURL                string   // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
-	CloudTasksServiceAccount           string   // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
+	CloudTasksEnabledTypes   []string          // CLOUD_TASKS_ENABLED_TYPES — comma-separated task types routed to Cloud Tasks (e.g. "activity:review")
+	CloudTasksQueuePaths     map[string]string // Task type to queue path, including disabled producers with outstanding deliveries.
+	CloudTasksTargetURL      string            // CLOUD_TASKS_TARGET_URL — HTTP endpoint receiving Cloud Tasks dispatches
+	CloudTasksServiceAccount string            // CLOUD_TASKS_SERVICE_ACCOUNT — service account email for Cloud Tasks OIDC token
 }
 
 type Server struct {
@@ -683,40 +670,49 @@ func validateOpenAIFrameGridReasoningEffort(effort string) error {
 	return nil
 }
 
+// CloudTaskQueue describes the dedicated queue for one Cloud Tasks producer.
+type CloudTaskQueue struct {
+	TaskType string
+	EnvName  string
+
+	lookupOnlyOnRollback bool // Existing deliveries only need lookup once the producer is disabled.
+}
+
+// CloudTaskQueues keeps validation and startup logging in a stable order.
+func CloudTaskQueues() []CloudTaskQueue {
+	return []CloudTaskQueue{
+		{TaskType: CloudTasksTaskActivityReview, EnvName: "CLOUD_TASKS_QUEUE_PATH", lookupOnlyOnRollback: true},
+		{TaskType: CloudTasksTaskSensorTelemetry, EnvName: "CLOUD_TASKS_SENSOR_QUEUE_PATH", lookupOnlyOnRollback: true},
+		{TaskType: CloudTasksTaskAnalysisSummary, EnvName: "CLOUD_TASKS_SUMMARY_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskAnalysisEnrichment, EnvName: "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskGenerateHardSub, EnvName: "CLOUD_TASKS_HARDSUB_QUEUE_PATH", lookupOnlyOnRollback: true},
+		{TaskType: CloudTasksTaskInjuryAnalysis, EnvName: "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskPrepareChunk, EnvName: "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskPrepareAnalysis, EnvName: "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskPass2Poll, EnvName: "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskPass2Segment, EnvName: "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskFinalize, EnvName: "CLOUD_TASKS_FINALIZE_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskVideoAnalysis, EnvName: "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskChunkAnalysis, EnvName: "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"},
+		{TaskType: CloudTasksTaskCoordinate, EnvName: "CLOUD_TASKS_COORDINATE_QUEUE_PATH"},
+	}
+}
+
 func loadCloudTasksConfig(cfg *Common) error {
-	enabledTypes, err := parseCloudTasksEnabledTypes(os.Getenv("CLOUD_TASKS_ENABLED_TYPES"))
-	cfg.CloudTasksEnabledTypes = enabledTypes
-	cfg.CloudTasksQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_QUEUE_PATH"))
-	cfg.CloudTasksSensorQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_SENSOR_QUEUE_PATH"))
-	cfg.CloudTasksSummaryQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_SUMMARY_QUEUE_PATH"))
-	cfg.CloudTasksEnrichmentQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH"))
-	cfg.CloudTasksHardSubQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_HARDSUB_QUEUE_PATH"))
-	cfg.CloudTasksInjuryAnalysisQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH"))
-	cfg.CloudTasksPrepareChunkQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH"))
-	cfg.CloudTasksPrepareAnalysisQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH"))
-	cfg.CloudTasksPass2PollQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH"))
-	cfg.CloudTasksPass2SegmentQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH"))
-	cfg.CloudTasksFinalizeQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_FINALIZE_QUEUE_PATH"))
-	cfg.CloudTasksVideoAnalysisQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH"))
-	cfg.CloudTasksChunkAnalysisQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH"))
-	cfg.CloudTasksCoordinateQueuePath = strings.TrimSpace(os.Getenv("CLOUD_TASKS_COORDINATE_QUEUE_PATH"))
+	queues := CloudTaskQueues()
+	supported := make([]string, 0, len(queues))
+	cfg.CloudTasksQueuePaths = make(map[string]string, len(queues))
+	for _, queue := range queues {
+		supported = append(supported, queue.TaskType)
+		if path := strings.TrimSpace(os.Getenv(queue.EnvName)); path != "" {
+			cfg.CloudTasksQueuePaths[queue.TaskType] = path
+		}
+	}
 	cfg.CloudTasksTargetURL = strings.TrimSpace(os.Getenv("CLOUD_TASKS_TARGET_URL"))
 	cfg.CloudTasksServiceAccount = strings.TrimSpace(os.Getenv("CLOUD_TASKS_SERVICE_ACCOUNT"))
+	enabled, err := parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", os.Getenv("CLOUD_TASKS_ENABLED_TYPES"), nil, supported)
+	cfg.CloudTasksEnabledTypes = enabled
 	return err
-}
-
-var allCloudTasksTypes = []string{
-	CloudTasksTaskActivityReview, CloudTasksTaskSensorTelemetry,
-	CloudTasksTaskAnalysisSummary, CloudTasksTaskAnalysisEnrichment,
-	CloudTasksTaskGenerateHardSub, CloudTasksTaskInjuryAnalysis, CloudTasksTaskPrepareChunk,
-	CloudTasksTaskPrepareAnalysis,
-	CloudTasksTaskPass2Poll, CloudTasksTaskPass2Segment,
-	CloudTasksTaskFinalize, CloudTasksTaskVideoAnalysis,
-	CloudTasksTaskChunkAnalysis, CloudTasksTaskCoordinate,
-}
-
-func parseCloudTasksEnabledTypes(raw string) ([]string, error) {
-	return parseTaskListEnv("CLOUD_TASKS_ENABLED_TYPES", raw, []string{}, allCloudTasksTypes)
 }
 
 func validateZeroRedisCloudTasks(cfg Common) error {
@@ -724,9 +720,9 @@ func validateZeroRedisCloudTasks(cfg Common) error {
 		return nil
 	}
 	var missing []string
-	for _, taskType := range allCloudTasksTypes {
-		if !slices.Contains(cfg.CloudTasksEnabledTypes, taskType) {
-			missing = append(missing, taskType)
+	for _, queue := range CloudTaskQueues() {
+		if !slices.Contains(cfg.CloudTasksEnabledTypes, queue.TaskType) {
+			missing = append(missing, queue.TaskType)
 		}
 	}
 	if len(missing) > 0 {
@@ -820,47 +816,34 @@ func parseWorkerMode(raw string) (string, error) {
 // RequiresCloudTasksDispatch includes queues whose reserved runs can publish
 // follow-up tasks even after their producer flag is disabled.
 func (cfg Common) RequiresCloudTasksDispatch() bool {
-	return len(cfg.CloudTasksEnabledTypes) > 0 || cfg.CloudTasksSummaryQueuePath != "" ||
-		cfg.CloudTasksEnrichmentQueuePath != "" || cfg.CloudTasksPrepareChunkQueuePath != "" ||
-		cfg.CloudTasksPrepareAnalysisQueuePath != "" ||
-		cfg.CloudTasksPass2PollQueuePath != "" || cfg.CloudTasksPass2SegmentQueuePath != "" ||
-		cfg.CloudTasksFinalizeQueuePath != "" || cfg.CloudTasksVideoAnalysisQueuePath != "" ||
-		cfg.CloudTasksChunkAnalysisQueuePath != "" || cfg.CloudTasksCoordinateQueuePath != "" ||
-		cfg.CloudTasksInjuryAnalysisQueuePath != ""
+	if len(cfg.CloudTasksEnabledTypes) > 0 {
+		return true
+	}
+	for _, queue := range CloudTaskQueues() {
+		if !queue.lookupOnlyOnRollback && cfg.CloudTasksQueuePaths[queue.TaskType] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCloudTasksConfig(cfg Common, httpWorker bool) error {
-	queues := []struct{ taskType, envName, path string }{
-		{CloudTasksTaskActivityReview, "CLOUD_TASKS_QUEUE_PATH", cfg.CloudTasksQueuePath},
-		{CloudTasksTaskSensorTelemetry, "CLOUD_TASKS_SENSOR_QUEUE_PATH", cfg.CloudTasksSensorQueuePath},
-		{CloudTasksTaskAnalysisSummary, "CLOUD_TASKS_SUMMARY_QUEUE_PATH", cfg.CloudTasksSummaryQueuePath},
-		{CloudTasksTaskAnalysisEnrichment, "CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", cfg.CloudTasksEnrichmentQueuePath},
-		{CloudTasksTaskGenerateHardSub, "CLOUD_TASKS_HARDSUB_QUEUE_PATH", cfg.CloudTasksHardSubQueuePath},
-		{CloudTasksTaskInjuryAnalysis, "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", cfg.CloudTasksInjuryAnalysisQueuePath},
-		{CloudTasksTaskPrepareChunk, "CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", cfg.CloudTasksPrepareChunkQueuePath},
-		{CloudTasksTaskPrepareAnalysis, "CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", cfg.CloudTasksPrepareAnalysisQueuePath},
-		{CloudTasksTaskPass2Poll, "CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", cfg.CloudTasksPass2PollQueuePath},
-		{CloudTasksTaskPass2Segment, "CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", cfg.CloudTasksPass2SegmentQueuePath},
-		{CloudTasksTaskFinalize, "CLOUD_TASKS_FINALIZE_QUEUE_PATH", cfg.CloudTasksFinalizeQueuePath},
-		{CloudTasksTaskVideoAnalysis, "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", cfg.CloudTasksVideoAnalysisQueuePath},
-		{CloudTasksTaskChunkAnalysis, "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", cfg.CloudTasksChunkAnalysisQueuePath},
-		{CloudTasksTaskCoordinate, "CLOUD_TASKS_COORDINATE_QUEUE_PATH", cfg.CloudTasksCoordinateQueuePath},
-	}
-	seen := make(map[string]string, len(queues))
-	for _, queue := range queues {
-		if queue.path == "" {
-			if slices.Contains(cfg.CloudTasksEnabledTypes, queue.taskType) {
-				return fmt.Errorf("%s is required when %s is enabled", queue.envName, queue.taskType)
+	seen := make(map[string]string, len(cfg.CloudTasksQueuePaths))
+	for _, queue := range CloudTaskQueues() {
+		path := cfg.CloudTasksQueuePaths[queue.TaskType]
+		if path == "" {
+			if slices.Contains(cfg.CloudTasksEnabledTypes, queue.TaskType) {
+				return fmt.Errorf("%s is required when %s is enabled", queue.EnvName, queue.TaskType)
 			}
 			continue
 		}
-		if err := validateCloudTasksQueuePath(queue.envName, queue.path); err != nil {
+		if err := validateCloudTasksQueuePath(queue.EnvName, path); err != nil {
 			return err
 		}
-		if previous, ok := seen[queue.path]; ok {
-			return fmt.Errorf("%s must use a separate queue from %s", queue.envName, previous)
+		if previous, ok := seen[path]; ok {
+			return fmt.Errorf("%s must use a separate queue from %s", queue.EnvName, previous)
 		}
-		seen[queue.path] = queue.envName
+		seen[path] = queue.EnvName
 	}
 	if cfg.RequiresCloudTasksDispatch() {
 		if cfg.CloudTasksServiceAccount == "" {

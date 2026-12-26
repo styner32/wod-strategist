@@ -255,7 +255,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 		redisQueue = &fakeResumeQueueClient{}
 		routing := worker.NewRoutingQueueClient(redisQueue, ctService, worker.CloudTasksConfig{
 			EnabledTypes:   []string{worker.TypeActivityReview},
-			QueuePath:      testQueuePath,
+			QueuePaths:     map[string]string{worker.TypeActivityReview: testQueuePath},
 			TargetURL:      testTargetURL,
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 		})
@@ -455,7 +455,9 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{}`))
 			})
-			routing := worker.NewRoutingQueueClient(nil, service, worker.CloudTasksConfig{QueuePath: testQueuePath})
+			routing := worker.NewRoutingQueueClient(nil, service, worker.CloudTasksConfig{
+				QueuePaths: map[string]string{worker.TypeActivityReview: testQueuePath},
+			})
 			router := newTestRouterWithAuthService(controllers.Config{QueueClient: routing})
 			post := request(router, http.MethodPost, "activity-review/resume")
 			Expect(post.Code).To(Equal(http.StatusConflict), post.Body.String())

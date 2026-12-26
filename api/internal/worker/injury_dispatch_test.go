@@ -39,9 +39,9 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 
 	route := func(types ...string) {
 		w.QueueClient = NewRoutingQueueClient(&redis, service, CloudTasksConfig{
-			EnabledTypes:            types,
-			InjuryAnalysisQueuePath: queuePath,
-			TargetURL:               "https://worker.run.app/tasks",
+			EnabledTypes: types,
+			QueuePaths:   map[string]string{TypeInjuryAnalysis: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 	}
 	BeforeAll(func() {
@@ -425,7 +425,9 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
 		Expect(load().Status).To(Equal(status))
 		w.QueueClient = NewRoutingQueueClient(nil, service, CloudTasksConfig{
-			EnabledTypes: []string{TypeInjuryAnalysis}, InjuryAnalysisQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+			EnabledTypes: []string{TypeInjuryAnalysis},
+			QueuePaths:   map[string]string{TypeInjuryAnalysis: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
 		failed := load()

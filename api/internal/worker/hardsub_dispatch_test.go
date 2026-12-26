@@ -39,7 +39,9 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 
 	route := func(types ...string) {
 		w.QueueClient = NewRoutingQueueClient(&redis, service, CloudTasksConfig{
-			EnabledTypes: types, HardSubQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+			EnabledTypes: types,
+			QueuePaths:   map[string]string{TypeGenerateHardSub: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 	}
 	BeforeAll(func() {
@@ -306,7 +308,9 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(load().Status).To(Equal(status))
 
 		w.QueueClient = NewRoutingQueueClient(nil, service, CloudTasksConfig{
-			EnabledTypes: []string{TypeGenerateHardSub}, HardSubQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+			EnabledTypes: []string{TypeGenerateHardSub},
+			QueuePaths:   map[string]string{TypeGenerateHardSub: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 		Expect(w.recoverHardSubs(ctx)).To(Succeed())
 		failed := load()

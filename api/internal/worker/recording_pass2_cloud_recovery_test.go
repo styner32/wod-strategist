@@ -37,10 +37,12 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:analysis, vid
 		DeferCleanup(redis.Close)
 		// Producer routing is disabled after rollback. Existing deliveries still belong to Cloud Tasks.
 		router := NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			VideoAnalysisQueuePath: analysisQueuePath,
-			Pass2PollQueuePath:     queuePath,
-			FinalizeQueuePath:      finalizeQueuePath,
-			TargetURL:              "https://worker.run.app/tasks",
+			QueuePaths: map[string]string{
+				TypeVideoAnalysis:      analysisQueuePath,
+				TypeRecordingPass2Poll: queuePath,
+				TypeRecordingFinalize:  finalizeQueuePath,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 		w = NewWorker(ensureWorkerTestDB(), nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
 		w.QueueInspector = testhelpers.NewQueueInspector()

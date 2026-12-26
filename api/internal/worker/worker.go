@@ -29,13 +29,13 @@ import (
 )
 
 const (
-	TypeVideoAnalysis            = "video:analysis"
-	TypeChunkAnalysisWithSession = "chunk:analysis-with-session"
-	TypeInjuryAnalysis           = "injury:analysis"
+	TypeVideoAnalysis            = config.CloudTasksTaskVideoAnalysis
+	TypeChunkAnalysisWithSession = config.CloudTasksTaskChunkAnalysis
+	TypeInjuryAnalysis           = config.CloudTasksTaskInjuryAnalysis
 	TypeGenerateHighlight        = "highlight:generate"
 	TypeVerifyHighlights         = "highlight:verify"
-	TypeGenerateHardSub          = "hardsub:generate"
-	TypeSensorTelemetry          = "sensor:telemetry"
+	TypeGenerateHardSub          = config.CloudTasksTaskGenerateHardSub
+	TypeSensorTelemetry          = config.CloudTasksTaskSensorTelemetry
 	SensorQueueName              = "sensor"
 	WorkoutTypeWOD               = "wod"
 	WorkoutTypeWarmup            = "warmup"

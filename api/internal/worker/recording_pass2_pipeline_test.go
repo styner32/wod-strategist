@@ -240,9 +240,14 @@ var _ = Describe("HandleVideoAnalysisTask (recording Pass 2 polling)", Ordered, 
 				_, _ = rw.Write([]byte("{}"))
 			})
 			w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-				VideoAnalysisQueuePath: analysisPath, Pass2PollQueuePath: queuePath,
-				Pass2SegmentQueuePath: segmentPath, FinalizeQueuePath: finalizePath, EnabledTypes: types,
-				TargetURL: "https://worker.run.app/tasks", ServiceAccount: "worker@example.com",
+				QueuePaths: map[string]string{
+					TypeVideoAnalysis:         analysisPath,
+					TypeRecordingPass2Poll:    queuePath,
+					TypeRecordingPass2Segment: segmentPath,
+					TypeRecordingFinalize:     finalizePath,
+				},
+				EnabledTypes: types,
+				TargetURL:    "https://worker.run.app/tasks", ServiceAccount: "worker@example.com",
 			})
 		}
 

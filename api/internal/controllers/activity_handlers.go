@@ -464,7 +464,7 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 	}
 
 	maxRetry := 2
-	if rq, ok := ctl.queueClient.(*worker.RoutingQueueClient); ok && rq.RoutesToCloudTasks(worker.TypeActivityReview) {
+	if worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeActivityReview) {
 		maxRetry = 0
 	}
 	task, err := worker.NewActivityReviewTask(payload, maxRetry)

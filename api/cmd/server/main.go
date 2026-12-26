@@ -81,7 +81,9 @@ func main() {
 		logger.Log.Info("Starting API without Redis (Cloud Tasks only)")
 	}
 	// The API also reconciles activity review and hardsub deliveries after rollback.
-	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
+	if cfg.RequiresCloudTasksDispatch() ||
+		cfg.CloudTasksQueuePaths[worker.TypeActivityReview] != "" ||
+		cfg.CloudTasksQueuePaths[worker.TypeGenerateHardSub] != "" {
 		queueClient = worker.NewCloudTasksRouter(context.Background(), fallbackQueue, cfg.Common, logger.Log)
 	}
 

@@ -40,13 +40,15 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 
 	newRouter := func(targetURL string) *RoutingQueueClient {
 		return NewRoutingQueueClient(nil, service, CloudTasksConfig{
-			EnabledTypes:            []string{TypeCoordinateRecordingMedia},
-			SensorQueuePath:         sensorQueue,
-			SummaryQueuePath:        summaryQueue,
-			HardSubQueuePath:        hardSubQueue,
-			CoordinateQueuePath:     coordQueue,
-			InjuryAnalysisQueuePath: injuryQueue,
-			TargetURL:               targetURL,
+			EnabledTypes: []string{TypeCoordinateRecordingMedia},
+			QueuePaths: map[string]string{
+				TypeSensorTelemetry:          sensorQueue,
+				TypeAnalysisSummary:          summaryQueue,
+				TypeGenerateHardSub:          hardSubQueue,
+				TypeCoordinateRecordingMedia: coordQueue,
+				TypeInjuryAnalysis:           injuryQueue,
+			},
+			TargetURL: targetURL,
 		})
 	}
 
@@ -449,9 +451,11 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		}))
 		Expect(err).NotTo(HaveOccurred())
 		w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SummaryQueuePath:    summaryQueue,
-			EnrichmentQueuePath: agenticQueue,
-			TargetURL:           derivedTasksURL,
+			QueuePaths: map[string]string{
+				TypeAnalysisSummary:    summaryQueue,
+				TypeAnalysisEnrichment: agenticQueue,
+			},
+			TargetURL: derivedTasksURL,
 		})
 
 		_ = w.publishCloudSummary(canceledCtx, summaryRow.SessionID, summary)
@@ -495,7 +499,9 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 				}),
 			}))
 			Expect(err).NotTo(HaveOccurred())
-			w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{SensorQueuePath: sensorQueue})
+			w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+				QueuePaths: map[string]string{TypeSensorTelemetry: sensorQueue},
+			})
 		})
 
 		It("keeps time for later domains after the sensor budget is exhausted", func() {
@@ -557,7 +563,9 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			}),
 		}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(nil, slowSvc, CloudTasksConfig{HardSubQueuePath: hardSubQueue})
+		w.QueueClient = NewRoutingQueueClient(nil, slowSvc, CloudTasksConfig{
+			QueuePaths: map[string]string{TypeGenerateHardSub: hardSubQueue},
+		})
 		handler := w.NewHTTPTaskHandler()
 
 		var wg sync.WaitGroup

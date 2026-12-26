@@ -52,25 +52,12 @@ type CloudTasksTaskEnvelope struct {
 
 // CloudTasksConfig configures selective routing of asynq tasks to Google Cloud Tasks.
 type CloudTasksConfig struct {
-	EnabledTypes             []string
-	QueuePath                string
-	SensorQueuePath          string
-	SummaryQueuePath         string
-	EnrichmentQueuePath      string
-	HardSubQueuePath         string
-	InjuryAnalysisQueuePath  string
-	PrepareChunkQueuePath    string
-	PrepareAnalysisQueuePath string
-	Pass2PollQueuePath       string
-	Pass2SegmentQueuePath    string
-	FinalizeQueuePath        string
-	VideoAnalysisQueuePath   string
-	ChunkAnalysisQueuePath   string
-	CoordinateQueuePath      string
-	TargetURL                string
-	ServiceAccount           string
-	Logger                   *zap.Logger
-	EnqueueTimeout           time.Duration
+	EnabledTypes   []string
+	QueuePaths     map[string]string
+	TargetURL      string
+	ServiceAccount string
+	Logger         *zap.Logger
+	EnqueueTimeout time.Duration
 }
 
 // RoutingQueueClient selectively dispatches configured task types to Google Cloud Tasks
@@ -97,42 +84,21 @@ func NewCloudTasksRouter(ctx context.Context, fallback QueueClient, cfg config.C
 	if err != nil {
 		log.Error("Failed to create Cloud Tasks client; Cloud Tasks-enabled tasks will fail explicitly", zap.Error(err))
 	}
-	log.Info("Cloud Tasks routing configured",
+	fields := []zap.Field{
 		zap.Strings("enabled_types", cfg.CloudTasksEnabledTypes),
-		zap.String("queue_path", cfg.CloudTasksQueuePath),
-		zap.String("sensor_queue_path", cfg.CloudTasksSensorQueuePath),
-		zap.String("summary_queue_path", cfg.CloudTasksSummaryQueuePath),
-		zap.String("enrichment_queue_path", cfg.CloudTasksEnrichmentQueuePath),
-		zap.String("hardsub_queue_path", cfg.CloudTasksHardSubQueuePath),
-		zap.String("injury_analysis_queue_path", cfg.CloudTasksInjuryAnalysisQueuePath),
-		zap.String("prepare_chunk_queue_path", cfg.CloudTasksPrepareChunkQueuePath),
-		zap.String("prepare_analysis_queue_path", cfg.CloudTasksPrepareAnalysisQueuePath),
-		zap.String("pass2_poll_queue_path", cfg.CloudTasksPass2PollQueuePath),
-		zap.String("pass2_segment_queue_path", cfg.CloudTasksPass2SegmentQueuePath),
-		zap.String("finalize_queue_path", cfg.CloudTasksFinalizeQueuePath),
-		zap.String("video_analysis_queue_path", cfg.CloudTasksVideoAnalysisQueuePath),
-		zap.String("chunk_analysis_queue_path", cfg.CloudTasksChunkAnalysisQueuePath),
-		zap.String("coordinate_queue_path", cfg.CloudTasksCoordinateQueuePath),
-		zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""))
+		zap.Bool("has_target_url", cfg.CloudTasksTargetURL != ""),
+	}
+	for _, queue := range config.CloudTaskQueues() {
+		key := strings.ToLower(strings.TrimPrefix(queue.EnvName, "CLOUD_TASKS_"))
+		fields = append(fields, zap.String(key, cfg.CloudTasksQueuePaths[queue.TaskType]))
+	}
+	log.Info("Cloud Tasks routing configured", fields...)
 	return NewRoutingQueueClient(fallback, service, CloudTasksConfig{
-		EnabledTypes:             cfg.CloudTasksEnabledTypes,
-		QueuePath:                cfg.CloudTasksQueuePath,
-		SensorQueuePath:          cfg.CloudTasksSensorQueuePath,
-		SummaryQueuePath:         cfg.CloudTasksSummaryQueuePath,
-		EnrichmentQueuePath:      cfg.CloudTasksEnrichmentQueuePath,
-		HardSubQueuePath:         cfg.CloudTasksHardSubQueuePath,
-		InjuryAnalysisQueuePath:  cfg.CloudTasksInjuryAnalysisQueuePath,
-		PrepareChunkQueuePath:    cfg.CloudTasksPrepareChunkQueuePath,
-		PrepareAnalysisQueuePath: cfg.CloudTasksPrepareAnalysisQueuePath,
-		Pass2PollQueuePath:       cfg.CloudTasksPass2PollQueuePath,
-		Pass2SegmentQueuePath:    cfg.CloudTasksPass2SegmentQueuePath,
-		FinalizeQueuePath:        cfg.CloudTasksFinalizeQueuePath,
-		VideoAnalysisQueuePath:   cfg.CloudTasksVideoAnalysisQueuePath,
-		ChunkAnalysisQueuePath:   cfg.CloudTasksChunkAnalysisQueuePath,
-		CoordinateQueuePath:      cfg.CloudTasksCoordinateQueuePath,
-		TargetURL:                cfg.CloudTasksTargetURL,
-		ServiceAccount:           cfg.CloudTasksServiceAccount,
-		Logger:                   log,
+		EnabledTypes:   cfg.CloudTasksEnabledTypes,
+		QueuePaths:     cfg.CloudTasksQueuePaths,
+		TargetURL:      cfg.CloudTasksTargetURL,
+		ServiceAccount: cfg.CloudTasksServiceAccount,
+		Logger:         log,
 	})
 }
 
@@ -156,26 +122,16 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 		enqueueTimeout = defaultCloudTasksEnqueueTimeout
 	}
 
+	queuePaths := make(map[string]string, len(cfg.QueuePaths))
+	for taskType, path := range cfg.QueuePaths {
+		queuePaths[taskType] = strings.TrimSpace(path)
+	}
+
 	return &RoutingQueueClient{
-		fallback:     fallback,
-		tasksService: tasksService,
-		enabledTypes: enabled,
-		queuePaths: map[string]string{
-			TypeActivityReview:           strings.TrimSpace(cfg.QueuePath),
-			TypeSensorTelemetry:          strings.TrimSpace(cfg.SensorQueuePath),
-			TypeAnalysisSummary:          strings.TrimSpace(cfg.SummaryQueuePath),
-			TypeAnalysisEnrichment:       strings.TrimSpace(cfg.EnrichmentQueuePath),
-			TypeGenerateHardSub:          strings.TrimSpace(cfg.HardSubQueuePath),
-			TypeInjuryAnalysis:           strings.TrimSpace(cfg.InjuryAnalysisQueuePath),
-			TypePrepareRecordingChunk:    strings.TrimSpace(cfg.PrepareChunkQueuePath),
-			TypePrepareAnalysisVideo:     strings.TrimSpace(cfg.PrepareAnalysisQueuePath),
-			TypeRecordingPass2Poll:       strings.TrimSpace(cfg.Pass2PollQueuePath),
-			TypeRecordingPass2Segment:    strings.TrimSpace(cfg.Pass2SegmentQueuePath),
-			TypeRecordingFinalize:        strings.TrimSpace(cfg.FinalizeQueuePath),
-			TypeVideoAnalysis:            strings.TrimSpace(cfg.VideoAnalysisQueuePath),
-			TypeChunkAnalysisWithSession: strings.TrimSpace(cfg.ChunkAnalysisQueuePath),
-			TypeCoordinateRecordingMedia: strings.TrimSpace(cfg.CoordinateQueuePath),
-		},
+		fallback:       fallback,
+		tasksService:   tasksService,
+		enabledTypes:   enabled,
+		queuePaths:     queuePaths,
 		targetURL:      strings.TrimSpace(cfg.TargetURL),
 		serviceAccount: strings.TrimSpace(cfg.ServiceAccount),
 		enqueueTimeout: enqueueTimeout,
@@ -185,10 +141,13 @@ func NewRoutingQueueClient(fallback QueueClient, tasksService *cloudtasks.Servic
 
 // RoutesToCloudTasks reports whether taskType is configured to route through Cloud Tasks.
 func (r *RoutingQueueClient) RoutesToCloudTasks(taskType string) bool {
-	if r == nil {
-		return false
-	}
-	return r.isEnabled(taskType)
+	return r != nil && r.enabledTypes[strings.ToLower(strings.TrimSpace(taskType))]
+}
+
+// RoutesToCloudTasks reports whether the underlying routing queue routes taskType to Cloud Tasks.
+func RoutesToCloudTasks(queue QueueClient, taskType string) bool {
+	router, ok := recordingBaseQueue(queue).(*RoutingQueueClient)
+	return ok && router.RoutesToCloudTasks(taskType)
 }
 
 // HasCloudTasksQueue reports whether this task type has a queue to drain after rollback.
@@ -274,7 +233,7 @@ func (r *RoutingQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*a
 	if r == nil {
 		return nil, errors.New("routing queue client is nil")
 	}
-	if task == nil || !r.isEnabled(task.Type()) {
+	if task == nil || !r.RoutesToCloudTasks(task.Type()) {
 		// Redis summaries use TypeAnalysisEnrichment. Only HTTP accepts TypeAnalysisSummary.
 		if task != nil && task.Type() == TypeAnalysisSummary {
 			return nil, ErrCloudTasksConfigIncomplete
@@ -439,10 +398,6 @@ func IsUncertainEnqueueError(err error) bool {
 	return strings.Contains(msg, "deadline exceeded") ||
 		strings.Contains(msg, "timeout") ||
 		strings.Contains(msg, "unexpected eof")
-}
-
-func (r *RoutingQueueClient) isEnabled(taskType string) bool {
-	return r.enabledTypes[strings.ToLower(strings.TrimSpace(taskType))]
 }
 
 func (r *RoutingQueueClient) enqueueFallback(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {

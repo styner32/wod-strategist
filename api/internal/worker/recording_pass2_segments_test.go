@@ -100,7 +100,8 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 			DeferCleanup(func() { w = original })
 			// Existing cloud plans must drain with routing disabled and no Redis inspector.
 			router := NewRoutingQueueClient(w.QueueClient, service, CloudTasksConfig{
-				Pass2SegmentQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+				QueuePaths: map[string]string{TypeRecordingPass2Segment: queuePath},
+				TargetURL:  "https://worker.run.app/tasks",
 			})
 			w = NewWorker(conn, nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
 			run.State = recordingCloudSegmentsState

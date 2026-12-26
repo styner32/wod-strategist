@@ -60,9 +60,13 @@ func (f *recordingMediaFixture) useChunkQueue(enabled ...string) {
 	redis := testhelpers.NewQueueClient()
 	DeferCleanup(redis.Close)
 	queue := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
-		EnabledTypes: enabled, PrepareChunkQueuePath: chunkQueuePath,
-		PrepareAnalysisQueuePath: prepareAnalysisQueuePath,
-		ChunkAnalysisQueuePath:   chunkAIQueuePath, CoordinateQueuePath: coordinateQueuePath,
+		EnabledTypes: enabled,
+		QueuePaths: map[string]string{
+			worker.TypePrepareRecordingChunk:    chunkQueuePath,
+			worker.TypePrepareAnalysisVideo:     prepareAnalysisQueuePath,
+			worker.TypeChunkAnalysisWithSession: chunkAIQueuePath,
+			worker.TypeCoordinateRecordingMedia: coordinateQueuePath,
+		},
 		TargetURL: "https://worker.run.app/tasks",
 	})
 	f.router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, BucketName: "test-bucket", QueueClient: queue})

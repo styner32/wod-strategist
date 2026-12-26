@@ -196,14 +196,16 @@ var _ = Describe("RoutingQueueClient", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:          []string{taskType},
-			QueuePath:             testQueuePath,
-			SensorQueuePath:       sensorQueue,
-			SummaryQueuePath:      summaryQueue,
-			PrepareChunkQueuePath: prepareChunkQueue,
-			Pass2PollQueuePath:    pass2PollQueue,
-			FinalizeQueuePath:     finalizeQueue,
-			TargetURL:             "https://worker.run.app/tasks",
+			EnabledTypes: []string{taskType},
+			QueuePaths: map[string]string{
+				TypeActivityReview:        testQueuePath,
+				TypeSensorTelemetry:       sensorQueue,
+				TypeAnalysisSummary:       summaryQueue,
+				TypePrepareRecordingChunk: prepareChunkQueue,
+				TypeRecordingPass2Poll:    pass2PollQueue,
+				TypeRecordingFinalize:     finalizeQueue,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 		task := asynq.NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
 		_, err = client.Enqueue(task, asynq.TaskID(taskID))
@@ -234,16 +236,18 @@ var _ = Describe("RoutingQueueClient", func() {
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			PrepareAnalysisQueuePath: prepareAnalysisQueue,
-			Pass2PollQueuePath:       pass2PollQueue,
-			Pass2SegmentQueuePath:    pass2SegmentQueue,
-			FinalizeQueuePath:        finalizeQueue,
-			VideoAnalysisQueuePath:   videoAnalysisQueue,
-			ChunkAnalysisQueuePath:   chunkAnalysisQueue,
-			CoordinateQueuePath:      coordinateQueue,
-			InjuryAnalysisQueuePath:  injuryQueue,
-			TargetURL:                "https://worker.run.app/tasks",
-			ServiceAccount:           "run-sa@my-proj.iam.gserviceaccount.com",
+			QueuePaths: map[string]string{
+				TypePrepareAnalysisVideo:     prepareAnalysisQueue,
+				TypeRecordingPass2Poll:       pass2PollQueue,
+				TypeRecordingPass2Segment:    pass2SegmentQueue,
+				TypeRecordingFinalize:        finalizeQueue,
+				TypeVideoAnalysis:            videoAnalysisQueue,
+				TypeChunkAnalysisWithSession: chunkAnalysisQueue,
+				TypeCoordinateRecordingMedia: coordinateQueue,
+				TypeInjuryAnalysis:           injuryQueue,
+			},
+			TargetURL:      "https://worker.run.app/tasks",
+			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 		})
 		Expect(client.RoutesToCloudTasks(taskType)).To(BeFalse())
 		task := asynq.NewTask(taskType, recordingJSON(payload))
@@ -281,13 +285,15 @@ var _ = Describe("RoutingQueueClient", func() {
 	DescribeTable("keeps generic analysis and segment enqueues on Asynq when recording routing is enabled", func(kind string, payload any, timeout time.Duration) {
 		redis := &stubQueueClient{}
 		client := NewRoutingQueueClient(redis, nil, CloudTasksConfig{
-			EnabledTypes:             []string{kind},
-			PrepareAnalysisQueuePath: prepareAnalysisQueue,
-			VideoAnalysisQueuePath:   videoAnalysisQueue,
-			ChunkAnalysisQueuePath:   chunkAnalysisQueue,
-			Pass2SegmentQueuePath:    pass2SegmentQueue,
-			CoordinateQueuePath:      coordinateQueue,
-			InjuryAnalysisQueuePath:  injuryQueue,
+			EnabledTypes: []string{kind},
+			QueuePaths: map[string]string{
+				TypePrepareAnalysisVideo:     prepareAnalysisQueue,
+				TypeVideoAnalysis:            videoAnalysisQueue,
+				TypeChunkAnalysisWithSession: chunkAnalysisQueue,
+				TypeRecordingPass2Segment:    pass2SegmentQueue,
+				TypeCoordinateRecordingMedia: coordinateQueue,
+				TypeInjuryAnalysis:           injuryQueue,
+			},
 		})
 		Expect(client.RoutesToCloudTasks(kind)).To(BeTrue())
 		task := asynq.NewTask(kind, recordingJSON(payload), asynq.Timeout(timeout))
@@ -308,7 +314,9 @@ var _ = Describe("RoutingQueueClient", func() {
 
 	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
 		fallback := &stubQueueClient{}
-		client := NewRoutingQueueClient(fallback, nil, CloudTasksConfig{SummaryQueuePath: summaryQueue})
+		client := NewRoutingQueueClient(fallback, nil, CloudTasksConfig{
+			QueuePaths: map[string]string{TypeAnalysisSummary: summaryQueue},
+		})
 		_, err := client.Enqueue(asynq.NewTask(TypeAnalysisSummary, []byte(`{}`)))
 		Expect(err).To(MatchError(ErrCloudTasksConfigIncomplete))
 		Expect(fallback.tasks).To(BeEmpty())
@@ -330,7 +338,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		fallback := &stubQueueClient{}
 		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
 			EnabledTypes:   []string{TypeActivityReview},
-			QueuePath:      testQueuePath,
+			QueuePaths:     map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:      "https://worker-http.run.app/tasks",
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 		})
@@ -365,7 +373,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		fallback := &stubQueueClient{}
 		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
 			EnabledTypes:   []string{TypeActivityReview},
-			QueuePath:      testQueuePath,
+			QueuePaths:     map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:      "https://worker-http-abc.a.run.app/tasks",
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 			Logger:         zap.NewNop(),
@@ -427,7 +435,7 @@ var _ = Describe("RoutingQueueClient", func() {
 
 		client := NewRoutingQueueClient(&stubQueueClient{}, svc, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
-			QueuePath:    testQueuePath,
+			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:    "https://worker-http.run.app/tasks",
 		})
 
@@ -450,7 +458,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		fallback := &stubQueueClient{}
 		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
-			QueuePath:    testQueuePath,
+			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:    "https://worker-http.run.app/tasks",
 		})
 
@@ -469,7 +477,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		fallback := &stubQueueClient{}
 		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
-			QueuePath:    testQueuePath,
+			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:    "https://worker-http.run.app/tasks",
 		})
 		Expect(client.RoutesToCloudTasks(TypeActivityReview)).To(BeTrue())
@@ -484,7 +492,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		incompleteFallback := &stubQueueClient{}
 		incompleteClient := NewRoutingQueueClient(incompleteFallback, nil, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
-			QueuePath:    testQueuePath,
+			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 		})
 		_, err = incompleteClient.Enqueue(task, asynq.TaskID("activity:1:s1"))
 		Expect(err).To(MatchError(ErrCloudTasksConfigIncomplete))
@@ -532,16 +540,18 @@ var _ = Describe("CloudTaskExists", func() {
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SensorQueuePath:          sensorQueue,
-			SummaryQueuePath:         summaryQueue,
-			PrepareChunkQueuePath:    prepareChunkQueue,
-			PrepareAnalysisQueuePath: prepareAnalysisQueue,
-			Pass2PollQueuePath:       pass2PollQueue,
-			Pass2SegmentQueuePath:    pass2SegmentQueue,
-			FinalizeQueuePath:        finalizeQueue,
-			VideoAnalysisQueuePath:   videoAnalysisQueue,
-			ChunkAnalysisQueuePath:   chunkAnalysisQueue,
-			InjuryAnalysisQueuePath:  injuryAnalysisQueue,
+			QueuePaths: map[string]string{
+				TypeSensorTelemetry:          sensorQueue,
+				TypeAnalysisSummary:          summaryQueue,
+				TypePrepareRecordingChunk:    prepareChunkQueue,
+				TypePrepareAnalysisVideo:     prepareAnalysisQueue,
+				TypeRecordingPass2Poll:       pass2PollQueue,
+				TypeRecordingPass2Segment:    pass2SegmentQueue,
+				TypeRecordingFinalize:        finalizeQueue,
+				TypeVideoAnalysis:            videoAnalysisQueue,
+				TypeChunkAnalysisWithSession: chunkAnalysisQueue,
+				TypeInjuryAnalysis:           injuryAnalysisQueue,
+			},
 		})
 		got, err := client.CloudTaskExists(context.Background(), taskType, taskID)
 		if code == http.StatusForbidden {
@@ -585,8 +595,8 @@ var _ = Describe("CloudTaskExists", func() {
 			_, _ = io.WriteString(rw, "{}")
 		})
 		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SensorQueuePath: sensorQueue,
-			EnqueueTimeout:  time.Second,
+			QueuePaths:     map[string]string{TypeSensorTelemetry: sensorQueue},
+			EnqueueTimeout: time.Second,
 		})
 		exists, err := client.CloudTaskExists(context.Background(), TypeSensorTelemetry, "sensor:1")
 		Expect(err).NotTo(HaveOccurred())
@@ -681,7 +691,7 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 	It("executes allowed tasks, injects retry and max_retry context, and derives empty RoutingQueueClient TargetURL from request host", func() {
 		routingClient := NewRoutingQueueClient(&stubQueueClient{}, nil, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
-			QueuePath:    "projects/p/locations/l/queues/q",
+			QueuePaths:   map[string]string{TypeActivityReview: "projects/p/locations/l/queues/q"},
 		})
 		Expect(routingClient.getTargetURL()).To(Equal(""))
 
@@ -726,7 +736,7 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 		fallback := &stubQueueClient{}
 		routingClient := NewRoutingQueueClient(fallback, nil, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
-			QueuePath:    "projects/p/locations/l/queues/q",
+			QueuePaths:   map[string]string{TypeActivityReview: "projects/p/locations/l/queues/q"},
 		})
 		w := &Worker{
 			QueueClient: routingClient,

@@ -24,6 +24,12 @@ func setEnv(name string, value string) {
 	Expect(os.Setenv(name, value)).To(Succeed())
 }
 
+func clearCloudTasksQueuePaths() {
+	for _, queue := range config.CloudTaskQueues() {
+		setEnv(queue.EnvName, "")
+	}
+}
+
 var _ = Describe("InitServer", func() {
 	BeforeEach(func() {
 		setEnv("DATABASE_URL", "postgresql://user:pass@localhost:5432/wod_dev?sslmode=disable")
@@ -270,21 +276,7 @@ var _ = Describe("InitServer", func() {
 	Context("CloudTasks", func() {
 		It("defaults Cloud Tasks routing to disabled and parses valid settings", func() {
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
-			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "")
+			clearCloudTasksQueuePaths()
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -300,7 +292,7 @@ var _ = Describe("InitServer", func() {
 			cfgCustom, err := config.InitServer()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgCustom.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskActivityReview}))
-			Expect(cfgCustom.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
+			Expect(cfgCustom.CloudTasksQueuePaths[config.CloudTasksTaskActivityReview]).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
 			Expect(cfgCustom.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfgCustom.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
 		})
@@ -315,7 +307,7 @@ var _ = Describe("InitServer", func() {
 			cfg, err := config.InitServer()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskSensorTelemetry}))
-			Expect(cfg.CloudTasksSensorQueuePath).To(Equal(sensorQueue))
+			Expect(cfg.CloudTasksQueuePaths[config.CloudTasksTaskSensorTelemetry]).To(Equal(sensorQueue))
 		})
 
 		It("enables only hard-sub generation with its dedicated queue", func() {
@@ -329,7 +321,7 @@ var _ = Describe("InitServer", func() {
 			cfg, err := config.InitServer()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskGenerateHardSub}))
-			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal(path))
+			Expect(cfg.CloudTasksQueuePaths[config.CloudTasksTaskGenerateHardSub]).To(Equal(path))
 		})
 
 		It("enables only recording chunk preparation with its dedicated queue", func() {
@@ -342,7 +334,7 @@ var _ = Describe("InitServer", func() {
 			cfg, err := config.InitServer()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskPrepareChunk}))
-			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(Equal(path))
+			Expect(cfg.CloudTasksQueuePaths[config.CloudTasksTaskPrepareChunk]).To(Equal(path))
 		})
 
 		DescribeTable("checks producer settings before accepting uploads", func(missing string) {
@@ -420,7 +412,26 @@ var _ = Describe("InitServer", func() {
 			cfg, err := config.InitServer()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfg.CloudTasksEnabledTypes).To(Equal([]string{config.CloudTasksTaskAnalysisEnrichment}))
-			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal(path))
+			Expect(cfg.CloudTasksQueuePaths[config.CloudTasksTaskAnalysisEnrichment]).To(Equal(path))
+		})
+
+		It("allows queue lookups without dispatch credentials after rollback", func() {
+			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
+			clearCloudTasksQueuePaths()
+			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/p/locations/l/queues/review")
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/p/locations/l/queues/sensor")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/p/locations/l/queues/hardsub")
+			setEnv("CLOUD_TASKS_TARGET_URL", "")
+			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
+
+			cfg, err := config.InitServer()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.RequiresCloudTasksDispatch()).To(BeFalse())
+			Expect(cfg.CloudTasksQueuePaths).To(Equal(map[string]string{
+				config.CloudTasksTaskActivityReview:  "projects/p/locations/l/queues/review",
+				config.CloudTasksTaskSensorTelemetry: "projects/p/locations/l/queues/sensor",
+				config.CloudTasksTaskGenerateHardSub: "projects/p/locations/l/queues/hardsub",
+			}))
 		})
 
 		It("requires OIDC to drain previously reserved summaries with only the summary queue configured", func() {
@@ -472,17 +483,7 @@ var _ = Describe("InitServer", func() {
 
 		DescribeTable("requires producer settings to drain recording deliveries after rollback", func(queue, missing string) {
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "none")
-			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "")
+			clearCloudTasksQueuePaths()
 			setEnv(queue, "projects/p/locations/l/queues/recording")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
@@ -1098,21 +1099,7 @@ var _ = Describe("InitWorker", func() {
 			setEnv("WORKER_MODE", "")
 			setEnv("PORT", "")
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", "")
-			setEnv("CLOUD_TASKS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", "")
-			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", "")
+			clearCloudTasksQueuePaths()
 			setEnv("CLOUD_TASKS_TARGET_URL", "")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "")
 
@@ -1121,17 +1108,7 @@ var _ = Describe("InitWorker", func() {
 			Expect(cfg.WorkerMode).To(Equal(config.WorkerModeAsynq))
 			Expect(cfg.Port).To(Equal("8080"))
 			Expect(cfg.CloudTasksEnabledTypes).To(BeEmpty())
-			Expect(cfg.CloudTasksQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksSummaryQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksEnrichmentQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksHardSubQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksPass2PollQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksPass2SegmentQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksFinalizeQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksVideoAnalysisQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksChunkAnalysisQueuePath).To(BeEmpty())
-			Expect(cfg.CloudTasksCoordinateQueuePath).To(BeEmpty())
+			Expect(cfg.CloudTasksQueuePaths).To(BeEmpty())
 			Expect(cfg.CloudTasksTargetURL).To(BeEmpty())
 			Expect(cfg.CloudTasksServiceAccount).To(BeEmpty())
 		})
@@ -1147,22 +1124,25 @@ var _ = Describe("InitWorker", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("parses HTTP mode and Cloud Tasks pilot settings", func() {
+		It("parses HTTP mode and keeps all queue paths across a routing rollback", func() {
 			setEnv("WORKER_MODE", " HTTP ")
 			setEnv("PORT", "9090")
 			setEnv("CLOUD_TASKS_ENABLED_TYPES", " ACTIVITY:REVIEW , activity:review , sensor:telemetry , analysis:summary , analysis:enrichment , HARDSUB:GENERATE , MEDIA:PREPARE_CHUNK , VIDEO:PASS2_POLL , VIDEO:PASS2_SEGMENT , VIDEO:FINALIZE , VIDEO:ANALYSIS , CHUNK:ANALYSIS-WITH-SESSION , MEDIA:COORDINATE ")
-			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/sensor")
-			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/summary")
-			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/enrichment")
-			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/hardsub")
-			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/prepare-chunk")
-			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/pass2-poll ")
-			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/pass2-segment ")
-			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/finalize ")
-			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/video-analysis ")
-			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/chunk-analysis ")
-			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", " projects/my-proj/locations/asia-northeast3/queues/media-coordinate ")
-			setEnv("CLOUD_TASKS_QUEUE_PATH", "projects/my-proj/locations/asia-northeast3/queues/activity-review")
+			const prefix = "projects/my-proj/locations/asia-northeast3/queues/"
+			setEnv("CLOUD_TASKS_SENSOR_QUEUE_PATH", prefix+"sensor")
+			setEnv("CLOUD_TASKS_SUMMARY_QUEUE_PATH", prefix+"summary")
+			setEnv("CLOUD_TASKS_ENRICHMENT_QUEUE_PATH", prefix+"enrichment")
+			setEnv("CLOUD_TASKS_HARDSUB_QUEUE_PATH", prefix+"hardsub")
+			setEnv("CLOUD_TASKS_PREPARE_CHUNK_QUEUE_PATH", prefix+"prepare-chunk")
+			setEnv("CLOUD_TASKS_PASS2_POLL_QUEUE_PATH", " "+prefix+"pass2-poll ")
+			setEnv("CLOUD_TASKS_PASS2_SEGMENT_QUEUE_PATH", " "+prefix+"pass2-segment ")
+			setEnv("CLOUD_TASKS_FINALIZE_QUEUE_PATH", " "+prefix+"finalize ")
+			setEnv("CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", " "+prefix+"video-analysis ")
+			setEnv("CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", " "+prefix+"chunk-analysis ")
+			setEnv("CLOUD_TASKS_COORDINATE_QUEUE_PATH", " "+prefix+"media-coordinate ")
+			setEnv("CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", prefix+"injury")
+			setEnv("CLOUD_TASKS_PREPARE_ANALYSIS_QUEUE_PATH", prefix+"prepare-analysis")
+			setEnv("CLOUD_TASKS_QUEUE_PATH", prefix+"activity-review")
 			setEnv("CLOUD_TASKS_TARGET_URL", "https://worker-http.run.app/tasks")
 			setEnv("CLOUD_TASKS_SERVICE_ACCOUNT", "run-sa@my-proj.iam.gserviceaccount.com")
 
@@ -1178,18 +1158,22 @@ var _ = Describe("InitWorker", func() {
 				config.CloudTasksTaskFinalize, config.CloudTasksTaskVideoAnalysis, config.CloudTasksTaskChunkAnalysis,
 				config.CloudTasksTaskCoordinate,
 			}))
-			Expect(cfg.CloudTasksSensorQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/sensor"))
-			Expect(cfg.CloudTasksSummaryQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/summary"))
-			Expect(cfg.CloudTasksEnrichmentQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/enrichment"))
-			Expect(cfg.CloudTasksHardSubQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/hardsub"))
-			Expect(cfg.CloudTasksPrepareChunkQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/prepare-chunk"))
-			Expect(cfg.CloudTasksPass2PollQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/pass2-poll"))
-			Expect(cfg.CloudTasksPass2SegmentQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/pass2-segment"))
-			Expect(cfg.CloudTasksFinalizeQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/finalize"))
-			Expect(cfg.CloudTasksVideoAnalysisQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/video-analysis"))
-			Expect(cfg.CloudTasksChunkAnalysisQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/chunk-analysis"))
-			Expect(cfg.CloudTasksCoordinateQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/media-coordinate"))
-			Expect(cfg.CloudTasksQueuePath).To(Equal("projects/my-proj/locations/asia-northeast3/queues/activity-review"))
+			Expect(cfg.CloudTasksQueuePaths).To(Equal(map[string]string{
+				config.CloudTasksTaskSensorTelemetry:    prefix + "sensor",
+				config.CloudTasksTaskAnalysisSummary:    prefix + "summary",
+				config.CloudTasksTaskAnalysisEnrichment: prefix + "enrichment",
+				config.CloudTasksTaskGenerateHardSub:    prefix + "hardsub",
+				config.CloudTasksTaskPrepareChunk:       prefix + "prepare-chunk",
+				config.CloudTasksTaskPass2Poll:          prefix + "pass2-poll",
+				config.CloudTasksTaskPass2Segment:       prefix + "pass2-segment",
+				config.CloudTasksTaskFinalize:           prefix + "finalize",
+				config.CloudTasksTaskVideoAnalysis:      prefix + "video-analysis",
+				config.CloudTasksTaskChunkAnalysis:      prefix + "chunk-analysis",
+				config.CloudTasksTaskCoordinate:         prefix + "media-coordinate",
+				config.CloudTasksTaskActivityReview:     prefix + "activity-review",
+				config.CloudTasksTaskInjuryAnalysis:     prefix + "injury",
+				config.CloudTasksTaskPrepareAnalysis:    prefix + "prepare-analysis",
+			}))
 			Expect(cfg.CloudTasksTargetURL).To(Equal("https://worker-http.run.app/tasks"))
 			Expect(cfg.CloudTasksServiceAccount).To(Equal("run-sa@my-proj.iam.gserviceaccount.com"))
 
@@ -1197,16 +1181,7 @@ var _ = Describe("InitWorker", func() {
 			cfgNone, err := config.InitWorker()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgNone.CloudTasksEnabledTypes).To(BeEmpty())
-			Expect(cfgNone.CloudTasksSummaryQueuePath).To(Equal(cfg.CloudTasksSummaryQueuePath))
-			Expect(cfgNone.CloudTasksEnrichmentQueuePath).To(Equal(cfg.CloudTasksEnrichmentQueuePath))
-			Expect(cfgNone.CloudTasksHardSubQueuePath).To(Equal(cfg.CloudTasksHardSubQueuePath))
-			Expect(cfgNone.CloudTasksPrepareChunkQueuePath).To(Equal(cfg.CloudTasksPrepareChunkQueuePath))
-			Expect(cfgNone.CloudTasksPass2PollQueuePath).To(Equal(cfg.CloudTasksPass2PollQueuePath))
-			Expect(cfgNone.CloudTasksPass2SegmentQueuePath).To(Equal(cfg.CloudTasksPass2SegmentQueuePath))
-			Expect(cfgNone.CloudTasksFinalizeQueuePath).To(Equal(cfg.CloudTasksFinalizeQueuePath))
-			Expect(cfgNone.CloudTasksVideoAnalysisQueuePath).To(Equal(cfg.CloudTasksVideoAnalysisQueuePath))
-			Expect(cfgNone.CloudTasksChunkAnalysisQueuePath).To(Equal(cfg.CloudTasksChunkAnalysisQueuePath))
-			Expect(cfgNone.CloudTasksCoordinateQueuePath).To(Equal(cfg.CloudTasksCoordinateQueuePath))
+			Expect(cfgNone.CloudTasksQueuePaths).To(Equal(cfg.CloudTasksQueuePaths))
 		})
 
 		DescribeTable("rejects invalid worker mode or Cloud Tasks settings",

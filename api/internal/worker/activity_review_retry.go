@@ -2047,7 +2047,7 @@ func (w *Worker) dispatchActivityReviewPoll(ctx context.Context, p activityRevie
 	if err := checkSessionWork(ctx); err != nil {
 		return err
 	}
-	cloudPoll := w.routesActivityReviewToCloudTasks()
+	cloudPoll := RoutesToCloudTasks(w.QueueClient, TypeActivityReview)
 	maxRetry := 2
 	if cloudPoll {
 		maxRetry = 0

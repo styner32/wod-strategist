@@ -44,9 +44,9 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: rt}))
 		Expect(err).NotTo(HaveOccurred())
 		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			EnabledTypes:          types,
-			PrepareChunkQueuePath: queuePath,
-			TargetURL:             "https://worker.run.app/tasks",
+			EnabledTypes: types,
+			QueuePaths:   map[string]string{TypePrepareRecordingChunk: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 	}
 
@@ -441,10 +441,12 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
 		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			EnabledTypes:          []string{TypePrepareRecordingChunk, TypeCoordinateRecordingMedia},
-			PrepareChunkQueuePath: queuePath,
-			CoordinateQueuePath:   coordQueue,
-			TargetURL:             "https://worker.run.app/tasks",
+			EnabledTypes: []string{TypePrepareRecordingChunk, TypeCoordinateRecordingMedia},
+			QueuePaths: map[string]string{
+				TypePrepareRecordingChunk:    queuePath,
+				TypeCoordinateRecordingMedia: coordQueue,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 
 		chunk2 := testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
@@ -455,11 +457,11 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		taskID2 := recordingMediaTaskID(TypePrepareRecordingChunk, payload2)
 
 		Expect(w.DB.Model(&run).Updates(map[string]any{
-			"state":                     "WAITING_PREPARATION",
-			"manifest_hash":             "sealed",
-			"manifest":                  recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}, {ChunkID: chunk2.ID, SourceGeneration: chunk2.SourceGeneration}}),
+			"state":                      "WAITING_PREPARATION",
+			"manifest_hash":              "sealed",
+			"manifest":                   recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}, {ChunkID: chunk2.ID, SourceGeneration: chunk2.SourceGeneration}}),
 			"coordinate_use_cloud_tasks": true,
-			"coordinate_dirty":          false,
+			"coordinate_dirty":           false,
 		}).Error).To(Succeed())
 
 		create(http.StatusOK)

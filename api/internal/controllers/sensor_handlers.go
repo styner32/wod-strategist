@@ -791,7 +791,7 @@ func (ctl *Controller) reserveSensorTask(tx *gorm.DB, row *db.AnalysisResult, pr
 	now := time.Now().UTC()
 	nextCheck := now
 	processing.CloudTaskID = ""
-	if routing, ok := ctl.queueClient.(*worker.RoutingQueueClient); ok && routing.RoutesToCloudTasks(worker.TypeSensorTelemetry) {
+	if worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeSensorTelemetry) {
 		processing.CloudTaskID = "sensor-" + uuid.NewString()
 		nextCheck = now.Add(worker.SensorCloudTaskCheckDelay)
 	}

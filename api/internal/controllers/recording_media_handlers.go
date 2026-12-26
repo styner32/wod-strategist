@@ -242,13 +242,12 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 		return nil, nil, fmt.Errorf("%w: a physical upload cannot represent multiple chunks", errRecordingMediaConflict)
 	}
 
-	router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
 	chunk = db.RecordingChunk{
 		RunID: run.ID, ProfileID: req.ProfileID, SessionID: req.SessionID,
 		ClientChunkID: req.ClientChunkID, CaptureOrder: req.CaptureOrder,
 		SourceURI: req.GCSURI, SourceObject: object, SourceGeneration: attrs.Generation, SourceBytes: attrs.Size,
 		CaptureStartSecs: req.StartSecs, CaptureEndSecs: req.EndSecs,
-		AIUseCloudTasks:   router.RoutesToCloudTasks(worker.TypeChunkAnalysisWithSession),
+		AIUseCloudTasks:   worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeChunkAnalysisWithSession),
 		AIDispatchVersion: 1,
 	}
 	if err := tx.Create(&chunk).Error; err != nil {
@@ -291,7 +290,7 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 	prep := db.ChunkMediaPreparation{
 		RunID: run.ID, ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration,
 		RecipeVersion: "concat-v1", ProfileKey: "native", State: "PENDING", NextAttemptAt: &now,
-		UseCloudTasks: router.RoutesToCloudTasks(worker.TypePrepareRecordingChunk),
+		UseCloudTasks: worker.RoutesToCloudTasks(ctl.queueClient, worker.TypePrepareRecordingChunk),
 	}
 	if err := tx.Create(&prep).Error; err != nil {
 		return nil, nil, err
@@ -602,8 +601,7 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 			return err
 		}
 		now := time.Now().UTC()
-		router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
-		coordinateCloud := router.RoutesToCloudTasks(worker.TypeCoordinateRecordingMedia)
+		coordinateCloud := worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeCoordinateRecordingMedia)
 		run.Manifest, run.ManifestHash, run.Payload, run.State, run.NextAttemptAt = db.JSONDocument(raw), hex.EncodeToString(digest[:]), db.JSONDocument(encoded), "WAITING_PREPARATION", &now
 		run.CoordinateUseCloudTasks, run.CoordinateDirty = coordinateCloud, coordinateCloud
 		if err := tx.Model(&run).Updates(map[string]any{
@@ -811,8 +809,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 // Preserve successful observations and artifact generations. New delivery
 // versions fence off queued Redis work and any earlier Cloud reservation.
 func resumeRecordingOnCloudTx(tx *gorm.DB, run *db.RecordingMediaRun, queue QueueClient, now time.Time) error {
-	router, _ := queue.(*worker.RoutingQueueClient)
-	if !router.RoutesToCloudTasks(worker.TypeCoordinateRecordingMedia) {
+	if !worker.RoutesToCloudTasks(queue, worker.TypeCoordinateRecordingMedia) {
 		return fmt.Errorf("%w: recording coordinator is unavailable", errRecordingMediaConflict)
 	}
 	updates := map[string]any{"coordinate_use_cloud_tasks": true}

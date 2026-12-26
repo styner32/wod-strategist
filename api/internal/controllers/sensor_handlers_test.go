@@ -483,9 +483,9 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-complete", Ordered, C
 		redis := testhelpers.NewQueueClient()
 		DeferCleanup(redis.Close)
 		routing := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
-			EnabledTypes:    []string{worker.TypeSensorTelemetry},
-			SensorQueuePath: queue,
-			TargetURL:       "https://worker-http.run.app/tasks",
+			EnabledTypes: []string{worker.TypeSensorTelemetry},
+			QueuePaths:   map[string]string{worker.TypeSensorTelemetry: queue},
+			TargetURL:    "https://worker-http.run.app/tasks",
 		})
 		router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, QueueClient: routing})
 	})
