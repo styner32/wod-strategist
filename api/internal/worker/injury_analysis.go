@@ -50,22 +50,6 @@ type InjuryAnalysisPayload struct {
 	GeminiMIMEType string `json:"gemini_mime_type,omitempty"`
 }
 
-func NewInjuryAnalysisTask(sessionID, filePath string, injuries []string, profileID uint, focusTimestamps string) (*asynq.Task, error) {
-	payload := InjuryAnalysisPayload{
-		SessionID:       sessionID,
-		FilePath:        filePath,
-		Injuries:        injuries,
-		ProfileID:       profileID,
-		FocusTimestamps: focusTimestamps,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return asynq.NewTask(TypeInjuryAnalysis, data), nil
-}
-
 func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) error {
 	var p InjuryAnalysisPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {

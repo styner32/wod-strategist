@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/hibiken/asynq"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -20,6 +22,26 @@ func recordingCleanupContext(ctx context.Context, timeout time.Duration) (contex
 		ctx = context.WithoutCancel(ctx)
 	}
 	return context.WithTimeout(ctx, timeout)
+}
+
+// Hardsub and injury runs use their run ID as the task ID. Always look up the
+// backend saved at reservation, even if routing has since changed.
+func (w *Worker) pendingRunTaskExists(ctx context.Context, backend, taskType, runID string) (bool, error) {
+	if backend == "cloud_tasks" {
+		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+		return router.CloudTaskExists(ctx, taskType, runID)
+	}
+	if w.QueueInspector == nil {
+		return false, fmt.Errorf("%s recovery requires a queue inspector", taskType)
+	}
+	info, err := w.QueueInspector.GetTaskInfo("default", runID)
+	if errors.Is(err, asynq.ErrTaskNotFound) || errors.Is(err, asynq.ErrQueueNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.State != asynq.TaskStateArchived && info.State != asynq.TaskStateCompleted, nil
 }
 
 // Read one page at a time and release its connection before doing any work.

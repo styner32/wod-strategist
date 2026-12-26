@@ -6,7 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 )
@@ -50,7 +49,7 @@ func (w *Worker) recoverHardSubs(ctx context.Context) error {
 			run.Status, run.SafeError = "failed", RedisQueueDisabledCode
 		case run.Status == "pending":
 			var exists bool
-			exists, lookupErr = w.hardSubTaskExists(ctx, run)
+			exists, lookupErr = w.pendingRunTaskExists(ctx, run.QueueBackend, TypeGenerateHardSub, run.RunID)
 			if lookupErr != nil {
 				w.logger.Warn("Hardsub task lookup failed", zap.String("run_id", run.RunID), zap.Error(lookupErr))
 			}
@@ -69,22 +68,4 @@ func (w *Worker) recoverHardSubs(ctx context.Context) error {
 			Where("hardsub_processing = ?", analysis.HardSubProcessing)
 		return errors.Join(lookupErr, saveHardSubProcessing(saveQuery, run))
 	})
-}
-
-func (w *Worker) hardSubTaskExists(ctx context.Context, run HardSubProcessing) (bool, error) {
-	if run.QueueBackend == "cloud_tasks" {
-		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-		return router.CloudTaskExists(ctx, TypeGenerateHardSub, run.RunID)
-	}
-	if w.QueueInspector == nil {
-		return false, errors.New("hardsub recovery requires a queue inspector")
-	}
-	info, err := w.QueueInspector.GetTaskInfo("default", run.RunID)
-	if errors.Is(err, asynq.ErrTaskNotFound) || errors.Is(err, asynq.ErrQueueNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return info.State != asynq.TaskStateArchived && info.State != asynq.TaskStateCompleted, nil
 }

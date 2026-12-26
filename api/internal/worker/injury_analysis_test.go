@@ -46,8 +46,22 @@ var _ = Describe("buildInjuryAnalysisPrompt", func() {
 	})
 })
 
-var _ = Describe("NewInjuryAnalysisTask", func() {
+// NewInjuryAnalysisTask builds a legacy delivery without a tracked run ID.
+func NewInjuryAnalysisTask(sessionID, filePath string, injuries []string, profileID uint, focusTimestamps string) (*asynq.Task, error) {
+	data, err := json.Marshal(InjuryAnalysisPayload{
+		SessionID:       sessionID,
+		FilePath:        filePath,
+		Injuries:        injuries,
+		ProfileID:       profileID,
+		FocusTimestamps: focusTimestamps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return asynq.NewTask(TypeInjuryAnalysis, data), nil
+}
 
+var _ = Describe("NewInjuryAnalysisTask", func() {
 	It("creates a task with the correct payload", func() {
 		timestamps := `[{"start":"1:00","end":"1:15","reason":"test"}]`
 		task, err := NewInjuryAnalysisTask(

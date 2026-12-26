@@ -6,7 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 )
@@ -51,7 +50,7 @@ func (w *Worker) recoverInjuryAnalyses(ctx context.Context) error {
 			run.Status, run.SafeError = "failed", RedisQueueDisabledCode
 		case run.Status == "pending":
 			var exists bool
-			exists, lookupErr = w.injuryTaskExists(ctx, run)
+			exists, lookupErr = w.pendingRunTaskExists(ctx, run.QueueBackend, TypeInjuryAnalysis, run.RunID)
 			if lookupErr != nil {
 				w.logger.Warn("Injury task lookup failed", zap.String("run_id", run.RunID), zap.Error(lookupErr))
 			}
@@ -72,22 +71,4 @@ func (w *Worker) recoverInjuryAnalyses(ctx context.Context) error {
 			Where("injury_processing = ?", analysis.InjuryProcessing)
 		return errors.Join(lookupErr, saveInjuryProcessing(saveQuery, run))
 	})
-}
-
-func (w *Worker) injuryTaskExists(ctx context.Context, run InjuryProcessing) (bool, error) {
-	if run.QueueBackend == "cloud_tasks" {
-		router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-		return router.CloudTaskExists(ctx, TypeInjuryAnalysis, run.RunID)
-	}
-	if w.QueueInspector == nil {
-		return false, errors.New("injury recovery requires a queue inspector")
-	}
-	info, err := w.QueueInspector.GetTaskInfo("default", run.RunID)
-	if errors.Is(err, asynq.ErrTaskNotFound) || errors.Is(err, asynq.ErrQueueNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return info.State != asynq.TaskStateArchived && info.State != asynq.TaskStateCompleted, nil
 }
