@@ -72,9 +72,8 @@ func saveHardSubProcessing(query *gorm.DB, state HardSubProcessing) error {
 }
 
 // ScheduleHardSub reserves manual requests under the same lock as automatic ones.
-func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, task *asynq.Task) (string, error) {
-	var p HardSubPayload
-	if task == nil || json.Unmarshal(task.Payload(), &p) != nil || p.SessionID == "" || p.ProfileID == 0 {
+func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, p HardSubPayload) (string, error) {
+	if p.SessionID == "" || p.ProfileID == 0 {
 		return "", errors.New("invalid hardsub request")
 	}
 	var created bool

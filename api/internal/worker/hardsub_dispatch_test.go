@@ -35,7 +35,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 	var service *cloudtasks.Service
 	var redis stubQueueClient
 	var profileID uint
-	var task *asynq.Task
+	var requestPayload HardSubPayload
 
 	route := func(types ...string) {
 		w.QueueClient = NewRoutingQueueClient(&redis, service, CloudTasksConfig{
@@ -62,9 +62,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 			ProfileID: profileID, SessionID: sid, Status: "COMPLETED", AnalysisType: db.AnalysisTypeWOD,
 			AvailableVideos: db.CommaStringArray{"merged"},
 		})
-		var err error
-		task, err = NewGenerateHardSubTask(sid, profileID, false)
-		Expect(err).NotTo(HaveOccurred())
+		requestPayload = HardSubPayload{SessionID: sid, ProfileID: profileID}
 	})
 	AfterEach(func() { Expect(transport.Verify()).To(Succeed()) })
 
@@ -129,7 +127,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		var wg sync.WaitGroup
 		for i := range ids {
 			wg.Go(func() {
-				ids[i], errs[i] = ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+				ids[i], errs[i] = ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 			})
 		}
 		wg.Wait()
@@ -152,7 +150,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		var before db.AnalysisResult
 		Expect(w.DB.Where("session_id = ?", sid).Take(&before).Error).To(Succeed())
 		Expect(load().RunID).To(BeEmpty())
-		firstID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		firstID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		run := load()
 		Expect(run.RunID).To(Equal(firstID))
@@ -160,7 +158,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(run.ExecutionBackend).To(BeEmpty())
 		body := delivery(run.RunID)
 		route()
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(id).To(Equal(run.RunID))
 		var envelope CloudTasksTaskEnvelope
@@ -197,7 +195,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 	It("acknowledges a recorded download failure and ignores a duplicate after manual retry", func() {
 		create(http.StatusOK)
 		addSubtitle()
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		body := delivery(id)
 		transport.New(testhelpers.GCSBaseURL).Get(fmt.Sprintf("/test-bucket/videos/%d/%s/merged.mp4", profileID, sid)).
@@ -212,7 +210,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(load()).To(Equal(failed))
 
 		create(http.StatusOK)
-		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(retryID).NotTo(Equal(id))
 		Expect(dispatch(body)).To(Equal(http.StatusOK))
@@ -226,7 +224,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 	It("acknowledges a publication failure when the analysis changes during upload", func() {
 		create(http.StatusOK)
 		media()
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		original := w.StorageClient
 		defer func() { w.StorageClient = original }()
@@ -255,14 +253,14 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 
 	It("exposes rejected submissions for a new manual attempt and ignores late deliveries", func() {
 		create(http.StatusForbidden)
-		_, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		_, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).To(HaveOccurred())
 		failed := load()
 		Expect(failed.Status).To(Equal("failed"))
 		Expect(failed.SafeError).To(Equal("ENQUEUE_FAILED"))
 		Expect(failed.ExecutionBackend).To(BeEmpty())
 		create(http.StatusOK)
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(id).NotTo(Equal(failed.RunID))
 		Expect(dispatch(delivery(failed.RunID))).To(Equal(http.StatusOK))
@@ -273,7 +271,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 
 	DescribeTable("reconciles ambiguous deliveries after rollback without resubmitting", func(status int, want string) {
 		create(http.StatusGatewayTimeout)
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		expire(id, "pending")
 		route()
@@ -296,7 +294,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 
 	DescribeTable("retires a Redis encode only after cutover and accepts one explicit Cloud retry", func(status string) {
 		route()
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		run := load()
 		run.Status = status
@@ -320,7 +318,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(transport.Requests()).To(BeEmpty())
 
 		create(http.StatusOK)
-		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(retryID).NotTo(Equal(id))
 		Expect(w.HandleGenerateHardSubTask(ctx, redis.tasks[0])).To(Succeed())
@@ -337,7 +335,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 
 	It("expires an interrupted encode without replaying it", func() {
 		create(http.StatusOK)
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		expire(id, "running")
 		Expect(w.recoverHardSubs(ctx)).To(Succeed())
@@ -349,7 +347,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 
 	It("accepts a Redis reservation only from Redis and marks empty subtitles as skipped", func() {
 		route()
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, task)
+		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(redis.tasks).To(HaveLen(1))
 		route(TypeGenerateHardSub)

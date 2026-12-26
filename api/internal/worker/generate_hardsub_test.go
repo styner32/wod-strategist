@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -146,8 +148,13 @@ var _ = Describe("HandleGenerateHardSubTask media integrity", func() {
 			"inlineData": map[string]any{"mimeType": "audio/L16;codec=pcm;rate=24000", "data": base64.StdEncoding.EncodeToString(make([]byte, 12000))},
 		}}}}}})
 		w := &Worker{DB: conn, StorageClient: storageClient, GeminiClient: client, BucketName: "test-bucket", logger: zap.NewNop()}
-		task, err := NewGenerateHardSubTask(sessionID, profile.ID, true)
+		data, err := json.Marshal(HardSubPayload{
+			SessionID: sessionID,
+			ProfileID: profile.ID,
+			EnableTTS: true,
+		})
 		Expect(err).NotTo(HaveOccurred())
+		task := asynq.NewTask(TypeGenerateHardSub, data)
 
 		Expect(w.HandleGenerateHardSubTask(context.Background(), task)).To(Succeed())
 		uploads := adjacentUploadedVideos(transport.Requests())

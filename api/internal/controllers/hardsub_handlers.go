@@ -106,14 +106,11 @@ func (ctl *Controller) GenerateHardSub(c *gin.Context) {
 		zap.String("session_id", req.SessionID),
 		zap.Uint("profile_id", req.ProfileID))
 
-	task, err := ctl.newGenerateHardSub(req.SessionID, req.ProfileID, req.EnableTTS)
-	if err != nil {
-		logger.Log.Error("failed to create hardsub task", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create task"})
-		return
-	}
-
-	runID, err := worker.ScheduleHardSub(c.Request.Context(), ctl.db, ctl.queueClient, task)
+	runID, err := worker.ScheduleHardSub(c.Request.Context(), ctl.db, ctl.queueClient, worker.HardSubPayload{
+		SessionID: req.SessionID,
+		ProfileID: req.ProfileID,
+		EnableTTS: req.EnableTTS,
+	})
 	if errors.Is(err, worker.ErrHardSubAnalysisNotReady) {
 		c.JSON(http.StatusConflict, gin.H{
 			"error":      "a completed WOD analysis is required to generate subtitles",

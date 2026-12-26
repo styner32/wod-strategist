@@ -12,7 +12,6 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/storage"
-	"github.com/wod-strategist/api/internal/worker"
 	"gorm.io/gorm"
 )
 
@@ -68,14 +67,6 @@ type TextParser interface {
 	ParseText(ctx context.Context, prompt string) (string, *gemini.TokenUsage, error)
 }
 
-type VideoAnalysisTaskFactory func(sessionID, filePath, workoutType string, movements []string, injuries []string, profileID uint, enableTTS bool, wodDescription string) (*asynq.Task, error)
-
-type HighlightTaskFactory func(sessionID string, profileID uint, maxDuration int) (*asynq.Task, error)
-
-type VerifyHighlightsTaskFactory func(sessionID string) (*asynq.Task, error)
-
-type HardSubTaskFactory func(sessionID string, profileID uint, enableTTS bool) (*asynq.Task, error)
-
 type Config struct {
 	EnableAgenticHighlights bool
 	DB                      *gorm.DB
@@ -88,10 +79,6 @@ type Config struct {
 	TextParser              TextParser  // optional — enables /strategies/pre-wod-advice
 	BucketName              string
 	GitCommit               string
-	NewVideoAnalysisTask    VideoAnalysisTaskFactory
-	NewGenerateHighlight    HighlightTaskFactory
-	NewVerifyHighlightsTask VerifyHighlightsTaskFactory
-	NewGenerateHardSub      HardSubTaskFactory
 	EnableChunkReanalysis   bool
 	EnableSessionReanalysis bool
 	RecognitionReviewModel  string // validated deep-analysis model selected at startup
@@ -100,24 +87,20 @@ type Config struct {
 }
 
 type Controller struct {
-	enableAgenticHighlights    bool
-	db                         *gorm.DB
-	queueClient                QueueClient
-	analysisResults            AnalysisResultRepository
-	profiles                   ProfileRepository
-	highlightResults           HighlightResultRepository
-	storageClient              ObjectStorage
-	imageParser                ImageParser
-	textParser                 TextParser
-	bucketName                 string
-	gitCommit                  string
-	newVideoAnalysisTask       VideoAnalysisTaskFactory
-	newGenerateHighlight       HighlightTaskFactory
-	newVerifyHighlightsTask    VerifyHighlightsTaskFactory
-	newGenerateHardSub         HardSubTaskFactory
-	enableChunkReanalysis      bool
-	enableSessionReanalysis    bool
-	recognitionReviewModel     string
+	enableAgenticHighlights bool
+	db                      *gorm.DB
+	queueClient             QueueClient
+	analysisResults         AnalysisResultRepository
+	profiles                ProfileRepository
+	highlightResults        HighlightResultRepository
+	storageClient           ObjectStorage
+	imageParser             ImageParser
+	textParser              TextParser
+	bucketName              string
+	gitCommit               string
+	enableChunkReanalysis   bool
+	enableSessionReanalysis bool
+	recognitionReviewModel  string
 	// sessionReanalysisDailyQuota is the startup-validated rolling 24h limit; 0 uses the default.
 	sessionReanalysisDailyQuota int64
 }
@@ -126,52 +109,26 @@ func New(config Config) (*Controller, error) {
 	if config.StorageClient == nil {
 		return nil, ErrStorageClientRequired
 	}
-	taskFactory := config.NewVideoAnalysisTask
-	if taskFactory == nil {
-		taskFactory = worker.NewVideoAnalysisTask
-	}
-
 	commit := config.GitCommit
 	if commit == "" {
 		commit = defaultGitCommit
 	}
 
-	highlightTaskFactory := config.NewGenerateHighlight
-	if highlightTaskFactory == nil {
-		highlightTaskFactory = worker.NewGenerateHighlightTask
-	}
-
-	verifyTaskFactory := config.NewVerifyHighlightsTask
-	if verifyTaskFactory == nil {
-		verifyTaskFactory = worker.NewVerifyHighlightsTask
-	}
-
-	hardSubFactory := config.NewGenerateHardSub
-	if hardSubFactory == nil {
-		hardSubFactory = func(sessionID string, profileID uint, enableTTS bool) (*asynq.Task, error) {
-			return worker.NewGenerateHardSubTask(sessionID, profileID, enableTTS)
-		}
-	}
-
 	return &Controller{
-		db:                         config.DB,
-		queueClient:                config.QueueClient,
-		analysisResults:            config.AnalysisResults,
-		profiles:                   config.Profiles,
-		highlightResults:           config.HighlightResults,
-		storageClient:              config.StorageClient,
-		imageParser:                config.ImageParser,
-		textParser:                 config.TextParser,
-		bucketName:                 config.BucketName,
-		gitCommit:                  commit,
-		newVideoAnalysisTask:       taskFactory,
-		newGenerateHighlight:       highlightTaskFactory,
-		newVerifyHighlightsTask:    verifyTaskFactory,
-		newGenerateHardSub:         hardSubFactory,
-		enableChunkReanalysis:      config.EnableChunkReanalysis,
-		enableSessionReanalysis:    config.EnableSessionReanalysis,
-		recognitionReviewModel:     config.RecognitionReviewModel,
-		enableAgenticHighlights:    config.EnableAgenticHighlights,
+		db:                      config.DB,
+		queueClient:             config.QueueClient,
+		analysisResults:         config.AnalysisResults,
+		profiles:                config.Profiles,
+		highlightResults:        config.HighlightResults,
+		storageClient:           config.StorageClient,
+		imageParser:             config.ImageParser,
+		textParser:              config.TextParser,
+		bucketName:              config.BucketName,
+		gitCommit:               commit,
+		enableChunkReanalysis:   config.EnableChunkReanalysis,
+		enableSessionReanalysis: config.EnableSessionReanalysis,
+		recognitionReviewModel:  config.RecognitionReviewModel,
+		enableAgenticHighlights: config.EnableAgenticHighlights,
 
 		sessionReanalysisDailyQuota: config.SessionReanalysisDailyQuota,
 	}, nil

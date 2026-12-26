@@ -16,7 +16,6 @@ import (
 
 	gcs "cloud.google.com/go/storage"
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
@@ -258,31 +257,27 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 	if err := tx.Model(&db.Session{}).Where("profile_id = ? AND session_id = ?", req.ProfileID, req.SessionID).Count(&sessions).Error; err != nil {
 		return nil, nil, err
 	}
-	var task *asynq.Task
-
 	if sessions == 0 {
 		return nil, nil, fmt.Errorf("%w: session not found", errRecordingMediaConflict)
 	}
 
-	task, err = worker.NewChunkAnalysisWithSessionTask(req.SessionID, chunk.SourceURI, req.ProfileID, req.StartSecs, req.EndSecs, req.HeartRateBPM, req.WorkoutConfidence)
+	encoded, err := json.Marshal(worker.VideoAnalysisWithSessionPayload{
+		SessionID:         chunk.SessionID,
+		ProfileID:         chunk.ProfileID,
+		FilePath:          chunk.SourceURI,
+		StartSecs:         chunk.CaptureStartSecs,
+		EndSecs:           chunk.CaptureEndSecs,
+		HeartRateBPM:      req.HeartRateBPM,
+		WorkoutConfidence: req.WorkoutConfidence,
+		MediaRunID:        chunk.RunID,
+		RecordingChunkID:  chunk.ID,
+		SourceGeneration:  chunk.SourceGeneration,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	var payload map[string]any
-	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
-		return nil, nil, err
-	}
-
-	payload["recording_chunk_id"] = chunk.ID
-	payload["source_generation"] = chunk.SourceGeneration
-	payload["media_run_id"] = run.ID
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	chunk.AIType, chunk.AIPayload = task.Type(), db.JSONDocument(encoded)
+	chunk.AIType, chunk.AIPayload = worker.TypeChunkAnalysisWithSession, db.JSONDocument(encoded)
 	if err := tx.Model(&chunk).Updates(map[string]any{"ai_type": chunk.AIType, "ai_payload": chunk.AIPayload}).Error; err != nil {
 		return nil, nil, err
 	}

@@ -233,7 +233,14 @@ var _ = Describe("ChunkComplete", func() {
 		})
 
 		It("returns a precise immutable receipt and dispatches preparation and AI once", func() {
-			receipt := f.admit(1, "9007199254740993", true)
+			f.mockUpload(1, "9007199254740993", true)
+			body := f.chunkBody(1)
+			body["heart_rate_bpm"] = 110
+			body["workout_confidence"] = 0.3
+			response := f.post("/api/v1/chunk-complete", body)
+			Expect(response.Code).To(Equal(http.StatusAccepted), response.Body.String())
+			var receipt controllers.RecordingMediaChunkReceipt
+			Expect(json.Unmarshal(response.Body.Bytes(), &receipt)).To(Succeed())
 			Expect(receipt.ChunkID).NotTo(BeEmpty())
 			Expect(receipt.SourceGeneration).To(Equal("9007199254740993"))
 
@@ -243,12 +250,20 @@ var _ = Describe("ChunkComplete", func() {
 			Expect(chunk.AIType).To(Equal(worker.TypeChunkAnalysisWithSession))
 			Expect(chunk.AIDispatched).To(BeTrue())
 
-			var payload worker.VideoAnalysisPayload
+			var payload worker.VideoAnalysisWithSessionPayload
 			Expect(json.Unmarshal(chunk.AIPayload, &payload)).To(Succeed())
-			Expect(payload.RecordingChunkID).To(Equal(chunk.ID))
-			Expect(payload.SourceGeneration).To(Equal(chunk.SourceGeneration))
-			Expect(payload.FilePath).To(Equal(receipt.GCSURI))
-			Expect(payload.MediaRunID).To(Equal(chunk.RunID))
+			Expect(payload).To(Equal(worker.VideoAnalysisWithSessionPayload{
+				SessionID:         f.sessionID,
+				ProfileID:         f.profile.ID,
+				FilePath:          receipt.GCSURI,
+				StartSecs:         0,
+				EndSecs:           10,
+				HeartRateBPM:      110,
+				WorkoutConfidence: 0.3,
+				MediaRunID:        chunk.RunID,
+				RecordingChunkID:  chunk.ID,
+				SourceGeneration:  chunk.SourceGeneration,
+			}))
 
 			pending, err := inspector.ListPendingTasks("default")
 			Expect(err).NotTo(HaveOccurred())

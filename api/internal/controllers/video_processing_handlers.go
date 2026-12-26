@@ -82,7 +82,7 @@ func (ctl *Controller) Upload(c *gin.Context) {
 		return
 	}
 
-	task, err := ctl.newVideoAnalysisTask(sessionID, gcsURI, worker.WorkoutTypeWOD, nil, nil, profileID, false, "")
+	task, err := worker.NewVideoAnalysisTask(sessionID, gcsURI, worker.WorkoutTypeWOD, nil, nil, profileID, false, "")
 	if err != nil {
 		logger.Log.Error("failed to create task", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create task"})
@@ -161,7 +161,7 @@ func (ctl *Controller) GenerateHighlight(c *gin.Context) {
 		zap.Int("max_duration", req.MaxDuration),
 		zap.Uint("profile_id", req.ProfileID))
 
-	task, err := ctl.newGenerateHighlight(req.SessionID, req.ProfileID, req.MaxDuration)
+	task, err := worker.NewGenerateHighlightTask(req.SessionID, req.ProfileID, req.MaxDuration)
 	if err != nil {
 		logger.Log.Error("failed to create highlight task", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create task"})
@@ -224,7 +224,7 @@ func (ctl *Controller) VerifyHighlights(c *gin.Context) {
 	logger.Log.Info("Submit a highlight verification request",
 		zap.String("session_id", req.SessionID))
 
-	task, err := ctl.newVerifyHighlightsTask(req.SessionID)
+	task, err := worker.NewVerifyHighlightsTask(req.SessionID)
 	if err != nil {
 		logger.Log.Error("failed to create verify highlights task", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create task"})
@@ -332,7 +332,7 @@ func (ctl *Controller) RetryAnalysis(c *gin.Context) {
 		zap.Uint("profile_id", req.ProfileID),
 		zap.String("gcs_uri", gcsURI))
 
-	task, err := ctl.newVideoAnalysisTask(req.SessionID, gcsURI, worker.WorkoutTypeWOD, nil, nil, req.ProfileID, false, "")
+	task, err := worker.NewVideoAnalysisTask(req.SessionID, gcsURI, worker.WorkoutTypeWOD, nil, nil, req.ProfileID, false, "")
 	if err != nil {
 		logger.Log.Error("failed to create retry task", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create task"})

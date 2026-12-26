@@ -89,24 +89,6 @@ func retryChunkPersist(ctx context.Context, op func() error) error {
 	return err
 }
 
-func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) (*asynq.Task, error) {
-	payload := VideoAnalysisWithSessionPayload{
-		SessionID:         sessionID,
-		FilePath:          filePath,
-		ProfileID:         profileID,
-		StartSecs:         startSecs,
-		EndSecs:           endSecs,
-		HeartRateBPM:      heartRateBPM,
-		WorkoutConfidence: workoutConfidence,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return asynq.NewTask(TypeChunkAnalysisWithSession, data), nil
-}
-
 func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
 	var p VideoAnalysisWithSessionPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {

@@ -22,6 +22,24 @@ import (
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
 
+func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) (*asynq.Task, error) {
+	payload := VideoAnalysisWithSessionPayload{
+		SessionID:         sessionID,
+		FilePath:          filePath,
+		ProfileID:         profileID,
+		StartSecs:         startSecs,
+		EndSecs:           endSecs,
+		HeartRateBPM:      heartRateBPM,
+		WorkoutConfidence: workoutConfidence,
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return asynq.NewTask(TypeChunkAnalysisWithSession, data), nil
+}
+
 var _ = Describe("NewChunkAnalysisWithSessionTask", func() {
 	It("includes timing fields in the payload", func() {
 		task, err := NewChunkAnalysisWithSessionTask(

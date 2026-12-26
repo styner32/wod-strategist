@@ -604,8 +604,7 @@ func (ctl *Controller) enqueueSessionAutomaticTaskWithMetadata(c *gin.Context, s
 	}
 	var info *asynq.TaskInfo
 	err := db.WithSessionAutomaticWork(ctx, ctl.db, profileID, sessionID, func(tx *gorm.DB) error {
-		switch task.Type() {
-		case worker.TypeChunkAnalysisWithSession, worker.TypeVideoAnalysis:
+		if task.Type() == worker.TypeVideoAnalysis {
 			if err := markLegacyRecordingMediaTx(tx, profileID, sessionID); err != nil {
 				return err
 			}
@@ -613,13 +612,7 @@ func (ctl *Controller) enqueueSessionAutomaticTaskWithMetadata(c *gin.Context, s
 		// Metadata is source evidence too: serialize it with archive and roll it
 		// back when this request cannot enqueue its processing task.
 		if metadata != nil {
-			if err := persistSessionMovementHints(ctx, tx, sessionID, profileID, metadata.Movements); err != nil {
-				return err
-			}
-			if err := persistSessionWODDescription(ctx, tx, sessionID, profileID, metadata.WODDescription); err != nil {
-				return err
-			}
-			if err := persistSessionAppearanceHints(ctx, tx, sessionID, profileID, &AppearanceInput{Appearance: metadata.AppearanceHints}); err != nil {
+			if err := persistRecordingMediaMetadata(ctx, tx, sessionID, profileID, metadata.Movements, metadata.WODDescription, metadata.AppearanceHints); err != nil {
 				return err
 			}
 		}

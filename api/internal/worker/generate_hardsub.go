@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -43,20 +42,6 @@ type HardSubPayload struct {
 	SessionID string `json:"session_id"`
 	ProfileID uint   `json:"profile_id"`
 	EnableTTS bool   `json:"enable_tts,omitempty"` // generate TTS narration audio
-}
-
-// NewGenerateHardSubTask creates a new hardsub generation task.
-func NewGenerateHardSubTask(sessionID string, profileID uint, enableTTS bool) (*asynq.Task, error) {
-	payload := HardSubPayload{
-		SessionID: sessionID,
-		ProfileID: profileID,
-		EnableTTS: enableTTS,
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return asynq.NewTask(TypeGenerateHardSub, data), nil
 }
 
 var errHardSubSourceChanged = errors.New("final analysis changed during hardsub generation")

@@ -301,10 +301,9 @@ var _ = Describe("POST /api/v1/upload-complete", func() {
 		storageClient, err := testhelpers.NewStorageClientWithSigning("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		router = newTestRouter(controllers.Config{
-			QueueClient:          queueClient,
-			StorageClient:        storageClient,
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
+			QueueClient:   queueClient,
+			StorageClient: storageClient,
+			BucketName:    "test-bucket",
 		})
 	})
 
@@ -332,10 +331,9 @@ var _ = Describe("POST /api/v1/upload-complete", func() {
 
 	It("returns internal error when enqueue fails", func() {
 		failRouter := newTestRouter(controllers.Config{
-			QueueClient:          newBrokenQueueClient(),
-			StorageClient:        nil,
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
+			QueueClient:   newBrokenQueueClient(),
+			StorageClient: nil,
+			BucketName:    "test-bucket",
 		})
 
 		req := newAuthorizedJSONRequest(
@@ -457,10 +455,9 @@ var _ = Describe("POST /api/v1/upload", func() {
 		storageClient, err := testhelpers.NewStorageClientWithSigning("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		router = newTestRouter(controllers.Config{
-			QueueClient:          queueClient,
-			StorageClient:        storageClient,
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
+			QueueClient:   queueClient,
+			StorageClient: storageClient,
+			BucketName:    "test-bucket",
 		})
 		testhelpers.CreateSession(dbConn, &db.Session{
 			SessionID: "session-1",
@@ -543,8 +540,7 @@ var _ = Describe("POST /api/v1/upload", func() {
 				Expect(err).NotTo(HaveOccurred())
 				return c
 			}(),
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
+			BucketName: "test-bucket",
 		})
 
 		body, contentType := multipartRequestBody("session-1", "video.mp4", "dummy content")
