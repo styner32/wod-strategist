@@ -6,67 +6,41 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
 
-type mockQueueClient struct {
-	enqueuedTasks []*asynq.Task
-}
-
-func (m *mockQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
-	m.enqueuedTasks = append(m.enqueuedTasks, task)
-	return &asynq.TaskInfo{ID: "mock-task-id"}, nil
-}
-func (m *mockQueueClient) EnqueueContext(ctx context.Context, task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
-	m.enqueuedTasks = append(m.enqueuedTasks, task)
-	return &asynq.TaskInfo{ID: "mock-task-id"}, nil
-}
-func (m *mockQueueClient) Close() error {
-	return nil
-}
-
-var _ = Describe("SensorRecovery", func() {
+var _ = Describe("SensorRecovery", Ordered, ContinueOnFailure, func() {
+	const queue = "projects/test/locations/as/queues/sensors"
 	var (
 		dbConn      *gorm.DB
-		mockQueue   *mockQueueClient
+		transport   *testhelpers.MockTransport
 		recoveryMgr *worker.SensorRecoveryManager
 		profile     db.Profile
 	)
 
-	BeforeEach(func() {
+	BeforeAll(func() {
 		dbConn = worker.EnsureWorkerTestDB()
-		testhelpers.CleanupDB(dbConn)
-
-		birthYear := 1990
-		profile = testhelpers.CreateProfile(dbConn, &db.Profile{
-			BirthYear: &birthYear,
+		transport = testhelpers.NewMockTransport()
+		client := worker.NewCloudTasksClient(testhelpers.NewCloudTasksService(transport), worker.CloudTasksConfig{
+			EnabledTypes: []string{worker.TypeSensorTelemetry},
+			QueuePaths:   map[string]string{worker.TypeSensorTelemetry: queue},
 		})
-
-		mockQueue = &mockQueueClient{}
-		recoveryMgr = worker.NewSensorRecoveryManager(dbConn, mockQueue, zap.NewNop())
+		recoveryMgr = worker.NewSensorRecoveryManager(dbConn, client, zap.NewNop())
+	})
+	BeforeEach(func() {
+		transport.Reset()
+		testhelpers.CleanupDB(dbConn)
+		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 	})
 
 	DescribeTable("reconciles Cloud sensor dispatches without resubmitting their payload", func(state string, lookupStatus int, wantState, wantCode string) {
-		const queue = "projects/test/locations/as/queues/sensors"
 		const dispatchID = "sensor-dispatch"
-		transport := testhelpers.NewMockTransport()
-		service, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
-		// Inspect persisted tasks even after the producer flag has been rolled back.
-		router := worker.NewRoutingQueueClient(mockQueue, service, worker.CloudTasksConfig{
-			QueuePaths: map[string]string{worker.TypeSensorTelemetry: queue},
-		})
-		mgr := worker.NewSensorRecoveryManager(dbConn, router, zap.NewNop())
-
 		if state == db.SensorStatePending {
 			transport.New("https://cloudtasks.googleapis.com").
 				Get("/v2/" + queue + "/tasks/sensor-dispatch_031d0b306068").
@@ -84,9 +58,13 @@ var _ = Describe("SensorRecovery", func() {
 			SensorProcessing: db.JSONDocument(raw), SensorNextAttemptAt: &past,
 		})
 
-		mgr.RunRecovery(context.Background())
-
-		Expect(mockQueue.enqueuedTasks).To(BeEmpty())
+		err = recoveryMgr.RunRecovery(context.Background())
+		if lookupStatus == http.StatusForbidden {
+			Expect(err).To(HaveOccurred())
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(testhelpers.CloudTaskRequests(transport)).To(BeEmpty())
 		Expect(transport.Verify()).To(Succeed())
 		var updated db.AnalysisResult
 		Expect(dbConn.First(&updated, row.ID).Error).To(Succeed())
@@ -130,88 +108,12 @@ var _ = Describe("SensorRecovery", func() {
 			SensorNextAttemptAt: &past,
 		})
 
-		recoveryMgr.RunRecovery(context.Background())
+		Expect(recoveryMgr.RunRecovery(context.Background())).To(Succeed())
 
 		var updated db.AnalysisResult
 		Expect(dbConn.First(&updated, analysis.ID).Error).NotTo(HaveOccurred())
 		Expect(updated.SensorState).To(Equal(db.SensorStateExpired))
 		Expect(updated.SensorNextAttemptAt).To(BeNil())
-	})
-
-	It("re-queues existing Redis PENDING tasks on Redis after Cloud routing is enabled", func() {
-		router := worker.NewRoutingQueueClient(mockQueue, nil, worker.CloudTasksConfig{
-			EnabledTypes: []string{worker.TypeSensorTelemetry},
-		})
-		recoveryMgr = worker.NewSensorRecoveryManager(dbConn, router, zap.NewNop())
-		past := time.Now().UTC().Add(-10 * time.Minute)
-		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
-		reqUUID := "d0000000-0000-0000-0000-000000000002"
-		procData := map[string]any{
-			"schema_version":    1,
-			"request_id":        reqUUID,
-			"object_name":       "some/path.ndjson",
-			"target_generation": "100",
-		}
-		procJSON, _ := json.Marshal(procData)
-
-		analysis := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
-			SessionID:           sessionID,
-			ProfileID:           profile.ID,
-			Status:              "COMPLETED",
-			SensorState:         db.SensorStatePending,
-			SensorVersion:       1,
-			SensorProcessing:    db.JSONDocument(procJSON),
-			SensorNextAttemptAt: &past,
-		})
-
-		recoveryMgr.RunRecovery(context.Background())
-
-		// Verify task was enqueued
-		Expect(mockQueue.enqueuedTasks).To(HaveLen(1))
-		Expect(mockQueue.enqueuedTasks[0].Type()).To(Equal(worker.TypeSensorTelemetry))
-
-		// Verify sensor_next_attempt_at extended
-		var updated db.AnalysisResult
-		Expect(dbConn.First(&updated, analysis.ID).Error).NotTo(HaveOccurred())
-		Expect(updated.SensorNextAttemptAt).NotTo(BeNil())
-		Expect(updated.SensorNextAttemptAt.After(time.Now().UTC())).To(BeTrue())
-	})
-
-	It("re-queues expired RUNNING tasks and invalidates stale lease token", func() {
-		past := time.Now().UTC().Add(-5 * time.Minute)
-		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
-		reqUUID := "d0000000-0000-0000-0000-000000000003"
-		procData := map[string]any{
-			"schema_version":    1,
-			"request_id":        reqUUID,
-			"object_name":       "some/path.ndjson",
-			"target_generation": "100",
-			"lease_token":       "old-lease-token",
-		}
-		procJSON, _ := json.Marshal(procData)
-
-		analysis := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
-			SessionID:           sessionID,
-			ProfileID:           profile.ID,
-			Status:              "COMPLETED",
-			SensorState:         db.SensorStateRunning,
-			SensorVersion:       1,
-			SensorProcessing:    db.JSONDocument(procJSON),
-			SensorNextAttemptAt: &past,
-		})
-
-		recoveryMgr.RunRecovery(context.Background())
-
-		// Verify task was enqueued
-		Expect(mockQueue.enqueuedTasks).To(HaveLen(1))
-
-		var updated db.AnalysisResult
-		Expect(dbConn.First(&updated, analysis.ID).Error).NotTo(HaveOccurred())
-		Expect(updated.SensorState).To(Equal(db.SensorStatePending))
-
-		var procAfter map[string]any
-		Expect(json.Unmarshal([]byte(updated.SensorProcessing), &procAfter)).To(Succeed())
-		Expect(procAfter["lease_token"]).To(BeNil())
 	})
 
 	It("does not recover task if retry_not_before is in the future", func() {
@@ -222,6 +124,7 @@ var _ = Describe("SensorRecovery", func() {
 		procData := map[string]any{
 			"schema_version":    1,
 			"request_id":        reqUUID,
+			"cloud_task_id":     "sensor-dispatch",
 			"object_name":       "some/path.ndjson",
 			"target_generation": "100",
 			"retry_not_before":  future.Format(time.RFC3339),
@@ -238,10 +141,9 @@ var _ = Describe("SensorRecovery", func() {
 			SensorNextAttemptAt: &past,
 		})
 
-		recoveryMgr.RunRecovery(context.Background())
+		Expect(recoveryMgr.RunRecovery(context.Background())).To(Succeed())
 
-		// Should not be enqueued
-		Expect(mockQueue.enqueuedTasks).To(BeEmpty())
+		Expect(transport.Requests()).To(BeEmpty())
 
 		var updated db.AnalysisResult
 		Expect(dbConn.First(&updated, analysis.ID).Error).NotTo(HaveOccurred())

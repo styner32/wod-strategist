@@ -6,22 +6,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
-// Pin the queue to the run in the outbox transaction. Existing pending rows
-// without a Cloud Task ID belong to Redis until it is disabled.
+// Pin the queue to the run in the outbox transaction. A missing ID identifies a legacy reservation.
 func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *SummaryContent) AnalysisSummary {
 	s := AnalysisSummary{
 		Status: "pending", RunID: uuid.NewString(), Fingerprint: fingerprint,
 		Stage: stage, UpdatedAt: now, Result: last, LastSuccess: last,
 	}
-	if RoutesToCloudTasks(w.QueueClient, TypeAnalysisSummary) {
-		s.CloudTaskID = "summary-" + s.RunID
-	}
+	s.CloudTaskID = "summary-" + s.RunID
 	return s
 }
 
@@ -29,7 +25,7 @@ func (w *Worker) pendingSummary(fingerprint, stage string, now time.Time, last *
 // ambiguous result or a crash, only look up the reserved name. A definite
 // rejection or missing task ends the delivery; RPC errors also fail the sweep.
 func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id string, p enrichmentTask, lookup bool) (bool, error) {
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	router := w.QueueClient
 	if lookup {
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -40,12 +36,12 @@ func (w *Worker) cloudEnrichmentDispatchFailed(ctx context.Context, kind, id str
 		}
 		return !exists, nil
 	}
-	opts := []asynq.Option{asynq.TaskID(id), asynq.MaxRetry(0), asynq.Timeout(enrichmentTaskTimeout)}
+	task := &Task{Type: kind, Payload: enrichmentJSON(p), ID: id, Timeout: enrichmentTaskTimeout}
 	if delay := p.cleanupDelay(); delay > 0 {
-		opts = append(opts, asynq.ProcessIn(delay))
+		task.ProcessAt = time.Now().Add(delay)
 	}
-	_, err := router.enqueueCloudTaskContext(ctx, asynq.NewTask(kind, enrichmentJSON(p)), opts...)
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) {
+	_, err := router.enqueueReserved(ctx, task)
+	if err == nil || errors.Is(err, ErrTaskIDConflict) {
 		return false, nil
 	}
 	return !errors.Is(err, context.Canceled) && !IsUncertainEnqueueError(err), err

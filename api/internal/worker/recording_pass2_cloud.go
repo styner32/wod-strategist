@@ -6,7 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -14,48 +13,6 @@ import (
 )
 
 const recordingCloudCheckDelay = 2 * time.Minute
-
-// The first saved plan pins the poll backend for all future waves.
-func (w *Worker) recordingPollStage(state string) string {
-	switch state {
-	case "ANALYZING", recordingCloudAnalysisState:
-		if RoutesToCloudTasks(w.QueueClient, TypeRecordingPass2Poll) {
-			return recordingCloudPollState
-		}
-	case recordingCloudPollState, recordingCloudSubmitState, recordingCloudSubmitCloudPollState:
-		return recordingCloudPollState
-	}
-	return recordingPass2State
-}
-
-func (w *Worker) nextRecordingStage(run db.RecordingMediaRun, next string) string {
-	switch next {
-	case recordingSegmentsState:
-		if RoutesToCloudTasks(w.QueueClient, TypeRecordingPass2Segment) {
-			return recordingCloudSegmentsState
-		}
-	case recordingFinalizeState:
-		if RoutesToCloudTasks(w.QueueClient, TypeRecordingFinalize) {
-			return recordingCloudFinalizeState
-		}
-	case recordingPass2State:
-		return w.recordingPollStage(run.State)
-	case recordingSubmitState:
-		// Additional submissions keep the initial analysis backend. Older
-		// plans with no execution marker always submit on Redis.
-		cloudPoll := w.recordingPollStage(run.State) == recordingCloudPollState
-		if run.VideoAnalysisExecutionBackend == "cloud_tasks" {
-			if cloudPoll {
-				return recordingCloudSubmitCloudPollState
-			}
-			return recordingCloudSubmitRedisPollState
-		}
-		if cloudPoll {
-			return recordingCloudSubmitState
-		}
-	}
-	return next
-}
 
 // Single-task stages reserve one delivery on the run. Parallel segments
 // store their check times per window in the plan instead. A nil timestamp
@@ -73,24 +30,24 @@ func recordingCloudCheck(run db.RecordingMediaRun) (string, *time.Time) {
 	}
 }
 
-func (w *Worker) handleCloudRecordingAnalysis(ctx context.Context, task *asynq.Task) error {
+func (w *Worker) handleCloudRecordingAnalysis(ctx context.Context, task *Task) error {
 	var p VideoAnalysisPayload
-	if json.Unmarshal(task.Payload(), &p) != nil || p.MediaRunID == 0 || p.ProfileID == 0 || p.SessionID == "" {
-		return asynq.SkipRetry
+	if json.Unmarshal(task.Payload, &p) != nil || p.MediaRunID == 0 || p.ProfileID == 0 || p.SessionID == "" {
+		return ErrSkipRetry
 	}
-	return w.handleRecordingVideoAnalysisTask(ctx, p, task.Type(), true)
+	return w.handleRecordingVideoAnalysisTask(ctx, p, task.Type)
 }
 
 // Reserve a single CreateTask per dispatch version. Recovery can reserve a
-// missed handoff, but a lost response is resolved by lookup, never by Redis.
+// missed handoff, but a lost response is resolved by lookup.
 func (w *Worker) dispatchCloudRecordingAnalysis(ctx context.Context, run db.RecordingMediaRun, p VideoAnalysisPayload, id string, due *time.Time) error {
 	delivery := recordingDelivery(run.State)
 	column, _ := recordingCloudCheck(run)
 	now := time.Now().UTC()
 	checkAt := now.Add(recordingCloudCheckDelay)
-	opts := []asynq.Option{asynq.TaskID(id), asynq.Timeout(delivery.timeout), asynq.MaxRetry(0)}
+	task := &Task{Type: delivery.kind, Payload: recordingJSON(p), ID: id, Timeout: delivery.timeout}
 	if due != nil && due.After(now) {
-		opts = append(opts, asynq.ProcessAt(*due))
+		task.ProcessAt = *due
 		checkAt = due.Add(recordingCloudCheckDelay)
 	}
 	reserve := w.DB.WithContext(ctx).Model(&db.RecordingMediaRun{}).
@@ -107,10 +64,8 @@ func (w *Worker) dispatchCloudRecordingAnalysis(ctx context.Context, run db.Reco
 	if result.Error != nil || result.RowsAffected == 0 {
 		return result.Error
 	}
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-	task := asynq.NewTask(delivery.kind, recordingJSON(p))
-	_, err := router.enqueueCloudTaskContext(ctx, task, opts...)
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
+	_, err := w.QueueClient.enqueueReserved(ctx, task)
+	if cloudDispatchAcceptedOrUncertain(err) {
 		return nil
 	}
 	w.logger.Warn("Recording Cloud Tasks dispatch rejected", zap.String("stage", run.State), zap.String("session_id", run.SessionID), zap.Error(err))
@@ -136,11 +91,10 @@ func (w *Worker) recoverCloudRecordingAnalysis(ctx context.Context, run db.Recor
 		}
 		return w.enqueueRecordingAnalysis(ctx, p, run, prep, run.NextAttemptAt)
 	}
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	id := recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)
-	exists, err := router.CloudTaskExists(lookupCtx, recordingDelivery(run.State).kind, id)
+	exists, err := w.QueueClient.CloudTaskExists(lookupCtx, recordingDelivery(run.State).kind, id)
 	if err != nil {
 		w.logger.Warn("Recording Cloud Tasks lookup failed", zap.String("task_id", id), zap.Error(err))
 	}

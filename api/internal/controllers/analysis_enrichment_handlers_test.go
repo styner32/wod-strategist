@@ -22,7 +22,6 @@ func enrichmentRouteSpecs(method, suffix string) {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		p := testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&owner, p.UserID).Error).To(Succeed())
 		q := testhelpers.CreateProfile(dbConn, &db.Profile{})
@@ -32,7 +31,7 @@ func enrichmentRouteSpecs(method, suffix string) {
 		transport := testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
-		router = newTestRouterWithAuthService(controllers.Config{QueueClient: testhelpers.NewQueueClient(), StorageClient: storage, EnableAgenticHighlights: true})
+		router = newTestRouterWithAuthService(controllers.Config{QueueClient: newControllerQueue(testhelpers.NewTaskTransport()), StorageClient: storage, EnableAgenticHighlights: true})
 	})
 	path := func() string { return fmt.Sprintf("/api/v1/sessions/%s/%s", session.SessionID, suffix) }
 	if method == http.MethodGet {
@@ -100,7 +99,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/agentic-highlights", func() 
 		sessionID := "WOD-20260928-01JAPICLEANUP0000000000000"
 		testhelpers.CreateSession(dbConn, &db.Session{SessionID: sessionID, ProfileID: p.ID, WorkoutType: "wod"})
 		testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{SessionID: sessionID, ProfileID: p.ID, Status: "COMPLETED", Output: "stored analysis", AgenticHighlightAnalysis: db.JSONDocument(`{"run_id":"old","status":"failed","cleanup_pending":true,"owned_upload":true,"file_name":"files/owned"}`)})
-		router := newTestRouterWithAuthService(controllers.Config{QueueClient: testhelpers.NewQueueClient(), EnableAgenticHighlights: true})
+		router := newTestRouterWithAuthService(controllers.Config{QueueClient: newControllerQueue(testhelpers.NewTaskTransport()), EnableAgenticHighlights: true})
 		r := httptest.NewRecorder()
 		router.ServeHTTP(r, newAuthorizedJSONRequest(http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/agentic-highlights", sessionID), "{}", &owner))
 		Expect(r.Code).To(Equal(http.StatusConflict), r.Body.String())

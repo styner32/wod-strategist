@@ -11,7 +11,7 @@ resource "google_compute_subnetwork" "subnet" {
   network       = google_compute_network.vpc.id
 }
 
-# Private Service Access for Cloud SQL & Redis
+# Private Service Access for Cloud SQL
 resource "google_compute_global_address" "private_ip_address" {
   name          = "${var.app_name}-private-ip-${var.environment}"
   purpose       = "VPC_PEERING"

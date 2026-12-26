@@ -46,7 +46,6 @@ var _ = Describe("POST /api/v1/strategies/pre-wod-advice", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{
 			FitnessLevel: "advanced",
@@ -443,7 +442,6 @@ var _ = Describe("GET /api/v1/strategies/readiness", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{
 			FitnessLevel: "intermediate",

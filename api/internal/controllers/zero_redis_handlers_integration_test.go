@@ -13,14 +13,11 @@ import (
 	"github.com/gin-gonic/gin"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/controllers"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
 	"github.com/wod-strategist/api/internal/workoutprogress"
-	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 )
 
 var _ = Describe("GET /api/v1/processing-capabilities", func() {
@@ -35,32 +32,21 @@ var _ = Describe("GET /api/v1/processing-capabilities", func() {
 		Expect(rec.Code).To(Equal(http.StatusUnauthorized))
 	})
 
-	DescribeTable("reports whether direct upload and legacy processing are available", func(enabled bool) {
-		var fallback worker.QueueClient
-		if enabled {
-			client := testhelpers.NewQueueClient()
-			DeferCleanup(client.Close)
-			fallback = client
-		}
-		router := newTestRouter(controllers.Config{
-			QueueClient: worker.NewRoutingQueueClient(fallback, nil, worker.CloudTasksConfig{}),
-		})
+	It("reports that legacy processing and direct upload are paused", func() {
+		router := newTestRouter(controllers.Config{QueueClient: newControllerQueue(testhelpers.NewTaskTransport())})
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, newAuthorizedJSONRequest(http.MethodGet, path, ""))
 		Expect(rec.Code).To(Equal(http.StatusOK))
 		Expect(rec.Header().Get("Cache-Control")).To(Equal("no-store"))
 		body := decodeMapBody(rec)
-		Expect(body["legacy_processing_enabled"]).To(Equal(enabled))
+		Expect(body["legacy_processing_enabled"]).To(BeFalse())
 		Expect(body["chunk_reanalysis_enabled"]).To(BeFalse())
-	},
-		Entry("with Redis", true),
-		Entry("without Redis", false),
-	)
+	})
 
 	It("reports chunk_reanalysis_enabled independently when routed to Cloud Tasks without Redis", func() {
 		router := newTestRouter(controllers.Config{
 			EnableChunkReanalysis: true,
-			QueueClient: worker.NewRoutingQueueClient(nil, nil, worker.CloudTasksConfig{
+			QueueClient: worker.NewCloudTasksClient(nil, worker.CloudTasksConfig{
 				EnabledTypes: []string{worker.TypeChunkDebugReanalysis},
 				QueuePaths:   map[string]string{worker.TypeChunkDebugReanalysis: "projects/test/locations/as/queues/chunk-debug-reanalysis"},
 			}),
@@ -75,11 +61,7 @@ var _ = Describe("GET /api/v1/processing-capabilities", func() {
 })
 
 var _ = Describe("Zero-Redis controller guards", func() {
-	const (
-		zeroRedisSessionID = "WOD-20261223-01JZEROREDISGUARDS0000000"
-		coordQueue         = "projects/test/locations/as/queues/media-coordinate"
-		coordEndpoint      = "/v2/" + coordQueue + "/tasks"
-	)
+	const zeroRedisSessionID = "WOD-20261223-01JZEROREDISGUARDS0000000"
 
 	var (
 		router    *gin.Engine
@@ -94,7 +76,6 @@ var _ = Describe("Zero-Redis controller guards", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&owner, profile.UserID).Error).To(Succeed())
@@ -143,48 +124,8 @@ var _ = Describe("Zero-Redis controller guards", func() {
 		transport = testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
-		ctService, err := cloudtasks.NewService(GinkgoT().Context(), option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
-		queue := worker.NewRoutingQueueClient(nil, ctService, worker.CloudTasksConfig{
-			EnabledTypes: []string{
-				config.CloudTasksTaskActivityReview,
-				config.CloudTasksTaskSensorTelemetry,
-				config.CloudTasksTaskAnalysisSummary,
-				config.CloudTasksTaskAnalysisEnrichment,
-				config.CloudTasksTaskGenerateHardSub,
-				config.CloudTasksTaskInjuryAnalysis,
-				config.CloudTasksTaskPrepareChunk,
-				config.CloudTasksTaskPrepareAnalysis,
-				config.CloudTasksTaskPass2Poll,
-				config.CloudTasksTaskPass2Segment,
-				config.CloudTasksTaskFinalize,
-				config.CloudTasksTaskVideoAnalysis,
-				config.CloudTasksTaskChunkAnalysis,
-				config.CloudTasksTaskCoordinate,
-			},
-			QueuePaths: map[string]string{
-				worker.TypeActivityReview:           "projects/test/locations/as/queues/activity-review",
-				worker.TypeSensorTelemetry:          "projects/test/locations/as/queues/sensor",
-				worker.TypeAnalysisSummary:          "projects/test/locations/as/queues/summary",
-				worker.TypeAnalysisEnrichment:       "projects/test/locations/as/queues/enrichment",
-				worker.TypeGenerateHardSub:          "projects/test/locations/as/queues/hardsub",
-				worker.TypeInjuryAnalysis:           "projects/test/locations/as/queues/injury",
-				worker.TypePrepareRecordingChunk:    "projects/test/locations/as/queues/prepare-chunk",
-				worker.TypePrepareAnalysisVideo:     "projects/test/locations/as/queues/prepare-analysis",
-				worker.TypeRecordingPass2Poll:       "projects/test/locations/as/queues/pass2-poll",
-				worker.TypeRecordingPass2Segment:    "projects/test/locations/as/queues/pass2-segment",
-				worker.TypeRecordingFinalize:        "projects/test/locations/as/queues/finalize",
-				worker.TypeVideoAnalysis:            "projects/test/locations/as/queues/video-analysis",
-				worker.TypeChunkAnalysisWithSession: "projects/test/locations/as/queues/chunk-analysis",
-				worker.TypeCoordinateRecordingMedia: coordQueue,
-			},
-			TargetURL:      "https://worker-http.run.app/tasks",
-			ServiceAccount: "run-sa@test.iam.gserviceaccount.com",
-		})
-		Expect(queue.HasFallbackQueue()).To(BeFalse())
-
 		router = newTestRouterWithAuthService(controllers.Config{
-			QueueClient:             queue,
+			QueueClient:             newControllerQueue(transport),
 			StorageClient:           storageClient,
 			BucketName:              "test-bucket",
 			EnableChunkReanalysis:   true,
@@ -391,7 +332,7 @@ var _ = Describe("Zero-Redis controller guards", func() {
 			State: "READY", PresetVersion: worker.RecordingAnalysisPreset, OutputGeneration: 33, OutputObject: "prepared.mp4",
 		})
 		Expect(dbConn.Model(&analysis).UpdateColumn("status", "FAILED").Error).To(Succeed())
-		transport.New("https://cloudtasks.googleapis.com").Post(coordEndpoint).Reply(http.StatusOK).BodyString("{}")
+		transport.New("https://cloudtasks.googleapis.com").Post(coordinateTaskEndpoint).Reply(http.StatusOK).BodyString("{}")
 		body := fmt.Sprintf(`{"session_id":%q,"profile_id":%d}`, zeroRedisSessionID, profile.ID)
 		for range 2 {
 			rec := httptest.NewRecorder()
@@ -448,9 +389,9 @@ var _ = Describe("Zero-Redis controller guards", func() {
 		Expect(dbConn.Model(&prep).UpdateColumn("pass2_cleanup", nil).Error).To(Succeed())
 		Expect(status().CanRetry).To(BeTrue())
 		Expect(transport.Requests()).To(BeEmpty())
-		transport.New("https://cloudtasks.googleapis.com").Post("/v2/projects/test/locations/as/queues/chunk-analysis/tasks").
+		transport.New("https://cloudtasks.googleapis.com").Post(chunkAIEndpoint).
 			Reply(http.StatusOK).BodyString("{}")
-		transport.New("https://cloudtasks.googleapis.com").Post(coordEndpoint).Reply(http.StatusOK).BodyString("{}")
+		transport.New("https://cloudtasks.googleapis.com").Post(coordinateTaskEndpoint).Reply(http.StatusOK).BodyString("{}")
 		Expect(retry()).To(Equal(http.StatusAccepted))
 		Expect(transport.Verify()).To(Succeed())
 		Expect(len(transport.Requests())).To(Equal(2))
@@ -497,8 +438,8 @@ var _ = Describe("Zero-Redis controller guards", func() {
 		Expect(updated.Attempts).To(BeZero())
 		Expect(updated.DispatchVersion).To(Equal(prep.DispatchVersion + 1))
 	},
-		Entry("small video", int64(1000<<20), "cloud_tasks", "/v2/projects/test/locations/as/queues/prepare-analysis/tasks"),
-		Entry("oversized video", int64(1000<<20)+1, db.MergeBackendCloudRunJobs, coordEndpoint),
+		Entry("small video", int64(1000<<20), "cloud_tasks", prepareAnalysisTaskEndpoint),
+		Entry("oversized video", int64(1000<<20)+1, db.MergeBackendCloudRunJobs, coordinateTaskEndpoint),
 	)
 
 	It("keeps recording v1 POST /retry-analysis working via Cloud Tasks without Redis", func() {
@@ -511,7 +452,7 @@ var _ = Describe("Zero-Redis controller guards", func() {
 			CoordinateExecutionBackend: "cloud_tasks",
 		})
 		Expect(dbConn.Model(&analysis).UpdateColumn("status", "FAILED").Error).To(Succeed())
-		transport.New("https://cloudtasks.googleapis.com").Post(coordEndpoint).Reply(http.StatusOK).BodyString("{}")
+		transport.New("https://cloudtasks.googleapis.com").Post(coordinateTaskEndpoint).Reply(http.StatusOK).BodyString("{}")
 
 		body := fmt.Sprintf(`{"session_id":%q,"profile_id":%d}`, zeroRedisSessionID, profile.ID)
 		rec := httptest.NewRecorder()

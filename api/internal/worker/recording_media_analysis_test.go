@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -19,23 +18,16 @@ import (
 
 var _ = Describe("Recording media analysis admission and recovery", Ordered, func() {
 	var database *gorm.DB
-	var queue *asynq.Client
-	var inspector *asynq.Inspector
 	var transport *testhelpers.MockTransport
 	var w *Worker
 	ctx := context.Background()
 
 	BeforeAll(func() {
 		database = ensureWorkerTestDB()
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)
-		testhelpers.FlushRedis()
-		transport = testhelpers.NewMockTransport()
+		transport = testhelpers.NewTaskTransport()
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		geminiClient, err := gemini.NewClientWithOptions(ctx, zap.NewNop(), gemini.Options{
@@ -43,8 +35,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 			HTTPClient: &http.Client{Transport: transport},
 		})
 		Expect(err).NotTo(HaveOccurred())
-		w = NewWorker(database, storageClient, "test-bucket", geminiClient, queue, zap.NewNop())
-		w.QueueInspector = inspector
+		w = NewWorker(database, storageClient, "test-bucket", geminiClient, newTestTaskClient(transport), zap.NewNop())
 	})
 	AfterEach(func() {
 		Expect(transport.Verify()).To(Succeed())
@@ -62,7 +53,8 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 		run := testhelpers.CreateRecordingMediaRun(database, &db.RecordingMediaRun{
 			ProfileID: profile.ID, SessionID: sid, Version: db.RecordingMediaVersion,
 			State: state, MergedObject: merged, MergedGeneration: 51, MergedBytes: 1024,
-			AnalysisDispatched: true,
+			AnalysisDispatched: true, Payload: recordingJSON(VideoAnalysisPayload{SessionID: sid, ProfileID: profile.ID}),
+			VideoAnalysisCheckAt: ptr(time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)),
 		})
 		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{
 			RunID: run.ID, SourceObject: merged, SourceGeneration: run.MergedGeneration,
@@ -80,7 +72,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 
 	It("ignores a duplicate delivery after the recording analysis run has completed", func() {
 		run, _, payload := preparedRun("COMPLETED")
-		Expect(w.HandleVideoAnalysisTask(ctx, makeVideoAnalysisTask(payload))).To(Succeed())
+		Expect(w.handleCloudRecordingAnalysis(ctx, makeVideoAnalysisTask(payload))).To(Succeed())
 		var current db.RecordingMediaRun
 		Expect(database.First(&current, run.ID).Error).To(Succeed())
 		Expect(current.State).To(Equal("COMPLETED"))
@@ -89,7 +81,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 	})
 
 	It("recovers only a poll when the first worker exits after reserving a batch", func() {
-		run, prep, payload := preparedRun("ANALYZING")
+		run, prep, payload := preparedRun(recordingCloudAnalysisState)
 		const token = "initial-analysis"
 		Expect(database.Model(&run).Updates(map[string]any{
 			"lease_token": token, "lease_expires_at": time.Now().Add(time.Minute),
@@ -105,21 +97,15 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 		Expect(database.Model(&run).Update("lease_expires_at", time.Now().Add(-time.Minute)).Error).To(Succeed())
 		var current db.RecordingMediaRun
 		Expect(database.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal(recordingPass2State))
+		Expect(current.State).To(Equal(recordingCloudPollState))
 		Expect(current.NextAttemptAt).To(BeNil())
 		Expect(current.DispatchVersion).To(Equal(payload.MediaDispatchVersion))
 		Expect(w.recoverRecordingVideoAnalysis(ctx, current)).To(Succeed())
-		id := recordingAnalysisTaskID(run.ID, prep.ID, current.DispatchVersion+1)
-		info, err := inspector.GetTaskInfo(RecordingPass2QueueName, id)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.Type).To(Equal(TypeRecordingPass2Poll))
-		Expect(info.State).To(Equal(asynq.TaskStatePending))
-		_, err = inspector.GetTaskInfo("default", id)
-		Expect(err).To(Or(MatchError(asynq.ErrQueueNotFound), MatchError(asynq.ErrTaskNotFound)))
+		Expect(testhelpers.CloudTaskRequests(transport)).To(ConsistOf(HaveField("Type", TypeRecordingPass2Poll)))
 	})
 
 	DescribeTable("recovers an expired finalizer without another synthesis", func(published bool, expected string) {
-		run, prep, _ := preparedRun(recordingFinalizeState)
+		run, prep, _ := preparedRun(recordingCloudFinalizeState)
 		if published {
 			testhelpers.CreateAnalysisResult(database, &db.AnalysisResult{
 				SessionID: run.SessionID, ProfileID: run.ProfileID, Status: "COMPLETED", Output: "already published",
@@ -145,22 +131,20 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 	}, Entry("repairs a committed result", true, "COMPLETED"),
 		Entry("requires manual retry for an uncertain result", false, "FAILED"))
 
-	It("promotes a lost pre-split poll to the new queue with a fresh dispatch version", func() {
+	It("preserves a pre-split batch for manual restart when retiring its legacy delivery", func() {
 		run, prep, _ := preparedRun(recordingLegacyBatchState)
 		Expect(database.Model(&prep).Update("pass2_batch", recordingJSON(pass2BatchState{})).Error).To(Succeed())
-		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
-		var current db.RecordingMediaRun
-		Expect(database.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal(recordingPass2State))
-		Expect(current.DispatchVersion).To(Equal(run.DispatchVersion + 1))
-		id := recordingAnalysisTaskID(run.ID, prep.ID, current.DispatchVersion)
-		info, err := inspector.GetTaskInfo(RecordingPass2QueueName, id)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.Type).To(Equal(TypeRecordingPass2Poll))
+		Expect(w.recoverRecordingRun(ctx, run)).To(Succeed())
+		Expect(database.First(&run, run.ID).Error).To(Succeed())
+		Expect(run.State).To(Equal("FAILED"))
+		Expect(run.FailedStage).To(Equal("redis"))
+		Expect(database.First(&prep, prep.ID).Error).To(Succeed())
+		Expect(prep.Pass2Batch).NotTo(BeEmpty())
+		Expect(testhelpers.CloudTaskRequests(transport)).To(BeEmpty())
 	})
 
 	It("publishes a history failure when missing AI deliveries exhaust their attempt budget", func() {
-		run, _, _ := preparedRun("ANALYZING")
+		run, _, _ := preparedRun(recordingCloudAnalysisState)
 		run.AnalysisAttempts = recordingMediaMaxAttempts
 		Expect(database.Model(&run).Update("analysis_attempts", run.AnalysisAttempts).Error).To(Succeed())
 		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
@@ -175,7 +159,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 	})
 
 	It("repairs a lost completion checkpoint before a retry can call Gemini again", func() {
-		run, _, payload := preparedRun("ANALYZING")
+		run, _, payload := preparedRun(recordingCloudAnalysisState)
 		expired := time.Now().UTC().Add(-time.Minute)
 		Expect(database.Model(&run).Updates(map[string]any{
 			"analysis_attempts": 1, "lease_token": "previous-attempt", "lease_expires_at": expired,
@@ -183,7 +167,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 		testhelpers.CreateAnalysisResult(database, &db.AnalysisResult{
 			SessionID: run.SessionID, ProfileID: run.ProfileID, Status: "COMPLETED", Output: "already published",
 		})
-		Expect(w.HandleVideoAnalysisTask(WithRetryCount(ctx, 1), makeVideoAnalysisTask(payload))).To(Succeed())
+		Expect(w.handleCloudRecordingAnalysis(WithRetryCount(ctx, 1), makeVideoAnalysisTask(payload))).To(Succeed())
 		var current db.RecordingMediaRun
 		Expect(database.First(&current, run.ID).Error).To(Succeed())
 		Expect(current.State).To(Equal("COMPLETED"))
@@ -193,26 +177,26 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 	})
 
 	It("rejects a delivery for a different prepared source generation before claiming an attempt", func() {
-		run, _, payload := preparedRun("READY_FOR_ANALYSIS")
+		run, _, payload := preparedRun(recordingCloudAnalysisState)
 		payload.SourceGeneration++
-		err := w.HandleVideoAnalysisTask(ctx, makeVideoAnalysisTask(payload))
-		Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+		err := w.handleCloudRecordingAnalysis(ctx, makeVideoAnalysisTask(payload))
+		Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 		Expect(err).To(MatchError(ContainSubstring("does not match prepared generation")))
 		var current db.RecordingMediaRun
 		Expect(database.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal("READY_FOR_ANALYSIS"))
+		Expect(current.State).To(Equal(recordingCloudAnalysisState))
 		Expect(current.AnalysisAttempts).To(BeZero())
 		Expect(current.LeaseToken).To(BeEmpty())
 	})
 
-	It("ignores an older dispatch epoch even when its Asynq retry count would fail a new analysis", func() {
-		run, _, payload := preparedRun("READY_FOR_ANALYSIS")
+	It("ignores an older dispatch epoch even after repeated deliveries", func() {
+		run, _, payload := preparedRun(recordingCloudAnalysisState)
 		Expect(database.Model(&run).Update("dispatch_version", 2).Error).To(Succeed())
 		payload.MediaDispatchVersion = 1
-		Expect(w.HandleVideoAnalysisTask(WithRetryCount(ctx, 3), makeVideoAnalysisTask(payload))).To(Succeed())
+		Expect(w.handleCloudRecordingAnalysis(WithRetryCount(ctx, 3), makeVideoAnalysisTask(payload))).To(Succeed())
 		var current db.RecordingMediaRun
 		Expect(database.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal("READY_FOR_ANALYSIS"))
+		Expect(current.State).To(Equal(recordingCloudAnalysisState))
 		Expect(current.DispatchVersion).To(Equal(int64(2)))
 		Expect(current.AnalysisAttempts).To(BeZero())
 		Expect(current.LeaseToken).To(BeEmpty())
@@ -220,7 +204,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 
 	DescribeTable("fences automatic publication after its media lease becomes stale without archive", func(replaceToken bool) {
 		run := testhelpers.CreateRecordingMediaRun(database, &db.RecordingMediaRun{
-			Version: db.RecordingMediaVersion, State: "MERGING",
+			Version: db.RecordingMediaVersion, State: "MERGING", MergeBackend: db.MergeBackendCloudRunJobs, MergeJobSlot: 1, NextAttemptAt: ptr(time.Now().Add(time.Minute)),
 		})
 		token, err := w.claimRecordingMedia(ctx, run, "recording_media_runs", run.ID, run.DispatchVersion, "MERGING")
 		Expect(err).NotTo(HaveOccurred())
@@ -247,6 +231,7 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 
 	It("checks a publication lease on the existing transaction without borrowing another connection", func() {
 		run, _, _ := preparedRun("MERGING")
+		Expect(database.Model(&run).Updates(map[string]any{"merge_backend": db.MergeBackendCloudRunJobs, "merge_job_slot": 1, "next_attempt_at": time.Now().Add(time.Minute)}).Error).To(Succeed())
 		sqlDB, err := database.DB()
 		Expect(err).NotTo(HaveOccurred())
 		previousLimit := sqlDB.Stats().MaxOpenConnections
@@ -265,42 +250,5 @@ var _ = Describe("Recording media analysis admission and recovery", Ordered, fun
 			return tx.Model(&run).Update("safe_error", "lease checked").Error
 		})).To(Succeed())
 		Expect(called).To(BeTrue())
-	})
-
-	DescribeTable("leaves live queue deliveries owned by Asynq", func(delay time.Duration, expectedState asynq.TaskState) {
-		run, prep, payload := preparedRun("READY_FOR_ANALYSIS")
-		opts := []asynq.Option{asynq.TaskID(recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion))}
-		if delay > 0 {
-			opts = append(opts, asynq.ProcessIn(delay))
-		}
-		info, err := queue.Enqueue(makeVideoAnalysisTask(payload), opts...)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.State).To(Equal(expectedState))
-		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
-		var current db.RecordingMediaRun
-		Expect(database.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal("READY_FOR_ANALYSIS"))
-		Expect(current.DispatchVersion).To(Equal(run.DispatchVersion))
-		Expect(current.AnalysisDispatched).To(BeTrue())
-	}, Entry("pending", time.Duration(0), asynq.TaskStatePending),
-		Entry("scheduled retry ownership", time.Hour, asynq.TaskStateScheduled))
-
-	It("repairs an archived pre-claim analysis delivery instead of stranding the ready outbox", func() {
-		run, prep, payload := preparedRun("READY_FOR_ANALYSIS")
-		id := recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion)
-		_, err := queue.Enqueue(makeVideoAnalysisTask(payload), asynq.TaskID(id), asynq.Retention(24*time.Hour))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(inspector.ArchiveTask("default", id)).To(Succeed())
-		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
-		var current db.RecordingMediaRun
-		Expect(database.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal("READY_FOR_ANALYSIS"))
-		Expect(current.AnalysisDispatched).To(BeFalse())
-		Expect(current.DispatchVersion).To(Equal(run.DispatchVersion + 1))
-		Expect(current.AnalysisAttempts).To(BeZero())
-		Expect(DispatchRecordingMedia(ctx, database, queue, run.ID)).To(Succeed())
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(ContainElement(HaveField("Type", TypeCoordinateRecordingMedia)))
 	})
 })

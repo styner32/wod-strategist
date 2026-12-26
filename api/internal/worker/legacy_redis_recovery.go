@@ -10,7 +10,7 @@ import (
 // These run tables belong exclusively to paused Redis features. Close their
 // active rows so an abandoned request cannot keep the session unarchivable.
 func (w *Worker) retireRedisOnlyRuns(ctx context.Context) error {
-	if !RedisQueueDisabled(recordingBaseQueue(w.QueueClient)) {
+	if w.QueueClient == nil {
 		return nil
 	}
 	now := time.Now().UTC()

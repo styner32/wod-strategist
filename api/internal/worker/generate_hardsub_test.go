@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -15,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -122,41 +120,54 @@ var _ = Describe("runFFmpegMixAudio media integrity", func() {
 	})
 })
 
-var _ = Describe("HandleGenerateHardSubTask media integrity", func() {
-	It("publishes the complete silent-source video when TTS ends early", func() {
+var _ = Describe("Cloud hardsub media integrity", Ordered, ContinueOnFailure, func() {
+	var (
+		w                          *Worker
+		transport, geminiTransport *testhelpers.MockTransport
+	)
+	BeforeAll(func() {
 		requireAdjacentMediaTools()
-		conn := ensureWorkerTestDB()
-		testhelpers.CleanupDB(conn)
-		profile := testhelpers.CreateProfile(conn, &db.Profile{})
+		transport = testhelpers.NewTaskTransport()
+		geminiTransport = testhelpers.NewMockTransport()
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		w = NewWorker(ensureWorkerTestDB(), storageClient, "test-bucket", newTestGeminiClient(geminiTransport), newTestTaskClient(transport), zap.NewNop())
+	})
+	BeforeEach(func() {
+		testhelpers.CleanupDB(w.DB)
+		transport.Reset()
+		geminiTransport.Reset()
+	})
+	It("publishes the complete silent-source video when TTS ends early", func() {
+		profile := testhelpers.CreateProfile(w.DB, &db.Profile{})
 		const sessionID = "sess-hardsub-media"
-		testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{SessionID: sessionID, ProfileID: profile.ID, Status: "COMPLETED"})
-		testhelpers.CreateChunkAnalysisResult(conn, &db.ChunkAnalysisResult{
+		testhelpers.CreateAnalysisResult(w.DB, &db.AnalysisResult{
+			SessionID: sessionID, ProfileID: profile.ID, Status: "COMPLETED",
+			AnalysisType: db.AnalysisTypeWOD, AvailableVideos: db.CommaStringArray{"merged"},
+		})
+		testhelpers.CreateChunkAnalysisResult(w.DB, &db.ChunkAnalysisResult{
 			SessionID: sessionID, ProfileID: profile.ID, Status: "COMPLETED", Output: "Keep moving.",
 			StartSecs: ptr(0.0), EndSecs: ptr(3.0),
 		})
 		sourceBytes, err := os.ReadFile(createNarrationSource(false))
 		Expect(err).NotTo(HaveOccurred())
-		transport := testhelpers.NewMockTransport()
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
 		testhelpers.MockGCSDownloadWithBody(transport, fmt.Sprintf("gs://test-bucket/videos/%d/%s/merged.mp4", profile.ID, sessionID), sourceBytes)
 		testhelpers.MockGCSUpload(transport, "test-bucket", "hardsubbed")
-		geminiTransport := testhelpers.NewMockTransport()
-		client := newTestGeminiClient(geminiTransport)
 		geminiTransport.New(testGeminiBaseURL).Post("/v1beta/models/" + gemini.ModelFlashTTS31Preview + ":generateContent").
 			Reply(http.StatusOK).JSON(map[string]any{"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]any{{
 			"inlineData": map[string]any{"mimeType": "audio/L16;codec=pcm;rate=24000", "data": base64.StdEncoding.EncodeToString(make([]byte, 12000))},
 		}}}}}})
-		w := &Worker{DB: conn, StorageClient: storageClient, GeminiClient: client, BucketName: "test-bucket", logger: zap.NewNop()}
-		data, err := json.Marshal(HardSubPayload{
+		_, err = ScheduleHardSub(context.Background(), w.DB, w.QueueClient, HardSubPayload{
 			SessionID: sessionID,
 			ProfileID: profile.ID,
 			EnableTTS: true,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		task := asynq.NewTask(TypeGenerateHardSub, data)
-
-		Expect(w.HandleGenerateHardSubTask(context.Background(), task)).To(Succeed())
+		requests := testhelpers.CloudTaskRequests(transport)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Type).To(Equal(TypeGenerateHardSub))
+		task := NewTask(requests[0].Type, requests[0].Payload)
+		Expect(w.handleCloudHardSubTask(context.Background(), task)).To(Succeed())
 		uploads := adjacentUploadedVideos(transport.Requests())
 		Expect(uploads).To(HaveLen(1))
 		Expect(verifyVideoDuration(context.Background(), uploads[0], 3, 0.1)).To(Succeed())

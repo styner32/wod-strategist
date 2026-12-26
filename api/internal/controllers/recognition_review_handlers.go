@@ -18,7 +18,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -147,6 +146,7 @@ func recognitionRequestHash(req CreateRecognitionReviewRequest) string {
 
 // CreateRecognitionReview snapshots confirmed truth and queues a separate diagnostic.
 // @Summary Manually diagnose selected video recognition errors
+// @Description New recognition reviews are paused. Existing reviews remain available.
 // @Tags analysis
 // @Accept json
 // @Produce json
@@ -167,16 +167,12 @@ func (ctl *Controller) CreateRecognitionReview(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sid, pid, false) {
 		return
 	}
-	if !ctl.requireRedisQueue(c, "오류 진단 기능이 일시 중지되었습니다") {
+	if !ctl.requireTaskQueue(c, worker.TypeRecognitionReview, "오류 진단 기능이 일시 중지되었습니다") {
 		return
 	}
 	req, err := decodeRecognitionRequest(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if ctl.queueClient == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "오류 진단 작업을 시작할 수 없습니다"})
 		return
 	}
 	hash := recognitionRequestHash(req)
@@ -282,8 +278,9 @@ func (ctl *Controller) ensureRecognitionReviewTask(ctx context.Context, run *db.
 	if err != nil {
 		return err
 	}
-	_, err = ctl.queueClient.Enqueue(task, asynq.TaskID(run.TaskID), asynq.MaxRetry(2), asynq.Timeout(60*time.Minute))
-	if errors.Is(err, asynq.ErrTaskIDConflict) {
+	task.ID = run.TaskID
+	_, err = ctl.queueClient.Enqueue(ctx, task)
+	if errors.Is(err, worker.ErrTaskIDConflict) {
 		return nil
 	}
 	return err

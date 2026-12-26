@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"google.golang.org/api/cloudtasks/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,7 +14,6 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
@@ -34,12 +34,12 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		w         *Worker
 		transport *testhelpers.MockTransport
 		service   *cloudtasks.Service
-		router    *RoutingQueueClient
+		router    *CloudTasksClient
 		profileID uint
 	)
 
-	newRouter := func(targetURL string) *RoutingQueueClient {
-		return NewRoutingQueueClient(nil, service, CloudTasksConfig{
+	newRouter := func(targetURL string) *CloudTasksClient {
+		return NewCloudTasksClient(service, CloudTasksConfig{
 			EnabledTypes: []string{TypeCoordinateRecordingMedia},
 			QueuePaths: map[string]string{
 				TypeSensorTelemetry:          sensorQueue,
@@ -64,7 +64,6 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		transport.Reset()
 		router = newRouter("")
 		w.QueueClient = router
-		w.QueueInspector = nil
 		testhelpers.CleanupDB(w.DB)
 		profileID = testhelpers.CreateProfile(w.DB, &db.Profile{}).ID
 	})
@@ -450,7 +449,7 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			}),
 		}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+		w.QueueClient = NewCloudTasksClient(svc, CloudTasksConfig{
 			QueuePaths: map[string]string{
 				TypeAnalysisSummary:    summaryQueue,
 				TypeAnalysisEnrichment: agenticQueue,
@@ -499,7 +498,7 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 				}),
 			}))
 			Expect(err).NotTo(HaveOccurred())
-			w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+			w.QueueClient = NewCloudTasksClient(svc, CloudTasksConfig{
 				QueuePaths: map[string]string{TypeSensorTelemetry: sensorQueue},
 			})
 		})
@@ -563,7 +562,7 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			}),
 		}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(nil, slowSvc, CloudTasksConfig{
+		w.QueueClient = NewCloudTasksClient(slowSvc, CloudTasksConfig{
 			QueuePaths: map[string]string{TypeGenerateHardSub: hardSubQueue},
 		})
 		handler := w.NewHTTPTaskHandler()

@@ -25,10 +25,10 @@ var _ = Describe("NewGenerateHighlightTask", func() {
 	It("creates a task with the correct payload", func() {
 		task, err := NewGenerateHighlightTask("session-1", 7, 90)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(task.Type()).To(Equal(TypeGenerateHighlight))
+		Expect(task.Type).To(Equal(TypeGenerateHighlight))
 
 		var payload HighlightPayload
-		Expect(json.Unmarshal(task.Payload(), &payload)).To(Succeed())
+		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
 		Expect(payload.SessionID).To(Equal("session-1"))
 		Expect(payload.ProfileID).To(Equal(uint(7)))
 		Expect(payload.MaxDuration).To(Equal(90))
@@ -39,7 +39,7 @@ var _ = Describe("NewGenerateHighlightTask", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var payload HighlightPayload
-		Expect(json.Unmarshal(task.Payload(), &payload)).To(Succeed())
+		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
 		Expect(payload.MaxDuration).To(Equal(60))
 	})
 })
@@ -249,7 +249,7 @@ var _ = Describe("HandleGenerateHighlightTask", func() {
 			DB:            dbConn,
 			StorageClient: storageClient,
 			GeminiClient:  geminiClient,
-			QueueClient:   testhelpers.NewQueueClient(),
+			QueueClient:   newTestTaskClient(testhelpers.NewTaskTransport()),
 			BucketName:    "test-bucket",
 			logger:        zap.NewNop(),
 		}

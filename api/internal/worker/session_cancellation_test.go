@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -291,25 +291,26 @@ var _ = Describe("Archived session processing fence", Ordered, func() {
 		stop()
 		restore()
 		generic, _ := json.Marshal(VideoAnalysisPayload{SessionID: sid, ProfileID: profile.ID, FilePath: "gs://test-bucket/videos/1/" + sid + "/chunk.mp4"})
-		hardSub, _ := json.Marshal(HardSubPayload{SessionID: sid, ProfileID: profile.ID})
-		activityRaw, _ := json.Marshal(activityReviewPayload{SessionID: sid, ProfileID: profile.ID})
-		sensor, _ := json.Marshal(SensorTelemetryPayload{AnalysisResultID: analysis.ID, ProfileID: profile.ID})
+		injury, _ := json.Marshal(InjuryAnalysisPayload{SessionID: sid, ProfileID: profile.ID, RunID: "cancelled"})
+		hardSub, _ := json.Marshal(HardSubPayload{SessionID: sid, ProfileID: profile.ID, RunID: "cancelled"})
+		activityRaw, _ := json.Marshal(activityReviewPayload{SessionID: sid, ProfileID: profile.ID, Generation: 1, Object: fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, sid)})
+		sensor, _ := json.Marshal(SensorTelemetryPayload{AnalysisResultID: analysis.ID, ProfileID: profile.ID, CloudTaskID: "cancelled"})
 		cases := []struct {
 			kind   string
 			body   []byte
-			handle func(context.Context, *asynq.Task) error
+			handle func(context.Context, *Task) error
 		}{
 			{TypeVideoAnalysis, generic, w.HandleVideoAnalysisTask},
 			{TypeChunkAnalysisWithSession, generic, w.HandleChunkAnalysisWithSessionTask},
-			{TypeInjuryAnalysis, generic, w.HandleInjuryAnalysisTask},
+			{TypeInjuryAnalysis, injury, w.handleCloudInjuryAnalysisTask},
 			{TypeGenerateHighlight, generic, w.HandleGenerateHighlightTask},
 			{TypeVerifyHighlights, generic, w.HandleVerifyHighlightsTask},
-			{TypeGenerateHardSub, hardSub, w.HandleGenerateHardSubTask},
-			{TypeActivityReview, activityRaw, w.HandleActivityReviewTask},
+			{TypeGenerateHardSub, hardSub, w.handleCloudHardSubTask},
+			{TypeActivityReview, activityRaw, w.handleActivityReviewTask},
 			{TypeSensorTelemetry, sensor, w.HandleSensorTelemetryTask},
 		}
 		for _, tc := range cases {
-			Expect(tc.handle(context.Background(), asynq.NewTask(tc.kind, tc.body))).To(Succeed(), tc.kind)
+			Expect(tc.handle(context.Background(), NewTask(tc.kind, tc.body))).To(Succeed(), tc.kind)
 		}
 		var current db.AnalysisResult
 		Expect(conn.First(&current, analysis.ID).Error).To(Succeed())
@@ -327,20 +328,20 @@ var _ = Describe("Archived session processing fence", Ordered, func() {
 		cases := []struct {
 			kind    string
 			id      uint
-			handler func(context.Context, *asynq.Task) error
+			handler func(context.Context, *Task) error
 		}{
-			{TypeChunkDebugReanalysis, chunkRun.ID, w.HandleChunkDebugReanalysisTask},
+			{TypeChunkDebugReanalysis, chunkRun.ID, w.handleCloudChunkDebugReanalysisTask},
 			{TypeSessionDebugReanalysis, sessionRun.ID, w.HandleSessionDebugReanalysisTask},
 			{TypeRecognitionReview, recognitionRun.ID, w.HandleRecognitionReviewTask},
 		}
 		for _, tc := range cases {
 			body, _ := json.Marshal(map[string]uint{"run_id": tc.id})
-			Expect(tc.handler(context.Background(), asynq.NewTask(tc.kind, body))).To(Succeed())
+			Expect(tc.handler(context.Background(), NewTask(tc.kind, body))).To(Succeed())
 		}
 		body, _ := json.Marshal(enrichmentTask{SessionID: sid, RunID: "legacy-summary", Phase: "summary"})
-		Expect(w.HandleAnalysisEnrichmentTask(context.Background(), asynq.NewTask(TypeAnalysisEnrichment, body))).To(Succeed())
+		Expect(w.handleCloudEnrichmentTask(context.Background(), NewTask(TypeAnalysisSummary, body))).To(Succeed())
 		body, _ = json.Marshal(enrichmentTask{SessionID: sid, RunID: "legacy-agentic", Phase: "prepare"})
-		Expect(w.HandleAnalysisEnrichmentTask(context.Background(), asynq.NewTask(TypeAnalysisEnrichment, body))).To(Succeed())
+		Expect(w.handleCloudEnrichmentTask(context.Background(), NewTask(TypeAnalysisEnrichment, body))).To(Succeed())
 	})
 	It("rejects late terminal publication even when its timeout persistence detached the cancelled context", func() {
 		ctx, done, err := w.withSessionWorkContext(context.Background(), sid, profile.ID, false, nil)

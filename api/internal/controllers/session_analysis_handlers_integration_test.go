@@ -27,7 +27,6 @@ var _ = Describe("GET /api/v1/sessions/:session_id/analysis", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		router = newTestRouterWithAuthService(controllers.Config{})
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
@@ -316,7 +315,6 @@ var _ = Describe("MergeChunks", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).NotTo(HaveOccurred())
 		defaultTestUser = user
@@ -339,8 +337,7 @@ var _ = Describe("MergeChunks", func() {
 			SourceGeneration: 1001,
 			AIDispatched:     true,
 		})
-		queue := testhelpers.NewQueueClient()
-		DeferCleanup(queue.Close)
+		queue := newControllerQueue(testhelpers.NewTaskTransport())
 		router = newTestRouter(controllers.Config{
 			QueueClient: queue,
 			BucketName:  "test-bucket",

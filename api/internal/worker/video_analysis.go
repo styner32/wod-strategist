@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
@@ -35,8 +34,7 @@ const (
 
 	videoTooLongUserMessage = "동영상 길이가 너무 깁니다 (90분 초과). 더 짧은 영상으로 시도해주세요."
 
-	// videoAnalysisTaskTimeout is the explicit Asynq execution timeout for full
-	// two-pass video analysis tasks (overrides Asynq's 30-minute default).
+	// Shared execution budget across the recording analysis stages.
 	videoAnalysisTaskTimeout = time.Hour
 
 	// maxConcurrentSegmentAnalyses bounds parallel Pass 2 segment calls against
@@ -88,7 +86,7 @@ var highlightBlockRegex = regexp.MustCompile("(?is)(?:```highlights\\s*(\\[.*?\\
 // injuryTimestampBlockRegex matches fenced ```injury_timestamps ... ```, ```json ... ```, or <injury_timestamps> ... </injury_timestamps> blocks in Gemini output.
 var injuryTimestampBlockRegex = regexp.MustCompile("(?is)(?:```(?:injury_timestamps|json)\\s*(\\[.*?\\])\\s*```|<injury_timestamps>\\s*(\\[.*?\\])\\s*</injury_timestamps>)")
 
-func NewVideoAnalysisTask(sessionID, filePath, workoutType string, movements []string, injuries []string, profileID uint, enableTTS bool, wodDescription string) (*asynq.Task, error) {
+func NewVideoAnalysisTask(sessionID, filePath, workoutType string, movements []string, injuries []string, profileID uint, enableTTS bool, wodDescription string) (*Task, error) {
 	payload := VideoAnalysisPayload{
 		SessionID:      sessionID,
 		FilePath:       filePath,
@@ -104,7 +102,7 @@ func NewVideoAnalysisTask(sessionID, filePath, workoutType string, movements []s
 	if err != nil {
 		return nil, err
 	}
-	return asynq.NewTask(TypeVideoAnalysis, data, asynq.Timeout(videoAnalysisTaskTimeout), asynq.Unique(videoAnalysisTaskTimeout)), nil
+	return &Task{Type: TypeVideoAnalysis, Payload: data, Timeout: videoAnalysisTaskTimeout}, nil
 }
 
 func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPayload, prep *db.AnalysisVideoPreparation) error {
@@ -140,12 +138,12 @@ func (w *Worker) handleVideoAnalysisTask(ctx context.Context, p VideoAnalysisPay
 		if dbErr := w.persistVideoAnalysisFailed(ctx, p, failedResult); dbErr != nil {
 			return fmt.Errorf("failed to persist FAILED analysis result on max retries: %w", dbErr)
 		}
-		return asynq.SkipRetry
+		return ErrSkipRetry
 	}
 
 	if !strings.HasPrefix(p.FilePath, "gs://") {
 		w.logger.Error("Invalid file path: must be a GCS URI", zap.String("file_path", p.FilePath))
-		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
+		return fmt.Errorf("invalid file path: %w", ErrSkipRetry)
 	}
 
 	profileID, err := w.resolveVideoAnalysisProfile(ctx, p.SessionID, p.ProfileID)
@@ -191,7 +189,7 @@ func (w *Worker) resolveVideoAnalysisProfile(ctx context.Context, sessionID stri
 		if profileID == 0 {
 			profileID = session.ProfileID
 		} else if session.ProfileID != profileID {
-			return 0, fmt.Errorf("session profile does not match task profile: %w", asynq.SkipRetry)
+			return 0, fmt.Errorf("session profile does not match task profile: %w", ErrSkipRetry)
 		}
 	}
 
@@ -207,7 +205,7 @@ func (w *Worker) resolveVideoAnalysisProfile(ctx context.Context, sessionID stri
 		if profileID == 0 {
 			profileID = analysis.ProfileID
 		} else if analysis.ProfileID != profileID {
-			return 0, fmt.Errorf("analysis result profile %d does not match task profile %d: %w", analysis.ProfileID, profileID, asynq.SkipRetry)
+			return 0, fmt.Errorf("analysis result profile %d does not match task profile %d: %w", analysis.ProfileID, profileID, ErrSkipRetry)
 		}
 	}
 
@@ -222,13 +220,13 @@ func (w *Worker) resolveVideoAnalysisProfile(ctx context.Context, sessionID stri
 	}
 
 	if profileID == 0 {
-		return 0, fmt.Errorf("profile_id is required for video analysis: %w", asynq.SkipRetry)
+		return 0, fmt.Errorf("profile_id is required for video analysis: %w", ErrSkipRetry)
 	}
 
 	var profile db.Profile
 	if err := w.DB.WithContext(ctx).Select("id").First(&profile, profileID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return 0, fmt.Errorf("profile %d no longer exists: %w", profileID, asynq.SkipRetry)
+			return 0, fmt.Errorf("profile %d no longer exists: %w", profileID, ErrSkipRetry)
 		}
 		return 0, fmt.Errorf("failed to validate analysis profile: %w", err)
 	}
@@ -299,7 +297,7 @@ func (w *Worker) persistVideoAnalysisCompleted(ctx context.Context, p VideoAnaly
 		}
 
 		if existing.ProfileID != 0 && existing.ProfileID != p.ProfileID {
-			return fmt.Errorf("ownership conflict: existing profile %d != task profile %d: %w", existing.ProfileID, p.ProfileID, asynq.SkipRetry)
+			return fmt.Errorf("ownership conflict: existing profile %d != task profile %d: %w", existing.ProfileID, p.ProfileID, ErrSkipRetry)
 		}
 
 		updates := map[string]any{
@@ -377,7 +375,7 @@ func (w *Worker) persistVideoAnalysisFailed(ctx context.Context, p VideoAnalysis
 		}
 
 		if existing.ProfileID != 0 && existing.ProfileID != p.ProfileID {
-			return fmt.Errorf("ownership conflict: existing profile %d != task profile %d: %w", existing.ProfileID, p.ProfileID, asynq.SkipRetry)
+			return fmt.Errorf("ownership conflict: existing profile %d != task profile %d: %w", existing.ProfileID, p.ProfileID, ErrSkipRetry)
 		}
 
 		updates := map[string]any{
@@ -555,7 +553,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 				w.logger.Error("Failed to write FAILED analysis result",
 					zap.String("session_id", p.SessionID),
 					zap.Error(dbErr))
-				if errors.Is(retErr, asynq.SkipRetry) {
+				if errors.Is(retErr, ErrSkipRetry) {
 					retErr = fmt.Errorf("failed to write FAILED analysis result (%v): %w", retErr, dbErr)
 				}
 			}
@@ -609,7 +607,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			zap.Float64("duration_secs", probedDurationSecs),
 			zap.Float64("max_duration_secs", maxAnalysisVideoDuration.Seconds()))
 		return fmt.Errorf("%w (%.1fs, max %s): %w",
-			errVideoTooLong, probedDurationSecs, maxAnalysisVideoDuration, asynq.SkipRetry)
+			errVideoTooLong, probedDurationSecs, maxAnalysisVideoDuration, ErrSkipRetry)
 	}
 
 	// Path used for Gemini upload — may be replaced by re-encoded copy below
@@ -659,7 +657,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			zap.String("file_size_human", formatFileSizeWorker(fileSizeBytes)),
 			zap.Int64("max_bytes", maxAnalysisFileSizeBytes))
 		return fmt.Errorf("file too large for analysis (%s, max 1GB): %w",
-			formatFileSizeWorker(fileSizeBytes), asynq.SkipRetry)
+			formatFileSizeWorker(fileSizeBytes), ErrSkipRetry)
 	}
 
 	// Upload to Gemini Files API (uses re-encoded path if available)
@@ -687,7 +685,7 @@ func (w *Worker) handleVideoAnalysisTwoPass(ctx context.Context, p VideoAnalysis
 			zap.Duration("video_duration", upload.VideoDuration),
 			zap.Duration("max_duration", maxAnalysisVideoDuration))
 		return fmt.Errorf("%w (%s, max %s): %w",
-			errVideoTooLong, upload.VideoDuration, maxAnalysisVideoDuration, asynq.SkipRetry)
+			errVideoTooLong, upload.VideoDuration, maxAnalysisVideoDuration, ErrSkipRetry)
 	}
 
 	// ── Pass 1: Build segment index ──

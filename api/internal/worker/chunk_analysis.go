@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,10 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/db"
-	"github.com/wod-strategist/api/internal/modules/session"
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"go.uber.org/zap"
 )
@@ -49,7 +46,7 @@ func isRetryableChunkPersistError(ctx context.Context, err error) bool {
 	if err == nil || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
-	if errors.Is(err, asynq.SkipRetry) || errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrSkipRetry) || errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
@@ -89,20 +86,6 @@ func retryChunkPersist(ctx context.Context, op func() error) error {
 	return err
 }
 
-func (w *Worker) handleChunkAnalysisWithSessionTask(ctx context.Context, t *asynq.Task) error {
-	var p VideoAnalysisWithSessionPayload
-	if err := json.Unmarshal(t.Payload(), &p); err != nil {
-		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
-	}
-
-	if _, err := session.ValidateCanonicalSessionID(p.SessionID, ""); err != nil {
-		w.logger.Error("Invalid session ID", zap.String("session_id", p.SessionID), zap.Error(err))
-		return fmt.Errorf("invalid session ID: %w", asynq.SkipRetry)
-	}
-
-	return w.processChunkAnalysis(ctx, p, time.Time{})
-}
-
 func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSessionPayload, receivedAt time.Time) error {
 	started := time.Now()
 	if handled, err := w.resumeLiveChunk(ctx, VideoAnalysisPayload{
@@ -116,7 +99,7 @@ func (w *Worker) processChunkAnalysis(ctx context.Context, p VideoAnalysisWithSe
 	profile, sess, err := video_analysis.ValidateChunkData(ctx, w.DB, p.ProfileID, p.SessionID, p.FilePath)
 	if err != nil {
 		if isChunkValidationError(err) {
-			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+			return fmt.Errorf("%w: %w", err, ErrSkipRetry)
 		}
 		return &chunkAnalysisStageError{stage: chunkAnalysisStagePrepare, err: fmt.Errorf("failed to validate chunk data: %w", err)}
 	}
@@ -318,5 +301,5 @@ func (w *Worker) markChunkAsFailed(ctx context.Context, p VideoAnalysisWithSessi
 		return err
 	}
 
-	return asynq.SkipRetry
+	return ErrSkipRetry
 }

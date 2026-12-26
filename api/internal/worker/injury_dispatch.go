@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -27,8 +26,8 @@ var (
 const (
 	injuryCheckDelay      = 2 * time.Minute
 	injuryAnalysisTimeout = 15 * time.Minute
-	injuryRedisMaxRetry   = 2 // Preserve the legacy limit of three paid attempts.
-	geminiReuseMargin     = 5 * time.Minute
+
+	geminiReuseMargin = 5 * time.Minute
 )
 
 // InjuryProcessing tracks the current durable injury analysis attempt on the parent WOD row.
@@ -134,16 +133,12 @@ func (w *Worker) prepareInjuryOutbox(tx *gorm.DB, p VideoAnalysisPayload, result
 			// before it can use the new parent's Gemini file.
 			return saveInjuryProcessing(query, InjuryProcessing{})
 		}
-		backend := "redis"
-		if RoutesToCloudTasks(w.QueueClient, TypeInjuryAnalysis) {
-			backend = "cloud_tasks"
-		}
 		checkAt := time.Now().UTC().Add(injuryCheckDelay).Truncate(time.Microsecond)
 		runID = "injury-" + uuid.NewString()
 		state := InjuryProcessing{
 			RunID:            runID,
 			Status:           "pending",
-			QueueBackend:     backend,
+			QueueBackend:     "cloud_tasks",
 			FilePath:         p.FilePath,
 			SourceGeneration: p.SourceGeneration,
 			Injuries:         injuries,
@@ -200,7 +195,7 @@ func (w *Worker) PublishInjuryOutbox(ctx context.Context, profileID uint, sessio
 
 // ResumeInjuryAnalysis reserves a new injury analysis attempt for a failed/completed row
 // that already carries injury inputs, or returns the active run ID idempotently.
-func ResumeInjuryAnalysis(ctx context.Context, database *gorm.DB, queue QueueClient, profileID uint, sessionID, expectedRunID string) (string, error) {
+func ResumeInjuryAnalysis(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, profileID uint, sessionID, expectedRunID string) (string, error) {
 	if profileID == 0 || sessionID == "" {
 		return "", errors.New("invalid injury resume request")
 	}
@@ -225,10 +220,6 @@ func ResumeInjuryAnalysis(ctx context.Context, database *gorm.DB, queue QueueCli
 		if existing.FilePath == "" || !strings.HasPrefix(existing.FilePath, "gs://") || len(injuries) == 0 {
 			return ErrInjuryNotApplicable
 		}
-		backend := "redis"
-		if RoutesToCloudTasks(queue, TypeInjuryAnalysis) {
-			backend = "cloud_tasks"
-		}
 		focus := existing.FocusTimestamps
 		if focus == "" {
 			focus = parseInjuryTimestamps(analysis.Output)
@@ -238,7 +229,7 @@ func ResumeInjuryAnalysis(ctx context.Context, database *gorm.DB, queue QueueCli
 		state = InjuryProcessing{
 			RunID:            "injury-" + uuid.NewString(),
 			Status:           "pending",
-			QueueBackend:     backend,
+			QueueBackend:     "cloud_tasks",
 			FilePath:         existing.FilePath,
 			SourceGeneration: existing.SourceGeneration,
 			Injuries:         injuries,
@@ -266,26 +257,16 @@ func ResumeInjuryAnalysis(ctx context.Context, database *gorm.DB, queue QueueCli
 	return state.RunID, dispatchInjuryAnalysis(ctx, database, queue, state, payload)
 }
 
-func dispatchInjuryAnalysis(ctx context.Context, database *gorm.DB, queue QueueClient, state InjuryProcessing, p InjuryAnalysisPayload) error {
+func dispatchInjuryAnalysis(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, state InjuryProcessing, p InjuryAnalysisPayload) error {
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	task := asynq.NewTask(TypeInjuryAnalysis, data)
-	opts := []asynq.Option{asynq.TaskID(state.RunID), asynq.Timeout(injuryAnalysisTimeout)}
-	base := recordingBaseQueue(queue)
-	if state.QueueBackend == "cloud_tasks" {
-		router, _ := base.(*RoutingQueueClient)
-		if router == nil || !router.HasCloudTasksQueue(TypeInjuryAnalysis) {
-			err = ErrCloudTasksConfigIncomplete
-		} else {
-			_, err = router.enqueueCloudTaskContext(ctx, task, opts...)
-		}
-	} else {
-		opts = append(opts, asynq.MaxRetry(injuryRedisMaxRetry))
-		_, err = base.Enqueue(task, opts...)
+	if state.QueueBackend != "cloud_tasks" {
+		return ErrTaskDisabled
 	}
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || IsUncertainEnqueueError(err) {
+	_, err = queue.enqueueReserved(ctx, &Task{Type: TypeInjuryAnalysis, Payload: data, ID: state.RunID, Timeout: injuryAnalysisTimeout})
+	if err == nil || errors.Is(err, ErrTaskIDConflict) || IsUncertainEnqueueError(err) {
 		return nil
 	}
 	saveErr := updateInjuryFailure(ctx, database, p, "pending", "failed", "ENQUEUE_FAILED")
@@ -296,9 +277,6 @@ func updateInjuryFailure(ctx context.Context, conn *gorm.DB, p InjuryAnalysisPay
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	changes := map[string]any{"status": to, "safe_error": code}
-	if to == "pending" {
-		changes["next_check_at"] = time.Now().UTC().Add(injuryCheckDelay).Truncate(time.Microsecond)
-	}
 	raw, err := json.Marshal(changes)
 	if err != nil {
 		return err
@@ -307,28 +285,13 @@ func updateInjuryFailure(ctx context.Context, conn *gorm.DB, p InjuryAnalysisPay
 		UpdateColumn("injury_processing", gorm.Expr("(injury_processing - 'next_check_at') || ?::jsonb", string(raw))).Error
 }
 
-func (w *Worker) handleCloudInjuryAnalysisTask(ctx context.Context, task *asynq.Task) error {
-	return w.executeInjuryAnalysis(ctx, task, "cloud_tasks")
-}
-
-func (w *Worker) executeInjuryAnalysis(ctx context.Context, task *asynq.Task, backend string) error {
+func (w *Worker) handleCloudInjuryAnalysisTask(ctx context.Context, task *Task) error {
 	var p InjuryAnalysisPayload
-	if task == nil || json.Unmarshal(task.Payload(), &p) != nil {
-		return asynq.SkipRetry
+	if task == nil || json.Unmarshal(task.Payload, &p) != nil {
+		return ErrSkipRetry
 	}
-	if p.RunID == "" {
-		if backend != "redis" {
-			return asynq.SkipRetry
-		}
-		workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
-		if err != nil {
-			return sessionWorkResult(workCtx, err)
-		}
-		defer done()
-		return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleInjuryAnalysisTask(workCtx, task))
-	}
-	if p.ProfileID == 0 || p.SessionID == "" {
-		return asynq.SkipRetry
+	if p.RunID == "" || p.ProfileID == 0 || p.SessionID == "" {
+		return ErrSkipRetry
 	}
 
 	claimed := false
@@ -341,19 +304,13 @@ func (w *Worker) executeInjuryAnalysis(ctx context.Context, task *asynq.Task, ba
 		if err != nil {
 			return err
 		}
-		if state.RunID != p.RunID || state.Status != "pending" || state.QueueBackend != backend {
+		if state.RunID != p.RunID || state.Status != "pending" || state.QueueBackend != "cloud_tasks" {
 			return nil
-		}
-		// An older producer may have queued this run with Asynq's default budget.
-		if backend == "redis" && getRetryCount(ctx) > injuryRedisMaxRetry {
-			state.Status, state.SafeError = "failed", "INJURY_ANALYSIS_FAILED"
-			state.NextCheckAt = nil
-			return saveInjuryProcessing(injuryAnalysisQuery(tx, p.ProfileID, p.SessionID), state)
 		}
 		now := time.Now().UTC()
 		expires := now.Add(injuryAnalysisTimeout + time.Minute).Truncate(time.Microsecond)
 		state.Status = "running"
-		state.ExecutionBackend = backend
+		state.ExecutionBackend = "cloud_tasks"
 		state.SafeError = ""
 		state.NextCheckAt = &expires
 		p.GeminiFileURI, p.GeminiFileName, p.GeminiMIMEType = freshInjuryGeminiFile(analysis, now)
@@ -370,7 +327,7 @@ func (w *Worker) executeInjuryAnalysis(ctx context.Context, task *asynq.Task, ba
 		claimed = true
 		return saveInjuryProcessing(injuryAnalysisQuery(tx, p.ProfileID, p.SessionID), state)
 	}
-	err := w.withTaskClaim(ctx, backend == "cloud_tasks", func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		return db.WithSessionAutomaticWork(ctx, owner.DB, p.ProfileID, p.SessionID, claim)
 	})
 	if err != nil || !claimed {
@@ -380,10 +337,7 @@ func (w *Worker) executeInjuryAnalysis(ctx context.Context, task *asynq.Task, ba
 		if saveErr := updateInjuryFailure(ctx, w.DB, p, "running", "failed", "INVALID_FILE_PATH"); saveErr != nil {
 			return fmt.Errorf("save injury failure: %w", saveErr)
 		}
-		if backend == "cloud_tasks" {
-			return nil
-		}
-		return asynq.SkipRetry
+		return nil
 	}
 
 	current := func(probe context.Context) (bool, error) {
@@ -406,28 +360,16 @@ func (w *Worker) executeInjuryAnalysis(ctx context.Context, task *asynq.Task, ba
 		return nil
 	}
 
-	status, code := "failed", "INJURY_ANALYSIS_FAILED"
-	switch {
-	case errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(workCtx), db.ErrSessionWorkCancelled):
+	code := "INJURY_ANALYSIS_FAILED"
+	if errors.Is(err, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(workCtx), db.ErrSessionWorkCancelled) {
 		code = "SESSION_ARCHIVED"
-	case backend == "redis" && getRetryCount(ctx) < min(getMaxRetry(ctx, injuryRedisMaxRetry), injuryRedisMaxRetry):
-		status = "pending"
 	}
-	if saveErr := updateInjuryFailure(ctx, w.DB, p, "running", status, code); saveErr != nil {
+	if saveErr := updateInjuryFailure(ctx, w.DB, p, "running", "failed", code); saveErr != nil {
 		return fmt.Errorf("save injury failure: %w", saveErr)
 	}
-	if status == "failed" {
-		w.logger.Error("Injury analysis failed",
-			zap.String("run_id", p.RunID),
-			zap.String("session_id", p.SessionID),
-			zap.String("backend", backend),
-			zap.Error(err))
-		if backend == "cloud_tasks" {
-			// A recorded failure must never auto-retry a paid Gemini call; require manual resume.
-			return nil
-		}
-	}
-	return sessionWorkResult(workCtx, err)
+	w.logger.Error("Injury analysis failed", zap.String("run_id", p.RunID), zap.String("session_id", p.SessionID), zap.Error(err))
+	// A recorded failure must never auto-retry a paid Gemini call.
+	return nil
 }
 
 func (w *Worker) runTrackedInjuryAnalysis(ctx context.Context, p InjuryAnalysisPayload, state InjuryProcessing) error {

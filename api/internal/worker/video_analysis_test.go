@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
@@ -320,7 +319,7 @@ var _ = Describe("NewVideoAnalysisTask", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var payload VideoAnalysisPayload
-		Expect(json.Unmarshal(task.Payload(), &payload)).To(Succeed())
+		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
 		Expect(payload.WorkoutType).To(Equal(WorkoutTypeWOD))
 		Expect(payload.Movements).To(Equal([]string{"Burpee"}))
 		Expect(payload.Injuries).To(Equal([]string{"Knee"}))
@@ -344,8 +343,8 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 		dbConn           *gorm.DB
 		storageTransport *testhelpers.MockTransport
 		storageClient    *storage.Client
-		queueClient      *asynq.Client
-		inspector        *asynq.Inspector
+		queueClient      *CloudTasksClient
+		taskTransport    *testhelpers.MockTransport
 		w                *Worker
 		profileID        uint
 	)
@@ -356,22 +355,13 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 		var err error
 		storageClient, err = testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
-		queueClient = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-	})
-
-	AfterAll(func() {
-		if queueClient != nil {
-			Expect(queueClient.Close()).To(Succeed())
-		}
-		if inspector != nil {
-			Expect(inspector.Close()).To(Succeed())
-		}
+		taskTransport = testhelpers.NewTaskTransport()
+		queueClient = newTestTaskClient(taskTransport)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		storageTransport.Reset()
 
 		w = &Worker{
@@ -618,7 +608,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			err := w.HandleVideoAnalysisTask(context.Background(), task)
 			Expect(err).To(HaveOccurred())
-			Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+			Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 			Expect(storageTransport.Requests()).To(BeEmpty())
 
 			var count int64
@@ -640,7 +630,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			err := w.HandleVideoAnalysisTask(context.Background(), task)
 			Expect(err).To(HaveOccurred())
-			Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+			Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 			Expect(storageTransport.Requests()).To(BeEmpty())
 		})
 
@@ -729,7 +719,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			err := w.HandleVideoAnalysisTask(context.Background(), task)
 			Expect(err).To(HaveOccurred())
-			Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+			Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 			Expect(geminiTransport.Requests()).To(BeEmpty(), "overlong video must be rejected before Gemini upload")
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -739,8 +729,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 			Expect(result.Output).To(Equal(videoTooLongUserMessage))
 			Expect([]string(result.AvailableVideos)).To(Equal([]string{"merged"}))
 
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			pending := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(pending).To(BeEmpty(), "failed overlong session must not enqueue hardsub or enrichment")
 		})
 
@@ -773,7 +762,7 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 
 			err := w.HandleVideoAnalysisTask(context.Background(), task)
 			Expect(err).To(HaveOccurred())
-			Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+			Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 			Expect(geminiTransport.Verify()).To(Succeed())
 			for _, req := range geminiTransport.Requests() {
 				Expect(req.URL).NotTo(ContainSubstring(":generateContent"))
@@ -1065,11 +1054,10 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 				}
 			}
 
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			pending := testhelpers.CloudTaskRequests(taskTransport)
 			// Text summary is enqueued; hardsub is manual-only and no injury task is enqueued.
 			Expect(pending).To(HaveLen(1))
-			Expect(pending[0].Type).To(Equal(TypeAnalysisEnrichment))
+			Expect(pending[0].Type).To(Equal(TypeAnalysisSummary))
 		})
 
 		It("enqueues injury task with file URI and does NOT delete file", func() {
@@ -1101,18 +1089,17 @@ var _ = Describe("HandleVideoAnalysisTask", Ordered, ContinueOnFailure, func() {
 				Expect(request.Method).NotTo(Equal(http.MethodDelete))
 			}
 
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			pending := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(pending).To(HaveLen(2))
-			var injuryTask *asynq.TaskInfo
+			var injuryTask *testhelpers.TaskRequest
 			var taskTypes []string
 			for _, info := range pending {
 				taskTypes = append(taskTypes, info.Type)
 				if info.Type == TypeInjuryAnalysis {
-					injuryTask = info
+					injuryTask = &info
 				}
 			}
-			Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeAnalysisEnrichment))
+			Expect(taskTypes).To(ConsistOf(TypeInjuryAnalysis, TypeAnalysisSummary))
 			Expect(injuryTask).NotTo(BeNil())
 
 			var injPayload InjuryAnalysisPayload

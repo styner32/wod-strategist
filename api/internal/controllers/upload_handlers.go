@@ -1,33 +1,25 @@
 package controllers
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
 )
 
 // @Summary      Complete Upload
-// @Description  Notifies the backend that a video upload is complete and triggers analysis
+// @Description  Direct video processing is paused.
 // @Tags         upload
 // @Accept       json
 // @Produce      json
 // @Param        request body CompleteUploadRequest true "Upload metadata"
-// @Success      202 {object} CompleteUploadResponse
 // @Failure      400 {object} ErrorResponse
+// @Failure      409 {object} map[string]string "FEATURE_PAUSED"
 // @Failure      500 {object} ErrorResponse
 // @Router       /upload-complete [post]
 func (ctl *Controller) CompleteUpload(c *gin.Context) {
-	if ctl.queueClient == nil {
-		logger.Log.Error("queue client is not configured")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue task"})
-		return
-	}
-
 	var req CompleteUploadRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -68,10 +60,6 @@ func (ctl *Controller) CompleteUpload(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, req.SessionID, req.ProfileID, true) {
 		return
 	}
-	if !ctl.requireRedisQueue(c, "direct video upload is paused; please record via the mobile app") {
-		return
-	}
-
 	if !isValidGCSURI(req.GCSURI) {
 		logger.Log.Error("invalid GCS URI: must be a valid gs:// URI with a bucket", zap.String("uri", req.GCSURI))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid GCS URI"})
@@ -108,47 +96,7 @@ func (ctl *Controller) CompleteUpload(c *gin.Context) {
 		return
 	}
 
-	logger.Log.Info("Submit a video analysis request",
-		zap.String("session_id", req.SessionID),
-		zap.String("gcs_uri", req.GCSURI),
-		zap.Strings("movements", req.Movements),
-		zap.Strings("injuries", req.Injuries),
-		zap.String("workout_type", workoutType),
-	)
-
-	task, err := worker.NewVideoAnalysisTask(req.SessionID, req.GCSURI, workoutType, req.Movements, req.Injuries, req.ProfileID, req.EnableTTS, req.WODDescription)
-	if err != nil {
-		logger.Log.Error("failed to create task", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create task"})
-		return
-	}
-
-	info, err := ctl.enqueueSessionAutomaticTaskWithMetadata(c, req.SessionID, req.ProfileID, task, &sessionUploadMetadata{
-		Movements: req.Movements, WODDescription: req.WODDescription, AppearanceHints: req.AppearanceHints,
-	})
-	if err != nil {
-		if writeSessionProcessingConflict(c, err) {
-			return
-		}
-		if errors.Is(err, asynq.ErrDuplicateTask) {
-			logger.Log.Info("video analysis task already queued", zap.String("session_id", req.SessionID))
-			c.JSON(http.StatusAccepted, gin.H{
-				"message":    "Analysis already queued",
-				"task_id":    "",
-				"session_id": req.SessionID,
-			})
-			return
-		}
-		logger.Log.Error("failed to enqueue task", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue task"})
-		return
-	}
-
-	c.JSON(http.StatusAccepted, gin.H{
-		"message":    "Analysis started",
-		"task_id":    info.ID,
-		"session_id": req.SessionID,
-	})
+	featurePaused(c, "direct video upload is paused; please record via the mobile app")
 }
 
 // @Summary      Merge Chunks

@@ -39,8 +39,6 @@ var _ = Describe("retireRedisOnlyRuns", Ordered, ContinueOnFailure, func() {
 			SessionID: sid, ProfileID: profileID, Status: status,
 		})
 
-		w.QueueClient = NewRoutingQueueClient(&stubQueueClient{}, nil, CloudTasksConfig{})
-		Expect(w.retireRedisOnlyRuns(ctx)).To(Succeed())
 		w.QueueClient = nil
 		Expect(w.retireRedisOnlyRuns(ctx)).To(Succeed())
 		tables := []string{"chunk_reanalysis_runs", "session_reanalysis_runs", "recognition_review_runs"}
@@ -50,7 +48,7 @@ var _ = Describe("retireRedisOnlyRuns", Ordered, ContinueOnFailure, func() {
 			Expect(count).To(Equal(int64(1)), table)
 		}
 
-		w.QueueClient = NewRoutingQueueClient(nil, nil, CloudTasksConfig{})
+		w.QueueClient = NewCloudTasksClient(nil, CloudTasksConfig{})
 		Expect(w.retireRedisOnlyRuns(ctx)).To(Succeed())
 		for _, table := range tables {
 			var run struct {

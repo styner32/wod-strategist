@@ -12,7 +12,7 @@ import (
 func (ctl *Controller) GetProcessingCapabilities(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
-		"legacy_processing_enabled": ctl.queueClient != nil && !worker.RedisQueueDisabled(ctl.queueClient),
+		"legacy_processing_enabled": false,
 		"chunk_reanalysis_enabled":  ctl.enableChunkReanalysis && ctl.canEnqueueTaskType(worker.TypeChunkDebugReanalysis),
 	})
 }

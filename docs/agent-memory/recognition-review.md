@@ -70,7 +70,7 @@ automatic correction, or model training. It never updates observations,
   not identify which individual repetition was missed.
 - Under the run advisory lock, resume by the stored positive, unique batch ID.
   `executeRecognitionBatch` processes one pending clip at a time and persists its
-  outcome. Share one pinned download across pending clips in an Asynq delivery.
+  outcome. Share one pinned download across pending clips in the same run. New review requests are paused.
   Clean journaled uploads even for completed batches and skip their model calls.
   Keep partial failures explicit. Delete only this run's Files objects and local media.
 - Record actual usage under task `recognition:review` and stage

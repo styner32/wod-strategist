@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -67,18 +66,14 @@ func recordingPipelineUploadedMedia(transport *testhelpers.MockTransport, object
 
 var _ = Describe("Recording media small pipeline integration", Ordered, ContinueOnFailure, func() {
 	var database *gorm.DB
-	var queue *asynq.Client
-	var inspector *asynq.Inspector
+	var tasks *testhelpers.MockTransport
 	var transport *testhelpers.MockTransport
 	var w, job *Worker
 	var onMergeDownload func(*http.Request)
 
 	BeforeAll(func() {
 		database = ensureWorkerTestDB()
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
+		tasks = testhelpers.NewTaskTransport()
 		transport = testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", roundTripInspector{
 			base: transport,
@@ -94,20 +89,19 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 			HTTPClient: &http.Client{Transport: transport},
 		})
 		Expect(err).NotTo(HaveOccurred())
-		w = NewWorker(database, storageClient, "test-bucket", geminiClient, queue, zap.NewNop())
-		w.QueueInspector = inspector
+		w = NewWorker(database, storageClient, "test-bucket", geminiClient, newTestTaskClient(tasks), zap.NewNop())
 		w.MergeJobName = testMergeJobName
 		w.MergeJobClient = newMergeJobService(transport)
 		job = NewWorker(database, storageClient, "test-bucket", nil, nil, zap.NewNop())
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)
-		testhelpers.FlushRedis()
+		tasks.Reset()
 		transport.Reset()
 		onMergeDownload = nil
 	})
 
-	DescribeTable("prepares two one-second sources, publishes their verified merge, and queues prepared AI input only after chunk results are terminal", func(backend string) {
+	It("prepares two one-second sources, publishes their verified merge, and queues prepared AI input only after chunk results are terminal", func() {
 		if !hasFfmpeg() {
 			Skip("ffmpeg is required for the two-second recording pipeline fixture")
 		}
@@ -142,9 +136,10 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 				RunID: run.ID, CaptureOrder: i + 1, SourceObject: object, SourceURI: "gs://test-bucket/" + object,
 				SourceGeneration: int64(101 + i), SourceBytes: int64(len(body)),
 				CaptureStartSecs: float64(i * 10), CaptureEndSecs: float64((i + 1) * 10),
-				AIType: TypeChunkAnalysisWithSession, AIPayload: recordingJSON(payload), AIDispatched: true,
+				AIUseCloudTasks: true,
+				AIType:          TypeChunkAnalysisWithSession, AIPayload: recordingJSON(payload), AIDispatched: true,
 			})
-			prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID})
+			prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID, UseCloudTasks: true, CloudTaskCheckAt: ptr(time.Now().Add(time.Minute))})
 			token, err := w.claimRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, prep.DispatchVersion, "PENDING")
 			Expect(err).NotTo(HaveOccurred())
 			output := fmt.Sprintf("tmp/%d/%s/derived/chunks/%d/%s.mp4", profile.ID, sid, prep.ID, token)
@@ -163,25 +158,27 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 			Expect(signature.FrameCount).To(Equal(30))
 			preparedBodies = append(preparedBodies, recordingPipelineUploadedMedia(transport, output))
 			chunks, preparations = append(chunks, chunk), append(preparations, prep)
-			duplicate := asynq.NewTask(TypePrepareRecordingChunk, recordingJSON(recordingMediaTask{run.ID, prep.ID, prep.DispatchVersion}))
-			Expect(w.HandlePrepareRecordingChunkTask(ctx, duplicate)).To(Succeed())
+			duplicate := NewTask(TypePrepareRecordingChunk, recordingJSON(recordingMediaTask{run.ID, prep.ID, prep.DispatchVersion}))
+			Expect(w.handleCloudPrepareChunk(ctx, duplicate)).To(Succeed())
 		}
 		manifest := []db.RecordingMediaManifestEntry{{ChunkID: chunks[0].ID, SourceGeneration: chunks[0].SourceGeneration}, {ChunkID: chunks[1].ID, SourceGeneration: chunks[1].SourceGeneration}}
 		raw := recordingJSON(manifest)
 		digest := sha256.Sum256(raw)
 		Expect(database.Model(&run).Updates(map[string]any{
+			"coordinate_use_cloud_tasks": true, "coordinate_dirty": true,
 			"state": "WAITING_PREPARATION", "manifest": raw, "manifest_hash": hex.EncodeToString(digest[:]),
 		}).Error).To(Succeed())
-		coordinate := asynq.NewTask(TypeCoordinateRecordingMedia, recordingJSON(recordingMediaTask{RunID: run.ID}))
-		w.MergeJobEnabled = backend == db.MergeBackendCloudRunJobs
-		if w.MergeJobEnabled {
-			transport.New("https://run.googleapis.com").Post(testMergeJobPath).
-				Reply(http.StatusOK).JSON(map[string]string{"name": "operations/merge"})
+		transport.New("https://run.googleapis.com").Post(testMergeJobPath).
+			Reply(http.StatusOK).JSON(map[string]string{"name": "operations/merge"})
+		Expect(DispatchRecordingMedia(ctx, database, w.QueueClient, run.ID)).To(Succeed())
+		coordinate := func() {
+			GinkgoHelper()
+			Expect(w.handleCloudCoordinateRecordingMedia(ctx, lastRecordingTask(tasks, TypeCoordinateRecordingMedia))).To(Succeed())
 		}
-		Expect(w.HandleCoordinateRecordingMediaTask(ctx, coordinate)).To(Succeed())
+		coordinate()
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("MERGING"))
-		Expect(run.MergeBackend).To(Equal(backend))
+		Expect(run.MergeBackend).To(Equal(db.MergeBackendCloudRunJobs))
 		var preparationCount int64
 		Expect(database.Model(&db.ChunkMediaPreparation{}).Where("run_id = ?", run.ID).Count(&preparationCount).Error).To(Succeed())
 		Expect(preparationCount).To(Equal(int64(2)), "compatible native preparations must not be encoded again")
@@ -207,29 +204,21 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 				MatchBodyContains("media_run_id").MatchBodyContains(run.ManifestHash).Reply(http.StatusOK).
 				JSON(map[string]any{"done": true, "resource": attrs(canonical, 302, 4096), "objectSize": "4096", "totalBytesRewritten": "4096"})
 		}
-		if backend == db.MergeBackendCloudRunJobs {
-			Expect(run.MergeJobSlot).To(Equal(1))
-			Expect(run.MergeExecutionBackend).To(BeEmpty())
-			pool, err := database.DB()
-			Expect(err).NotTo(HaveOccurred())
-			previousLimit := pool.Stats().MaxOpenConnections
-			DeferCleanup(pool.SetMaxOpenConns, previousLimit)
-			pool.SetMaxOpenConns(1)
-			Expect(job.RunMergeJob(ctx, run.ID, run.DispatchVersion)).To(Succeed())
-			afterPublish := len(transport.Requests())
-			Expect(job.RunMergeJob(ctx, run.ID, run.DispatchVersion)).To(Succeed())
-			Expect(transport.Requests()).To(HaveLen(afterPublish))
-			pool.SetMaxOpenConns(previousLimit)
-		} else {
-			pending, err := inspector.ListPendingTasks(RecordingSessionQueueName)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(1))
-			Expect(pending[0].Type).To(Equal(TypeMergeRecordingMedia))
-			Expect(w.HandleMergeRecordingMediaTask(ctx, asynq.NewTask(pending[0].Type, pending[0].Payload))).To(Succeed())
-		}
+		Expect(run.MergeJobSlot).To(Equal(1))
+		Expect(run.MergeExecutionBackend).To(BeEmpty())
+		pool, err := database.DB()
+		Expect(err).NotTo(HaveOccurred())
+		previousLimit := pool.Stats().MaxOpenConnections
+		DeferCleanup(pool.SetMaxOpenConns, previousLimit)
+		pool.SetMaxOpenConns(1)
+		Expect(job.RunMergeJob(ctx, run.ID, run.DispatchVersion)).To(Succeed())
+		afterPublish := len(transport.Requests())
+		Expect(job.RunMergeJob(ctx, run.ID, run.DispatchVersion)).To(Succeed())
+		Expect(transport.Requests()).To(HaveLen(afterPublish))
+		pool.SetMaxOpenConns(previousLimit)
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("MERGED"))
-		Expect(run.MergeExecutionBackend).To(Equal(backend))
+		Expect(run.MergeExecutionBackend).To(Equal(db.MergeBackendCloudRunJobs))
 		Expect(run.MergeJobSlot).To(BeZero())
 		Expect(run.Attempts).To(Equal(1))
 		Expect(run.MergedGeneration).To(Equal(int64(302)))
@@ -241,19 +230,11 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 		Expect(intervals[1].Start).To(BeNumerically("~", 1, 1.0/30000))
 		Expect(intervals[1].End).To(BeNumerically("~", 2, 1.0/30000))
 
-		if backend == db.MergeBackendCloudRunJobs {
-			w.recoverRecordingMedia(ctx)
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(1))
-			Expect(pending[0].Type).To(Equal(TypeCoordinateRecordingMedia))
-			coordinate = asynq.NewTask(pending[0].Type, pending[0].Payload)
-		}
-		Expect(w.HandleCoordinateRecordingMediaTask(ctx, coordinate)).To(Succeed())
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
+		coordinate()
 		var analysisPrep db.AnalysisVideoPreparation
 		Expect(database.Where("run_id = ?", run.ID).First(&analysisPrep).Error).To(Succeed())
-		prepareAnalysis := asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(recordingMediaTask{run.ID, analysisPrep.ID, analysisPrep.DispatchVersion}))
-		Expect(w.HandlePrepareAnalysisVideoTask(ctx, prepareAnalysis)).To(Succeed())
+		Expect(w.handleCloudPrepareAnalysisVideo(ctx, lastRecordingTask(tasks, TypePrepareAnalysisVideo))).To(Succeed())
 		Expect(database.First(&analysisPrep, analysisPrep.ID).Error).To(Succeed())
 		Expect(analysisPrep.State).To(Equal("READY"))
 		Expect(analysisPrep.OutputObject).To(Equal(canonical))
@@ -267,7 +248,8 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 				StartSecs: &start, EndSecs: &end,
 			})
 		}
-		Expect(w.HandleCoordinateRecordingMediaTask(ctx, coordinate)).To(Succeed())
+		Expect(DispatchRecordingMedia(ctx, database, w.QueueClient, run.ID)).To(Succeed())
+		coordinate()
 		for i, chunk := range chunks {
 			var result db.ChunkAnalysisResult
 			Expect(database.Where("file_path = ?", chunk.SourceURI).First(&result).Error).To(Succeed())
@@ -276,8 +258,7 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 			Expect(*result.MediaStartSecs).To(BeNumerically("~", i, 1.0/30000))
 			Expect(*result.MediaEndSecs).To(BeNumerically("~", i+1, 1.0/30000))
 		}
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(tasks)
 		var fullAnalysis []VideoAnalysisPayload
 		for _, task := range pending {
 			if task.Type == TypeVideoAnalysis {
@@ -301,8 +282,5 @@ var _ = Describe("Recording media small pipeline integration", Ordered, Continue
 		for _, request := range transport.Requests() {
 			Expect(request.URL).NotTo(ContainSubstring("generativelanguage.googleapis.com"))
 		}
-	},
-		Entry("Redis merge", "redis"),
-		Entry("Cloud Run Jobs merge with a single DB connection", "cloud_run_jobs"),
-	)
+	})
 })

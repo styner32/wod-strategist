@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -41,7 +40,7 @@ type highlightReelGroup struct {
 	Indices []int
 }
 
-func NewGenerateHighlightTask(sessionID string, profileID uint, maxDuration int) (*asynq.Task, error) {
+func NewGenerateHighlightTask(sessionID string, profileID uint, maxDuration int) (*Task, error) {
 	if maxDuration <= 0 {
 		maxDuration = 60
 	}
@@ -55,19 +54,16 @@ func NewGenerateHighlightTask(sessionID string, profileID uint, maxDuration int)
 	if err != nil {
 		return nil, err
 	}
-	return asynq.NewTask(TypeGenerateHighlight, data), nil
+	return NewTask(TypeGenerateHighlight, data), nil
 }
 
-func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task) error {
+func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *Task) error {
 	var p HighlightPayload
-	if err := json.Unmarshal(t.Payload(), &p); err != nil {
-		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
+	if err := json.Unmarshal(t.Payload, &p); err != nil {
+		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, ErrSkipRetry)
 	}
 
-	retryCount, ok := asynq.GetRetryCount(ctx)
-	if !ok {
-		retryCount = 0
-	}
+	retryCount := getRetryCount(ctx)
 
 	w.logger.Info("Processing highlight generation",
 		zap.String("session_id", p.SessionID),
@@ -76,7 +72,7 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 
 	if retryCount >= 3 {
 		w.logger.Error("Max retries reached. Skipping highlight generation.")
-		return asynq.SkipRetry
+		return ErrSkipRetry
 	}
 	if p.MaxDuration <= 0 {
 		p.MaxDuration = 60
@@ -90,16 +86,16 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 		First(&analysisResult).Error; err != nil {
 		w.logger.Error("No completed WOD analysis found for highlight generation",
 			zap.String("session_id", p.SessionID), zap.Error(err))
-		return fmt.Errorf("no completed WOD analysis found: %w", asynq.SkipRetry)
+		return fmt.Errorf("no completed WOD analysis found: %w", ErrSkipRetry)
 	}
 
 	if analysisResult.HighlightSegments == "" {
 		w.logger.Warn("No highlight segments in WOD analysis",
 			zap.String("session_id", p.SessionID))
-		return fmt.Errorf("no highlight segments available: %w", asynq.SkipRetry)
+		return fmt.Errorf("no highlight segments available: %w", ErrSkipRetry)
 	}
 	if analysisResult.ProfileID == 0 {
-		return fmt.Errorf("completed analysis has no profile_id: %w", asynq.SkipRetry)
+		return fmt.Errorf("completed analysis has no profile_id: %w", ErrSkipRetry)
 	}
 	if p.ProfileID != 0 && p.ProfileID != analysisResult.ProfileID {
 		w.logger.Warn("Highlight task profile differs from completed analysis; using analysis owner",
@@ -113,10 +109,10 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 	if err != nil {
 		w.logger.Error("Failed to parse highlight segments",
 			zap.String("session_id", p.SessionID), zap.Error(err))
-		return fmt.Errorf("invalid highlight segments JSON: %w", asynq.SkipRetry)
+		return fmt.Errorf("invalid highlight segments JSON: %w", ErrSkipRetry)
 	}
 	if len(decodedSegments) == 0 {
-		return fmt.Errorf("no highlight segments: %w", asynq.SkipRetry)
+		return fmt.Errorf("no highlight segments: %w", ErrSkipRetry)
 	}
 
 	// 2. Download the canonical merged-media source exactly once. Parent event
@@ -154,13 +150,13 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 	if err != nil {
 		w.logger.Error("Failed to parse highlight segments",
 			zap.String("session_id", p.SessionID), zap.Error(err))
-		return fmt.Errorf("invalid highlight segments JSON: %w", asynq.SkipRetry)
+		return fmt.Errorf("invalid highlight segments JSON: %w", ErrSkipRetry)
 	}
 
 	if len(segments) == 0 {
 		w.logger.Warn("Empty highlight segments array",
 			zap.String("session_id", p.SessionID))
-		return fmt.Errorf("no highlight segments: %w", asynq.SkipRetry)
+		return fmt.Errorf("no highlight segments: %w", ErrSkipRetry)
 	}
 
 	w.logger.Info("Highlight segments parsed",
@@ -187,7 +183,7 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 		if persistErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Create(failedResult).Error }); persistErr != nil {
 			return persistErr
 		}
-		return fmt.Errorf("no segments selected: %w", asynq.SkipRetry)
+		return fmt.Errorf("no segments selected: %w", ErrSkipRetry)
 	}
 
 	// 4. Trim each selected parent event once, even when it appears in multiple
@@ -243,7 +239,7 @@ func (w *Worker) handleGenerateHighlightTask(ctx context.Context, t *asynq.Task)
 		if persistErr := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Create(failedResult).Error }); persistErr != nil {
 			return persistErr
 		}
-		return fmt.Errorf("no segments extracted: %w", asynq.SkipRetry)
+		return fmt.Errorf("no segments extracted: %w", ErrSkipRetry)
 	}
 
 	// 5. Generate workout music once for the selected parent events (best-effort,

@@ -39,14 +39,17 @@ func saveInjuryState(analysisID uint, state worker.InjuryProcessing) {
 
 var _ = Describe("Injury analysis status, resume, and archive endpoints", Ordered, ContinueOnFailure, func() {
 	var router *gin.Engine
+	var taskTransport *testhelpers.MockTransport
 	var analysis db.AnalysisResult
 	var statusPath, resumePath string
 
 	BeforeAll(func() {
-		router = newHardSubTestRouter()
+		taskTransport = testhelpers.NewTaskTransport()
+		router = newQueuedTestRouter(taskTransport)
 	})
 
 	BeforeEach(func() {
+		taskTransport.Reset()
 		profileID := resetControllerTestState()
 		analysis = testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
 			ProfileID:    profileID,
@@ -120,8 +123,7 @@ var _ = Describe("Injury analysis status, resume, and archive endpoints", Ordere
 			Expect(res.Code).To(Equal(http.StatusBadRequest), res.Body.String())
 			Expect(loadInjuryProcessing().RunID).To(Equal("failed-run"))
 		}
-		tasks, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		tasks := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(tasks).To(BeEmpty())
 
 		res := httptest.NewRecorder()
@@ -140,8 +142,7 @@ var _ = Describe("Injury analysis status, resume, and archive endpoints", Ordere
 		Expect(res.Code).To(Equal(http.StatusConflict), res.Body.String())
 		Expect(decodeMapBody(res)["error_code"]).To(Equal("INJURY_ANALYSIS_STALE"))
 		Expect(loadInjuryProcessing().RunID).To(Equal("newer-run"))
-		tasks, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		tasks := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(tasks).To(BeEmpty())
 	},
 		Entry("completed", "completed"),
@@ -174,8 +175,7 @@ var _ = Describe("Injury analysis status, resume, and archive endpoints", Ordere
 		Expect(second.Code).To(Equal(http.StatusAccepted), second.Body.String())
 		Expect(decodeMapBody(second)["task_id"]).To(Equal(firstID))
 
-		tasks, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		tasks := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(tasks).To(HaveLen(1))
 		Expect(tasks[0].Type).To(Equal(worker.TypeInjuryAnalysis))
 

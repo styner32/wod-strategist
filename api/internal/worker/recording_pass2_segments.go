@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"go.uber.org/zap"
@@ -53,16 +52,12 @@ func claimRecordingSegment(tx *gorm.DB, p VideoAnalysisPayload, run db.Recording
 	if !plan.canClaimSegment(index) {
 		return errRecordingMediaStale
 	}
-	backend := "redis"
-	if run.State == recordingCloudSegmentsState {
-		if plan.SegmentCheckAt[index].IsZero() {
-			return errRecordingMediaStale
-		}
-		delete(plan.SegmentCheckAt, index)
-		backend = "cloud_tasks"
+	if run.State != recordingCloudSegmentsState || plan.SegmentCheckAt[index].IsZero() {
+		return errRecordingMediaStale
 	}
+	delete(plan.SegmentCheckAt, index)
 	if run.Pass2SegmentExecutionBackend == "" {
-		if err := tx.Model(&run).UpdateColumn("pass2_segment_execution_backend", backend).Error; err != nil {
+		if err := tx.Model(&run).UpdateColumn("pass2_segment_execution_backend", "cloud_tasks").Error; err != nil {
 			return err
 		}
 	}
@@ -128,7 +123,7 @@ func (w *Worker) completeRecordingSegment(ctx context.Context, p VideoAnalysisPa
 	dispatch := false
 	err := db.WithSessionAutomaticWork(persistCtx, w.DB, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ? AND state IN ? AND dispatch_version = ?", p.MediaRunID, []string{recordingSegmentsState, recordingCloudSegmentsState}, p.MediaDispatchVersion).
+			Where("id = ? AND state = ? AND dispatch_version = ?", p.MediaRunID, recordingCloudSegmentsState, p.MediaDispatchVersion).
 			First(&run).Error; err != nil {
 			return err
 		}
@@ -168,7 +163,7 @@ func (w *Worker) completeRecordingSegment(ctx context.Context, p VideoAnalysisPa
 			return nil
 		}
 		dispatch = true
-		run.State = w.nextRecordingStage(run, recordingFinalizeState)
+		run.State = recordingCloudFinalizeState
 		run.DispatchVersion++
 		return tx.Model(&run).Updates(map[string]any{"state": run.State, "dispatch_version": run.DispatchVersion}).Error
 	})
@@ -179,7 +174,7 @@ func (w *Worker) completeRecordingSegment(ctx context.Context, p VideoAnalysisPa
 		return err
 	}
 	if executionErr != nil {
-		return fmt.Errorf("execute Pass 2 window %d: %v: %w", index, executionErr, asynq.SkipRetry)
+		return fmt.Errorf("execute Pass 2 window %d: %v: %w", index, executionErr, ErrSkipRetry)
 	}
 	if dispatch {
 		w.dispatchRecordingContinuation(ctx, p, run, prep, nil)
@@ -206,28 +201,13 @@ func (w *Worker) recoverRecordingSegments(ctx context.Context, run db.RecordingM
 			}
 			continue
 		}
-		if run.State == recordingCloudSegmentsState {
-			checkAt := plan.SegmentCheckAt[index]
-			if checkAt.IsZero() {
-				missing = true
-			} else if !checkAt.After(time.Now()) {
-				if err := w.checkCloudSegment(ctx, run, prep.ID, index, checkAt, segmentTaskID(id, index)); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if w.QueueInspector == nil {
-			return errors.New("segment recovery requires a queue inspector")
-		}
-		info, err := w.QueueInspector.GetTaskInfo(RecordingPass2QueueName, segmentTaskID(id, index))
-		if err != nil && !errors.Is(err, asynq.ErrTaskNotFound) && !errors.Is(err, asynq.ErrQueueNotFound) {
-			return err
-		}
-		if info == nil {
+		checkAt := plan.SegmentCheckAt[index]
+		if checkAt.IsZero() {
 			missing = true
-		} else if info.State == asynq.TaskStateArchived || info.State == asynq.TaskStateCompleted {
-			return w.stopRecordingSegments(ctx, run, prep, plan)
+		} else if !checkAt.After(time.Now()) {
+			if err := w.checkCloudSegment(ctx, run, prep.ID, index, checkAt, segmentTaskID(id, index)); err != nil {
+				return err
+			}
 		}
 	}
 	if !missing {

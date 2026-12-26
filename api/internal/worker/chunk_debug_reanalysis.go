@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -28,9 +27,9 @@ import (
 const (
 	TypeChunkDebugReanalysis = config.CloudTasksTaskChunkDebugReanalysis
 
-	chunkDebugPromptVersion   = "chunk-debug-observations-v4"
-	chunkDebugSchemaVersion   = "chunk-reanalysis-candidate-v1"
-	chunkDebugMaxRetries      = 2
+	chunkDebugPromptVersion = "chunk-debug-observations-v4"
+	chunkDebugSchemaVersion = "chunk-reanalysis-candidate-v1"
+
 	chunkDebugMaxOutputTokens = int32(16384)
 
 	ChunkDebugCheckDelay   = 2 * time.Minute
@@ -77,7 +76,7 @@ type chunkDebugMedia struct {
 	End    time.Duration
 }
 
-func NewChunkDebugReanalysisTask(runID uint) (*asynq.Task, error) {
+func NewChunkDebugReanalysisTask(runID uint) (*Task, error) {
 	if runID == 0 {
 		return nil, fmt.Errorf("run_id is required")
 	}
@@ -85,77 +84,41 @@ func NewChunkDebugReanalysisTask(runID uint) (*asynq.Task, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal chunk debug re-analysis payload: %w", err)
 	}
-	return asynq.NewTask(TypeChunkDebugReanalysis, payload), nil
+	return NewTask(TypeChunkDebugReanalysis, payload), nil
 }
 
-// DispatchChunkDebugReanalysis enqueues one chunk debug re-analysis task to its pinned backend.
-// Uncertain Cloud Tasks enqueue responses return nil so recovery checks the named task after ChunkDebugCheckDelay.
-func DispatchChunkDebugReanalysis(
-	ctx context.Context,
-	queue QueueClient,
-	runID uint,
-	taskID string,
-	queueBackend string,
-	redisMaxRetry int,
-	redisTimeout time.Duration,
-) error {
+// DispatchChunkDebugReanalysis only publishes a reserved Cloud Tasks run.
+// An uncertain response leaves the delivery for the scheduled lookup.
+func DispatchChunkDebugReanalysis(ctx context.Context, queue *CloudTasksClient, runID uint, taskID, queueBackend string) error {
+	if queueBackend != "cloud_tasks" {
+		return ErrTaskDisabled
+	}
 	task, err := NewChunkDebugReanalysisTask(runID)
 	if err != nil {
 		return err
 	}
-	base := recordingBaseQueue(queue)
-	if queueBackend == "cloud_tasks" {
-		router, _ := base.(*RoutingQueueClient)
-		if router == nil || !router.HasCloudTasksQueue(TypeChunkDebugReanalysis) {
-			return ErrCloudTasksConfigIncomplete
-		}
-		_, err = router.enqueueCloudTaskContext(ctx, task, asynq.TaskID(taskID), asynq.Timeout(ChunkDebugCloudTimeout))
-		if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) {
-			return nil
-		}
-		if IsUncertainEnqueueError(err) {
-			if router.logger != nil {
-				router.logger.Warn("Uncertain Cloud Tasks enqueue for chunk debug re-analysis; deferring to recovery",
-					zap.Uint("run_id", runID),
-					zap.String("task_id", taskID),
-					zap.Error(err))
-			}
-			return nil
-		}
-		return err
-	}
-	if base == nil {
-		return ErrRedisQueueDisabled
-	}
-	_, err = base.Enqueue(task,
-		asynq.TaskID(taskID),
-		asynq.MaxRetry(redisMaxRetry),
-		asynq.Timeout(redisTimeout))
-	if errors.Is(err, asynq.ErrTaskIDConflict) {
+	task.ID, task.Timeout = taskID, ChunkDebugCloudTimeout
+	_, err = queue.enqueueReserved(ctx, task)
+	if errors.Is(err, ErrTaskIDConflict) || IsUncertainEnqueueError(err) {
 		return nil
 	}
 	return err
 }
 
-func (w *Worker) handleCloudChunkDebugReanalysisTask(ctx context.Context, task *asynq.Task) error {
-	return w.executeChunkDebugReanalysis(ctx, task, "cloud_tasks")
-}
-
-func (w *Worker) executeChunkDebugReanalysis(ctx context.Context, task *asynq.Task, backend string) error {
+func (w *Worker) handleCloudChunkDebugReanalysisTask(ctx context.Context, task *Task) error {
 	started := time.Now()
 
 	var payload ChunkDebugReanalysisPayload
-	if task == nil || json.Unmarshal(task.Payload(), &payload) != nil || payload.RunID == 0 {
-		return fmt.Errorf("invalid chunk debug re-analysis payload: %w", asynq.SkipRetry)
+	if task == nil || json.Unmarshal(task.Payload, &payload) != nil || payload.RunID == 0 {
+		return fmt.Errorf("invalid chunk debug re-analysis payload: %w", ErrSkipRetry)
 	}
 
-	retryCount, _ := asynq.GetRetryCount(ctx)
 	var (
 		run      db.ChunkReanalysisRun
 		notFound bool
 		claimed  bool
 	)
-	err := w.withTaskClaim(ctx, backend == "cloud_tasks", func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		if err := owner.DB.First(&run, payload.RunID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				notFound = true
@@ -166,10 +129,7 @@ func (w *Worker) executeChunkDebugReanalysis(ctx context.Context, task *asynq.Ta
 		if isChunkReanalysisTerminal(run.Status) {
 			return nil
 		}
-		if backend == "cloud_tasks" && run.QueueBackend != "cloud_tasks" {
-			return nil
-		}
-		if backend == "redis" && run.QueueBackend != "" && run.QueueBackend != "redis" {
+		if run.QueueBackend != "cloud_tasks" {
 			return nil
 		}
 
@@ -192,20 +152,15 @@ func (w *Worker) executeChunkDebugReanalysis(ctx context.Context, task *asynq.Ta
 
 		updates := map[string]any{
 			"status":            db.ChunkReanalysisStatusRunning,
-			"execution_backend": backend,
+			"execution_backend": "cloud_tasks",
 			"started_at":        now,
 			"safe_error":        "",
 			"updated_at":        now,
 		}
 		claimQuery := owner.DB.Model(&db.ChunkReanalysisRun{}).
 			Where("id = ? AND status = ?", run.ID, db.ChunkReanalysisStatusQueued)
-		if backend == "cloud_tasks" {
-			expires := now.Add(ChunkDebugCloudTimeout + time.Minute).Truncate(time.Microsecond)
-			updates["next_check_at"] = expires
-			claimQuery = claimQuery.Where("queue_backend = ?", "cloud_tasks")
-		} else {
-			claimQuery = claimQuery.Where("COALESCE(queue_backend, '') IN ('', 'redis')")
-		}
+		updates["next_check_at"] = now.Add(ChunkDebugCloudTimeout + time.Minute).Truncate(time.Microsecond)
+		claimQuery = claimQuery.Where("queue_backend = ?", "cloud_tasks")
 		claim := claimQuery.Updates(updates)
 		if claim.Error != nil {
 			return fmt.Errorf("claim chunk debug re-analysis run: %w", claim.Error)
@@ -214,7 +169,7 @@ func (w *Worker) executeChunkDebugReanalysis(ctx context.Context, task *asynq.Ta
 			return nil
 		}
 		run.Status = db.ChunkReanalysisStatusRunning
-		run.ExecutionBackend = backend
+		run.ExecutionBackend = "cloud_tasks"
 		claimed = true
 		return nil
 	})
@@ -222,19 +177,14 @@ func (w *Worker) executeChunkDebugReanalysis(ctx context.Context, task *asynq.Ta
 		return err
 	}
 	if notFound {
-		return fmt.Errorf("chunk debug re-analysis run not found: %w", asynq.SkipRetry)
+		return fmt.Errorf("chunk debug re-analysis run not found: %w", ErrSkipRetry)
 	}
 	if !claimed {
 		return nil
 	}
 
-	runCtx := ctx
-	var cancel context.CancelFunc
-	if backend == "cloud_tasks" {
-		runCtx, cancel = context.WithTimeout(ctx, ChunkDebugCloudTimeout)
-		defer cancel()
-	}
-
+	runCtx, cancel := context.WithTimeout(ctx, ChunkDebugCloudTimeout)
+	defer cancel()
 	current := func(probe context.Context) (bool, error) {
 		var status string
 		err := w.DB.WithContext(probe).Model(&db.ChunkReanalysisRun{}).Select("status").Where("id = ?", run.ID).Scan(&status).Error
@@ -246,32 +196,22 @@ func (w *Worker) executeChunkDebugReanalysis(ctx context.Context, task *asynq.Ta
 			done()
 		}
 		if errors.Is(err, db.ErrSessionWorkCancelled) {
-			if saveErr := w.cancelChunkDebugRun(ctx, run.ID, started); saveErr != nil {
-				return saveErr
-			}
-			if backend == "cloud_tasks" {
-				return nil
-			}
-			return sessionWorkResult(workCtx, err)
+			return w.cancelChunkDebugRun(ctx, run.ID, started)
 		}
-		return w.failChunkDebugRun(ctx, &run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, &run, started,
 			db.ChunkReanalysisStatusFailed, "The re-analysis could not be started.", err)
 	}
 	defer done()
 
-	resErr := w.scopedSessionWorker(workCtx).runChunkDebugReanalysis(workCtx, &run, retryCount, backend, started)
-	if backend == "cloud_tasks" {
-		return resErr
-	}
-	return sessionWorkResult(workCtx, resErr)
+	return w.scopedSessionWorker(workCtx).runChunkDebugReanalysis(workCtx, &run, started)
 }
 
 // runChunkDebugReanalysis analyzes one exact media interval and stores a
 // debug candidate without touching production chunk or final-analysis rows.
-func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReanalysisRun, retryCount int, backend string, started time.Time) error {
+func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReanalysisRun, started time.Time) error {
 	target, err := w.loadChunkDebugTarget(ctx, run)
 	if err != nil {
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusFailed, "The source chunk could not be loaded.", err)
 	}
 
@@ -285,7 +225,7 @@ func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReana
 			}
 			return nil
 		}
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusVideoUnavailable, "The session video could not be loaded.", err)
 	}
 
@@ -295,7 +235,7 @@ func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReana
 		"media_start_secs": media.Start.Seconds(),
 		"media_end_secs":   nullablePositiveDurationSeconds(media.End),
 	}).Error; err != nil {
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusFailed, "The re-analysis state could not be saved.", err)
 	}
 
@@ -350,7 +290,7 @@ func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReana
 				"prompt_hash":             cached.PromptHash,
 				"schema_version":          chunkDebugSchemaVersion,
 			}).Error; err != nil {
-				return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+				return w.failChunkDebugRun(ctx, run, started,
 					db.ChunkReanalysisStatusFailed, "The re-analysis state could not be saved.", err)
 			}
 			w.recordStageMetrics(target.SessionID, target.ProfileID, "chunk_reanalysis", "current", 0, 1, 0, time.Since(started))
@@ -368,7 +308,7 @@ func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReana
 
 	file, uploadBytes, err := w.prepareChunkDebugGeminiFile(ctx, run, media)
 	if err != nil {
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusVideoUnavailable, "The session video could not be prepared.", err)
 	}
 	defer file.removeLocal()
@@ -410,7 +350,7 @@ func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReana
 		"prompt_hash":             promptHashHex,
 		"schema_version":          chunkDebugSchemaVersion,
 	}).Error; err != nil {
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusFailed, "The re-analysis state could not be saved.", err)
 	}
 
@@ -488,18 +428,18 @@ func (w *Worker) runChunkDebugReanalysis(ctx context.Context, run *db.ChunkReana
 		if err == nil {
 			err = errors.New("Gemini returned an empty chunk re-analysis")
 		}
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusFailed, "The analyzer could not produce a candidate.", err)
 	}
 
 	candidate, err := parseChunkDebugCandidate(analysis)
 	if err != nil {
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusFailed, "The analyzer returned a malformed candidate.", err)
 	}
 	candidateJSON, err := json.Marshal(candidate)
 	if err != nil {
-		return w.failChunkDebugRun(ctx, run, retryCount, backend, started,
+		return w.failChunkDebugRun(ctx, run, started,
 			db.ChunkReanalysisStatusFailed, "The analyzer candidate could not be saved.", err)
 	}
 
@@ -902,33 +842,9 @@ func (w *Worker) cancelChunkDebugRun(ctx context.Context, runID uint, started ti
 	})
 }
 
-func (w *Worker) failChunkDebugRun(ctx context.Context, run *db.ChunkReanalysisRun, retryCount int, backend string, started time.Time, terminalStatus, safeError string, cause error) error {
+func (w *Worker) failChunkDebugRun(ctx context.Context, run *db.ChunkReanalysisRun, started time.Time, terminalStatus, safeError string, cause error) error {
 	if errors.Is(cause, db.ErrSessionWorkCancelled) || errors.Is(context.Cause(ctx), db.ErrSessionWorkCancelled) {
-		if err := w.cancelChunkDebugRun(ctx, run.ID, started); err != nil {
-			return err
-		}
-		if backend == "cloud_tasks" {
-			return nil
-		}
-		return fmt.Errorf("chunk debug re-analysis cancelled: %w", cause)
-	}
-	if backend == "cloud_tasks" {
-		if err := w.completeChunkDebugRun(ctx, run.ID, terminalStatus, started, map[string]any{"safe_error": safeError}); err != nil {
-			return err
-		}
-		if w.logger != nil {
-			w.logger.Error("Chunk debug re-analysis failed permanently (cloud_tasks)", zap.Uint("run_id", run.ID), zap.Error(cause))
-		}
-		// Never auto-retry a paid AI call after claiming it; acknowledge with HTTP 200.
-		return nil
-	}
-	if retryCount < chunkDebugMaxRetries {
-		_ = w.DB.WithContext(ctx).Model(&db.ChunkReanalysisRun{}).Where("id = ? AND status = ?", run.ID, db.ChunkReanalysisStatusRunning).Updates(map[string]any{
-			"status":      db.ChunkReanalysisStatusQueued,
-			"safe_error":  "",
-			"duration_ms": time.Since(started).Milliseconds(),
-		}).Error
-		return cause
+		return w.cancelChunkDebugRun(ctx, run.ID, started)
 	}
 	if err := w.completeChunkDebugRun(ctx, run.ID, terminalStatus, started, map[string]any{"safe_error": safeError}); err != nil {
 		return err
@@ -936,7 +852,8 @@ func (w *Worker) failChunkDebugRun(ctx context.Context, run *db.ChunkReanalysisR
 	if w.logger != nil {
 		w.logger.Error("Chunk debug re-analysis failed permanently", zap.Uint("run_id", run.ID), zap.Error(cause))
 	}
-	return fmt.Errorf("chunk debug re-analysis failed: %v: %w", cause, asynq.SkipRetry)
+	// Never auto-retry a paid call after claiming the run.
+	return nil
 }
 
 func (w *Worker) completeChunkDebugRun(ctx context.Context, runID uint, status string, started time.Time, values map[string]any) error {

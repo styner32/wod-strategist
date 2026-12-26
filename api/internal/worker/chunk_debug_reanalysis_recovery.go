@@ -27,7 +27,7 @@ func (w *Worker) recoverChunkDebugReanalyses(ctx context.Context) error {
 		Where("queue_backend = ?", "cloud_tasks").
 		Where("next_check_at IS NOT NULL AND next_check_at <= ?", now)
 
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
+	router := w.QueueClient
 	return scanRecoveryPages(ctx, query, func(run db.ChunkReanalysisRun) uint { return run.ID }, func(run db.ChunkReanalysisRun) error {
 		archived, err := w.isSessionArchivedForChunkDebug(ctx, run.ProfileID, run.SessionID)
 		if err != nil {

@@ -3,28 +3,24 @@ package worker
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 )
 
-var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() {
+var _ = Describe("injury:analysis", Ordered, ContinueOnFailure, func() {
 	const (
 		sid            = "WOD-20261222-01JINJURYCLOUDDISPATCH000"
 		api            = "https://cloudtasks.googleapis.com"
-		queuePath      = "projects/test/locations/as/queues/injury-analysis"
+		queuePath      = "projects/test/locations/test/queues/injury-analysis"
 		endpoint       = "/v2/" + queuePath + "/tasks"
 		filePath       = "gs://test-bucket/videos/sess-injury-cloud/merged.mp4"
 		injuryResponse = "무릎 정렬이 무너지는 구간이 관찰됩니다."
@@ -33,31 +29,18 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 	var w *Worker
 	var transport *testhelpers.MockTransport
 	var geminiTransport *testhelpers.MockTransport
-	var service *cloudtasks.Service
-	var redis stubQueueClient
 	var profileID uint
 
-	route := func(types ...string) {
-		w.QueueClient = NewRoutingQueueClient(&redis, service, CloudTasksConfig{
-			EnabledTypes: types,
-			QueuePaths:   map[string]string{TypeInjuryAnalysis: queuePath},
-			TargetURL:    "https://worker.run.app/tasks",
-		})
-	}
 	BeforeAll(func() {
-		transport = testhelpers.NewMockTransport()
+		transport = testhelpers.NewTaskTransport()
 		client, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
-		service, err = cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
-		w = &Worker{DB: ensureWorkerTestDB(), StorageClient: client, BucketName: "test-bucket", logger: zap.NewNop()}
+		geminiTransport = testhelpers.NewMockTransport()
+		w = NewWorker(ensureWorkerTestDB(), client, "test-bucket", newTestGeminiClient(geminiTransport), newTestTaskClient(transport), zap.NewNop())
 	})
 	BeforeEach(func() {
 		transport.Reset()
-		geminiTransport = testhelpers.NewMockTransport()
-		w.GeminiClient = newTestGeminiClient(geminiTransport)
-		redis = stubQueueClient{}
-		route(TypeInjuryAnalysis)
+		geminiTransport.Reset()
 		testhelpers.CleanupDB(w.DB)
 		profileID = testhelpers.CreateProfile(w.DB, &db.Profile{}).ID
 	})
@@ -79,14 +62,7 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 	}
 	delivery := func(id string) []byte {
 		GinkgoHelper()
-		Expect(transport.Requests()).NotTo(BeEmpty())
-		var request cloudtasks.CreateTaskRequest
-		Expect(json.Unmarshal(transport.Requests()[0].Body, &request)).To(Succeed())
-		Expect(request.Task.Name).To(Equal(queuePath + "/tasks/" + sanitizeCloudTaskID(id)))
-		Expect(request.Task.DispatchDeadline).To(Equal("900s"))
-		body, err := base64.StdEncoding.DecodeString(request.Task.HttpRequest.Body)
-		Expect(err).NotTo(HaveOccurred())
-		return body
+		return capturedTaskDelivery(transport, queuePath, id, "900s")
 	}
 	dispatch := func(body []byte) int {
 		rec := httptest.NewRecorder()
@@ -147,18 +123,16 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(state.ExecutionBackend).To(BeEmpty())
 		Expect(state.Injuries).To(Equal([]string{"Knee"}))
 		Expect(state.FocusTimestamps).To(ContainSubstring("0:32"))
-		Expect(redis.tasks).To(HaveLen(1))
-		Expect(redis.tasks[0].Type()).To(Equal(TypeAnalysisEnrichment))
+		Expect(testhelpers.CloudTaskRequests(transport)).To(ConsistOf(
+			HaveField("Type", TypeAnalysisSummary),
+			HaveField("Type", TypeInjuryAnalysis),
+		))
 
 		body := delivery(state.RunID)
 		var env CloudTasksTaskEnvelope
 		Expect(json.Unmarshal(body, &env)).To(Succeed())
 		Expect(env.MaxRetry).To(BeZero())
 		Expect(env.TimeoutSeconds).To(Equal(int64(900)))
-		// Rollback isolation: Redis must ignore a cloud_tasks-pinned run.
-		route()
-		Expect(w.HandleInjuryAnalysisTask(ctx, asynq.NewTask(env.Type, env.Payload))).To(Succeed())
-		Expect(load().Status).To(Equal("pending"))
 
 		mockGeminiGenerateContent(geminiTransport, gemini.ModelCarbon4, injuryResponse).
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey)
@@ -176,7 +150,85 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(after.Status).To(Equal("COMPLETED"))
 		Expect(after.Output).To(Equal(before.Output))
 		Expect(after.UpdatedAt).To(Equal(before.UpdatedAt))
+		Expect(after.InjuryOutput).To(ContainSubstring("0:32 ~ 0:45"))
 		Expect(after.InjuryOutput).To(ContainSubstring(injuryResponse))
+		var count int64
+		Expect(w.DB.Model(&db.AnalysisResult{}).Where("session_id = ?", sid).Count(&count).Error).To(Succeed())
+		Expect(count).To(Equal(int64(1)))
+	})
+
+	It("reuses a fresh Gemini file and merges nearby focus intervals in one request", func() {
+		expires := time.Now().UTC().Add(2 * time.Hour)
+		const focus = `[{"start":"0:10","end":"0:16","reason":"first"},{"start":"0:18","end":"0:25","reason":"second"}]`
+		before := seedCompleted(&expires, InjuryProcessing{
+			RunID: "injury-prev", Status: "failed", QueueBackend: "cloud_tasks",
+			FilePath: filePath, Injuries: []string{"Knee", "Shoulder"}, FocusTimestamps: focus,
+		})
+		id, err := ResumeInjuryAnalysis(ctx, w.DB, w.QueueClient, profileID, sid, "injury-prev")
+		Expect(err).NotTo(HaveOccurred())
+		tasks := testhelpers.CloudTaskRequests(transport)
+		Expect(tasks).To(HaveLen(1))
+		Expect(tasks[0].Type).To(Equal(TypeInjuryAnalysis))
+		var payload InjuryAnalysisPayload
+		Expect(json.Unmarshal(tasks[0].Payload, &payload)).To(Succeed())
+		Expect(payload.RunID).To(Equal(id))
+		Expect(payload.SessionID).To(Equal(sid))
+		Expect(payload.ProfileID).To(Equal(profileID))
+		Expect(payload.FilePath).To(Equal(filePath))
+		Expect(payload.Injuries).To(Equal([]string{"Knee", "Shoulder"}))
+		Expect(payload.FocusTimestamps).To(Equal(focus))
+		Expect(payload.GeminiFileURI).To(Equal(before.GeminiFileURI))
+		mockGeminiGenerateContent(geminiTransport, gemini.ModelCarbon4, injuryResponse).
+			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey).
+			MatchBodyContains(`"startOffset":"10s"`).
+			MatchBodyContains(`"endOffset":"25s"`)
+		Expect(dispatch(delivery(id))).To(Equal(http.StatusOK))
+		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(geminiTransport.Requests()).To(HaveLen(1))
+		var after db.AnalysisResult
+		Expect(w.DB.First(&after, before.ID).Error).To(Succeed())
+		Expect(after.InjuryOutput).To(ContainSubstring("0:10 ~ 0:25"))
+		Expect(after.InjuryOutput).To(ContainSubstring(injuryResponse))
+	})
+
+	It("deletes the temporary Gemini file and records a failure when the response has no candidates", func() {
+		before := seedCompleted(nil, InjuryProcessing{
+			RunID: "injury-prev", Status: "failed", QueueBackend: "cloud_tasks",
+			FilePath: filePath, Injuries: []string{"Knee"}, FocusTimestamps: "[]",
+		})
+		id, err := ResumeInjuryAnalysis(ctx, w.DB, w.QueueClient, profileID, sid, "injury-prev")
+		Expect(err).NotTo(HaveOccurred())
+		testhelpers.MockGCSDownload(transport, filePath)
+		mockGeminiFileUpload(geminiTransport, "files/mock-injury", "")
+		geminiTransport.New(testGeminiBaseURL).
+			Post("/v1beta/models/" + gemini.ModelCarbon4 + ":generateContent").
+			Reply(http.StatusOK).JSON(map[string]any{"candidates": []map[string]any{}})
+		mockGeminiFileDelete(geminiTransport, "files/mock-injury")
+		Expect(dispatch(delivery(id))).To(Equal(http.StatusOK))
+		failed := load()
+		Expect(failed.Status).To(Equal("failed"))
+		Expect(failed.SafeError).To(Equal("INJURY_ANALYSIS_FAILED"))
+		var after db.AnalysisResult
+		Expect(w.DB.First(&after, before.ID).Error).To(Succeed())
+		Expect(after.Output).To(Equal(before.Output))
+		Expect(after.InjuryOutput).To(BeEmpty())
+	})
+
+	It("rejects an invalid reserved file path before calling storage or Gemini", func() {
+		state := InjuryProcessing{
+			RunID: "injury-bad-path", Status: "pending", QueueBackend: "cloud_tasks",
+			FilePath: "/local/path/video.mp4", Injuries: []string{"Knee"},
+		}
+		seedCompleted(nil, state)
+		Expect(dispatchInjuryAnalysis(ctx, w.DB, w.QueueClient, state, InjuryAnalysisPayload{
+			RunID: state.RunID, ProfileID: profileID, SessionID: sid, FilePath: state.FilePath,
+		})).To(Succeed())
+		Expect(dispatch(delivery(state.RunID))).To(Equal(http.StatusOK))
+		failed := load()
+		Expect(failed.Status).To(Equal("failed"))
+		Expect(failed.SafeError).To(Equal("INVALID_FILE_PATH"))
+		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(geminiTransport.Requests()).To(BeEmpty())
 	})
 
 	It("does not replay pending or failed attempts when the same WOD result is published twice", func() {
@@ -192,7 +244,7 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(pending.SourceGeneration).To(Equal(int64(77)))
 		Expect(w.persistVideoAnalysisCompleted(ctx, payload, &result)).To(Succeed())
 		Expect(load()).To(Equal(pending))
-		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(testhelpers.CloudTaskRequests(transport)).To(HaveLen(2))
 
 		// A segment heading alone must not make the analysis available.
 		mockGeminiGenerateContent(geminiTransport, gemini.ModelCarbon4, "  ")
@@ -201,13 +253,13 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(failed.Status).To(Equal("failed"))
 		Expect(w.persistVideoAnalysisCompleted(ctx, payload, &result)).To(Succeed())
 		Expect(load()).To(Equal(failed))
-		Expect(transport.Requests()).To(HaveLen(1))
+		Expect(testhelpers.CloudTaskRequests(transport)).To(HaveLen(2))
 
 		payload.SourceGeneration++
 		transport.New(api).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
 		Expect(w.persistVideoAnalysisCompleted(ctx, payload, &result)).To(Succeed())
 		Expect(load().RunID).NotTo(Equal(failed.RunID))
-		Expect(transport.Requests()).To(HaveLen(2))
+		Expect(testhelpers.CloudTaskRequests(transport)).To(HaveLen(3))
 	})
 
 	DescribeTable("ignores a pending delivery for an earlier generation of the same video", func(keepInjuries bool) {
@@ -319,6 +371,11 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 			MatchHeader("X-Goog-Api-Key", testGeminiAPIKey)
 		Expect(dispatch(body)).To(Equal(http.StatusOK))
 		Expect(load().Status).To(Equal("completed"))
+		var result db.AnalysisResult
+		Expect(w.DB.Where("profile_id = ? AND session_id = ?", profileID, sid).Take(&result).Error).To(Succeed())
+		Expect(result.Output).To(ContainSubstring("WOD analysis output"))
+		Expect(result.InjuryOutput).To(ContainSubstring("0:32 ~ 0:45"))
+		Expect(result.InjuryOutput).To(ContainSubstring(injuryResponse))
 	})
 
 	It("marks definite enqueue rejection as ENQUEUE_FAILED", func() {
@@ -336,55 +393,7 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(failed.ExecutionBackend).To(BeEmpty())
 	})
 
-	It("limits Redis delivery to the original three paid attempts even with a legacy retry budget", func() {
-		queue := testhelpers.NewQueueClient()
-		inspector := testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
-		expires := time.Now().UTC().Add(2 * time.Hour)
-		seedCompleted(&expires, InjuryProcessing{
-			RunID: "injury-prev", Status: "failed", QueueBackend: "redis",
-			FilePath: filePath, Injuries: []string{"Knee"},
-		})
-		runID, err := ResumeInjuryAnalysis(ctx, w.DB, queue, profileID, sid, "")
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(inspector.DeleteTask, "default", runID)
-		info, err := inspector.GetTaskInfo("default", runID)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.MaxRetry).To(Equal(2))
-		task := asynq.NewTask(info.Type, info.Payload)
-
-		for attempt, status := range []string{"pending", "pending", "failed"} {
-			geminiTransport.New(testGeminiBaseURL).
-				Post("/v1beta/models/" + gemini.ModelCarbon4 + ":generateContent").
-				Reply(http.StatusOK).JSON(map[string]any{"candidates": []any{}})
-			retryCtx := WithRetryCount(WithMaxRetry(ctx, 25), attempt)
-			Expect(w.HandleInjuryAnalysisTask(retryCtx, task)).To(HaveOccurred())
-			Expect(load().Status).To(Equal(status))
-		}
-		Expect(load().NextCheckAt).To(BeNil())
-		Expect(w.HandleInjuryAnalysisTask(ctx, task)).To(Succeed())
-		Expect(geminiTransport.Requests()).To(HaveLen(3))
-	})
-
-	It("retires an already exhausted Redis retry on its first delivery after an upgrade", func() {
-		expires := time.Now().UTC().Add(2 * time.Hour)
-		seedCompleted(&expires, InjuryProcessing{
-			RunID: "old-budget", Status: "pending", QueueBackend: "redis",
-			FilePath: filePath, Injuries: []string{"Knee"}, NextCheckAt: &expires,
-		})
-		task := asynq.NewTask(TypeInjuryAnalysis, recordingJSON(InjuryAnalysisPayload{
-			RunID: "old-budget", ProfileID: profileID, SessionID: sid,
-		}))
-		retryCtx := WithRetryCount(WithMaxRetry(ctx, 25), 3)
-		Expect(w.HandleInjuryAnalysisTask(retryCtx, task)).To(Succeed())
-		failed := load()
-		Expect(failed.Status).To(Equal("failed"))
-		Expect(failed.NextCheckAt).To(BeNil())
-		Expect(geminiTransport.Requests()).To(BeEmpty())
-	})
-
-	DescribeTable("reconciles uncertain enqueue responses after rollback without resubmitting", func(status int, want, safeError string) {
+	DescribeTable("reconciles uncertain enqueue responses without resubmitting", func(status int, want, safeError string) {
 		expires := time.Now().UTC().Add(2 * time.Hour)
 		seedCompleted(&expires, InjuryProcessing{
 			RunID: "injury-prev", Status: "failed", QueueBackend: "cloud_tasks",
@@ -394,7 +403,6 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		runID, err := ResumeInjuryAnalysis(ctx, w.DB, w.QueueClient, profileID, sid, "")
 		Expect(err).NotTo(HaveOccurred())
 		expire(runID, "pending")
-		route()
 		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(runID)).Reply(status).BodyString("{}")
 		err = w.recoverInjuryAnalyses(ctx)
 		if status == http.StatusForbidden || status == http.StatusServiceUnavailable {
@@ -408,7 +416,6 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		Expect(state.SafeError).To(Equal(safeError))
 		Expect(state.NextCheckAt == nil).To(Equal(want == "failed"))
 		Expect(transport.Requests()).To(HaveLen(2))
-		Expect(redis.tasks).To(BeEmpty())
 	},
 		Entry("found", http.StatusOK, "pending", ""),
 		Entry("transient lookup failure", http.StatusServiceUnavailable, "pending", ""),
@@ -421,13 +428,6 @@ var _ = Describe("Phase 3D injury:analysis", Ordered, ContinueOnFailure, func() 
 		seedCompleted(&expires, InjuryProcessing{
 			RunID: "redis-run", Status: status, QueueBackend: "redis", NextCheckAt: &expires,
 			FilePath: filePath, Injuries: []string{"Knee"}, SourceGeneration: 123,
-		})
-		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
-		Expect(load().Status).To(Equal(status))
-		w.QueueClient = NewRoutingQueueClient(nil, service, CloudTasksConfig{
-			EnabledTypes: []string{TypeInjuryAnalysis},
-			QueuePaths:   map[string]string{TypeInjuryAnalysis: queuePath},
-			TargetURL:    "https://worker.run.app/tasks",
 		})
 		Expect(w.recoverInjuryAnalyses(ctx)).To(Succeed())
 		failed := load()

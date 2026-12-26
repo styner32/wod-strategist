@@ -14,7 +14,6 @@ import (
 	gcs "cloud.google.com/go/storage"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/sensor"
@@ -789,23 +788,17 @@ func (ctl *Controller) ReprocessSensor(c *gin.Context) {
 // dispatch ID under the row lock so late deliveries cannot claim the new run.
 func (ctl *Controller) reserveSensorTask(tx *gorm.DB, row *db.AnalysisResult, processing *SensorProcessingData) error {
 	now := time.Now().UTC()
-	nextCheck := now
-	processing.CloudTaskID = ""
-	if worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeSensorTelemetry) {
-		processing.CloudTaskID = "sensor-" + uuid.NewString()
-		nextCheck = now.Add(worker.SensorCloudTaskCheckDelay)
-	}
+	nextCheck := now.Add(worker.SensorCloudTaskCheckDelay)
+	processing.CloudTaskID = "sensor-" + uuid.NewString()
 	// Patch only execution fields. Historical uploads may still use size_bytes
 	// and sha256 in place of the current expected_* keys.
 	reservation := map[string]any{
 		"target_generation": processing.TargetGeneration,
+		"cloud_task_id":     processing.CloudTaskID,
 		"attempts":          0,
 		"lease_token":       nil,
 		"lease_started_at":  nil,
 		"last_error_code":   nil,
-	}
-	if processing.CloudTaskID != "" {
-		reservation["cloud_task_id"] = processing.CloudTaskID
 	}
 	data, err := json.Marshal(reservation)
 	if err != nil {
@@ -813,18 +806,15 @@ func (ctl *Controller) reserveSensorTask(tx *gorm.DB, row *db.AnalysisResult, pr
 	}
 	return tx.Model(row).Updates(map[string]any{
 		"sensor_state":           db.SensorStatePending,
-		"sensor_processing":      gorm.Expr("(sensor_processing - 'cloud_task_id' - 'retry_not_before' - 'last_error_msg') || ?::jsonb", string(data)),
+		"sensor_processing":      gorm.Expr("(sensor_processing - 'retry_not_before' - 'last_error_msg') || ?::jsonb", string(data)),
 		"sensor_next_attempt_at": nextCheck,
 		"updated_at":             now,
 	}).Error
 }
 
-// Dispatch only after commit. Redis recovery handles its own enqueue failures.
+// Dispatch only after commit.
 // An ambiguous Cloud Tasks response stays pending until recovery checks the task.
 func (ctl *Controller) dispatchSensorTask(c *gin.Context, row *db.AnalysisResult, processing *SensorProcessingData) bool {
-	if ctl.queueClient == nil {
-		return true
-	}
 	payload := worker.SensorTelemetryPayload{
 		AnalysisResultID: row.ID,
 		ProfileID:        row.ProfileID,
@@ -834,18 +824,14 @@ func (ctl *Controller) dispatchSensorTask(c *gin.Context, row *db.AnalysisResult
 	}
 	task, err := payload.Task()
 	if err == nil {
-		opts := []asynq.Option{asynq.Queue(worker.SensorQueueName), asynq.MaxRetry(0)}
-		if payload.CloudTaskID != "" {
-			opts = append(opts, asynq.TaskID(payload.CloudTaskID), asynq.Timeout(3*time.Minute))
-		}
-		_, err = ctl.queueClient.Enqueue(task, opts...)
+		_, err = ctl.queueClient.Enqueue(c.Request.Context(), task)
 	}
 	if err == nil {
 		return true
 	}
 	logger.Log.Warn("sensor telemetry enqueue failed", zap.Uint("analysis_result_id", row.ID),
 		zap.String("cloud_task_id", payload.CloudTaskID), zap.Error(err))
-	if payload.CloudTaskID == "" || worker.IsUncertainEnqueueError(err) || errors.Is(err, asynq.ErrTaskIDConflict) {
+	if worker.IsUncertainEnqueueError(err) || errors.Is(err, worker.ErrTaskIDConflict) {
 		return true
 	}
 

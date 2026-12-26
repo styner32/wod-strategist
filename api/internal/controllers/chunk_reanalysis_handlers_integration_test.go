@@ -1,7 +1,6 @@
 package controllers_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,22 +16,22 @@ import (
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
 	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 )
 
 var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses", func() {
 	var (
-		router  *gin.Engine
-		profile db.Profile
-		user    db.User
-		session db.Session
-		chunk   db.ChunkAnalysisResult
+		taskTransport *testhelpers.MockTransport
+		router        *gin.Engine
+		profile       db.Profile
+		user          db.User
+		session       db.Session
+		chunk         db.ChunkAnalysisResult
 	)
 
 	BeforeEach(func() {
+		taskTransport = testhelpers.NewTaskTransport()
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).NotTo(HaveOccurred())
@@ -53,7 +52,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 			MediaEndSecs:    &end,
 		})
 		router = newTestRouterWithAuthService(controllers.Config{
-			QueueClient:           testhelpers.NewQueueClient(),
+			QueueClient:           newControllerQueue(taskTransport, worker.TypeChunkDebugReanalysis),
 			EnableChunkReanalysis: true,
 		})
 	})
@@ -94,7 +93,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 		Expect(count).To(BeZero())
 	})
 
-	It("returns the same run and queues only one task for an idempotent retry", func() {
+	It("returns the same run and reuses the Cloud Tasks name on an idempotent retry", func() {
 		body := `{"client_request_id":"idempotent-1"}`
 		first := httptest.NewRecorder()
 		router.ServeHTTP(first, newAuthorizedJSONRequest(http.MethodPost, requestPath(), body, &user))
@@ -115,11 +114,11 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 		var count int64
 		Expect(dbConn.Model(&db.ChunkReanalysisRun{}).Count(&count).Error).To(Succeed())
 		Expect(count).To(Equal(int64(1)))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
+		pending := testhelpers.CloudTaskRequests(taskTransport)
+		Expect(pending).To(HaveLen(2))
+		Expect(pending[1].Name).To(Equal(pending[0].Name))
 		Expect(pending[0].Type).To(Equal(worker.TypeChunkDebugReanalysis))
-		Expect(pending[0].ID).To(Equal(firstResponse.TaskID))
+		Expect(pending[0].Name).To(ContainSubstring("/tasks/" + firstResponse.TaskID + "_"))
 	})
 
 	It("recovers a queued idempotent row whose task was not enqueued", func() {
@@ -127,6 +126,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 			SessionID:             session.SessionID,
 			ProfileID:             profile.ID,
 			ChunkAnalysisResultID: chunk.ID,
+			QueueBackend:          "cloud_tasks",
 			ClientRequestID:       "recover-queued-task",
 			TaskID:                "recoverable-chunk-task",
 			Status:                db.ChunkReanalysisStatusQueued,
@@ -142,10 +142,9 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 		Expect(json.Unmarshal(response.Body.Bytes(), &body)).To(Succeed())
 		Expect(body.RunID).To(Equal(run.ID))
 		Expect(body.TaskID).To(Equal("recoverable-chunk-task"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(1))
-		Expect(pending[0].ID).To(Equal(body.TaskID))
+		Expect(pending[0].Name).To(ContainSubstring("/tasks/" + body.TaskID + "_"))
 	})
 
 	It("rejects a second client request while the chunk has an active run", func() {
@@ -184,8 +183,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 
 		Expect(response.Code).To(Equal(http.StatusTooManyRequests))
 		Expect(response.Body.String()).To(ContainSubstring("daily re-analysis limit reached"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty())
 	})
 
@@ -202,8 +200,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 
 		Expect(response.Code).To(Equal(http.StatusConflict))
 		Expect(response.Body.String()).To(ContainSubstring("whole-workout re-analysis is active"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty())
 	})
 
@@ -242,19 +239,19 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/:chunk_id/reanalyses"
 		var count int64
 		Expect(dbConn.Model(&db.ChunkReanalysisRun{}).Where("profile_id = ?", profile.ID).Count(&count).Error).To(Succeed())
 		Expect(count).To(Equal(int64(20)))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(1))
 	})
 })
 
 var _ = Describe("POST /api/v1/sessions/:session_id/chunks/batch-reanalyses", Ordered, ContinueOnFailure, func() {
 	var router *gin.Engine
+	var taskTransport *testhelpers.MockTransport
 
 	BeforeAll(func() {
 		ensureTestDB()
-		queue := testhelpers.NewQueueClient()
-		DeferCleanup(queue.Close)
+		taskTransport = testhelpers.NewTaskTransport()
+		queue := newControllerQueue(taskTransport, worker.TypeChunkDebugReanalysis)
 		router = newTestRouterWithAuthService(controllers.Config{
 			QueueClient:           queue,
 			EnableChunkReanalysis: true,
@@ -263,7 +260,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/batch-reanalyses", Or
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 	})
 
 	It("replays only matching per-chunk keys when another key belongs to a different chunk", func() {
@@ -310,10 +306,10 @@ var _ = Describe("POST /api/v1/sessions/:session_id/chunks/batch-reanalyses", Or
 		Expect(first.QueuedRuns).To(HaveLen(1))
 		Expect(first.QueuedRuns[0].ChunkID).To(Equal(valid.ID))
 		Expect(post()).To(Equal(first))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-		Expect(pending[0].ID).To(Equal(first.QueuedRuns[0].TaskID))
+		pending := testhelpers.CloudTaskRequests(taskTransport)
+		Expect(pending).To(HaveLen(2))
+		Expect(pending[1].Name).To(Equal(pending[0].Name))
+		Expect(pending[0].Name).To(ContainSubstring("/tasks/" + first.QueuedRuns[0].TaskID + "_"))
 	})
 })
 
@@ -336,9 +332,7 @@ var _ = Describe("chunk debug re-analysis over Cloud Tasks (Zero-Redis)", Ordere
 	BeforeAll(func() {
 		ensureTestDB()
 		transport = testhelpers.NewMockTransport()
-		var err error
-		service, err = cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
+		service = testhelpers.NewCloudTasksService(transport)
 	})
 
 	BeforeEach(func() {
@@ -369,7 +363,7 @@ var _ = Describe("chunk debug re-analysis over Cloud Tasks (Zero-Redis)", Ordere
 	newCloudRouter := func(queuePath string) *gin.Engine {
 		return newTestRouterWithAuthService(controllers.Config{
 			EnableChunkReanalysis: true,
-			QueueClient: worker.NewRoutingQueueClient(nil, service, worker.CloudTasksConfig{
+			QueueClient: worker.NewCloudTasksClient(service, worker.CloudTasksConfig{
 				EnabledTypes:   []string{worker.TypeChunkDebugReanalysis},
 				QueuePaths:     map[string]string{worker.TypeChunkDebugReanalysis: queuePath},
 				TargetURL:      ctTarget,

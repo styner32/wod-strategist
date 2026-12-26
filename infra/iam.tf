@@ -28,7 +28,7 @@ resource "google_service_account_iam_member" "run_sa_self_act_as" {
   member             = "serviceAccount:${google_service_account.run_sa.email}"
 }
 
-# API and both workers share run_sa. Reconciliation only needs to know if a specific task exists.
+# The API and HTTP worker share run_sa. Reconciliation only needs to know if a specific task exists.
 resource "google_project_iam_custom_role" "task_lookup" {
   project     = var.project_id
   role_id     = "${replace(var.app_name, "-", "_")}_${replace(var.environment, "-", "_")}_task_get"

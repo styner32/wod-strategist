@@ -17,11 +17,10 @@ import (
 
 const hardSubSession = "WOD-20261219-01JHARDSUBGENERATION000000"
 
-func newHardSubTestRouter() *gin.Engine {
+func newQueuedTestRouter(taskTransport *testhelpers.MockTransport) *gin.Engine {
 	GinkgoHelper()
 	ensureTestDB()
-	queue := testhelpers.NewQueueClient()
-	DeferCleanup(queue.Close)
+	queue := newControllerQueue(taskTransport)
 	return newTestRouterWithAuthService(controllers.Config{QueueClient: queue})
 }
 
@@ -76,13 +75,16 @@ func failHardSubRun(submitted *httptest.ResponseRecorder) string {
 
 var _ = Describe("POST /api/v1/generate-hardsub", Ordered, ContinueOnFailure, func() {
 	var router *gin.Engine
+	var taskTransport *testhelpers.MockTransport
 	var analysis db.AnalysisResult
 
 	BeforeAll(func() {
-		router = newHardSubTestRouter()
+		taskTransport = testhelpers.NewTaskTransport()
+		router = newQueuedTestRouter(taskTransport)
 	})
 
 	BeforeEach(func() {
+		taskTransport.Reset()
 		profileID := resetControllerTestState()
 		analysis = testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
 			ProfileID:       profileID,
@@ -102,7 +104,7 @@ var _ = Describe("POST /api/v1/generate-hardsub", Ordered, ContinueOnFailure, fu
 		res := postHardSub(router, analysis.ProfileID, false)
 		Expect(res.Code).To(Equal(http.StatusConflict), res.Body.String())
 		Expect(decodeMapBody(res)["error_code"]).To(Equal("HARDSUB_ANALYSIS_NOT_READY"))
-		Expect(inspector.ListPendingTasks("default")).To(BeEmpty())
+		Expect(taskTransport.Requests()).To(BeEmpty())
 	})
 
 	DescribeTable("requires a completed WOD analysis", func(status, analysisType string) {
@@ -111,7 +113,7 @@ var _ = Describe("POST /api/v1/generate-hardsub", Ordered, ContinueOnFailure, fu
 		Expect(res.Code).To(Equal(http.StatusConflict), res.Body.String())
 		Expect(decodeMapBody(res)["error_code"]).To(Equal("HARDSUB_ANALYSIS_NOT_READY"))
 		Expect(loadHardSubProcessing().RunID).To(BeEmpty())
-		Expect(inspector.ListPendingTasks("default")).To(BeEmpty())
+		Expect(taskTransport.Requests()).To(BeEmpty())
 	},
 		Entry("pending", "PENDING", db.AnalysisTypeWOD),
 		Entry("failed", "FAILED", db.AnalysisTypeWOD),
@@ -123,12 +125,12 @@ var _ = Describe("POST /api/v1/generate-hardsub", Ordered, ContinueOnFailure, fu
 		Expect(first.Code).To(Equal(http.StatusAccepted), first.Body.String())
 		second := postHardSub(router, analysis.ProfileID, true)
 		Expect(second.Code).To(Equal(http.StatusAccepted), second.Body.String())
-		tasks, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		tasks := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(tasks).To(HaveLen(1))
 		Expect(tasks[0].Type).To(Equal(worker.TypeGenerateHardSub))
-		Expect(decodeMapBody(first)["task_id"]).To(Equal(tasks[0].ID))
-		Expect(decodeMapBody(second)["task_id"]).To(Equal(tasks[0].ID))
+		taskID := decodeMapBody(first)["task_id"].(string)
+		Expect(decodeMapBody(second)["task_id"]).To(Equal(taskID))
+		Expect(tasks[0].Name).To(ContainSubstring("/tasks/" + taskID + "_"))
 	})
 
 	It("rejects a conflicting narration request while the first run is pending", func() {
@@ -160,7 +162,7 @@ var _ = Describe("POST /api/v1/generate-hardsub", Ordered, ContinueOnFailure, fu
 		run := loadHardSubProcessing()
 		Expect(run.RunID).To(Equal(decodeMapBody(submitted)["task_id"]))
 		Expect(run.EnableTTS).To(BeTrue())
-		Expect(run.QueueBackend).To(Equal("redis"))
+		Expect(run.QueueBackend).To(Equal("cloud_tasks"))
 		Expect(run.Status).To(Equal("failed"))
 		Expect(run.SafeError).To(Equal("SESSION_ARCHIVED"))
 		Expect(run.NextCheckAt).To(BeNil())
@@ -173,14 +175,17 @@ var _ = Describe("POST /api/v1/generate-hardsub", Ordered, ContinueOnFailure, fu
 
 var _ = Describe("GET /api/v1/sessions/:session_id/hardsub-status", Ordered, ContinueOnFailure, func() {
 	var router *gin.Engine
+	var taskTransport *testhelpers.MockTransport
 	var profileID uint
 	var path string
 
 	BeforeAll(func() {
-		router = newHardSubTestRouter()
+		taskTransport = testhelpers.NewTaskTransport()
+		router = newQueuedTestRouter(taskTransport)
 	})
 
 	BeforeEach(func() {
+		taskTransport.Reset()
 		profileID = resetControllerTestState()
 		testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
 			ProfileID:       profileID,

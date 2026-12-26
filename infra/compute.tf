@@ -103,13 +103,6 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "DATABASE_URL"
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
-      dynamic "env" {
-        for_each = var.enable_redis_fallback ? [google_redis_instance.cache[0]] : []
-        content {
-          name  = "REDIS_URL"
-          value = "${env.value.host}:${env.value.port}"
-        }
-      }
       env {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
@@ -164,9 +157,8 @@ resource "google_cloud_run_v2_service" "api" {
         value = "production"
       }
       env {
-        # With two API instances, free four connections for the Redis worker on rollback.
         name  = "DB_MAX_OPEN_CONNS"
-        value = var.enable_redis_fallback ? "3" : "5"
+        value = "5"
       }
       dynamic "env" {
         for_each = local.cloud_tasks_queue_env
@@ -208,182 +200,8 @@ resource "google_cloud_run_v2_service" "api" {
 
   depends_on = [
     google_sql_database_instance.postgres,
-    google_redis_instance.cache,
     google_secret_manager_secret_version.jwt_signing_secret,
     google_secret_manager_secret_iam_member.jwt_signing_secret_accessor,
-    google_secret_manager_secret_iam_member.openai_api_key_accessor,
-  ]
-}
-
-# Worker Pool (for background tasks)
-moved {
-  from = google_cloud_run_v2_worker_pool.worker
-  to   = google_cloud_run_v2_worker_pool.worker[0]
-}
-
-resource "google_cloud_run_v2_worker_pool" "worker" {
-  count               = var.enable_redis_fallback ? 1 : 0
-  provider            = google-beta
-  name                = "${var.app_name}-worker-${var.environment}"
-  location            = var.region
-  launch_stage        = "BETA"
-  deletion_protection = false
-
-  lifecycle {
-    precondition {
-      condition     = !var.merge_job_enabled || local.merge_job_provisioned
-      error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
-    }
-    precondition {
-      condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
-      error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
-    }
-  }
-
-  scaling {
-    manual_instance_count = 1
-  }
-
-  template {
-    service_account = google_service_account.run_sa.email
-
-    vpc_access {
-      network_interfaces {
-        network    = google_compute_network.vpc.name
-        subnetwork = google_compute_subnetwork.subnet.name
-      }
-      egress = "PRIVATE_RANGES_ONLY"
-    }
-
-    containers {
-      image = "${var.region}-docker.pkg.dev/${var.project_id}/${var.app_name}-repo-${var.environment}/worker:latest"
-
-      resources {
-        limits = {
-          memory = "8Gi"
-          cpu    = "2"
-        }
-      }
-
-      env {
-        name  = "DATABASE_URL"
-        value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
-      }
-      env {
-        name  = "REDIS_URL"
-        value = "${google_redis_instance.cache[0].host}:${google_redis_instance.cache[0].port}"
-      }
-      env {
-        name  = "GEMINI_API_KEY"
-        value = var.gemini_api_key
-      }
-      dynamic "env" {
-        for_each = google_secret_manager_secret.openai_api_key
-        content {
-          name = "OPENAI_API_KEY"
-          value_source {
-            secret_key_ref {
-              secret  = env.value.secret_id
-              version = google_secret_manager_secret_version.openai_api_key[env.key].version
-            }
-          }
-        }
-      }
-      env {
-        name  = "PREFERRED_CLIENT"
-        value = local.preferred_client
-      }
-      env {
-        name  = "OPENAI_FRAME_GRID_TASKS"
-        value = var.openai_frame_grid_tasks
-      }
-      env {
-        name  = "OPENAI_FRAME_GRID_MODEL"
-        value = var.openai_frame_grid_model
-      }
-      env {
-        name  = "OPENAI_FRAME_GRID_REASONING_EFFORT"
-        value = var.openai_frame_grid_reasoning_effort
-      }
-      env {
-        name  = "GCS_BUCKET_NAME"
-        value = google_storage_bucket.uploads.name
-      }
-      env {
-        name  = "GEMINI_MODEL"
-        value = var.gemini_model
-      }
-      env {
-        name  = "GEMINI_INCLUDE_THOUGHTS"
-        value = tostring(var.gemini_include_thoughts)
-      }
-      env {
-        name  = "GEMINI_THINKING_CHUNK"
-        value = var.gemini_thinking_chunk
-      }
-      env {
-        name  = "GEMINI_THINKING_LEVEL"
-        value = var.gemini_thinking_level
-      }
-      env {
-        name  = "GEMINI_THINKING_ACTIVITY_REVIEW"
-        value = var.gemini_thinking_activity_review
-      }
-      env {
-        name  = "GEMINI_CHUNK_FPS"
-        value = var.gemini_chunk_fps
-      }
-      env {
-        name  = "GEMINI_WARMUP_PASS2_FPS"
-        value = var.gemini_warmup_pass2_fps
-      }
-      env {
-        name  = "GEMINI_BATCH_ENABLED"
-        value = tostring(var.enable_gemini_batch)
-      }
-      env {
-        name  = "GEMINI_BATCH_ENABLED_TASKS"
-        value = var.gemini_batch_enabled_tasks
-      }
-      env {
-        name  = "GEMINI_BATCH_TIMEOUT"
-        value = var.gemini_batch_timeout
-      }
-      env {
-        name  = "ENABLE_AGENTIC_HIGHLIGHTS"
-        value = tostring(var.enable_agentic_highlights)
-      }
-      dynamic "env" {
-        for_each = local.cloud_tasks_queue_env
-        content {
-          name  = env.value.name
-          value = env.value.value
-        }
-      }
-      env {
-        name  = "CLOUD_TASKS_TARGET_URL"
-        value = "${google_cloud_run_v2_service.worker_http.uri}/tasks"
-      }
-      env {
-        name  = "CLOUD_TASKS_SERVICE_ACCOUNT"
-        value = google_service_account.run_sa.email
-      }
-      # Account for all four shared media Job slots while job-owned runs drain.
-      dynamic "env" {
-        for_each = local.merge_job_provisioned ? merge({ DB_MAX_OPEN_CONNS = "4" }, local.media_job_env) : {}
-        content {
-          name  = env.key
-          value = env.value
-        }
-      }
-    }
-  }
-
-  depends_on = [
-    google_sql_database_instance.postgres,
-    google_redis_instance.cache,
-    google_cloud_run_v2_job_iam_member.merge_launcher,
-    google_cloud_run_v2_job_iam_member.prepare_analysis_launcher,
     google_secret_manager_secret_iam_member.openai_api_key_accessor,
   ]
 }

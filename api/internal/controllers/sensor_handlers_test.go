@@ -2,8 +2,6 @@ package controllers_test
 
 import (
 	"bytes"
-	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -18,8 +16,6 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
-	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 )
 
 var _ = Describe("Sensor Handlers", func() {
@@ -35,7 +31,6 @@ var _ = Describe("Sensor Handlers", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		transport = testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClientWithSigning("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
@@ -409,7 +404,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-upload calculation ve
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 	})
 
 	It("pins version two or three per request and defaults legacy requests to version one", func() {
@@ -464,7 +458,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-complete", Ordered, C
 	const (
 		sid       = "WOD-20260908-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
 		requestID = "a0000000-0000-0000-0000-000000000001"
-		queue     = "projects/test/locations/asia-northeast3/queues/sensor"
+		queue     = "projects/test/locations/test/queues/sensor-telemetry"
 	)
 	var (
 		router    *gin.Engine
@@ -478,21 +472,11 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-complete", Ordered, C
 		transport = testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
-		service, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
-		redis := testhelpers.NewQueueClient()
-		DeferCleanup(redis.Close)
-		routing := worker.NewRoutingQueueClient(redis, service, worker.CloudTasksConfig{
-			EnabledTypes: []string{worker.TypeSensorTelemetry},
-			QueuePaths:   map[string]string{worker.TypeSensorTelemetry: queue},
-			TargetURL:    "https://worker-http.run.app/tasks",
-		})
-		router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, QueueClient: routing})
+		router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, QueueClient: newControllerQueue(transport)})
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		transport.Reset()
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).To(Succeed())
@@ -572,15 +556,13 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-complete", Ordered, C
 		Expect(row.SensorState).To(Equal(db.SensorStatePending))
 		Expect(proc.CloudTaskID).NotTo(Equal(failed.CloudTaskID))
 		Expect(proc.LastErrorCode).To(BeNil())
-		var create cloudtasks.CreateTaskRequest
-		Expect(json.Unmarshal(transport.Requests()[0].Body, &create)).To(Succeed())
-		Expect(create.Task.Name).To(HavePrefix(queue + "/tasks/" + proc.CloudTaskID + "_"))
-		body, err := base64.StdEncoding.DecodeString(create.Task.HttpRequest.Body)
-		Expect(err).NotTo(HaveOccurred())
-		var env worker.CloudTasksTaskEnvelope
-		Expect(json.Unmarshal(body, &env)).To(Succeed())
+		tasks := testhelpers.CloudTaskRequests(transport)
+		Expect(tasks).To(HaveLen(1))
+		Expect(tasks[0].Name).To(HavePrefix(queue + "/tasks/" + proc.CloudTaskID + "_"))
+		Expect(tasks[0].Type).To(Equal(worker.TypeSensorTelemetry))
+		Expect(tasks[0].TimeoutSeconds).To(Equal(int64(180)))
 		var payload worker.SensorTelemetryPayload
-		Expect(json.Unmarshal(env.Payload, &payload)).To(Succeed())
+		Expect(json.Unmarshal(tasks[0].Payload, &payload)).To(Succeed())
 		Expect(payload.CloudTaskID).To(Equal(proc.CloudTaskID))
 		Expect(payload.RequestID).To(Equal(requestID))
 	})
@@ -596,10 +578,9 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-reprocess", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		storage, err := testhelpers.NewStorageClientWithSigning("test-bucket", testhelpers.NewMockTransport())
 		Expect(err).NotTo(HaveOccurred())
-		router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage})
+		router = newTestRouterWithAuthService(controllers.Config{StorageClient: storage, QueueClient: newControllerQueue(testhelpers.NewTaskTransport())})
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).To(Succeed())
 	})
@@ -623,7 +604,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-reprocess", func() {
 		Expect(w.Body.String()).To(ContainSubstring("NO_SENSOR_DATA"))
 	})
 
-	It("retains legacy integrity metadata and clears the prior Cloud Tasks reservation after rollback", func() {
+	It("retains legacy integrity metadata and replaces the prior Cloud Tasks reservation", func() {
 		sid := "WOD-20260908-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
 		row := testhelpers.CreateAnalysisResultWithSession(dbConn, &db.AnalysisResult{
 			SessionID:     sid,
@@ -649,7 +630,8 @@ var _ = Describe("POST /api/v1/sessions/:session_id/sensor-reprocess", func() {
 		Expect(json.Unmarshal(row.SensorProcessing, &saved)).To(Succeed())
 		Expect(saved).To(HaveKeyWithValue("sha256", "prior-digest"))
 		Expect(saved).To(HaveKeyWithValue("size_bytes", float64(512)))
-		Expect(saved).NotTo(HaveKey("cloud_task_id"))
+		Expect(saved["cloud_task_id"]).NotTo(BeEmpty())
+		Expect(saved["cloud_task_id"]).NotTo(Equal("previous-dispatch"))
 	})
 
 	It("resets FAILED sensor state to PENDING and enqueues task", func() {

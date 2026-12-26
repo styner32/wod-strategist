@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -41,20 +40,14 @@ func createPendingMerge(conn *gorm.DB) db.RecordingMediaRun {
 var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 	var conn *gorm.DB
 	var w *Worker
-	var inspector *asynq.Inspector
 	var transport *testhelpers.MockTransport
 	var onLaunch func(*http.Request)
 	ctx := context.Background()
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
-		queue := testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
 		transport = testhelpers.NewMockTransport()
-		w = NewWorker(conn, nil, "test-bucket", nil, queue, zap.NewNop())
-		w.QueueInspector = inspector
+		w = NewWorker(conn, nil, "test-bucket", nil, newTestTaskClient(transport), zap.NewNop())
 		w.MergeJobName = testMergeJobName
 		w.MergeJobClient = newMergeJobService(roundTripInspector{
 			base: transport,
@@ -67,7 +60,6 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
 		transport.Reset()
 		onLaunch = nil
 	})
@@ -99,10 +91,9 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 			Expect(current.NextAttemptAt).To(HaveValue(BeTemporally(">", time.Now())))
 			Expect(conn.WithContext(req.Context()).Exec("SELECT id FROM profiles WHERE id = ? FOR UPDATE NOWAIT", recording.ProfileID).Error).To(Succeed())
 		}
-		Expect(w.MergeJobEnabled).To(BeFalse())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(w.dispatchMergeJob(ctx, recording)).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(1))
 		Expect(transport.Requests()[0].Body).To(MatchJSON(fmt.Sprintf(`{
@@ -122,7 +113,7 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 		for range 5 {
 			accepted()
 		}
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(4))
 		Expect(conn.First(&first, first.ID).Error).To(Succeed())
 		Expect(conn.First(&second, second.ID).Error).To(Succeed())
@@ -133,7 +124,7 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 		Expect(fifth.MergeJobSlot).To(BeZero())
 		Expect(fifth.Attempts).To(BeZero())
 		Expect(conn.Model(&first).Update("state", "CANCELLED").Error).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(conn.First(&fifth, fifth.ID).Error).To(Succeed())
 		Expect(fifth.MergeJobSlot).To(Equal(1))
@@ -172,16 +163,9 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 		transport.New("https://run.googleapis.com").Post(testMergeJobPath).
 			Reply(http.StatusForbidden).JSON(map[string]any{"error": map[string]any{"code": 403, "message": "denied"}})
 		Expect(w.dispatchMergeJob(ctx, recording)).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		expectFailed(recording)
 		Expect(transport.Requests()).To(HaveLen(1))
-		queues, err := inspector.Queues()
-		Expect(err).NotTo(HaveOccurred())
-		for _, name := range queues {
-			pending, err := inspector.ListPendingTasks(name)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
-		}
 	})
 
 	It("waits for an ambiguous launch and fences a late container after timeout", func() {
@@ -189,13 +173,13 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 		transport.New("https://run.googleapis.com").Post(testMergeJobPath).
 			Reply(http.StatusBadGateway).JSON(map[string]any{"error": map[string]any{"code": 502}})
 		Expect(w.dispatchMergeJob(ctx, recording)).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(conn.First(&recording, recording.ID).Error).To(Succeed())
 		Expect(recording.State).To(Equal("MERGING"))
 		Expect(recording.MergeJobSlot).To(Equal(1))
 		Expect(conn.Model(&recording).Update("next_attempt_at", time.Now().Add(-time.Second)).Error).To(Succeed())
 		Expect(w.RunMergeJob(ctx, recording.ID, recording.DispatchVersion)).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		expectFailed(recording)
 		Expect(transport.Requests()).To(HaveLen(1))
 	})
@@ -222,7 +206,7 @@ var _ = Describe("dispatchMergeJob", Ordered, ContinueOnFailure, func() {
 		Expect(recording.LeaseToken).To(Equal(token))
 		Expect(recording.MergeJobSlot).To(Equal(1))
 		Expect(conn.Model(&recording).Update("lease_expires_at", time.Now().Add(-time.Second)).Error).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		expectFailed(recording)
 		Expect(transport.Requests()).To(HaveLen(1))
 	})
@@ -245,10 +229,8 @@ var _ = Describe("RunMergeJob", Ordered, ContinueOnFailure, func() {
 		transport.Reset()
 	})
 
-	It("fences Redis, unreserved, stale and misrouted deliveries before any media I/O", func() {
+	It("fences unreserved, stale and misrouted deliveries before any media I/O", func() {
 		recording := createPendingMerge(conn)
-		task := asynq.NewTask(TypeMergeRecordingMedia, recordingJSON(recordingMediaTask{RunID: recording.ID, DispatchVersion: recording.DispatchVersion}))
-		Expect(job.HandleMergeRecordingMediaTask(ctx, task)).To(Succeed())
 		Expect(job.RunMergeJob(ctx, recording.ID, recording.DispatchVersion)).To(Succeed())
 		Expect(conn.Model(&recording).Updates(map[string]any{"merge_job_slot": 1, "next_attempt_at": time.Now().Add(time.Minute)}).Error).To(Succeed())
 		Expect(job.RunMergeJob(ctx, recording.ID, recording.DispatchVersion-1)).To(Succeed())

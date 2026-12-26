@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -72,14 +71,14 @@ func saveHardSubProcessing(query *gorm.DB, state HardSubProcessing) error {
 }
 
 // ScheduleHardSub reserves manual requests under the same lock as automatic ones.
-func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, p HardSubPayload) (string, error) {
+func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, p HardSubPayload) (string, error) {
 	if p.SessionID == "" || p.ProfileID == 0 {
 		return "", errors.New("invalid hardsub request")
 	}
 	var created bool
 	err := db.WithSessionAutomaticWork(ctx, database, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
 		var err error
-		created, err = reserveHardSub(tx, queue, &p)
+		created, err = reserveHardSub(tx, &p)
 		return err
 	})
 	if err != nil || !created {
@@ -88,7 +87,7 @@ func ScheduleHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, 
 	return p.RunID, dispatchHardSub(ctx, database, queue, p)
 }
 
-func reserveHardSub(tx *gorm.DB, queue QueueClient, p *HardSubPayload) (bool, error) {
+func reserveHardSub(tx *gorm.DB, p *HardSubPayload) (bool, error) {
 	existing, err := loadHardSubProcessing(tx, *p)
 	if err != nil {
 		return false, err
@@ -100,14 +99,10 @@ func reserveHardSub(tx *gorm.DB, queue QueueClient, p *HardSubPayload) (bool, er
 		p.RunID = existing.RunID
 		return false, nil
 	}
-	backend := "redis"
-	if RoutesToCloudTasks(queue, TypeGenerateHardSub) {
-		backend = "cloud_tasks"
-	}
 	p.RunID = "hardsub-" + uuid.NewString()
 	checkAt := time.Now().UTC().Add(hardSubCheckDelay)
 	state := HardSubProcessing{
-		RunID: p.RunID, EnableTTS: p.EnableTTS, QueueBackend: backend,
+		RunID: p.RunID, EnableTTS: p.EnableTTS, QueueBackend: "cloud_tasks",
 		Status: "pending", NextCheckAt: &checkAt,
 	}
 	err = saveHardSubProcessing(hardSubAnalysis(tx, *p), state)
@@ -115,14 +110,13 @@ func reserveHardSub(tx *gorm.DB, queue QueueClient, p *HardSubPayload) (bool, er
 }
 
 // Dispatch only after commit, without holding profile locks during queue I/O.
-func dispatchHardSub(ctx context.Context, database *gorm.DB, queue QueueClient, p HardSubPayload) error {
+func dispatchHardSub(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, p HardSubPayload) error {
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	_, err = recordingBaseQueue(queue).Enqueue(asynq.NewTask(TypeGenerateHardSub, data),
-		asynq.TaskID(p.RunID), asynq.Timeout(hardSubTimeout))
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || IsUncertainEnqueueError(err) {
+	_, err = queue.Enqueue(ctx, &Task{Type: TypeGenerateHardSub, Payload: data, ID: p.RunID, Timeout: hardSubTimeout})
+	if err == nil || errors.Is(err, ErrTaskIDConflict) || IsUncertainEnqueueError(err) {
 		// A lost response is reconciled against the named task after the grace period.
 		return nil
 	}
@@ -134,9 +128,6 @@ func updateHardSubFailure(ctx context.Context, conn *gorm.DB, p HardSubPayload, 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	changes := map[string]any{"status": to, "safe_error": code}
-	if to == "pending" {
-		changes["next_check_at"] = time.Now().UTC().Add(hardSubCheckDelay)
-	}
 	raw, err := json.Marshal(changes)
 	if err != nil {
 		return err
@@ -145,24 +136,10 @@ func updateHardSubFailure(ctx context.Context, conn *gorm.DB, p HardSubPayload, 
 		UpdateColumn("hardsub_processing", gorm.Expr("(hardsub_processing - 'next_check_at') || ?::jsonb", string(raw))).Error
 }
 
-func (w *Worker) handleCloudHardSubTask(ctx context.Context, task *asynq.Task) error {
-	return w.executeHardSub(ctx, task, "cloud_tasks")
-}
-
-func (w *Worker) executeHardSub(ctx context.Context, task *asynq.Task, backend string) error {
+func (w *Worker) handleCloudHardSubTask(ctx context.Context, task *Task) error {
 	var p HardSubPayload
-	if task == nil || json.Unmarshal(task.Payload(), &p) != nil || p.ProfileID == 0 || p.SessionID == "" {
-		return asynq.SkipRetry
-	}
-	legacy := p.RunID == ""
-	if legacy {
-		if backend != "redis" {
-			return asynq.SkipRetry
-		}
-		p.RunID, _ = asynq.GetTaskID(ctx)
-		if p.RunID == "" {
-			p.RunID = uuid.NewString()
-		}
+	if task == nil || json.Unmarshal(task.Payload, &p) != nil || p.ProfileID == 0 || p.SessionID == "" || p.RunID == "" {
+		return ErrSkipRetry
 	}
 	claimed := false
 	claim := func(tx *gorm.DB) error {
@@ -173,22 +150,18 @@ func (w *Worker) executeHardSub(ctx context.Context, task *asynq.Task, backend s
 		if err != nil {
 			return err
 		}
-		// Redis deliveries from before rollout can claim only an untracked analysis.
-		if legacy && state.RunID == "" {
-			state = HardSubProcessing{RunID: p.RunID, EnableTTS: p.EnableTTS, Status: "pending", QueueBackend: backend}
-		}
-		if state.RunID != p.RunID || state.Status != "pending" || state.QueueBackend != backend || state.EnableTTS != p.EnableTTS {
+		if state.RunID != p.RunID || state.Status != "pending" || state.QueueBackend != "cloud_tasks" || state.EnableTTS != p.EnableTTS {
 			return nil
 		}
 		expires := time.Now().UTC().Add(hardSubTimeout + time.Minute)
 		state.Status = "running"
-		state.ExecutionBackend = backend
+		state.ExecutionBackend = "cloud_tasks"
 		state.SafeError = ""
 		state.NextCheckAt = &expires
 		claimed = true
 		return saveHardSubProcessing(hardSubAnalysis(tx, p), state)
 	}
-	err := w.withTaskClaim(ctx, backend == "cloud_tasks", func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		return db.WithSessionAutomaticWork(ctx, owner.DB, p.ProfileID, p.SessionID, claim)
 	})
 	if err != nil || !claimed {
@@ -215,22 +188,19 @@ func (w *Worker) executeHardSub(ctx context.Context, task *asynq.Task, backend s
 	}
 	status, code := "failed", "GENERATION_FAILED"
 	switch {
-	case errors.Is(err, asynq.SkipRetry):
+	case errors.Is(err, ErrSkipRetry):
 		status, code = "skipped", "NO_SUBTITLES"
 	case errors.Is(err, db.ErrSessionWorkCancelled):
 		code = "SESSION_ARCHIVED"
-	case backend == "redis" && getRetryCount(ctx) < getMaxRetry(ctx, 0):
-		status = "pending"
+
 	}
 	if saveErr := updateHardSubFailure(ctx, w.DB, p, "running", status, code); saveErr != nil {
 		return fmt.Errorf("save hardsub failure: %w", saveErr)
 	}
 	if status == "failed" {
 		w.logger.Error("Hardsub generation failed", zap.String("run_id", p.RunID), zap.String("session_id", p.SessionID), zap.Error(err))
-		if backend == "cloud_tasks" {
-			// A recorded failure can only be retried with a new manual run ID.
-			return nil
-		}
+		// A new manual run ID is required after a recorded failure.
+		return nil
 	}
 	return sessionWorkResult(workCtx, err)
 }

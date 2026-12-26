@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/wodeval"
@@ -66,16 +65,8 @@ func ledgerBatchJobNames(jobs []activity.ReviewBatchJob) []string {
 	return out
 }
 
-func truncateActivityEnqueueErr(msg string) string {
-	trimmed := strings.TrimSpace(msg)
-	if len(trimmed) <= 512 {
-		return trimmed
-	}
-	return trimmed[:512]
-}
-
 type activityReviewTaskCheck struct {
-	queue     *worker.RoutingQueueClient
+	queue     *worker.CloudTasksClient
 	initialID string
 	pollID    string
 }
@@ -89,9 +80,9 @@ func (ctl *Controller) prepareActivityResumeCheck(summary *activity.Summary, ses
 	default:
 		return nil
 	}
-	queue, ok := ctl.queueClient.(*worker.RoutingQueueClient)
+	queue := ctl.queueClient
 	// A queued delivery can outlive a change to the producer's routing flag.
-	if !ok || !queue.HasCloudTasksQueue(worker.TypeActivityReview) {
+	if !queue.HasCloudTasksQueue(worker.TypeActivityReview) {
 		return nil
 	}
 	ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
@@ -227,7 +218,7 @@ func (ctl *Controller) GetActivitySummary(c *gin.Context) {
 }
 
 // ResumeActivityReview reserves a new activity review run sequence under the profile lock,
-// releases the lock before dispatching to Cloud Tasks/Asynq, and records the enqueue result.
+// releases the lock before dispatching to Cloud Tasks, and records the enqueue result.
 func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 	sid := sanitizeIdentifier(c.Param("session_id"))
 	var pid uint64
@@ -463,19 +454,7 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 		return
 	}
 
-	maxRetry := 2
-	if worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeActivityReview) {
-		maxRetry = 0
-	}
-	task, err := worker.NewActivityReviewTask(payload, maxRetry)
-	var enqErr error
-	if err != nil {
-		enqErr = err
-	} else {
-		taskID := worker.ActivityReviewTaskID(payload.ProfileID, payload.SessionID, payload.SourceVersion, payload.Generation, payload.RunSeq)
-		_, enqErr = ctl.queueClient.Enqueue(task, asynq.TaskID(taskID))
-	}
-
+	enqErr := worker.EnqueueActivityReview(ctx, ctl.queueClient, payload)
 	updatedSummary := reservedSummary
 	updatedAttempts := reservedAttempts
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -488,73 +467,24 @@ func (ctl *Controller) ResumeActivityReview(c *gin.Context) {
 			First(&locked).Error; err != nil {
 			return err
 		}
-		ledger, ok := activity.ParseReviewLedger(locked.ActivityReviewAttempts)
-		if !ok ||
-			ledger.SourceVersion != payload.SourceVersion ||
-			ledger.MediaGeneration != payload.Generation ||
-			ledger.ReviewVersion != activity.Version ||
-			ledger.RunSeq != payload.RunSeq {
-			return nil
-		}
-
-		updates := map[string]any{}
-		var summaryRows []db.ChunkAnalysisResult
-		switch {
-		case enqErr == nil || errors.Is(enqErr, asynq.ErrTaskIDConflict):
-			if ledger.EnqueueStatus == "" ||
-				ledger.EnqueueStatus == activity.ReviewEnqueueReserved ||
-				ledger.EnqueueStatus == activity.ReviewEnqueueUncertain {
-				ledger.EnqueueStatus = activity.ReviewEnqueueDispatched
-				ledger.LastEnqueueError = ""
-			}
-		case worker.IsUncertainEnqueueError(enqErr):
-			if ledger.EnqueueStatus == "" || ledger.EnqueueStatus == activity.ReviewEnqueueReserved {
-				ledger.EnqueueStatus = activity.ReviewEnqueueUncertain
-			}
-			ledger.LastEnqueueError = truncateActivityEnqueueErr(enqErr.Error())
-		default:
-			if ledger.StartedAt == nil {
-				ledger.EnqueueStatus = activity.ReviewEnqueueFailed
-			}
-			ledger.LastEnqueueError = truncateActivityEnqueueErr(enqErr.Error())
-			var stored activity.Summary
-			_ = json.Unmarshal(locked.ActivitySummary, &stored)
-			if stored.ReviewState == "" || stored.ReviewState == "queued" || stored.ReviewState == "provisional" {
-				if err := tx.Where("profile_id = ? AND session_id = ?", pid, sid).Find(&summaryRows).Error; err != nil {
-					return err
-				}
-				stored.MediaGeneration = strconv.FormatInt(payload.Generation, 10)
-				stored.ReviewState = "failed"
-				updatedSummary = activity.Build(summaryRows, &stored)
-				if rawSummary, mErr := json.Marshal(updatedSummary); mErr == nil {
-					updates["activity_summary"] = db.JSONDocument(rawSummary)
-					updates["activity_summary_cache_version"] = activity.SummaryCacheVersion
-				}
-			}
-		}
-
-		rawLedger, lErr := json.Marshal(ledger)
-		if lErr != nil {
-			return lErr
-		}
-		updates["activity_review_attempts"] = db.NullableJSONDocument(rawLedger)
-		if err := tx.Model(&locked).Updates(updates).Error; err != nil {
+		if err := worker.RecordActivityReviewDispatch(tx, &locked, payload, enqErr); err != nil {
 			return err
 		}
-		updatedAttempts = db.NullableJSONDocument(rawLedger)
-		if _, hasSummaryUpdate := updates["activity_summary"]; !hasSummaryUpdate && len(locked.ActivitySummary) > 0 {
-			var latestStored activity.Summary
-			_ = json.Unmarshal(locked.ActivitySummary, &latestStored)
-			if err := tx.Where("profile_id = ? AND session_id = ?", pid, sid).Find(&summaryRows).Error; err == nil {
-				updatedSummary = activity.Build(summaryRows, &latestStored)
-			}
+		updatedAttempts = locked.ActivityReviewAttempts
+		var stored activity.Summary
+		if err := json.Unmarshal(locked.ActivitySummary, &stored); err != nil {
+			return nil
+		}
+		var rows []db.ChunkAnalysisResult
+		if err := tx.Where("profile_id = ? AND session_id = ?", pid, sid).Find(&rows).Error; err == nil {
+			updatedSummary = activity.Build(rows, &stored)
 		}
 		return nil
 	})
 
 	session.ActivityReviewAttempts = updatedAttempts
 	ctl.attachActivityResumeStatus(ctx, &updatedSummary, &session, false)
-	if enqErr != nil && !errors.Is(enqErr, asynq.ErrTaskIDConflict) && !worker.IsUncertainEnqueueError(enqErr) {
+	if enqErr != nil && !errors.Is(enqErr, worker.ErrTaskIDConflict) && !worker.IsUncertainEnqueueError(enqErr) {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"error":            "failed to enqueue activity review",
 			"activity_summary": updatedSummary,

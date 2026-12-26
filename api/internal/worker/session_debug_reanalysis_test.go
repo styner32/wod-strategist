@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/config"
@@ -35,7 +34,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 		database         *gorm.DB
 		storageTransport *testhelpers.MockTransport
 		geminiTransport  *testhelpers.MockTransport
-		inspector        *asynq.Inspector
+		taskTransport    *testhelpers.MockTransport
 		w                *Worker
 		profile          db.Profile
 		session          db.Session
@@ -115,9 +114,9 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 			PollInterval: time.Millisecond, Sleep: func(time.Duration) {},
 		})
 		Expect(err).NotTo(HaveOccurred())
-		queue := testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		testhelpers.FlushRedis()
+		taskTransport = testhelpers.NewTaskTransport()
+		queue := newTestTaskClient(taskTransport)
+		taskTransport.Reset()
 
 		w = NewWorker(database, storageClient, "test-bucket", client, queue, zap.NewNop())
 		profile = testhelpers.CreateProfile(database, &db.Profile{})
@@ -132,11 +131,7 @@ var _ = Describe("HandleSessionDebugReanalysisTask", func() {
 	})
 
 	AfterEach(func() {
-		pending, err := inspector.ListPendingTasks("default")
-		if errors.Is(err, asynq.ErrQueueNotFound) {
-			return
-		}
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty(), "session re-analysis must not enqueue derived output")
 	})
 
@@ -888,9 +883,9 @@ var _ = Describe("session debug re-analysis helpers", func() {
 	It("serializes only a run ID and recognizes terminal states", func() {
 		task, err := NewSessionDebugReanalysisTask(42)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(task.Type()).To(Equal(TypeSessionDebugReanalysis))
+		Expect(task.Type).To(Equal(TypeSessionDebugReanalysis))
 		var payload map[string]any
-		Expect(json.Unmarshal(task.Payload(), &payload)).To(Succeed())
+		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
 		Expect(payload).To(Equal(map[string]any{"run_id": float64(42)}))
 		_, err = NewSessionDebugReanalysisTask(0)
 		Expect(err).To(MatchError("run_id is required"))

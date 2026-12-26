@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
@@ -267,8 +266,8 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 		dbConn           *gorm.DB
 		storageTransport *testhelpers.MockTransport
 		storageClient    *storage.Client
-		queueClient      *asynq.Client
-		inspector        *asynq.Inspector
+		queueClient      *CloudTasksClient
+		taskTransport    *testhelpers.MockTransport
 		w                *Worker
 		profile          db.Profile
 	)
@@ -279,22 +278,13 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 		storageTransport = testhelpers.NewMockTransport()
 		storageClient, err = testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
-		queueClient = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-	})
-
-	AfterAll(func() {
-		if queueClient != nil {
-			Expect(queueClient.Close()).To(Succeed())
-		}
-		if inspector != nil {
-			Expect(inspector.Close()).To(Succeed())
-		}
+		taskTransport = testhelpers.NewTaskTransport()
+		queueClient = newTestTaskClient(taskTransport)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		storageTransport.Reset()
 
 		w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
@@ -414,7 +404,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 		).MatchBodyContains("workout_progress")
 	}
 
-	makeVideoTask := func(sessionID, workoutType string) *asynq.Task {
+	makeVideoTask := func(sessionID, workoutType string) *Task {
 		payload, err := json.Marshal(VideoAnalysisPayload{
 			SessionID:   sessionID,
 			ProfileID:   profile.ID,
@@ -422,7 +412,7 @@ var _ = Describe("HandleVideoAnalysisTask (Batch API)", Ordered, ContinueOnFailu
 			WorkoutType: workoutType,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		return asynq.NewTask(TypeVideoAnalysis, payload)
+		return NewTask(TypeVideoAnalysis, payload)
 	}
 
 	seedPass2ChunksWithTracking := func(sessionID, ref0Obj, ref1Obj string) {
@@ -1120,8 +1110,8 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 		dbConn           *gorm.DB
 		storageTransport *testhelpers.MockTransport
 		storageClient    *storage.Client
-		queueClient      *asynq.Client
-		inspector        *asynq.Inspector
+		queueClient      *CloudTasksClient
+		taskTransport    *testhelpers.MockTransport
 		w                *Worker
 		profile          db.Profile
 	)
@@ -1132,22 +1122,13 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 		storageTransport = testhelpers.NewMockTransport()
 		storageClient, err = testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
-		queueClient = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-	})
-
-	AfterAll(func() {
-		if queueClient != nil {
-			Expect(queueClient.Close()).To(Succeed())
-		}
-		if inspector != nil {
-			Expect(inspector.Close()).To(Succeed())
-		}
+		taskTransport = testhelpers.NewTaskTransport()
+		queueClient = newTestTaskClient(taskTransport)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		storageTransport.Reset()
 
 		w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
@@ -1271,7 +1252,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -1332,7 +1313,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -1381,7 +1362,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -1395,11 +1376,10 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(ledger1.BatchJobs[0].Model).To(Equal(gemini.ModelHelium))
 			Expect(ledger1.BatchJobs[0].PollCount).To(Equal(0))
 
-			scheduled1, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			scheduled1 := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(scheduled1).To(HaveLen(1))
 			Expect(scheduled1[0].Type).To(Equal(TypeActivityReview))
-			Expect(scheduled1[0].NextProcessAt).To(BeTemporally(">", time.Now().Add(30*time.Second)))
+			Expect(scheduled1[0].ScheduleTime).To(BeTemporally(">", time.Now().Add(30*time.Second)))
 
 			// Turn 2 (Poll #1 - still running): zero GCS downloads, reschedules poll #2.
 			pollTransport1 := testhelpers.NewMockTransport()
@@ -1414,7 +1394,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(pollTransport1)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(pollTransport1.Verify()).To(Succeed())
 
 			var mid2 db.Session
@@ -1426,8 +1406,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(ledger2.BatchJobs[0].PollCount).To(Equal(1))
 			Expect(ledger2.BatchPollSeq).To(Equal(2))
 
-			scheduled2, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			scheduled2 := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(scheduled2).To(HaveLen(2))
 
 			// Turn 3 (Poll #2 - succeeded): zero GCS downloads, finalizes summary and records activity:review:batch.
@@ -1468,7 +1447,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(pollTransport2)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(pollTransport2.Verify()).To(Succeed())
 			Expect(storageTransport.Requests()).To(HaveLen(2), "merged.mp4 and ref_10.jpg should only be downloaded once on submit")
 
@@ -1519,7 +1498,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -1574,7 +1553,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(timeoutTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(timeoutTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -1623,7 +1602,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			// Simulate a pre-deployment Hydrogen job. Its recorded model must
@@ -1674,7 +1653,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(pollTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(pollTransport.Verify()).To(Succeed())
 
 			var done db.Session
@@ -1750,7 +1729,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 
 			var done db.Session
@@ -1793,7 +1772,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			// Turn 2: Poll returns 404 Not Found -> no :cancel, immediate GCS download + sync :generateContent.
@@ -1827,7 +1806,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(fallbackTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(fallbackTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -1878,7 +1857,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 
 			// Simulate another worker actively holding the poll lease on that pending window.
 			var mid db.Session
@@ -1901,15 +1880,14 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			// it reschedules another delayed poll after LeaseExpiresAt.
 			noCallTransport := testhelpers.NewMockTransport()
 			attachGeminiClient(noCallTransport)
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(noCallTransport.Verify()).To(Succeed())
 
-			scheduled, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			scheduled := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(scheduled).To(HaveLen(2))
 			var afterLeaseFound bool
 			for _, taskInfo := range scheduled {
-				if !taskInfo.NextProcessAt.Before(extExp.Add(-time.Second)) {
+				if !taskInfo.ScheduleTime.Before(extExp.Add(-time.Second)) {
 					afterLeaseFound = true
 				}
 			}
@@ -1948,7 +1926,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			// Archive the session while batch poll is pending.
@@ -1968,7 +1946,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{})
 			attachGeminiClient(cancelTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(cancelTransport.Verify()).To(Succeed())
 
 			var updated db.Session
@@ -2022,15 +2000,14 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(noCallTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
-			scheduled, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			scheduled := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(scheduled).To(HaveLen(1))
 			Expect(scheduled[0].Type).To(Equal(TypeActivityReview))
-			Expect(scheduled[0].NextProcessAt).To(BeTemporally(">=", extExp.Add(-time.Second)))
+			Expect(scheduled[0].ScheduleTime).To(BeTemporally(">=", extExp.Add(-time.Second)))
 		})
 
 		It("cancels obsolete generation batch jobs when merged.mp4 generation is replaced", func() {
@@ -2067,7 +2044,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, gen1Payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, gen1Payload))).To(Succeed())
 			Expect(gen1Transport.Verify()).To(Succeed())
 
 			// Newer merged.mp4 generation 2 arrives: replaces ledger, cancels batches/act-gen1-1, submits batches/act-gen2-1.
@@ -2098,7 +2075,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    2,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, gen2Payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, gen2Payload))).To(Succeed())
 			Expect(gen2Transport.Verify()).To(Succeed())
 
 			var updated db.Session
@@ -2142,7 +2119,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 
 			now := time.Now().UTC()
 			testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
@@ -2161,7 +2138,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "cancel unavailable"}})
 			attachGeminiClient(failCancelTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(HaveOccurred())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(HaveOccurred())
 			Expect(failCancelTransport.Verify()).To(Succeed())
 
 			var mid db.Session
@@ -2179,7 +2156,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{})
 			attachGeminiClient(okCancelTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(okCancelTransport.Verify()).To(Succeed())
 
 			var done db.Session
@@ -2278,14 +2255,13 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				SessionID: sessionID, ProfileID: profile.ID, SourceVersion: sv, Object: mergedObject, Generation: 1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 
-			scheduled, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			scheduled := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(scheduled).To(HaveLen(1))
 			Expect(scheduled[0].Type).To(Equal(TypeActivityReview))
-			Expect(scheduled[0].NextProcessAt).To(BeTemporally(">=", extExp.Add(-time.Second)))
+			Expect(scheduled[0].ScheduleTime).To(BeTemporally(">=", extExp.Add(-time.Second)))
 		})
 
 		It("keeps windows switched to synchronous fallback in SyncOnly mode across worker restarts", func() {
@@ -2314,7 +2290,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				SessionID: sessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: mergedObject, Generation: 1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			// Turn 2: Poll returns 404 -> marks SyncOnly=true; then sync call hits fatal error (400 -> wait: 503 with retry/fail or cancel).
@@ -2337,7 +2313,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": "transient sync error"}})
 			attachGeminiClient(poll404Transport)
 
-			Expect(w.HandleActivityReviewTask(ctx2, asynq.NewTask(TypeActivityReview, payload))).To(HaveOccurred())
+			Expect(w.handleActivityReviewTask(ctx2, NewTask(TypeActivityReview, payload))).To(HaveOccurred())
 			Expect(poll404Transport.Verify()).To(Succeed())
 
 			var mid db.Session
@@ -2374,7 +2350,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(restartTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(restartTransport.Verify()).To(Succeed())
 
 			var done db.Session
@@ -2408,7 +2384,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				SessionID: sessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: mergedObject, Generation: 1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, gen1Payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, gen1Payload))).To(Succeed())
 			Expect(gen1Transport.Verify()).To(Succeed())
 
 			// Gen 2 Turn 1: Cancel of gen-1 fails with 503 -> must NOT stall Gen 2!
@@ -2431,7 +2407,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				SessionID: sessionID, ProfileID: profile.ID, SourceVersion: activity.SourceVersion(rows), Object: mergedObject, Generation: 2,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, gen2Payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, gen2Payload))).To(Succeed())
 			Expect(gen2SubmitTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2486,7 +2462,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(okTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, gen2Payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, gen2Payload))).To(Succeed())
 			Expect(okTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2535,7 +2511,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			// Backdate submitted_at past GeminiBatchTimeout (5s) and flush Turn 1's scheduled task.
@@ -2548,7 +2524,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			rawMid, err := json.Marshal(midLedger)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(dbConn.Model(&mid).Update("activity_review_attempts", db.NullableJSONDocument(rawMid)).Error).To(Succeed())
-			testhelpers.FlushRedis()
+			taskTransport.Reset()
 
 			// Turn 2: Poll still RUNNING -> timed out -> :cancel fails (503) -> retains ID in PendingCancelJobs,
 			// completes review synchronously, and schedules a delayed cleanup poll.
@@ -2591,7 +2567,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				})
 			attachGeminiClient(timeoutTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(timeoutTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2604,8 +2580,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(afterTimeoutLedger.BatchJobs).To(BeEmpty())
 			Expect(afterTimeoutLedger.PendingCancelJobs).To(Equal([]string{"batches/act-timeout-cancel-durable"}))
 
-			scheduled, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			scheduled := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(scheduled).To(HaveLen(1))
 			Expect(scheduled[0].Type).To(Equal(TypeActivityReview))
 
@@ -2617,7 +2592,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{})
 			attachGeminiClient(cleanupTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, scheduled[0].Payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, scheduled[0].Payload))).To(Succeed())
 			Expect(cleanupTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2657,7 +2632,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			now := time.Now().UTC()
@@ -2677,7 +2652,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{"error": map[string]any{"code": 403, "message": "permission denied", "status": "PERMISSION_DENIED"}})
 			attachGeminiClient(forbiddenTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(HaveOccurred())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(HaveOccurred())
 			Expect(forbiddenTransport.Verify()).To(Succeed())
 
 			var mid db.Session
@@ -2695,7 +2670,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{"error": map[string]any{"code": 404, "message": "not found", "status": "NOT_FOUND"}})
 			attachGeminiClient(notFoundTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(notFoundTransport.Verify()).To(Succeed())
 
 			var done db.Session
@@ -2706,7 +2681,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(doneLedger.PendingCancelJobs).To(BeEmpty())
 		})
 
-		It("returns error when enqueueing delayed cancel cleanup fails after sync completion so Asynq retry can drain pending_cancel_jobs", func() {
+		It("returns error when enqueueing delayed cancel cleanup fails after sync completion so retry can drain pending_cancel_jobs", func() {
 			if !hasFfmpeg() {
 				Skip("ffmpeg not found in PATH")
 			}
@@ -2734,7 +2709,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitTransport.Verify()).To(Succeed())
 
 			var mid db.Session
@@ -2746,11 +2721,10 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			rawMid, err := json.Marshal(midLedger)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(dbConn.Model(&mid).Update("activity_review_attempts", db.NullableJSONDocument(rawMid)).Error).To(Succeed())
-			testhelpers.FlushRedis()
+			taskTransport.Reset()
 
-			// Swap in a closed QueueClient so schedulePendingBatchCancelCleanup fails deterministically.
-			closedQueue := testhelpers.NewQueueClient()
-			Expect(closedQueue.Close()).To(Succeed())
+			// Reject the Cloud Tasks request so schedulePendingBatchCancelCleanup fails deterministically.
+			closedQueue := newTestTaskClient(testhelpers.NewMockTransport())
 			origQueue := w.QueueClient
 			w.QueueClient = closedQueue
 			defer func() {
@@ -2792,7 +2766,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			attachGeminiClient(timeoutTransport)
 
 			// Review finishes and commits "completed", then returns enqueue error so Asynq retries cleanup.
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(HaveOccurred())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(HaveOccurred())
 			Expect(timeoutTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2805,7 +2779,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 			Expect(completedLedger.BatchJobs).To(BeEmpty())
 			Expect(completedLedger.PendingCancelJobs).To(Equal([]string{"batches/act-cleanup-enq-fail"}))
 
-			// Restore healthy QueueClient and run Asynq retry: doneEarly cleanup drains PendingCancelJobs with zero media downloads.
+			// Restore healthy QueueClient and run retry: doneEarly cleanup drains PendingCancelJobs with zero media downloads.
 			w.QueueClient = origQueue
 			cleanupTransport := testhelpers.NewMockTransport()
 			cleanupTransport.New(testGeminiBaseURL).
@@ -2814,7 +2788,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				JSON(map[string]any{})
 			attachGeminiClient(cleanupTransport)
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(cleanupTransport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2870,7 +2844,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(submitBase.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 
@@ -2961,7 +2935,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				return pollBase.RoundTrip(req)
 			}))
 
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(pollBase.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 			Expect(string(syncRetryBody)).To(ContainSubstring(`"responseMimeType":"application/json"`))
@@ -3038,7 +3012,7 @@ var _ = Describe("HandleActivityReviewTask (Batch API)", Ordered, ContinueOnFail
 				Generation:    1,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 

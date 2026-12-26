@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -22,6 +21,19 @@ import (
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
+
+func sensorTask(row db.AnalysisResult, requestID, cloudTaskID string, version int64) *worker.Task {
+	GinkgoHelper()
+	task, err := (worker.SensorTelemetryPayload{
+		AnalysisResultID: row.ID,
+		ProfileID:        row.ProfileID,
+		RequestID:        requestID,
+		Version:          version,
+		CloudTaskID:      cloudTaskID,
+	}).Task()
+	Expect(err).NotTo(HaveOccurred())
+	return task
+}
 
 var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 	var (
@@ -46,23 +58,20 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{BirthYear: &birthYear})
 	})
 
-	deliver := func(task *asynq.Task, cloudID, retry string) {
+	deliver := func(task *worker.Task, retry string) {
 		GinkgoHelper()
-		if cloudID == "" {
-			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
-			return
-		}
-		body, err := json.Marshal(worker.CloudTasksTaskEnvelope{Type: task.Type(), Payload: task.Payload()})
+		body, err := json.Marshal(worker.CloudTasksTaskEnvelope{Type: task.Type, Payload: task.Payload})
 		Expect(err).NotTo(HaveOccurred())
 		req := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body))
-		req.Header.Set("X-CloudTasks-TaskName", cloudID)
+		req.Header.Set("X-CloudTasks-TaskName", task.ID)
 		req.Header.Set("X-CloudTasks-TaskRetryCount", retry)
 		rec := httptest.NewRecorder()
 		w.NewHTTPTaskHandler().ServeHTTP(rec, req)
 		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 	}
 
-	DescribeTable("processes valid sensor telemetry, computes HR bonus, and transitions state to COMPLETED", func(cloudTaskID string) {
+	It("computes HR bonus once and ignores duplicate deliveries after completion", func() {
+		const cloudTaskID = "dispatch-2"
 		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
 		reqUUID := "c0000000-0000-0000-0000-000000000001"
 
@@ -84,28 +93,22 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		age := 36
 		maxHR := 184
 		procData := map[string]any{
-			"schema_version":    1,
-			"request_id":        reqUUID,
-			"object_name":       objectName,
-			"target_generation": "100",
-			"size_bytes":        int64(len(ndjsonContent)),
-			"sha256":            shaStr,
-			"attempts":          0,
+			"schema_version":      1,
+			"request_id":          reqUUID,
+			"object_name":         objectName,
+			"target_generation":   "100",
+			"cloud_task_id":       cloudTaskID,
+			"base_version":        "0",
+			"requested_at":        "2026-01-01T00:00:00Z",
+			"expected_size_bytes": int64(len(ndjsonContent)),
+			"expected_sha256":     shaStr,
+			"attempts":            0,
 			"calculation_inputs": map[string]any{
 				"calculation_version": 1,
 				"age":                 age,
 				"max_hr":              maxHR,
 				"has_hr_zones":        true,
 			},
-		}
-		if cloudTaskID != "" {
-			procData["cloud_task_id"] = cloudTaskID
-			procData["base_version"] = "0"
-			procData["requested_at"] = "2026-01-01T00:00:00Z"
-			procData["expected_size_bytes"] = procData["size_bytes"]
-			procData["expected_sha256"] = procData["sha256"]
-			delete(procData, "size_bytes")
-			delete(procData, "sha256")
 		}
 		procJSON, _ := json.Marshal(procData)
 
@@ -120,16 +123,9 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 			SensorNextAttemptAt: &now,
 		})
 
-		task, err := (worker.SensorTelemetryPayload{
-			AnalysisResultID: analysis.ID,
-			ProfileID:        profile.ID,
-			RequestID:        reqUUID,
-			Version:          1,
-			CloudTaskID:      cloudTaskID,
-		}).Task()
-		Expect(err).NotTo(HaveOccurred())
+		task := sensorTask(analysis, reqUUID, cloudTaskID, 1)
 
-		deliver(task, cloudTaskID, "1")
+		deliver(task, "1")
 		Expect(storageTransport.Verify()).To(Succeed())
 
 		// Verify row in DB is COMPLETED
@@ -137,16 +133,14 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		Expect(dbConn.First(&updated, analysis.ID).Error).NotTo(HaveOccurred())
 		Expect(updated.SensorState).To(Equal(db.SensorStateCompleted))
 		Expect(updated.SensorNextAttemptAt).To(BeNil())
-		if cloudTaskID != "" {
-			var stored map[string]any
-			Expect(json.Unmarshal(updated.SensorProcessing, &stored)).To(Succeed())
-			for _, key := range []string{"base_version", "requested_at", "expected_sha256", "cloud_task_id"} {
-				Expect(stored).To(HaveKeyWithValue(key, procData[key]))
-			}
-			Expect(stored["expected_size_bytes"]).To(BeNumerically("==", len(ndjsonContent)))
-			deliver(task, cloudTaskID, "2")
-			Expect(storageTransport.Requests()).To(HaveLen(1))
+		var stored map[string]any
+		Expect(json.Unmarshal(updated.SensorProcessing, &stored)).To(Succeed())
+		for _, key := range []string{"base_version", "requested_at", "expected_sha256", "cloud_task_id"} {
+			Expect(stored).To(HaveKeyWithValue(key, procData[key]))
 		}
+		Expect(stored["expected_size_bytes"]).To(BeNumerically("==", len(ndjsonContent)))
+		deliver(task, "2")
+		Expect(storageTransport.Requests()).To(HaveLen(1))
 
 		// Verify summary contains HR bonus
 		var summary map[string]any
@@ -154,7 +148,7 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		Expect(summary["version"]).To(BeNumerically("==", 1))
 		Expect(summary["request_id"]).To(Equal(reqUUID))
 		Expect(summary["hr_bonus"]).To(BeNumerically(">", 0))
-	}, Entry("legacy Redis dispatch", ""), Entry("named Cloud Tasks dispatch and duplicate", "dispatch-2"))
+	})
 
 	DescribeTable("fences sensor deliveries from earlier dispatches", func(savedID, deliveredID, state string) {
 		past := time.Now().Add(-time.Minute)
@@ -166,24 +160,22 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 			ProfileID: profile.ID, SensorVersion: 1, SensorState: state,
 			SensorProcessing: db.JSONDocument(data), SensorNextAttemptAt: &past,
 		})
-		task, err := (worker.SensorTelemetryPayload{
-			AnalysisResultID: row.ID, ProfileID: profile.ID, RequestID: requestID, Version: 1, CloudTaskID: deliveredID,
-		}).Task()
-		Expect(err).NotTo(HaveOccurred())
-		deliver(task, deliveredID, "1")
+		task := sensorTask(row, requestID, deliveredID, 1)
+		deliver(task, "1")
 		var after db.AnalysisResult
 		Expect(dbConn.First(&after, row.ID).Error).To(Succeed())
 		Expect(after.SensorState).To(Equal(state))
 		Expect(string(after.SensorProcessing)).To(MatchJSON(data))
 		Expect(storageTransport.Requests()).To(BeEmpty())
 	},
-		Entry("Redis delivery after manual Cloud Tasks dispatch", "new", "", db.SensorStatePending),
+		Entry("missing dispatch ID", "new", "", db.SensorStatePending),
 		Entry("old Cloud Tasks delivery after manual reprocess", "new", "old", db.SensorStatePending),
-		Entry("old Cloud Tasks delivery after rollback to Redis", "", "old", db.SensorStatePending),
+		Entry("delivery without a matching reservation", "", "old", db.SensorStatePending),
 		Entry("duplicate Cloud Tasks delivery after lease expiry", "same", "same", db.SensorStateRunning),
 	)
 
-	DescribeTable("records transient storage failures according to the admitted sensor dispatch", func(cloudID, expectedState string) {
+	It("records a storage failure once and waits for manual recovery", func() {
+		const cloudID = "dispatch-2"
 		const requestID = "c0000000-0000-0000-0000-000000000010"
 		data, err := json.Marshal(map[string]any{
 			"request_id": requestID, "cloud_task_id": cloudID, "target_generation": "100", "object_name": "sensor.ndjson",
@@ -193,35 +185,23 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		row := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{
 			ProfileID: profile.ID, SensorVersion: 1, SensorState: db.SensorStatePending, SensorProcessing: db.JSONDocument(data),
 		})
-		task, err := (worker.SensorTelemetryPayload{
-			AnalysisResultID: row.ID, ProfileID: profile.ID, RequestID: requestID, Version: 1, CloudTaskID: cloudID,
-		}).Task()
-		Expect(err).NotTo(HaveOccurred())
+		task := sensorTask(row, requestID, cloudID, 1)
 		storageTransport.New(testhelpers.GCSBaseURL).Get("/test-bucket/sensor.ndjson?generation=100").Reply(http.StatusForbidden)
-		deliver(task, cloudID, "0")
-		if cloudID != "" {
-			deliver(task, cloudID, "1")
-			Expect(storageTransport.Requests()).To(HaveLen(1))
-		}
+		deliver(task, "0")
+		deliver(task, "1")
+		Expect(storageTransport.Requests()).To(HaveLen(1))
 		Expect(storageTransport.Verify()).To(Succeed())
 		var after db.AnalysisResult
 		Expect(dbConn.First(&after, row.ID).Error).To(Succeed())
-		Expect(after.SensorState).To(Equal(expectedState))
+		Expect(after.SensorState).To(Equal(db.SensorStateFailed))
 		var proc map[string]any
 		Expect(json.Unmarshal(after.SensorProcessing, &proc)).To(Succeed())
 		Expect(proc).To(HaveKeyWithValue("expected_sha256", "digest"))
 		Expect(proc).To(HaveKeyWithValue("last_error_code", "STORAGE_READ_ERROR"))
 		Expect(proc["lease_token"]).To(BeNil())
-		if cloudID != "" {
-			Expect(after.SensorNextAttemptAt).To(BeNil())
-			Expect(proc["retry_not_before"]).To(BeNil())
-		} else {
-			Expect(after.SensorNextAttemptAt).NotTo(BeNil())
-		}
-	},
-		Entry("Cloud Tasks waits for manual recovery", "dispatch-2", db.SensorStateFailed),
-		Entry("legacy Redis recovery keeps its backoff", "", db.SensorStatePending),
-	)
+		Expect(after.SensorNextAttemptAt).To(BeNil())
+		Expect(proc["retry_not_before"]).To(BeNil())
+	})
 
 	It("rejects stale worker updates if lease expired and another worker superseded", func() {
 		sessionID := "WOD-20260407-01JQXYZ3K4M5N6P7Q8R9ABCDEF"
@@ -230,6 +210,7 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		procData := map[string]any{
 			"schema_version":    1,
 			"request_id":        reqUUID,
+			"cloud_task_id":     "dispatch-1",
 			"object_name":       "some/path.ndjson",
 			"target_generation": "100",
 			"attempts":          1,
@@ -247,11 +228,8 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		})
 
 		// Worker receives old task for version 1
-		task, err := worker.NewSensorTelemetryTask(analysis.ID, profile.ID, reqUUID, 1)
-		Expect(err).NotTo(HaveOccurred())
-
-		err = w.HandleSensorTelemetryTask(context.Background(), task)
-		Expect(err).NotTo(HaveOccurred())
+		task := sensorTask(analysis, reqUUID, "dispatch-1", 1)
+		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
 
 		// Verify row was NOT modified
 		var current db.AnalysisResult
@@ -267,6 +245,7 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 		procData := map[string]any{
 			"schema_version":    1,
 			"request_id":        reqUUID,
+			"cloud_task_id":     "dispatch-1",
 			"object_name":       "some/path.ndjson",
 			"target_generation": "100",
 			"attempts":          5, // Already reached 5 attempts
@@ -284,11 +263,8 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 			SensorNextAttemptAt: &now,
 		})
 
-		task, err := worker.NewSensorTelemetryTask(analysis.ID, profile.ID, reqUUID, 1)
-		Expect(err).NotTo(HaveOccurred())
-
-		err = w.HandleSensorTelemetryTask(context.Background(), task)
-		Expect(err).NotTo(HaveOccurred())
+		task := sensorTask(analysis, reqUUID, "dispatch-1", 1)
+		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
 
 		var current db.AnalysisResult
 		Expect(dbConn.First(&current, analysis.ID).Error).NotTo(HaveOccurred())
@@ -333,6 +309,7 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 			procData := map[string]any{
 				"schema_version":    1,
 				"request_id":        reqID,
+				"cloud_task_id":     sid,
 				"object_name":       objectName,
 				"target_generation": "100",
 				"size_bytes":        int64(len(ndjson)),
@@ -369,8 +346,7 @@ var _ = Describe("SensorTelemetry", Ordered, ContinueOnFailure, func() {
 				thirdRowID = row.ID
 			}
 
-			task, err := worker.NewSensorTelemetryTask(row.ID, profile.ID, reqID, 1)
-			Expect(err).NotTo(HaveOccurred())
+			task := sensorTask(row, reqID, sid, 1)
 			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
 

@@ -10,7 +10,6 @@ import (
 
 	gcs "cloud.google.com/go/storage"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/sensor"
 	"go.uber.org/zap"
@@ -59,20 +58,13 @@ func (s sensorExecutionState) executionJSON() string {
 	return string(raw)
 }
 
-var retryBackoffs = []time.Duration{
-	5 * time.Second,
-	15 * time.Second,
-	45 * time.Second,
-	120 * time.Second,
-}
-
-func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task, cloud bool) error {
+func (w *Worker) HandleSensorTelemetryTask(ctx context.Context, t *Task) error {
 	var payload SensorTelemetryPayload
-	if t == nil || json.Unmarshal(t.Payload(), &payload) != nil || payload.AnalysisResultID == 0 {
-		return asynq.SkipRetry
+	if t == nil || json.Unmarshal(t.Payload, &payload) != nil || payload.AnalysisResultID == 0 {
+		return ErrSkipRetry
 	}
-	if cloud && payload.CloudTaskID == "" {
-		return asynq.SkipRetry
+	if payload.CloudTaskID == "" {
+		return ErrSkipRetry
 	}
 
 	w.logger.Info("received sensor telemetry task",
@@ -114,11 +106,6 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task, c
 			if processing.RetryNotBefore != nil && now.Before(*processing.RetryNotBefore) {
 				return nil
 			}
-		case db.SensorStateRunning:
-			// An expired Cloud Tasks execution needs a new, explicit manual dispatch.
-			if processing.CloudTaskID != "" || row.SensorNextAttemptAt == nil || !now.After(*row.SensorNextAttemptAt) {
-				return nil
-			}
 		default:
 			return nil
 		}
@@ -146,7 +133,7 @@ func (w *Worker) handleSensorTelemetryTask(ctx context.Context, t *asynq.Task, c
 			"updated_at":             now,
 		}).Error
 	}
-	err := w.withTaskClaim(ctx, cloud, func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		var parent db.AnalysisResult
 		err := owner.DB.WithContext(ctx).Select("session_id, profile_id").First(&parent, payload.AnalysisResultID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -213,16 +200,16 @@ func (w *Worker) processSensorTelemetry(ctx context.Context, row *db.AnalysisRes
 	// Step 3: Read fixed generation object from GCS and process
 	genInt, err := strconv.ParseInt(processing.TargetGeneration, 10, 64)
 	if err != nil {
-		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "INVALID_TARGET_GENERATION", false)
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "INVALID_TARGET_GENERATION")
 	}
 
 	reader, err := w.StorageClient.NewReaderWithGeneration(execCtx, processing.ObjectName, genInt)
 	if err != nil {
 		if errors.Is(err, gcs.ErrObjectNotExist) {
-			return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "TARGET_GENERATION_NOT_FOUND", false)
+			return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "TARGET_GENERATION_NOT_FOUND")
 		}
 		// Temporary GCS error
-		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "STORAGE_READ_ERROR", true)
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "STORAGE_READ_ERROR")
 	}
 	defer reader.Close()
 
@@ -258,7 +245,7 @@ func (w *Worker) processSensorTelemetry(ctx context.Context, row *db.AnalysisRes
 
 	processingResult, err := sensor.ParseAndProcessWithTimeline(reader, opts, timelineSource)
 	if err != nil {
-		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "PARSE_FATAL_ERROR", false)
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "PARSE_FATAL_ERROR")
 	}
 	summaryResult := processingResult.Summary
 
@@ -267,7 +254,7 @@ func (w *Worker) processSensorTelemetry(ctx context.Context, row *db.AnalysisRes
 		if summaryResult.Quality.Status == "incomplete" {
 			errCode = "INCOMPLETE_SENSOR_FILE"
 		}
-		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, errCode, false)
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, errCode)
 	}
 
 	// Enrich summary result with server-side identity
@@ -277,7 +264,7 @@ func (w *Worker) processSensorTelemetry(ctx context.Context, row *db.AnalysisRes
 
 	summaryJSON, err := json.Marshal(summaryResult)
 	if err != nil {
-		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "SUMMARY_SERIALIZATION_ERROR", false)
+		return w.recordSensorFailure(row.ID, row.ProfileID, row.SensorVersion, leaseToken, processing, "SUMMARY_SERIALIZATION_ERROR")
 	}
 
 	var timelineStr string
@@ -369,20 +356,10 @@ func (w *Worker) maybePromoteProfileENMOCalibration(ctx context.Context, profile
 	}
 }
 
-func (w *Worker) recordSensorFailure(id, profileID uint, version int64, leaseToken string, proc SensorProcessingRecord, errCode string, retryable bool) error {
-	now := time.Now().UTC()
+func (w *Worker) recordSensorFailure(id, profileID uint, version int64, leaseToken string, proc SensorProcessingRecord, errCode string) error {
 	proc.LastErrorCode = &errCode
 	proc.LeaseToken = nil
-
-	state := db.SensorStateFailed
-	var nextAttempt *time.Time
-	if retryable && proc.CloudTaskID == "" && proc.Attempts < 5 {
-		backoffIdx := max(0, min(proc.Attempts-1, len(retryBackoffs)-1))
-		at := now.Add(retryBackoffs[backoffIdx])
-		nextAttempt = &at
-		state = db.SensorStatePending
-	}
-	proc.RetryNotBefore = nextAttempt
+	proc.RetryNotBefore = nil
 	err := w.DB.Exec(`
 		UPDATE analysis_results
 		SET sensor_state = ?,
@@ -396,13 +373,13 @@ func (w *Worker) recordSensorFailure(id, profileID uint, version int64, leaseTok
 		  AND archived_at IS NULL
 		  AND automatic_processing_cancelled_at IS NULL
 		  AND sensor_processing->>'lease_token' = ?
-	`, state, proc.executionJSON(), nextAttempt, id, profileID, version, leaseToken).Error
+	`, db.SensorStateFailed, proc.executionJSON(), nil, id, profileID, version, leaseToken).Error
 	if err != nil {
 		return err
 	}
 	w.logger.Warn("sensor processing failed",
 		zap.Uint("id", id),
 		zap.String("err_code", errCode),
-		zap.String("sensor_state", state))
+		zap.String("sensor_state", db.SensorStateFailed))
 	return nil
 }

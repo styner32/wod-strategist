@@ -8,20 +8,16 @@ import (
 	"time"
 
 	gcs "cloud.google.com/go/storage"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/storage"
+	"github.com/wod-strategist/api/internal/worker"
 	"gorm.io/gorm"
 )
 
 const defaultGitCommit = "dev"
 
 var ErrStorageClientRequired = errors.New("storage client is required")
-
-type QueueClient interface {
-	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
-}
 
 type ObjectStorage interface {
 	NewReaderWithGeneration(ctx context.Context, objectName string, generation int64) (io.ReadCloser, error)
@@ -70,7 +66,7 @@ type TextParser interface {
 type Config struct {
 	EnableAgenticHighlights bool
 	DB                      *gorm.DB
-	QueueClient             QueueClient
+	QueueClient             *worker.CloudTasksClient
 	AnalysisResults         AnalysisResultRepository
 	Profiles                ProfileRepository
 	HighlightResults        HighlightResultRepository
@@ -89,7 +85,7 @@ type Config struct {
 type Controller struct {
 	enableAgenticHighlights bool
 	db                      *gorm.DB
-	queueClient             QueueClient
+	queueClient             *worker.CloudTasksClient
 	analysisResults         AnalysisResultRepository
 	profiles                ProfileRepository
 	highlightResults        HighlightResultRepository

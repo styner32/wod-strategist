@@ -22,11 +22,9 @@ import (
 )
 
 const (
-	chunkReanalysisDailyQuota  = int64(20)
-	chunkReanalysisWindow      = 24 * time.Hour
-	chunkReanalysisRunLimit    = 50
-	chunkReanalysisTaskMaxTry  = 2
-	chunkReanalysisTaskTimeout = 30 * time.Minute
+	chunkReanalysisDailyQuota = int64(20)
+	chunkReanalysisWindow     = 24 * time.Hour
+	chunkReanalysisRunLimit   = 50
 )
 
 type chunkReanalysisTarget struct {
@@ -149,8 +147,8 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 	}
 	if existing != nil {
 		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), existing); err != nil {
-			if errors.Is(err, worker.ErrRedisQueueDisabled) {
-				c.JSON(http.StatusConflict, gin.H{"error": "chunk re-analysis is temporarily paused", "error_code": "FEATURE_PAUSED"})
+			if errors.Is(err, worker.ErrTaskDisabled) {
+				featurePaused(c, "chunk re-analysis is temporarily paused")
 				return
 			}
 			logger.Log.Error("failed to recover idempotent chunk re-analysis task", zap.Uint("run_id", existing.ID), zap.Error(err))
@@ -185,8 +183,8 @@ func (ctl *Controller) CreateChunkReanalysis(c *gin.Context) {
 	}
 
 	if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), run); err != nil {
-		if errors.Is(err, worker.ErrRedisQueueDisabled) {
-			c.JSON(http.StatusConflict, gin.H{"error": "chunk re-analysis is temporarily paused", "error_code": "FEATURE_PAUSED"})
+		if errors.Is(err, worker.ErrTaskDisabled) {
+			featurePaused(c, "chunk re-analysis is temporarily paused")
 			return
 		}
 		if !idempotentExisting {
@@ -242,21 +240,15 @@ func (ctl *Controller) createOrReuseChunkReanalysisRun(
 	reusePrevious bool,
 	originalSnapshot []byte,
 ) (*db.ChunkReanalysisRun, bool, error) {
-	queueBackend := "redis"
-	var nextCheckAt *time.Time
-	if worker.RoutesToCloudTasks(ctl.queueClient, worker.TypeChunkDebugReanalysis) {
-		queueBackend = "cloud_tasks"
-		checkAt := time.Now().UTC().Add(worker.ChunkDebugCheckDelay).Truncate(time.Microsecond)
-		nextCheckAt = &checkAt
-	}
+	nextCheckAt := time.Now().UTC().Add(worker.ChunkDebugCheckDelay).Truncate(time.Microsecond)
 	run := &db.ChunkReanalysisRun{
 		SessionID:                  target.SessionID,
 		ProfileID:                  target.ProfileID,
 		ChunkAnalysisResultID:      target.ID,
 		ClientRequestID:            clientRequestID,
 		TaskID:                     uuid.NewString(),
-		QueueBackend:               queueBackend,
-		NextCheckAt:                nextCheckAt,
+		QueueBackend:               "cloud_tasks",
+		NextCheckAt:                &nextCheckAt,
 		Status:                     db.ChunkReanalysisStatusQueued,
 		SourceContextSnapshot:      initialChunkReanalysisContextSnapshot(reusePrevious),
 		OriginalPredictionSnapshot: db.JSONDocument(originalSnapshot),
@@ -408,7 +400,7 @@ func (ctl *Controller) CreateBatchChunkReanalysis(c *gin.Context) {
 		}
 
 		if err := ctl.ensureChunkReanalysisTask(c.Request.Context(), run); err != nil {
-			if errors.Is(err, worker.ErrRedisQueueDisabled) {
+			if errors.Is(err, worker.ErrTaskDisabled) {
 				failures = append(failures, BatchChunkReanalysisFailureItem{ChunkID: chunkID, Error: "chunk re-analysis is temporarily paused"})
 				continue
 			}
@@ -653,25 +645,25 @@ func parseJSONObject(raw string) map[string]any {
 
 func chunkReanalysisRunResponse(run db.ChunkReanalysisRun) ChunkReanalysisRunResponse {
 	response := ChunkReanalysisRunResponse{
-		ID:             run.ID,
-		SessionID:      run.SessionID,
+		ID:               run.ID,
+		SessionID:        run.SessionID,
 		ChunkID:          run.ChunkAnalysisResultID,
 		TaskID:           run.TaskID,
 		ExecutionBackend: run.ExecutionBackend,
 		Status:           run.Status,
-		SourceKind:     run.SourceKind,
-		MediaStartSecs: run.MediaStartSecs,
-		MediaEndSecs:   run.MediaEndSecs,
-		Model:          run.Model,
-		PromptVersion:  run.PromptVersion,
-		PromptHash:     run.PromptHash,
-		SchemaVersion:  run.SchemaVersion,
-		RawOutput:      run.RawOutput,
-		DurationMs:     run.DurationMs,
-		Error:          run.SafeError,
-		CreatedAt:      run.CreatedAt,
-		StartedAt:      run.StartedAt,
-		CompletedAt:    run.CompletedAt,
+		SourceKind:       run.SourceKind,
+		MediaStartSecs:   run.MediaStartSecs,
+		MediaEndSecs:     run.MediaEndSecs,
+		Model:            run.Model,
+		PromptVersion:    run.PromptVersion,
+		PromptHash:       run.PromptHash,
+		SchemaVersion:    run.SchemaVersion,
+		RawOutput:        run.RawOutput,
+		DurationMs:       run.DurationMs,
+		Error:            run.SafeError,
+		CreatedAt:        run.CreatedAt,
+		StartedAt:        run.StartedAt,
+		CompletedAt:      run.CompletedAt,
 	}
 	if run.Status == db.ChunkReanalysisStatusCompleted {
 		candidate := ChunkReanalysisCandidateResponse{ObservedSignals: map[string]any{}}
@@ -729,8 +721,6 @@ func (ctl *Controller) ensureChunkReanalysisTask(ctx context.Context, run *db.Ch
 		run.ID,
 		run.TaskID,
 		run.QueueBackend,
-		chunkReanalysisTaskMaxTry,
-		chunkReanalysisTaskTimeout,
 	)
 }
 

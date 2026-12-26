@@ -23,7 +23,7 @@ var _ = Describe("SensorRecoveryManager.runRecovery", Ordered, ContinueOnFailure
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
-		router := NewRoutingQueueClient(nil, nil, CloudTasksConfig{})
+		router := NewCloudTasksClient(nil, CloudTasksConfig{})
 		manager = NewSensorRecoveryManager(conn, router, nil)
 	})
 
@@ -50,7 +50,7 @@ var _ = Describe("SensorRecoveryManager.runRecovery", Ordered, ContinueOnFailure
 			SensorNextAttemptAt: &past,
 		})
 
-		Expect(manager.runRecovery(context.Background())).To(Succeed())
+		Expect(manager.RunRecovery(context.Background())).To(Succeed())
 		var updated db.AnalysisResult
 		Expect(conn.First(&updated, row.ID).Error).To(Succeed())
 		Expect(updated.SensorState).To(Equal(db.SensorStateFailed))
@@ -74,7 +74,7 @@ var _ = Describe("SensorRecoveryManager.runRecovery", Ordered, ContinueOnFailure
 				"retry_not_before":"2030-01-01T00:00:00Z", "last_error_msg":"previous failure"
 			}`),
 		})
-		Expect(manager.runRecovery(context.Background())).To(Succeed())
+		Expect(manager.RunRecovery(context.Background())).To(Succeed())
 		var updated db.AnalysisResult
 		Expect(conn.First(&updated, row.ID).Error).To(Succeed())
 		Expect(updated.SensorState).To(Equal(db.SensorStateFailed))
@@ -108,7 +108,7 @@ var _ = Describe("SensorRecoveryManager.runRecovery", Ordered, ContinueOnFailure
 		})).To(Succeed())
 		DeferCleanup(func() { Expect(conn.Callback().Query().Remove(hook)).To(Succeed()) })
 
-		Expect(manager.runRecovery(context.Background())).To(Succeed())
+		Expect(manager.RunRecovery(context.Background())).To(Succeed())
 		Expect(renewed).To(BeTrue())
 		var updated db.AnalysisResult
 		Expect(conn.First(&updated, row.ID).Error).To(Succeed())
@@ -141,7 +141,7 @@ var _ = Describe("SensorRecoveryManager.runRecovery", Ordered, ContinueOnFailure
 		})).To(Succeed())
 		DeferCleanup(func() { Expect(conn.Callback().Update().Remove(hook)).To(Succeed()) })
 
-		Expect(errors.Is(manager.runRecovery(context.Background()), writeErr)).To(BeTrue())
+		Expect(errors.Is(manager.RunRecovery(context.Background()), writeErr)).To(BeTrue())
 		var expired int64
 		Expect(conn.Model(&db.AnalysisResult{}).Where("sensor_state = ?", db.SensorStateExpired).
 			Count(&expired).Error).To(Succeed())

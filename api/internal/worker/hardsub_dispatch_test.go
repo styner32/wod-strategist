@@ -3,7 +3,6 @@ package worker
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,50 +11,34 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 )
 
 var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 	const (
 		sid       = "sess-hardsub-cloud"
 		api       = "https://cloudtasks.googleapis.com"
-		queuePath = "projects/test/locations/as/queues/hardsub"
+		queuePath = "projects/test/locations/test/queues/hardsub-generate"
 		endpoint  = "/v2/" + queuePath + "/tasks"
 	)
 	ctx := context.Background()
 	var w *Worker
 	var transport *testhelpers.MockTransport
-	var service *cloudtasks.Service
-	var redis stubQueueClient
 	var profileID uint
 	var requestPayload HardSubPayload
 
-	route := func(types ...string) {
-		w.QueueClient = NewRoutingQueueClient(&redis, service, CloudTasksConfig{
-			EnabledTypes: types,
-			QueuePaths:   map[string]string{TypeGenerateHardSub: queuePath},
-			TargetURL:    "https://worker.run.app/tasks",
-		})
-	}
 	BeforeAll(func() {
-		transport = testhelpers.NewMockTransport()
+		transport = testhelpers.NewTaskTransport()
 		client, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
-		service, err = cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
-		w = &Worker{DB: ensureWorkerTestDB(), StorageClient: client, BucketName: "test-bucket", logger: zap.NewNop()}
+		w = NewWorker(ensureWorkerTestDB(), client, "test-bucket", nil, newTestTaskClient(transport), zap.NewNop())
 	})
 	BeforeEach(func() {
 		transport.Reset()
-		redis = stubQueueClient{}
-		route(TypeGenerateHardSub)
 		testhelpers.CleanupDB(w.DB)
 		profileID = testhelpers.CreateProfile(w.DB, &db.Profile{}).ID
 		testhelpers.CreateAnalysisResult(w.DB, &db.AnalysisResult{
@@ -80,13 +63,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 	}
 	delivery := func(id string) []byte {
 		GinkgoHelper()
-		var request cloudtasks.CreateTaskRequest
-		Expect(json.Unmarshal(transport.Requests()[0].Body, &request)).To(Succeed())
-		Expect(request.Task.Name).To(Equal(queuePath + "/tasks/" + sanitizeCloudTaskID(id)))
-		Expect(request.Task.DispatchDeadline).To(Equal("1200s"))
-		body, err := base64.StdEncoding.DecodeString(request.Task.HttpRequest.Body)
-		Expect(err).NotTo(HaveOccurred())
-		return body
+		return capturedTaskDelivery(transport, queuePath, id, "1200s")
 	}
 	dispatch := func(body []byte) int {
 		rec := httptest.NewRecorder()
@@ -138,7 +115,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(transport.Requests()).To(HaveLen(1))
 	})
 
-	It("waits for manual requests after analysis and publishes once after a producer rollback", func() {
+	It("waits for manual requests after analysis and publishes once on duplicate delivery", func() {
 		create(http.StatusOK)
 		media()
 		analysis := db.AnalysisResult{
@@ -157,19 +134,19 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(run.Status).To(Equal("pending"))
 		Expect(run.ExecutionBackend).To(BeEmpty())
 		body := delivery(run.RunID)
-		route()
 		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(id).To(Equal(run.RunID))
 		var envelope CloudTasksTaskEnvelope
 		Expect(json.Unmarshal(body, &envelope)).To(Succeed())
 		Expect(envelope.MaxRetry).To(BeZero())
-		Expect(w.HandleGenerateHardSubTask(ctx, asynq.NewTask(envelope.Type, envelope.Payload))).To(Succeed())
 		Expect(load().Status).To(Equal("pending"))
 		Expect(dispatch(body)).To(Equal(http.StatusOK))
 		Expect(dispatch(body)).To(Equal(http.StatusOK))
-		Expect(redis.tasks).To(HaveLen(1))
-		Expect(redis.tasks[0].Type()).To(Equal(TypeAnalysisEnrichment))
+		Expect(testhelpers.CloudTaskRequests(transport)).To(ConsistOf(
+			HaveField("Type", TypeAnalysisSummary),
+			HaveField("Type", TypeGenerateHardSub),
+		))
 		run = load()
 		Expect(run.Status).To(Equal("completed"))
 		Expect(run.ExecutionBackend).To(Equal("cloud_tasks"))
@@ -218,7 +195,6 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(pending.RunID).To(Equal(retryID))
 		Expect(pending.Status).To(Equal("pending"))
 		Expect(transport.Requests()).To(HaveLen(3))
-		Expect(redis.tasks).To(BeEmpty())
 	})
 
 	It("acknowledges a publication failure when the analysis changes during upload", func() {
@@ -248,7 +224,6 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(w.DB.Where("session_id = ?", sid).Take(&analysis).Error).To(Succeed())
 		Expect(analysis.Output).To(Equal("revised"))
 		Expect(analysis.AvailableVideos).To(ConsistOf("merged"))
-		Expect(redis.tasks).To(BeEmpty())
 	})
 
 	It("exposes rejected submissions for a new manual attempt and ignores late deliveries", func() {
@@ -266,15 +241,13 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(dispatch(delivery(failed.RunID))).To(Equal(http.StatusOK))
 		Expect(load().Status).To(Equal("pending"))
 		Expect(load().SafeError).To(BeEmpty())
-		Expect(redis.tasks).To(BeEmpty())
 	})
 
-	DescribeTable("reconciles ambiguous deliveries after rollback without resubmitting", func(status int, want string) {
+	DescribeTable("reconciles ambiguous deliveries without resubmitting", func(status int, want string) {
 		create(http.StatusGatewayTimeout)
 		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
 		expire(id, "pending")
-		route()
 		transport.New(api).Get(endpoint + "/" + sanitizeCloudTaskID(id)).Reply(status).BodyString("{}")
 		err = w.recoverHardSubs(ctx)
 		if status == http.StatusForbidden {
@@ -285,31 +258,19 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(w.recoverHardSubs(ctx)).To(Succeed())
 		Expect(load().Status).To(Equal(want))
 		Expect(transport.Requests()).To(HaveLen(2))
-		Expect(redis.tasks).To(BeEmpty())
 	},
 		Entry("found", http.StatusOK, "pending"),
 		Entry("permission error", http.StatusForbidden, "pending"),
 		Entry("missing", http.StatusNotFound, "failed"),
 	)
 
-	DescribeTable("retires a Redis encode only after cutover and accepts one explicit Cloud retry", func(status string) {
-		route()
-		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
-		Expect(err).NotTo(HaveOccurred())
-		run := load()
-		run.Status = status
+	DescribeTable("retires a Redis encode and accepts one explicit Cloud retry", func(status string) {
+		next := time.Now().Add(time.Hour)
+		run := HardSubProcessing{RunID: "redis-run", Status: status, QueueBackend: "redis", NextCheckAt: &next}
 		if status == "running" {
 			run.ExecutionBackend = "redis"
 		}
-		Expect(saveHardSubProcessing(w.DB.Model(&db.AnalysisResult{}).Where("session_id = ?", sid), run)).To(Succeed())
-		Expect(w.recoverHardSubs(ctx)).To(Succeed())
-		Expect(load().Status).To(Equal(status))
-
-		w.QueueClient = NewRoutingQueueClient(nil, service, CloudTasksConfig{
-			EnabledTypes: []string{TypeGenerateHardSub},
-			QueuePaths:   map[string]string{TypeGenerateHardSub: queuePath},
-			TargetURL:    "https://worker.run.app/tasks",
-		})
+		Expect(saveHardSubProcessing(hardSubAnalysis(w.DB, requestPayload), run)).To(Succeed())
 		Expect(w.recoverHardSubs(ctx)).To(Succeed())
 		failed := load()
 		Expect(failed.Status).To(Equal("failed"))
@@ -320,8 +281,7 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		create(http.StatusOK)
 		retryID, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(retryID).NotTo(Equal(id))
-		Expect(w.HandleGenerateHardSubTask(ctx, redis.tasks[0])).To(Succeed())
+		Expect(retryID).NotTo(Equal(run.RunID))
 		Expect(w.recoverHardSubs(ctx)).To(Succeed())
 		retry := load()
 		Expect(retry.RunID).To(Equal(retryID))
@@ -342,21 +302,17 @@ var _ = Describe("ScheduleHardSub", Ordered, ContinueOnFailure, func() {
 		Expect(load().SafeError).To(Equal("GENERATION_TIMEOUT"))
 		Expect(dispatch(delivery(id))).To(Equal(http.StatusOK))
 		Expect(load().Status).To(Equal("failed"))
-		Expect(redis.tasks).To(BeEmpty())
 	})
 
-	It("accepts a Redis reservation only from Redis and marks empty subtitles as skipped", func() {
-		route()
+	It("acknowledges an encode with empty subtitles and records it as skipped", func() {
+		create(http.StatusOK)
 		id, err := ScheduleHardSub(ctx, w.DB, w.QueueClient, requestPayload)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(redis.tasks).To(HaveLen(1))
-		route(TypeGenerateHardSub)
-		Expect(w.handleCloudHardSubTask(ctx, redis.tasks[0])).To(Succeed())
-		Expect(load().Status).To(Equal("pending"))
-		Expect(w.HandleGenerateHardSubTask(ctx, redis.tasks[0])).To(MatchError(asynq.SkipRetry))
+		Expect(dispatch(delivery(id))).To(Equal(http.StatusOK))
 		run := load()
 		Expect(run.RunID).To(Equal(id))
-		Expect(run.ExecutionBackend).To(Equal("redis"))
+		Expect(run.ExecutionBackend).To(Equal("cloud_tasks"))
 		Expect(run.Status).To(Equal("skipped"))
+		Expect(run.SafeError).To(Equal("NO_SUBTITLES"))
 	})
 })

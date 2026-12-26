@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -32,10 +31,7 @@ var (
 
 // Limit connection checkout for HTTP deliveries. Keep reads and the claim on
 // this connection, then use the original worker for external I/O and publication.
-func (w *Worker) withTaskClaim(ctx context.Context, cloud bool, claim func(*Worker) error) error {
-	if !cloud {
-		return claim(w)
-	}
+func (w *Worker) withTaskClaim(ctx context.Context, claim func(*Worker) error) error {
 	checkoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	acquired := false
@@ -61,10 +57,10 @@ func (w *Worker) withTaskClaim(ctx context.Context, cloud bool, claim func(*Work
 // NewHTTPTaskHandler returns an HTTP handler for WORKER_MODE=http (Cloud Run Service).
 // Keep handlers available so queued tasks can finish during a producer rollback.
 func (w *Worker) NewHTTPTaskHandler() http.Handler {
-	return w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
+	return w.newHTTPTaskHandler(map[string]func(context.Context, *Task) error{
 		TypeActivityReview:           w.handleCloudActivityReviewTask,
-		TypeSensorTelemetry:          w.handleCloudSensorTelemetryTask,
-		TypeAnalysisSummary:          w.HandleAnalysisEnrichmentTask,
+		TypeSensorTelemetry:          w.HandleSensorTelemetryTask,
+		TypeAnalysisSummary:          w.handleCloudEnrichmentTask,
 		TypeAnalysisEnrichment:       w.handleCloudEnrichmentTask,
 		TypeGenerateHardSub:          w.handleCloudHardSubTask,
 		TypeInjuryAnalysis:           w.handleCloudInjuryAnalysisTask,
@@ -80,7 +76,7 @@ func (w *Worker) NewHTTPTaskHandler() http.Handler {
 	})
 }
 
-func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *asynq.Task) error) http.Handler {
+func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *Task) error) http.Handler {
 	mux := http.NewServeMux()
 	// Keep the guard closure-local so Worker value copies never copy atomic state.
 	var recoveryRunning atomic.Bool
@@ -101,7 +97,7 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 			http.Error(rw, "worker not initialized", http.StatusInternalServerError)
 			return
 		}
-		if rq, ok := w.QueueClient.(*RoutingQueueClient); ok {
+		if rq := w.QueueClient; rq != nil {
 			rq.SetTargetURLIfEmpty(deriveTasksTargetURL(r))
 		}
 		if !recoveryRunning.CompareAndSwap(false, true) {
@@ -112,7 +108,7 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 
 		sweepCtx, cancel := context.WithTimeout(r.Context(), recoverySweepTimeout)
 		defer cancel()
-		if err := w.withTaskClaim(sweepCtx, true, func(*Worker) error { return nil }); err != nil {
+		if err := w.withTaskClaim(sweepCtx, func(*Worker) error { return nil }); err != nil {
 			if errors.Is(err, errCloudTaskDBBusy) {
 				rw.Header().Set("Retry-After", "30")
 				writeJSONResponse(rw, http.StatusServiceUnavailable, map[string]string{"status": "db_busy"})
@@ -160,7 +156,7 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 
 		// Populate TargetURL lazily when running in WORKER_MODE=http without
 		// CLOUD_TASKS_TARGET_URL so poll/continuation tasks stay on Cloud Tasks.
-		if rq, ok := w.QueueClient.(*RoutingQueueClient); ok {
+		if rq := w.QueueClient; rq != nil {
 			rq.SetTargetURLIfEmpty(deriveTasksTargetURL(r))
 		}
 
@@ -182,12 +178,12 @@ func (w *Worker) newHTTPTaskHandler(handlers map[string]func(context.Context, *a
 		)
 		defer cancel()
 
-		task := asynq.NewTask(taskType, env.Payload)
+		task := NewTask(taskType, env.Payload)
 		started := time.Now()
 		err = taskHandler(taskCtx, task)
 		status, outcome := http.StatusOK, "ok"
 		switch {
-		case errors.Is(err, asynq.SkipRetry):
+		case errors.Is(err, ErrSkipRetry):
 			outcome = "skipped"
 		case errors.Is(err, errCloudTaskNotDue):
 			rw.Header().Set("Retry-After", "10")

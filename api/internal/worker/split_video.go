@@ -85,10 +85,7 @@ func (w *Worker) splitAndAnalyzeChunks(ctx context.Context, videoPath string, p 
 
 	// 5. Process each chunk in parallel: upload to GCS → analyze → save DB record
 	// Uses a semaphore to bound concurrency and avoid overwhelming Gemini API.
-	// NOTE: With the default asynq task timeout of 30 minutes and 10 concurrent
-	// workers (~18s per chunk), this supports videos up to ~160 chunks (~27 min).
-	// Videos significantly longer than 27 min may still time out and will be
-	// resumed on the next retry via the coverage check + idempotent skip logic.
+	// On retry, resume at chunks that have not been saved yet.
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, splitAnalysisConcurrency)
 	var errCount atomic.Int32

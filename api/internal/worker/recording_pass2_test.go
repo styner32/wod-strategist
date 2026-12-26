@@ -38,7 +38,7 @@ var _ = Describe("continueRecordingPass2", Ordered, ContinueOnFailure, func() {
 
 	It("checkpoints an out-of-order model result and polls only the remaining job after restart", func() {
 		run := testhelpers.CreateRecordingMediaRun(conn, &db.RecordingMediaRun{
-			Version: db.RecordingMediaVersion, State: "ANALYZING", MergedGeneration: 51,
+			Version: db.RecordingMediaVersion, State: recordingCloudAnalysisState, MergedGeneration: 51,
 			LeaseToken: "mixed-models", LeaseExpiresAt: ptr(time.Now().Add(time.Minute)),
 		})
 		prep := testhelpers.CreateAnalysisVideoPreparation(conn, &db.AnalysisVideoPreparation{

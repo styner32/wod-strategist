@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/cost"
 	"github.com/wod-strategist/api/internal/db"
@@ -36,11 +35,11 @@ const (
 	TypeVerifyHighlights         = "highlight:verify"
 	TypeGenerateHardSub          = config.CloudTasksTaskGenerateHardSub
 	TypeSensorTelemetry          = config.CloudTasksTaskSensorTelemetry
-	SensorQueueName              = "sensor"
-	WorkoutTypeWOD               = "wod"
-	WorkoutTypeWarmup            = "warmup"
-	WorkoutTypeAccessory         = "accessory"
-	WorkoutTypeCooldown          = "cooldown"
+
+	WorkoutTypeWOD       = "wod"
+	WorkoutTypeWarmup    = "warmup"
+	WorkoutTypeAccessory = "accessory"
+	WorkoutTypeCooldown  = "cooldown"
 )
 
 type contextKey string
@@ -59,9 +58,6 @@ func getRetryCount(ctx context.Context) int {
 	if count, ok := ctx.Value(retryCountContextKey).(int); ok {
 		return count
 	}
-	if count, ok := asynq.GetRetryCount(ctx); ok {
-		return count
-	}
 	return 0
 }
 
@@ -72,12 +68,6 @@ func WithMaxRetry(ctx context.Context, maxRetry int) context.Context {
 
 func getMaxRetry(ctx context.Context, defaultMax int) int {
 	if maxRetry, ok := ctx.Value(maxRetryContextKey).(int); ok {
-		if maxRetry < 0 {
-			return 0
-		}
-		return maxRetry
-	}
-	if maxRetry, ok := asynq.GetMaxRetry(ctx); ok {
 		if maxRetry < 0 {
 			return 0
 		}
@@ -99,22 +89,12 @@ type SensorTelemetryPayload struct {
 	CloudTaskID      string `json:"cloud_task_id,omitempty"`
 }
 
-// NewSensorTelemetryTask constructs a Redis-owned sensor task.
-func NewSensorTelemetryTask(analysisResultID, profileID uint, requestID string, version int64) (*asynq.Task, error) {
-	return SensorTelemetryPayload{
-		AnalysisResultID: analysisResultID,
-		ProfileID:        profileID,
-		RequestID:        requestID,
-		Version:          version,
-	}.Task()
-}
-
-func (p SensorTelemetryPayload) Task() (*asynq.Task, error) {
+func (p SensorTelemetryPayload) Task() (*Task, error) {
 	payload, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
 	}
-	return asynq.NewTask(TypeSensorTelemetry, payload, asynq.MaxRetry(0), asynq.Queue(SensorQueueName)), nil
+	return &Task{Type: TypeSensorTelemetry, Payload: payload, ID: p.CloudTaskID, Timeout: 3 * time.Minute}, nil
 }
 
 // VideoAnalysisPayload is reused by video analysis, chunk analysis, and merge chunks tasks.
@@ -185,29 +165,24 @@ type HighlightSegment struct {
 	Observations []HighlightObservation `json:"observations,omitempty"`
 }
 
-// QueueClient is the minimal interface over asynq.Client used by handlers.
-type QueueClient interface {
-	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
-}
-
 // Worker holds all dependencies shared across task handlers.
 type Worker struct {
-	AgenticHighlightsEnabled  bool
-	MergeJobEnabled           bool
-	MergeJobName              string
-	PrepareAnalysisJobEnabled bool
-	PrepareAnalysisJobName    string
-	MergeJobClient            *run.Service
+	AgenticHighlightsEnabled bool
 
-	DB                             *gorm.DB
-	StorageClient                  *storage.Client
-	BucketName                     string
-	GeminiClient                   *gemini.Client
-	OpenAIClient                   *openai.Client
-	PreferredClient                string
-	QueueClient                    QueueClient
-	MediaRunner                    *media.Runner
-	QueueInspector                 *asynq.Inspector
+	MergeJobName string
+
+	PrepareAnalysisJobName string
+	MergeJobClient         *run.Service
+
+	DB              *gorm.DB
+	StorageClient   *storage.Client
+	BucketName      string
+	GeminiClient    *gemini.Client
+	OpenAIClient    *openai.Client
+	PreferredClient string
+	QueueClient     *CloudTasksClient
+	MediaRunner     *media.Runner
+
 	ChunkFPS                       float64         // FPS used for Frame-Grid chunk fallback/OpenAI routing; <=0 defaults to 2.0
 	WarmupPass2FPS                 float64         // FPS used for lightweight WARMUP Pass 2 segments; 0 defaults to 2.0
 	ActivityReviewThinkingLevel    string          // thinking level for activity:review; empty defaults to "LOW"
@@ -321,7 +296,7 @@ func (w *Worker) activityReviewBatchPoller() (*gemini.Client, bool) {
 	return w.GeminiClient, true
 }
 
-func NewWorker(db *gorm.DB, storageClient *storage.Client, bucketName string, geminiClient *gemini.Client, queueClient QueueClient, log *zap.Logger) *Worker {
+func NewWorker(db *gorm.DB, storageClient *storage.Client, bucketName string, geminiClient *gemini.Client, queueClient *CloudTasksClient, log *zap.Logger) *Worker {
 	if log == nil {
 		log = zap.NewNop()
 	}

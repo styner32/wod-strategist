@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/api/cloudtasks/v2"
 	"io"
 	"net"
 	"net/http"
@@ -16,13 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
@@ -38,44 +37,6 @@ func newTestCloudTasksService(handler http.HandlerFunc) *cloudtasks.Service {
 	svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(httpClient))
 	Expect(err).NotTo(HaveOccurred())
 	return svc
-}
-
-type stubQueueClient struct {
-	tasks []*asynq.Task
-	opts  [][]asynq.Option
-	err   error
-	info  *asynq.TaskInfo
-}
-
-func (s *stubQueueClient) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
-	s.tasks = append(s.tasks, task)
-	s.opts = append(s.opts, opts)
-	if s.err != nil {
-		return nil, s.err
-	}
-	if s.info != nil {
-		return s.info, nil
-	}
-	taskType := ""
-	var payload []byte
-	if task != nil {
-		taskType = task.Type()
-		payload = task.Payload()
-	}
-	return &asynq.TaskInfo{
-		ID:      "redis-fallback-id",
-		Type:    taskType,
-		Payload: payload,
-	}, nil
-}
-
-func hasTaskIDOption(opts []asynq.Option) bool {
-	for _, opt := range opts {
-		if opt != nil && opt.Type() == asynq.TaskIDOpt {
-			return true
-		}
-	}
-	return false
 }
 
 var _ = Describe("POST /tasks DB admission", Ordered, ContinueOnFailure, func() {
@@ -173,7 +134,7 @@ var _ = Describe("sanitizeCloudTaskID", func() {
 	})
 })
 
-var _ = Describe("RoutingQueueClient", func() {
+var _ = Describe("CloudTasksClient", func() {
 	const testQueuePath = "projects/my-proj/locations/asia-northeast3/queues/activity-review"
 
 	const sensorQueue = "projects/p/locations/l/queues/sensor"
@@ -195,7 +156,7 @@ var _ = Describe("RoutingQueueClient", func() {
 			MatchBodyContains(fullName).Reply(http.StatusOK).JSON(cloudtasks.Task{Name: fullName})
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			EnabledTypes: []string{taskType},
 			QueuePaths: map[string]string{
 				TypeActivityReview:        testQueuePath,
@@ -207,8 +168,9 @@ var _ = Describe("RoutingQueueClient", func() {
 			},
 			TargetURL: "https://worker.run.app/tasks",
 		})
-		task := asynq.NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
-		_, err = client.Enqueue(task, asynq.TaskID(taskID))
+		task := NewTask(taskType, []byte(`{"session_id":"WOD-1"}`))
+		task.ID = taskID
+		_, err = client.Enqueue(context.Background(), task)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(transport.Verify()).To(Succeed())
 	},
@@ -235,7 +197,7 @@ var _ = Describe("RoutingQueueClient", func() {
 			Reply(http.StatusOK).JSON(cloudtasks.Task{})
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			QueuePaths: map[string]string{
 				TypePrepareAnalysisVideo:     prepareAnalysisQueue,
 				TypeRecordingPass2Poll:       pass2PollQueue,
@@ -249,10 +211,10 @@ var _ = Describe("RoutingQueueClient", func() {
 			TargetURL:      "https://worker.run.app/tasks",
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 		})
-		Expect(client.RoutesToCloudTasks(taskType)).To(BeFalse())
-		task := asynq.NewTask(taskType, recordingJSON(payload))
-		_, err = client.enqueueCloudTaskContext(ctx, task, asynq.TaskID(id), asynq.ProcessAt(scheduled),
-			asynq.Timeout(timeout), asynq.MaxRetry(0))
+		Expect(client.Enabled(taskType)).To(BeFalse())
+		task := NewTask(taskType, recordingJSON(payload))
+		task.ID, task.ProcessAt, task.Timeout = id, scheduled, timeout
+		_, err = client.enqueueReserved(ctx, task)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(transport.Verify()).To(Succeed())
 
@@ -270,7 +232,7 @@ var _ = Describe("RoutingQueueClient", func() {
 		Expect(envelope.Type).To(Equal(taskType))
 		Expect(envelope.TimeoutSeconds).To(Equal(int64(timeout / time.Second)))
 		Expect(envelope.MaxRetry).To(BeZero())
-		Expect([]byte(envelope.Payload)).To(MatchJSON(task.Payload()))
+		Expect([]byte(envelope.Payload)).To(MatchJSON(task.Payload))
 	},
 		Entry("Pass 2 poll", TypeRecordingPass2Poll, pass2PollQueue, 3*time.Minute, recording),
 		Entry("Pass 2 segment", TypeRecordingPass2Segment, pass2SegmentQueue, 10*time.Minute, segment),
@@ -282,75 +244,10 @@ var _ = Describe("RoutingQueueClient", func() {
 		Entry("injury analysis", TypeInjuryAnalysis, injuryQueue, 15*time.Minute, injury),
 	)
 
-	DescribeTable("keeps generic analysis and segment enqueues on Asynq when recording routing is enabled", func(kind string, payload any, timeout time.Duration) {
-		redis := &stubQueueClient{}
-		client := NewRoutingQueueClient(redis, nil, CloudTasksConfig{
-			EnabledTypes: []string{kind},
-			QueuePaths: map[string]string{
-				TypePrepareAnalysisVideo:     prepareAnalysisQueue,
-				TypeVideoAnalysis:            videoAnalysisQueue,
-				TypeChunkAnalysisWithSession: chunkAnalysisQueue,
-				TypeRecordingPass2Segment:    pass2SegmentQueue,
-				TypeCoordinateRecordingMedia: coordinateQueue,
-				TypeInjuryAnalysis:           injuryQueue,
-			},
-		})
-		Expect(client.RoutesToCloudTasks(kind)).To(BeTrue())
-		task := asynq.NewTask(kind, recordingJSON(payload), asynq.Timeout(timeout))
-		_, err := client.Enqueue(task, asynq.TaskID("existing-analysis"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(redis.tasks).To(ConsistOf(BeIdenticalTo(task)))
-		Expect(hasTaskIDOption(redis.opts[0])).To(BeTrue())
-	},
-		Entry("legacy analysis", TypeVideoAnalysis, VideoAnalysisPayload{SessionID: "WOD-1"}, time.Hour),
-		Entry("existing Redis recording", TypeVideoAnalysis, recording, 20*time.Minute),
-		Entry("existing Redis segment", TypeRecordingPass2Segment, segment, 10*time.Minute),
-		Entry("legacy chunk", TypeChunkAnalysisWithSession, VideoAnalysisWithSessionPayload{SessionID: "WOD-1"}, 30*time.Minute),
-		Entry("existing Redis chunk", TypeChunkAnalysisWithSession, chunk, 30*time.Minute),
-		Entry("existing Redis coordinate", TypeCoordinateRecordingMedia, recordingMediaTask{RunID: 4}, time.Minute),
-		Entry("existing Redis prepare analysis", TypePrepareAnalysisVideo, prep, 45*time.Minute),
-		Entry("legacy injury analysis", TypeInjuryAnalysis, injury, 15*time.Minute),
-	)
-
-	It("rejects the HTTP-only summary type when disabled without publishing it to Redis", func() {
-		fallback := &stubQueueClient{}
-		client := NewRoutingQueueClient(fallback, nil, CloudTasksConfig{
-			QueuePaths: map[string]string{TypeAnalysisSummary: summaryQueue},
-		})
-		_, err := client.Enqueue(asynq.NewTask(TypeAnalysisSummary, []byte(`{}`)))
-		Expect(err).To(MatchError(ErrCloudTasksConfigIncomplete))
-		Expect(fallback.tasks).To(BeEmpty())
-	})
-
-	It("returns ErrRedisQueueDisabled when fallback is nil for non-Cloud-Tasks types", func() {
-		client := NewRoutingQueueClient(nil, nil, CloudTasksConfig{})
-		_, err := client.Enqueue(asynq.NewTask("video:segment", []byte(`{"session_id":"s1"}`)))
-		Expect(err).To(MatchError(ErrRedisQueueDisabled))
-	})
-
-	It("forwards non-enabled task types directly to the Redis fallback without calling Cloud Tasks", func() {
-		calledCT := false
-		svc := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {
-			calledCT = true
-			rw.WriteHeader(http.StatusInternalServerError)
-		})
-
-		fallback := &stubQueueClient{}
-		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
-			EnabledTypes:   []string{TypeActivityReview},
-			QueuePaths:     map[string]string{TypeActivityReview: testQueuePath},
-			TargetURL:      "https://worker-http.run.app/tasks",
-			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
-		})
-
-		task := asynq.NewTask("video:segment", []byte(`{"session_id":"s1"}`))
-		info, err := client.Enqueue(task, asynq.TaskID("seg:1"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.ID).To(Equal("redis-fallback-id"))
-		Expect(calledCT).To(BeFalse())
-		Expect(fallback.tasks).To(HaveLen(1))
-		Expect(fallback.tasks[0].Type()).To(Equal("video:segment"))
-		Expect(hasTaskIDOption(fallback.opts[0])).To(BeTrue())
+	It("rejects disabled task types before dispatch", func() {
+		client := NewCloudTasksClient(nil, CloudTasksConfig{})
+		_, err := client.Enqueue(context.Background(), NewTask(TypeAnalysisSummary, []byte("{}")))
+		Expect(err).To(MatchError(ErrTaskDisabled))
 	})
 
 	It("dispatches enabled activity:review tasks to Cloud Tasks with envelope, OIDC, deadline clamping, and schedule time", func() {
@@ -370,8 +267,7 @@ var _ = Describe("RoutingQueueClient", func() {
 			})).To(Succeed())
 		})
 
-		fallback := &stubQueueClient{}
-		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			EnabledTypes:   []string{TypeActivityReview},
 			QueuePaths:     map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:      "https://worker-http-abc.a.run.app/tasks",
@@ -381,18 +277,12 @@ var _ = Describe("RoutingQueueClient", func() {
 
 		rawTaskID := "activity-poll:10:WOD-20260407-01JQXYZ:v1:2:1"
 		payloadBytes := []byte(`{"session_id":"WOD-20260407-01JQXYZ","profile_id":10}`)
-		task := asynq.NewTask(TypeActivityReview, payloadBytes)
+		task := NewTask(TypeActivityReview, payloadBytes)
 
-		info, err := client.Enqueue(
-			task,
-			asynq.TaskID(rawTaskID),
-			asynq.ProcessIn(45*time.Second),
-			asynq.MaxRetry(4),
-			asynq.Timeout(45*time.Minute),
-		)
+		task.ID, task.ProcessAt = rawTaskID, time.Now().Add(45*time.Second)
+		task.Timeout, task.MaxRetry = 45*time.Minute, 4
+		info, err := client.Enqueue(context.Background(), task)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(fallback.tasks).To(BeEmpty())
-		Expect(info.Type).To(Equal(TypeActivityReview))
 		Expect(info.ID).To(Equal("created-task-id"))
 		Expect(info.NextProcessAt).To(BeTemporally("==", scheduled))
 
@@ -433,77 +323,75 @@ var _ = Describe("RoutingQueueClient", func() {
 			_, _ = rw.Write([]byte(`{}`))
 		})
 
-		client := NewRoutingQueueClient(&stubQueueClient{}, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
 			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:    "https://worker-http.run.app/tasks",
 		})
 
-		_, err := client.Enqueue(asynq.NewTask(TypeActivityReview, []byte(`{}`)), asynq.Timeout(3*time.Second))
+		_, err := client.Enqueue(context.Background(), &Task{Type: TypeActivityReview, Payload: []byte("{}"), Timeout: 3 * time.Second})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(capturedDeadline).To(Equal("15s"))
 
-		_, err = client.Enqueue(asynq.NewTask(TypeActivityReview, []byte(`{}`)))
+		_, err = client.Enqueue(context.Background(), NewTask(TypeActivityReview, []byte(`{}`)))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(capturedDeadline).To(Equal("1200s"))
 	})
 
-	It("maps Cloud Tasks 409 Conflict to asynq.ErrTaskIDConflict without falling back to Redis", func() {
+	It("maps Cloud Tasks 409 Conflict to ErrTaskIDConflict", func() {
 		svc := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(http.StatusConflict)
 			_, _ = rw.Write([]byte(`{"error":{"code":409,"message":"Requested entity already exists","status":"ALREADY_EXISTS"}}`))
 		})
 
-		fallback := &stubQueueClient{}
-		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
 			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:    "https://worker-http.run.app/tasks",
 		})
 
-		_, err := client.Enqueue(asynq.NewTask(TypeActivityReview, []byte(`{}`)), asynq.TaskID("activity:1:s1"))
-		Expect(err).To(MatchError(asynq.ErrTaskIDConflict))
-		Expect(fallback.tasks).To(BeEmpty())
+		_, err := client.Enqueue(context.Background(), &Task{Type: TypeActivityReview, Payload: []byte("{}"), ID: "activity:1:s1"})
+		Expect(err).To(MatchError(ErrTaskIDConflict))
+
 	})
 
-	It("returns Cloud Tasks errors directly without Redis fallback on Cloud Tasks-enabled task types", func() {
+	It("returns Cloud Tasks errors directly on Cloud Tasks-enabled task types", func() {
 		svc := newTestCloudTasksService(func(rw http.ResponseWriter, r *http.Request) {
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = rw.Write([]byte(`{"error":{"code":503,"message":"service unavailable"}}`))
 		})
 
-		fallback := &stubQueueClient{}
-		client := NewRoutingQueueClient(fallback, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
 			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:    "https://worker-http.run.app/tasks",
 		})
-		Expect(client.RoutesToCloudTasks(TypeActivityReview)).To(BeTrue())
-		Expect(client.RoutesToCloudTasks("video:segment")).To(BeFalse())
+		Expect(client.Enabled(TypeActivityReview)).To(BeTrue())
+		Expect(client.Enabled("video:segment")).To(BeFalse())
 
-		task := asynq.NewTask(TypeActivityReview, []byte(`{"session_id":"s1"}`))
-		_, err := client.Enqueue(task, asynq.TaskID("activity:1:s1"))
+		task := NewTask(TypeActivityReview, []byte(`{"session_id":"s1"}`))
+		task.ID = "activity:1:s1"
+		_, err := client.Enqueue(context.Background(), task)
 		Expect(err).To(HaveOccurred())
-		Expect(fallback.tasks).To(BeEmpty())
 
-		// Incomplete config also returns ErrCloudTasksConfigIncomplete without Redis fallback.
-		incompleteFallback := &stubQueueClient{}
-		incompleteClient := NewRoutingQueueClient(incompleteFallback, nil, CloudTasksConfig{
+		// Incomplete config also returns ErrCloudTasksConfigIncomplete.
+
+		incompleteClient := NewCloudTasksClient(nil, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
 			QueuePaths:   map[string]string{TypeActivityReview: testQueuePath},
 		})
-		_, err = incompleteClient.Enqueue(task, asynq.TaskID("activity:1:s1"))
+		_, err = incompleteClient.Enqueue(context.Background(), task)
 		Expect(err).To(MatchError(ErrCloudTasksConfigIncomplete))
-		Expect(incompleteFallback.tasks).To(BeEmpty())
+
 	})
 })
 
 var _ = Describe("IsUncertainEnqueueError", func() {
 	It("treats timeouts, EOF, resets, and 408/504 as uncertain while keeping conflicts and 4xx/503 definitive", func() {
 		Expect(IsUncertainEnqueueError(nil)).To(BeFalse())
-		Expect(IsUncertainEnqueueError(asynq.ErrTaskIDConflict)).To(BeFalse())
+		Expect(IsUncertainEnqueueError(ErrTaskIDConflict)).To(BeFalse())
 		Expect(IsUncertainEnqueueError(ErrCloudTasksConfigIncomplete)).To(BeFalse())
 		Expect(IsUncertainEnqueueError(&googleapi.Error{Code: http.StatusForbidden})).To(BeFalse())
 		Expect(IsUncertainEnqueueError(&googleapi.Error{Code: http.StatusServiceUnavailable})).To(BeFalse())
@@ -539,7 +427,7 @@ var _ = Describe("CloudTaskExists", func() {
 			Reply(code).BodyString("{}")
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			QueuePaths: map[string]string{
 				TypeSensorTelemetry:          sensorQueue,
 				TypeAnalysisSummary:          summaryQueue,
@@ -594,7 +482,7 @@ var _ = Describe("CloudTaskExists", func() {
 			Expect(time.Until(deadline)).To(BeNumerically("<=", time.Second))
 			_, _ = io.WriteString(rw, "{}")
 		})
-		client := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
+		client := NewCloudTasksClient(svc, CloudTasksConfig{
 			QueuePaths:     map[string]string{TypeSensorTelemetry: sensorQueue},
 			EnqueueTimeout: time.Second,
 		})
@@ -688,8 +576,8 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 		Expect(disallowedRec.Code).To(Equal(http.StatusBadRequest))
 	})
 
-	It("executes allowed tasks, injects retry and max_retry context, and derives empty RoutingQueueClient TargetURL from request host", func() {
-		routingClient := NewRoutingQueueClient(&stubQueueClient{}, nil, CloudTasksConfig{
+	It("executes allowed tasks, injects retry and max_retry context, and derives empty CloudTasksClient TargetURL from request host", func() {
+		routingClient := NewCloudTasksClient(nil, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
 			QueuePaths:   map[string]string{TypeActivityReview: "projects/p/locations/l/queues/q"},
 		})
@@ -702,11 +590,11 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 
 		var gotRetry, gotMaxRetry int
 		var gotPayload []byte
-		handler := w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
-			TypeActivityReview: func(ctx context.Context, t *asynq.Task) error {
+		handler := w.newHTTPTaskHandler(map[string]func(context.Context, *Task) error{
+			TypeActivityReview: func(ctx context.Context, t *Task) error {
 				gotRetry = getRetryCount(ctx)
 				gotMaxRetry = getMaxRetry(ctx, 2)
-				gotPayload = t.Payload()
+				gotPayload = t.Payload
 				return nil
 			},
 		})
@@ -732,9 +620,9 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 		Expect(routingClient.getTargetURL()).To(Equal("https://wod-worker-http-xyz.a.run.app/tasks"))
 	})
 
-	It("returns 500 on handler failure without Redis fallback even on final retry", func() {
-		fallback := &stubQueueClient{}
-		routingClient := NewRoutingQueueClient(fallback, nil, CloudTasksConfig{
+	It("returns 500 on handler failure even on final retry", func() {
+
+		routingClient := NewCloudTasksClient(nil, CloudTasksConfig{
 			EnabledTypes: []string{TypeActivityReview},
 			QueuePaths:   map[string]string{TypeActivityReview: "projects/p/locations/l/queues/q"},
 		})
@@ -742,8 +630,8 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 			QueueClient: routingClient,
 			logger:      zap.NewNop(),
 		}
-		handler := w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
-			TypeActivityReview: func(context.Context, *asynq.Task) error {
+		handler := w.newHTTPTaskHandler(map[string]func(context.Context, *Task) error{
+			TypeActivityReview: func(context.Context, *Task) error {
 				return errors.New("worker error")
 			},
 		})
@@ -760,15 +648,15 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 			"",
 		)
 		Expect(rec.Code).To(Equal(http.StatusInternalServerError))
-		Expect(fallback.tasks).To(BeEmpty())
+
 	})
 
-	It("returns 200 OK without fallback when handler returns asynq.SkipRetry", func() {
+	It("returns 200 OK when handler returns ErrSkipRetry", func() {
 		w := &Worker{logger: zap.NewNop()}
 
-		stubHandler := w.newHTTPTaskHandler(map[string]func(context.Context, *asynq.Task) error{
-			TypeActivityReview: func(context.Context, *asynq.Task) error {
-				return asynq.SkipRetry
+		stubHandler := w.newHTTPTaskHandler(map[string]func(context.Context, *Task) error{
+			TypeActivityReview: func(context.Context, *Task) error {
+				return ErrSkipRetry
 			},
 		})
 		rec := sendEnvelope(
@@ -786,7 +674,7 @@ var _ = Describe("NewHTTPTaskHandler", func() {
 		Expect(rec.Body.String()).To(ContainSubstring(`"status":"skipped"`))
 
 		// Also verify public NewHTTPTaskHandler directly: HandleActivityReviewTask returns
-		// asynq.SkipRetry when payload unmarshaling into activityReviewPayload fails.
+		// ErrSkipRetry when payload unmarshaling into activityReviewPayload fails.
 		publicHandler := w.NewHTTPTaskHandler()
 		recPublic := sendEnvelope(
 			publicHandler,

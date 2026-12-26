@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/subtitle"
@@ -109,7 +108,7 @@ func (w *Worker) handleGenerateHardSubTask(ctx context.Context, p HardSubPayload
 	if srt == "" {
 		w.logger.Info("No subtitle content from either source, skipping hardsub",
 			zap.String("session_id", p.SessionID))
-		return asynq.SkipRetry
+		return ErrSkipRetry
 	}
 
 	w.logger.Info("Generated mixed SRT",

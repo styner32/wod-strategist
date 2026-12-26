@@ -5,18 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"google.golang.org/api/cloudtasks/v2"
 	"net/http"
 	"net/http/httptest"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 )
 
@@ -59,7 +58,7 @@ var _ = Describe("chunk debug re-analysis over Cloud Tasks", Ordered, ContinueOn
 			GeminiClient:  geminiClient,
 			BucketName:    bucket,
 			logger:        zap.NewNop(),
-			QueueClient: NewRoutingQueueClient(nil, ctService, CloudTasksConfig{
+			QueueClient: NewCloudTasksClient(ctService, CloudTasksConfig{
 				EnabledTypes:   []string{TypeChunkDebugReanalysis},
 				QueuePaths:     map[string]string{TypeChunkDebugReanalysis: ctQueue},
 				TargetURL:      "https://worker-http.run.app/tasks",
@@ -121,15 +120,6 @@ var _ = Describe("chunk debug re-analysis over Cloud Tasks", Ordered, ContinueOn
 			GeminiFileExpiresAt:   &expires,
 			SourceContextSnapshot: db.JSONDocument(`{}`),
 		})
-
-		// Redis worker must ignore cloud_tasks-owned rows.
-		task, err := NewChunkDebugReanalysisTask(run.ID)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
-		var untouched db.ChunkReanalysisRun
-		Expect(w.DB.First(&untouched, run.ID).Error).To(Succeed())
-		Expect(untouched.Status).To(Equal(db.ChunkReanalysisStatusQueued))
-		Expect(untouched.ExecutionBackend).To(BeEmpty())
 
 		testhelpers.MockGCSListObjects(transport, bucket, fmt.Sprintf("videos/%d/%s/", profile.ID, sessionS), []string{objName})
 		transport.New(geminiBaseURL).Get("/v1beta/files/cached-1").Reply(http.StatusOK).JSON(map[string]any{
@@ -343,6 +333,6 @@ var _ = Describe("chunk debug re-analysis over Cloud Tasks", Ordered, ContinueOn
 	})
 
 	It("rejects invalid Cloud Tasks envelopes with SkipRetry", func() {
-		Expect(w.executeChunkDebugReanalysis(context.Background(), asynq.NewTask(TypeChunkDebugReanalysis, []byte(`{}`)), "cloud_tasks")).To(MatchError(asynq.SkipRetry))
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), NewTask(TypeChunkDebugReanalysis, []byte("{}")))).To(MatchError(ErrSkipRetry))
 	})
 })

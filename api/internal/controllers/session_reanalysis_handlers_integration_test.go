@@ -21,17 +21,18 @@ import (
 
 var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 	var (
-		router    *gin.Engine
-		profile   db.Profile
-		user      db.User
-		session   db.Session
-		transport *testhelpers.MockTransport
+		taskTransport *testhelpers.MockTransport
+		router        *gin.Engine
+		profile       db.Profile
+		user          db.User
+		session       db.Session
+		transport     *testhelpers.MockTransport
 	)
 
 	BeforeEach(func() {
+		taskTransport = testhelpers.NewTaskTransport()
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).NotTo(HaveOccurred())
@@ -60,7 +61,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		)
 
 		router = newTestRouterWithAuthService(controllers.Config{
-			QueueClient:             testhelpers.NewQueueClient(),
+			QueueClient:             newControllerQueue(taskTransport, worker.TypeSessionDebugReanalysis),
 			StorageClient:           storageClient,
 			BucketName:              "test-bucket",
 			EnableSessionReanalysis: true,
@@ -167,11 +168,11 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		Expect(dbConn.Model(&db.SessionReanalysisRun{}).Count(&count).Error).To(Succeed())
 		Expect(count).To(Equal(int64(1)))
 
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
+		pending := testhelpers.CloudTaskRequests(taskTransport)
+		Expect(pending).To(HaveLen(2))
+		Expect(pending[1].Name).To(Equal(pending[0].Name))
 		Expect(pending[0].Type).To(Equal(worker.TypeSessionDebugReanalysis))
-		Expect(pending[0].ID).To(Equal(firstResponse.TaskID))
+		Expect(pending[0].Name).To(ContainSubstring("/tasks/" + firstResponse.TaskID + "_"))
 		var payload worker.SessionDebugReanalysisPayload
 		Expect(json.Unmarshal(pending[0].Payload, &payload)).To(Succeed())
 		Expect(payload.RunID).To(Equal(firstResponse.RunID))
@@ -194,10 +195,9 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		Expect(json.Unmarshal(response.Body.Bytes(), &body)).To(Succeed())
 		Expect(body.RunID).To(Equal(run.ID))
 		Expect(body.TaskID).To(Equal("recoverable-session-task"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(1))
-		Expect(pending[0].ID).To(Equal(body.TaskID))
+		Expect(pending[0].Name).To(ContainSubstring("/tasks/" + body.TaskID + "_"))
 	})
 
 	It("rejects another request while the session has an active run", func() {
@@ -218,8 +218,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 
 		Expect(response.Code).To(Equal(http.StatusConflict))
 		Expect(response.Body.String()).To(ContainSubstring("already active"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty())
 	})
 
@@ -251,8 +250,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 
 		Expect(response.Code).To(Equal(http.StatusConflict))
 		Expect(response.Body.String()).To(ContainSubstring("chunk re-analyses must finish"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty())
 	})
 
@@ -276,8 +274,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		))
 
 		Expect(response.Code).To(Equal(http.StatusTooManyRequests))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty())
 	})
 
@@ -285,7 +282,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		limited := newTestRouterWithAuthService(controllers.Config{
-			QueueClient:                 testhelpers.NewQueueClient(),
+			QueueClient:                 newControllerQueue(taskTransport, worker.TypeSessionDebugReanalysis),
 			StorageClient:               storageClient,
 			BucketName:                  "test-bucket",
 			EnableSessionReanalysis:     true,
@@ -375,8 +372,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		var count int64
 		Expect(dbConn.Model(&db.SessionReanalysisRun{}).Where("profile_id = ?", profile.ID).Count(&count).Error).To(Succeed())
 		Expect(count).To(Equal(int64(20)))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(1))
 	})
 
@@ -409,7 +405,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/reanalyses", func() {
 		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		selectedRouter := newTestRouterWithAuthService(controllers.Config{
-			QueueClient:   testhelpers.NewQueueClient(),
+			QueueClient:   newControllerQueue(taskTransport, worker.TypeSessionDebugReanalysis),
 			StorageClient: storageClient,
 			BucketName:    "test-bucket",
 		})
@@ -445,7 +441,6 @@ var _ = Describe("GET /api/v1/sessions/:session_id/reanalyses", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).NotTo(HaveOccurred())
@@ -539,7 +534,6 @@ var _ = Describe("GET /api/v1/sessions/:session_id/reanalyses/:run_id", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).NotTo(HaveOccurred())
