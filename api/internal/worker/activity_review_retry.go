@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -383,9 +382,10 @@ func isRetryableActivityReviewAIError(parentCtx context.Context, err error) bool
 	return false
 }
 
-func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p activityReviewPayload, cloud bool) (taskErr error) {
+func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p activityReviewPayload) (taskErr error) {
+	taskName, fromHTTP := ctx.Value(cloudTaskNameKey{}).(string)
 	if p.ProfileID == 0 || p.Generation <= 0 || p.Object != fmt.Sprintf("videos/%d/%s/merged.mp4", p.ProfileID, p.SessionID) {
-		return fmt.Errorf("invalid activity review payload: %w", asynq.SkipRetry)
+		return fmt.Errorf("invalid activity review payload: %w", ErrSkipRetry)
 	}
 
 	workerToken := newActivityReviewLeaseToken()
@@ -410,10 +410,9 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p acti
 		}
 		existingLedger, hasParsedLedger := activity.ParseReviewLedger(session.ActivityReviewAttempts)
 		hasMatchingLedger := hasParsedLedger && p.matchesReviewSource(existingLedger)
-		if cloud {
-			name, _ := ctx.Value(cloudTaskNameKey{}).(string)
+		if fromHTTP {
 			legacy := p.RunSeq == 0 && existingLedger.SourceVersion == ""
-			if (!legacy && !hasMatchingLedger) || !p.matchesCloudDelivery(name, existingLedger) {
+			if (!legacy && !hasMatchingLedger) || !p.matchesCloudDelivery(taskName, existingLedger) {
 				doneEarly = true
 				return nil
 			}
@@ -468,7 +467,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p acti
 		}
 
 		initialSummary := activity.Build(rows, &stored)
-		if cloud && existingLedger.NextPollAt == nil {
+		if fromHTTP && existingLedger.NextPollAt == nil {
 			switch initialSummary.ReviewState {
 			case "failed", "disabled", "partial", "running":
 				doneEarly = true
@@ -850,7 +849,7 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p acti
 			"activity_summary_cache_version": activity.SummaryCacheVersion,
 		}).Error
 	}
-	err := w.withTaskClaim(ctx, cloud, func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		timeline = owner.loadSessionSensorTimeline(ctx, p.ProfileID, p.SessionID)
 		return owner.withSessionPublication(ctx, p.ProfileID, p.SessionID, claim)
 	})
@@ -875,16 +874,16 @@ func (w *Worker) handleActivityReviewTaskWindowRetry(ctx context.Context, p acti
 		}
 		if poll.shouldRecover(ctx, taskErr) && w.hasActiveReservedActivityReviewPoll(cleanupCtx, p, poll.seq) {
 			if err := w.dispatchActivityReviewPoll(cleanupCtx, p, &poll); err != nil {
-				// Let HandleActivityReviewTask cancel remote jobs if the fence closed.
+				// Let handleActivityReviewTask cancel remote jobs if the fence closed.
 				taskErr = errors.Join(taskErr, err)
 			}
 		}
 		if taskErr != nil &&
 			!errors.Is(taskErr, db.ErrSessionWorkCancelled) &&
-			!errors.Is(taskErr, asynq.SkipRetry) &&
+			!errors.Is(taskErr, ErrSkipRetry) &&
 			getRetryCount(ctx) >= getMaxRetry(ctx, 2) {
 			saveErr := w.recordActivityReviewExecutionFailure(cleanupCtx, p, workerToken, taskErr.Error())
-			if cloud && saveErr == nil && !doneEarly {
+			if fromHTTP && saveErr == nil && !doneEarly {
 				w.logger.Warn("Activity review execution failed", zap.String("session_id", p.SessionID), zap.Error(taskErr))
 				taskErr = nil
 			}
@@ -2014,7 +2013,7 @@ func (poll activityReviewPoll) shouldRecover(ctx context.Context, taskErr error)
 		return false
 	}
 	// An automatic retry will poll every pending batch itself.
-	return errors.Is(taskErr, asynq.SkipRetry) || getRetryCount(ctx) >= getMaxRetry(ctx, 2)
+	return errors.Is(taskErr, ErrSkipRetry) || getRetryCount(ctx) >= getMaxRetry(ctx, 2)
 }
 
 func reserveActivityReviewPoll(ledger *activityReviewWindowLedger, nextPollAt time.Time) int {
@@ -2029,7 +2028,7 @@ func reserveActivityReviewPoll(ledger *activityReviewWindowLedger, nextPollAt ti
 }
 
 // Some queues report zero or the current time even for a future task.
-func activityReviewPollDispatchTime(requested time.Time, info *asynq.TaskInfo) time.Time {
+func activityReviewPollDispatchTime(requested time.Time, info *TaskInfo) time.Time {
 	if info != nil && info.NextProcessAt.After(requested) {
 		return info.NextProcessAt.UTC()
 	}
@@ -2047,12 +2046,7 @@ func (w *Worker) dispatchActivityReviewPoll(ctx context.Context, p activityRevie
 	if err := checkSessionWork(ctx); err != nil {
 		return err
 	}
-	cloudPoll := w.routesActivityReviewToCloudTasks()
-	maxRetry := 2
-	if cloudPoll {
-		maxRetry = 0
-	}
-	task, err := NewActivityReviewTask(p, maxRetry)
+	task, err := NewActivityReviewTask(p)
 	if err != nil {
 		return err
 	}
@@ -2062,7 +2056,8 @@ func (w *Worker) dispatchActivityReviewPoll(ctx context.Context, p activityRevie
 		nextPollAt = now
 	}
 	poll.attempted = true
-	info, enqErr := recordingBaseQueue(w.QueueClient).Enqueue(task, asynq.ProcessAt(nextPollAt), asynq.TaskID(taskID))
+	task.ProcessAt, task.ID = nextPollAt, taskID
+	info, enqErr := w.QueueClient.enqueueReserved(ctx, task)
 	if enqErr == nil {
 		nextPollAt = activityReviewPollDispatchTime(nextPollAt, info)
 	}
@@ -2082,7 +2077,7 @@ func (w *Worker) dispatchActivityReviewPoll(ctx context.Context, p activityRevie
 
 	// The poll reservation and NextPollAt were committed before dispatch. A lost
 	// CreateTask response leaves that poll pending until delivery or manual resume.
-	if errors.Is(enqErr, asynq.ErrTaskIDConflict) || (cloudPoll && IsUncertainEnqueueError(enqErr)) {
+	if errors.Is(enqErr, ErrTaskIDConflict) || IsUncertainEnqueueError(enqErr) {
 		return nil
 	}
 	return enqErr
@@ -2101,7 +2096,7 @@ func (w *Worker) recordActivityReviewPollEnqueueResult(ctx context.Context, p ac
 		}
 		np := nextPollAt
 		switch {
-		case enqErr == nil || errors.Is(enqErr, asynq.ErrTaskIDConflict):
+		case enqErr == nil || errors.Is(enqErr, ErrTaskIDConflict):
 			ledger.PollEnqueueStatus = activity.ReviewEnqueueDispatched
 			ledger.NextPollAt = &np
 			ledger.LastEnqueueError = ""

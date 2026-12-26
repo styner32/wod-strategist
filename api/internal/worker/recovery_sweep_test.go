@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"google.golang.org/api/cloudtasks/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,7 +14,6 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
@@ -34,19 +34,21 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		w         *Worker
 		transport *testhelpers.MockTransport
 		service   *cloudtasks.Service
-		router    *RoutingQueueClient
+		router    *CloudTasksClient
 		profileID uint
 	)
 
-	newRouter := func(targetURL string) *RoutingQueueClient {
-		return NewRoutingQueueClient(nil, service, CloudTasksConfig{
-			EnabledTypes:            []string{TypeCoordinateRecordingMedia},
-			SensorQueuePath:         sensorQueue,
-			SummaryQueuePath:        summaryQueue,
-			HardSubQueuePath:        hardSubQueue,
-			CoordinateQueuePath:     coordQueue,
-			InjuryAnalysisQueuePath: injuryQueue,
-			TargetURL:               targetURL,
+	newRouter := func(targetURL string) *CloudTasksClient {
+		return NewCloudTasksClient(service, CloudTasksConfig{
+			EnabledTypes: []string{TypeCoordinateRecordingMedia},
+			QueuePaths: map[string]string{
+				TypeSensorTelemetry:          sensorQueue,
+				TypeAnalysisSummary:          summaryQueue,
+				TypeGenerateHardSub:          hardSubQueue,
+				TypeCoordinateRecordingMedia: coordQueue,
+				TypeInjuryAnalysis:           injuryQueue,
+			},
+			TargetURL: targetURL,
 		})
 	}
 
@@ -62,7 +64,6 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 		transport.Reset()
 		router = newRouter("")
 		w.QueueClient = router
-		w.QueueInspector = nil
 		testhelpers.CleanupDB(w.DB)
 		profileID = testhelpers.CreateProfile(w.DB, &db.Profile{}).ID
 	})
@@ -448,10 +449,12 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			}),
 		}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			SummaryQueuePath:    summaryQueue,
-			EnrichmentQueuePath: agenticQueue,
-			TargetURL:           derivedTasksURL,
+		w.QueueClient = NewCloudTasksClient(svc, CloudTasksConfig{
+			QueuePaths: map[string]string{
+				TypeAnalysisSummary:    summaryQueue,
+				TypeAnalysisEnrichment: agenticQueue,
+			},
+			TargetURL: derivedTasksURL,
 		})
 
 		_ = w.publishCloudSummary(canceledCtx, summaryRow.SessionID, summary)
@@ -495,7 +498,9 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 				}),
 			}))
 			Expect(err).NotTo(HaveOccurred())
-			w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{SensorQueuePath: sensorQueue})
+			w.QueueClient = NewCloudTasksClient(svc, CloudTasksConfig{
+				QueuePaths: map[string]string{TypeSensorTelemetry: sensorQueue},
+			})
 		})
 
 		It("keeps time for later domains after the sensor budget is exhausted", func() {
@@ -528,7 +533,7 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			Expect(rec.Code).To(Equal(http.StatusInternalServerError), rec.Body.String())
 			var result RecoverySweepResult
 			Expect(json.Unmarshal(rec.Body.Bytes(), &result)).To(Succeed())
-			Expect(result.FailedDomains).To(Equal([]string{"sensor", "recording_media", "enrichment", "hardsub", "injury", "legacy_redis"}))
+			Expect(result.FailedDomains).To(Equal([]string{"sensor", "recording_media", "enrichment", "hardsub", "injury", "chunk_debug_reanalysis", "legacy_redis"}))
 		})
 	})
 
@@ -557,7 +562,9 @@ var _ = Describe("POST /internal/recover", Ordered, ContinueOnFailure, func() {
 			}),
 		}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(nil, slowSvc, CloudTasksConfig{HardSubQueuePath: hardSubQueue})
+		w.QueueClient = NewCloudTasksClient(slowSvc, CloudTasksConfig{
+			QueuePaths: map[string]string{TypeGenerateHardSub: hardSubQueue},
+		})
 		handler := w.NewHTTPTaskHandler()
 
 		var wg sync.WaitGroup

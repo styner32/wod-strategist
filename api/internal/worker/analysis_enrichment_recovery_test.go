@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"google.golang.org/api/cloudtasks/v2"
 	"net/http"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 )
 
@@ -42,9 +42,12 @@ var _ = Describe("recoverEnrichmentsOnce", Ordered, ContinueOnFailure, func() {
 		})}
 		svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(client))
 		Expect(err).NotTo(HaveOccurred())
-		router := NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:     []string{TypeAnalysisSummary, TypeAnalysisEnrichment},
-			SummaryQueuePath: summaryQueue, EnrichmentQueuePath: agenticQueue,
+		router := NewCloudTasksClient(svc, CloudTasksConfig{
+			EnabledTypes: []string{TypeAnalysisSummary, TypeAnalysisEnrichment},
+			QueuePaths: map[string]string{
+				TypeAnalysisSummary:    summaryQueue,
+				TypeAnalysisEnrichment: agenticQueue,
+			},
 			TargetURL: "https://worker.run.app/tasks",
 		})
 		w = &Worker{DB: ensureWorkerTestDB(), QueueClient: router, AgenticHighlightsEnabled: true, logger: zap.NewNop()}

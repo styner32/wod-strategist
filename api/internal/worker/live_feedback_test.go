@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -321,8 +320,8 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		storageTransport *testhelpers.MockTransport
 		storageClient    *storage.Client
 		geminiClient     *gemini.Client
-		queue            *asynq.Client
-		inspector        *asynq.Inspector
+		queue            *CloudTasksClient
+		taskTransport    *testhelpers.MockTransport
 		w                *Worker
 		profile          db.Profile
 		session          db.Session
@@ -336,22 +335,13 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 		storageClient, err = testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
 		geminiClient = newTestGeminiClient(transport)
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-	})
-
-	AfterAll(func() {
-		if queue != nil {
-			Expect(queue.Close()).To(Succeed())
-		}
-		if inspector != nil {
-			Expect(inspector.Close()).To(Succeed())
-		}
+		taskTransport = testhelpers.NewTaskTransport()
+		queue = newTestTaskClient(taskTransport)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		transport.Reset()
 		storageTransport.Reset()
 
@@ -413,7 +403,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			})
 			Expect(w.HandleChunkAnalysisWithSessionTask(
 				context.Background(),
-				asynq.NewTask(TypeChunkAnalysisWithSession, payload),
+				NewTask(TypeChunkAnalysisWithSession, payload),
 			)).To(Succeed())
 
 			var saved db.ChunkAnalysisResult
@@ -488,7 +478,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Expect(err).NotTo(HaveOccurred())
 			Expect(w.HandleChunkAnalysisWithSessionTask(
 				context.Background(),
-				asynq.NewTask(TypeChunkAnalysisWithSession, payload),
+				NewTask(TypeChunkAnalysisWithSession, payload),
 			)).To(Succeed())
 
 			var saved db.ChunkAnalysisResult
@@ -533,7 +523,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Expect(err).NotTo(HaveOccurred())
 			Expect(w.HandleChunkAnalysisWithSessionTask(
 				context.Background(),
-				asynq.NewTask(TypeChunkAnalysisWithSession, payload),
+				NewTask(TypeChunkAnalysisWithSession, payload),
 			)).To(Succeed())
 			Expect(transport.Requests()).To(BeEmpty())
 			Expect(storageTransport.Requests()).To(BeEmpty())
@@ -554,8 +544,8 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			})
 			Expect(w.HandleChunkAnalysisWithSessionTask(
 				WithRetryCount(context.Background(), 3),
-				asynq.NewTask(TypeChunkAnalysisWithSession, payload),
-			)).To(MatchError(asynq.SkipRetry))
+				NewTask(TypeChunkAnalysisWithSession, payload),
+			)).To(MatchError(ErrSkipRetry))
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
 			var summary activity.Summary
@@ -651,7 +641,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 	Describe("enqueueActivityReview", func() {
 		It("dispatches one durable independent review for repeated merge notifications", func() {
 			createRow(0, 10)
-			testhelpers.CleanupQueueWithInspector(inspector)
+			taskTransport.Reset()
 
 			object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
 			for i := 0; i < 2; i++ {
@@ -665,8 +655,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Expect(w.enqueueActivityReview(context.Background(), p, "gs://test-bucket/"+object)).To(Succeed())
 			Expect(w.enqueueActivityReview(context.Background(), p, "gs://test-bucket/"+object)).To(Succeed())
 
-			tasks, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
+			tasks := testhelpers.CloudTaskRequests(taskTransport)
 			Expect(tasks).To(HaveLen(1))
 			Expect(tasks[0].Type).To(Equal(TypeActivityReview))
 			var queued activityReviewPayload
@@ -689,7 +678,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Expect(json.Unmarshal(session.ActivitySummary, &partial)).To(Succeed())
 			Expect(partial.ReviewState).To(Equal("partial"))
 			Expect(storageTransport.Verify()).To(Succeed())
-			testhelpers.CleanupQueueWithInspector(inspector)
+			taskTransport.Reset()
 		})
 	})
 
@@ -711,8 +700,8 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			task := asynq.NewTask(TypeActivityReview, payload)
-			Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+			task := NewTask(TypeActivityReview, payload)
+			Expect(w.handleActivityReviewTask(context.Background(), task)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
 			var summary activity.Summary
@@ -722,7 +711,7 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			Expect(summary.ReviewState).To(Equal("completed"))
 
 			calls := len(transport.Requests())
-			Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+			Expect(w.handleActivityReviewTask(context.Background(), task)).To(Succeed())
 			Expect(transport.Requests()).To(HaveLen(calls))
 			Expect(transport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
@@ -767,8 +756,8 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			task := asynq.NewTask(TypeActivityReview, payload)
-			Expect(w.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+			task := NewTask(TypeActivityReview, payload)
+			Expect(w.handleActivityReviewTask(context.Background(), task)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
 			var summary activity.Summary
@@ -807,9 +796,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())
@@ -833,9 +822,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID),
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 			Expect(storageTransport.Requests()).To(BeEmpty())
 		})
@@ -860,9 +849,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				WithRetryCount(context.Background(), 2),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -895,9 +884,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 
 			Expect(transport.Requests()).To(BeEmpty(), "overlong activity review must not call Gemini")
@@ -943,9 +932,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 
 			Expect(storageTransport.Requests()).To(BeEmpty(), "all-rest review must skip GCS merged.mp4 download")
@@ -1048,9 +1037,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        wodObject,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, wodPayload),
+				NewTask(TypeActivityReview, wodPayload),
 			)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -1091,9 +1080,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+wodObject, []byte("video"))
 			mockFile("50s")
 			mockGeneration("```movement_observations\n" + string(recoveredObs) + "\n```")
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, wodPayload),
+				NewTask(TypeActivityReview, wodPayload),
 			)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -1135,9 +1124,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 			})
 			prevTransportCount := len(transport.Requests())
 			prevStorageCount := len(storageTransport.Requests())
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, warmupPayload),
+				NewTask(TypeActivityReview, warmupPayload),
 			)).To(Succeed())
 			Expect(transport.Requests()).To(HaveLen(prevTransportCount))
 			Expect(storageTransport.Requests()).To(HaveLen(prevStorageCount))
@@ -1207,9 +1196,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -1334,9 +1323,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 
 			Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -1406,9 +1395,9 @@ var _ = Describe("Live feedback worker integration", Ordered, ContinueOnFailure,
 				Object:        object,
 				Generation:    1,
 			})
-			Expect(w.HandleActivityReviewTask(
+			Expect(w.handleActivityReviewTask(
 				context.Background(),
-				asynq.NewTask(TypeActivityReview, payload),
+				NewTask(TypeActivityReview, payload),
 			)).To(Succeed())
 			Expect(transport.Verify()).To(Succeed())
 			Expect(storageTransport.Verify()).To(Succeed())

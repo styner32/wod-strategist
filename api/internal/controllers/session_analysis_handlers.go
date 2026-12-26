@@ -117,7 +117,7 @@ func (ctl *Controller) GetSessionAnalysis(c *gin.Context) {
 		correctionsUpdatedAt = &updatedAt
 	}
 
-	preparation, err := chunkPreparationStatus(ctl.db.WithContext(ctx), profileID, sessionID, &analysis, worker.RedisQueueDisabled(ctl.queueClient))
+	preparation, err := chunkPreparationStatus(ctl.db.WithContext(ctx), profileID, sessionID, &analysis)
 	if err != nil {
 		logger.Log.Error("load chunk preparation failed", zap.String("session_id", sessionID), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
@@ -145,7 +145,7 @@ const readyRecordingAnalysisSQL = `av.run_id = r.id AND r.merged_generation > 0
 
 // Count AI claims per source, independently of native and normalized outputs.
 // Older workers left the backend empty and cannot satisfy a live routing check.
-func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, analysis *db.AnalysisResult, cloudOnly bool) (*ChunkPreparationStatus, error) {
+func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, analysis *db.AnalysisResult) (*ChunkPreparationStatus, error) {
 	var status ChunkPreparationStatus
 	err := conn.Raw(`
 		SELECT COUNT(*) AS total,
@@ -169,9 +169,9 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		               WHERE p2.run_id = r.id AND (p2.pass2_batch IS NOT NULL OR p2.pass2_cleanup IS NOT NULL))) AS retry_pending,
 		       r.state = 'FAILED' AND r.manifest_hash <> '' AND (
 		           r.failed_stage = 'redis'
-		           OR (r.failed_stage = 'chunk_preparation' AND BOOL_OR((p.use_cloud_tasks OR ?) AND p.state = 'FAILED'))
+		           OR (r.failed_stage = 'chunk_preparation' AND BOOL_OR(p.state = 'FAILED'))
 		           OR (r.failed_stage = 'analysis_preparation' AND r.merged_generation > 0)
-		           OR (r.failed_stage = 'merge' AND (r.merge_backend = ? OR ?))
+		           OR r.failed_stage = 'merge'
 		           OR (r.failed_stage = 'analysis' AND av.id IS NOT NULL)
 		           OR (r.failed_stage = 'chunk_analysis' AND av.id IS NOT NULL AND NOT r.analysis_dispatched
 		               AND EXISTS (SELECT 1 FROM recording_chunks c WHERE c.run_id = r.id AND `+db.FailedCloudChunkAnalysisSQL+`))
@@ -179,7 +179,7 @@ func chunkPreparationStatus(conn *gorm.DB, profileID uint, sessionID string, ana
 		  FROM recording_media_runs r JOIN chunk_media_preparations p ON p.run_id = r.id
 		  LEFT JOIN analysis_video_preparations av ON r.failed_stage IN ('analysis', 'chunk_analysis') AND `+readyRecordingAnalysisSQL+`
 		 WHERE r.profile_id = ? AND r.session_id = ? AND r.version = ?
-		 GROUP BY r.id, av.id`, worker.RecordingAnalysisPreset, cloudOnly, db.MergeBackendCloudRunJobs, cloudOnly, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
+		 GROUP BY r.id, av.id`, worker.RecordingAnalysisPreset, worker.RecordingAnalysisPreset, profileID, sessionID, db.RecordingMediaVersion).Scan(&status).Error
 	if err != nil || status.Total == 0 {
 		return nil, err
 	}

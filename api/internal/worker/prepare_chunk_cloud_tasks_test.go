@@ -5,14 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -31,7 +29,6 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 	)
 	ctx := context.Background()
 	var w *Worker
-	var redis *asynq.Client
 	var transport *testhelpers.MockTransport
 	var run db.RecordingMediaRun
 	var chunk db.RecordingChunk
@@ -43,28 +40,23 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		GinkgoHelper()
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: rt}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			EnabledTypes:          types,
-			PrepareChunkQueuePath: queuePath,
-			TargetURL:             "https://worker.run.app/tasks",
+		w.QueueClient = NewCloudTasksClient(service, CloudTasksConfig{
+			EnabledTypes: types,
+			QueuePaths:   map[string]string{TypePrepareRecordingChunk: queuePath},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 	}
 
 	BeforeAll(func() {
-		redis = testhelpers.NewQueueClient()
 		transport = testhelpers.NewMockTransport()
 		w = &Worker{
-			DB:             ensureWorkerTestDB(),
-			QueueInspector: testhelpers.NewQueueInspector(),
-			BucketName:     "test-bucket",
-			logger:         zap.NewNop(),
+			DB:         ensureWorkerTestDB(),
+			BucketName: "test-bucket",
+			logger:     zap.NewNop(),
 		}
-		DeferCleanup(redis.Close)
-		DeferCleanup(w.QueueInspector.Close)
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(w.DB)
-		testhelpers.FlushRedis()
 		transport.Reset()
 		route(transport, TypePrepareRecordingChunk)
 		run = testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{Version: db.RecordingMediaVersion})
@@ -77,13 +69,6 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 	})
 	AfterEach(func() {
 		Expect(transport.Verify()).To(Succeed())
-		if prep.UseCloudTasks {
-			pending, err := w.QueueInspector.ListPendingTasks(RecordingChunkQueueName)
-			if !errors.Is(err, asynq.ErrQueueNotFound) {
-				Expect(err).NotTo(HaveOccurred())
-				Expect(pending).To(BeEmpty())
-			}
-		}
 	})
 
 	load := func() db.ChunkMediaPreparation {
@@ -150,14 +135,11 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		delivery()
 	})
 
-	It("keeps Redis preparations on Redis after enablement and rejects HTTP claims", func() {
+	It("ignores legacy Redis preparations during dispatch and HTTP claims", func() {
 		prep.UseCloudTasks = false
 		Expect(w.DB.Model(&prep).Update("use_cloud_tasks", false).Error).To(Succeed())
 		Expect(kick()).To(Succeed())
-		info, err := w.QueueInspector.GetTaskInfo(RecordingChunkQueueName, taskID)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.Type).To(Equal(TypePrepareRecordingChunk))
-		deliver(recordingJSON(CloudTasksTaskEnvelope{Type: info.Type, Payload: info.Payload}))
+		deliver(recordingJSON(CloudTasksTaskEnvelope{Type: TypePrepareRecordingChunk, Payload: json.RawMessage(recordingJSON(payload))}))
 		Expect(load().Attempts).To(BeZero())
 		Expect(transport.Requests()).To(BeEmpty())
 	})
@@ -193,7 +175,6 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		create(http.StatusOK)
 		Expect(kick()).To(Succeed())
 		body := delivery()
-		Expect(w.HandlePrepareRecordingChunkTask(ctx, asynq.NewTask(TypePrepareRecordingChunk, recordingJSON(payload)))).To(Succeed())
 		Expect(load().Attempts).To(BeZero())
 
 		mockChunkVideo()
@@ -280,7 +261,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 
 	It("keeps errors from inside the claim separate from checkout failures", func() {
 		cause := &pgconn.PgError{Code: "53300"}
-		err := w.withTaskClaim(ctx, true, func(*Worker) error { return cause })
+		err := w.withTaskClaim(ctx, func(*Worker) error { return cause })
 		Expect(err).To(BeIdenticalTo(cause))
 	})
 
@@ -350,7 +331,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		} else {
 			Expect(err).NotTo(HaveOccurred())
 		}
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(load().State).To(Equal(want))
 		Expect(transport.Requests()).To(HaveLen(2))
 	},
@@ -364,7 +345,7 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 			"state": "RUNNING", "attempts": 1, "lease_token": "lost",
 			"lease_expires_at": time.Now().Add(-time.Second),
 		}).Error).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(load().State).To(Equal("FAILED"))
 		Expect(transport.Requests()).To(BeEmpty())
 	})
@@ -440,11 +421,13 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		const coordQueue = "projects/test/locations/as/queues/media-coordinate"
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			EnabledTypes:          []string{TypePrepareRecordingChunk, TypeCoordinateRecordingMedia},
-			PrepareChunkQueuePath: queuePath,
-			CoordinateQueuePath:   coordQueue,
-			TargetURL:             "https://worker.run.app/tasks",
+		w.QueueClient = NewCloudTasksClient(service, CloudTasksConfig{
+			EnabledTypes: []string{TypePrepareRecordingChunk, TypeCoordinateRecordingMedia},
+			QueuePaths: map[string]string{
+				TypePrepareRecordingChunk:    queuePath,
+				TypeCoordinateRecordingMedia: coordQueue,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 
 		chunk2 := testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
@@ -455,11 +438,11 @@ var _ = Describe("DispatchRecordingMedia for media:prepare_chunk Cloud Tasks", O
 		taskID2 := recordingMediaTaskID(TypePrepareRecordingChunk, payload2)
 
 		Expect(w.DB.Model(&run).Updates(map[string]any{
-			"state":                     "WAITING_PREPARATION",
-			"manifest_hash":             "sealed",
-			"manifest":                  recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}, {ChunkID: chunk2.ID, SourceGeneration: chunk2.SourceGeneration}}),
+			"state":                      "WAITING_PREPARATION",
+			"manifest_hash":              "sealed",
+			"manifest":                   recordingJSON([]db.RecordingMediaManifestEntry{{ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration}, {ChunkID: chunk2.ID, SourceGeneration: chunk2.SourceGeneration}}),
 			"coordinate_use_cloud_tasks": true,
-			"coordinate_dirty":          false,
+			"coordinate_dirty":           false,
 		}).Error).To(Succeed())
 
 		create(http.StatusOK)

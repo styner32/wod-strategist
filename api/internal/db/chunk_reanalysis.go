@@ -24,6 +24,9 @@ type ChunkReanalysisRun struct {
 	ChunkAnalysisResultID      uint         `json:"chunk_id"`
 	ClientRequestID            string       `json:"-"`
 	TaskID                     string       `json:"task_id,omitempty"`
+	QueueBackend               string       `json:"queue_backend,omitempty"`
+	ExecutionBackend           string       `json:"execution_backend,omitempty"`
+	NextCheckAt                *time.Time   `json:"-"`
 	Status                     string       `json:"status"`
 	SourceKind                 string       `json:"source_kind,omitempty"`
 	SourceGCSURI               string       `json:"-"`

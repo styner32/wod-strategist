@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
+	"github.com/wod-strategist/api/internal/worker"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -119,9 +119,7 @@ func (ctl *Controller) ensureQueuedReanalysisTask(
 	status *string,
 	taskID *string,
 	queuedStatus string,
-	buildTask func(uint) (*asynq.Task, error),
-	maxRetry int,
-	timeout time.Duration,
+	buildTask func(uint) (*worker.Task, error),
 ) error {
 	if *status != queuedStatus {
 		return nil
@@ -155,11 +153,9 @@ func (ctl *Controller) ensureQueuedReanalysisTask(
 	if err != nil {
 		return err
 	}
-	_, err = ctl.queueClient.Enqueue(task,
-		asynq.TaskID(*taskID),
-		asynq.MaxRetry(maxRetry),
-		asynq.Timeout(timeout))
-	if errors.Is(err, asynq.ErrTaskIDConflict) {
+	task.ID = *taskID
+	_, err = ctl.queueClient.Enqueue(ctx, task)
+	if errors.Is(err, worker.ErrTaskIDConflict) {
 		return nil
 	}
 	return err

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -33,7 +32,7 @@ type VerificationResult struct {
 // verifyResultBlockRegex matches fenced ```verification ... ``` blocks in model output.
 var verifyResultBlockRegex = regexp.MustCompile("(?is)```verification\\s*(\\[.*?\\])\\s*```")
 
-func NewVerifyHighlightsTask(sessionID string) (*asynq.Task, error) {
+func NewVerifyHighlightsTask(sessionID string) (*Task, error) {
 	payload := VerifyHighlightsPayload{
 		SessionID: sessionID,
 	}
@@ -41,20 +40,17 @@ func NewVerifyHighlightsTask(sessionID string) (*asynq.Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	return asynq.NewTask(TypeVerifyHighlights, data), nil
+	return NewTask(TypeVerifyHighlights, data), nil
 }
 
-func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) error {
+func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *Task) error {
 	started := time.Now()
 	var p VerifyHighlightsPayload
-	if err := json.Unmarshal(t.Payload(), &p); err != nil {
-		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
+	if err := json.Unmarshal(t.Payload, &p); err != nil {
+		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, ErrSkipRetry)
 	}
 
-	retryCount, ok := asynq.GetRetryCount(ctx)
-	if !ok {
-		retryCount = 0
-	}
+	retryCount := getRetryCount(ctx)
 
 	w.logger.Info("Processing highlight verification",
 		zap.String("session_id", p.SessionID),
@@ -62,7 +58,7 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 
 	if retryCount >= 3 {
 		w.logger.Error("Max retries reached. Skipping highlight verification.")
-		return asynq.SkipRetry
+		return ErrSkipRetry
 	}
 
 	// 1. Find the latest completed WOD analysis for this session
@@ -73,13 +69,13 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 		First(&analysisResult).Error; err != nil {
 		w.logger.Error("No completed WOD analysis found for verification",
 			zap.String("session_id", p.SessionID), zap.Error(err))
-		return fmt.Errorf("no completed WOD analysis found: %w", asynq.SkipRetry)
+		return fmt.Errorf("no completed WOD analysis found: %w", ErrSkipRetry)
 	}
 
 	if analysisResult.HighlightSegments == "" {
 		w.logger.Warn("No highlight segments to verify",
 			zap.String("session_id", p.SessionID))
-		return fmt.Errorf("no highlight segments available: %w", asynq.SkipRetry)
+		return fmt.Errorf("no highlight segments available: %w", ErrSkipRetry)
 	}
 
 	// Validate the stored array before doing Files API or storage work.
@@ -87,13 +83,13 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 	if err != nil {
 		w.logger.Error("Failed to parse highlight segments",
 			zap.String("session_id", p.SessionID), zap.Error(err))
-		return fmt.Errorf("invalid highlight segments JSON: %w", asynq.SkipRetry)
+		return fmt.Errorf("invalid highlight segments JSON: %w", ErrSkipRetry)
 	}
 
 	if len(decodedSegments) == 0 {
 		w.logger.Warn("Empty highlight segments array",
 			zap.String("session_id", p.SessionID))
-		return fmt.Errorf("no highlight segments to verify: %w", asynq.SkipRetry)
+		return fmt.Errorf("no highlight segments to verify: %w", ErrSkipRetry)
 	}
 
 	// 3. Determine if we can reuse the existing Gemini file
@@ -138,7 +134,7 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 		if err != nil {
 			w.logger.Error("Failed to find source video for verification",
 				zap.String("session_id", p.SessionID), zap.Error(err))
-			return fmt.Errorf("source video not found: %w", asynq.SkipRetry)
+			return fmt.Errorf("source video not found: %w", ErrSkipRetry)
 		}
 
 		w.logger.Info("Source video found for verification",
@@ -183,10 +179,10 @@ func (w *Worker) handleVerifyHighlightsTask(ctx context.Context, t *asynq.Task) 
 		HighlightNormalizeOptions{VideoEndSeconds: videoDuration.Seconds()},
 	)
 	if err != nil {
-		return fmt.Errorf("invalid highlight segments JSON: %w", asynq.SkipRetry)
+		return fmt.Errorf("invalid highlight segments JSON: %w", ErrSkipRetry)
 	}
 	if len(segments) == 0 {
-		return fmt.Errorf("no highlight segments to verify: %w", asynq.SkipRetry)
+		return fmt.Errorf("no highlight segments to verify: %w", ErrSkipRetry)
 	}
 	segments = w.filterLowTargetConfidenceObservations(p.SessionID, segments)
 	if len(segments) == 0 {

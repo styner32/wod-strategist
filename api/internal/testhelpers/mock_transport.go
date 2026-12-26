@@ -42,6 +42,7 @@ type CapturedRequest struct {
 type MockTransport struct {
 	Expectations []*Expectation
 	requests     []CapturedRequest
+	taskDefaults bool
 	mutex        sync.Mutex
 }
 
@@ -240,6 +241,15 @@ func (t *MockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if bestExp != nil {
 		bestExp.isMatched = true
 		return t.buildResponse(bestExp, req), nil
+	}
+
+	if t.taskDefaults && req.URL.Host == "cloudtasks.googleapis.com" && strings.HasPrefix(req.URL.Path, "/v2/projects/") {
+		switch {
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/tasks"):
+			return t.buildResponse(&Expectation{RespBody: []byte("{}")}, req), nil
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/tasks/"):
+			return t.buildResponse(&Expectation{StatusCode: http.StatusNotFound, RespBody: []byte("{}")}, req), nil
+		}
 	}
 
 	var reasons []string

@@ -2,14 +2,11 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -32,40 +29,35 @@ const (
 var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnFailure, func() {
 	var conn *gorm.DB
 	var w *Worker
-	var redisQueue *asynq.Client
-	var inspector *asynq.Inspector
 	var ctTransport *testhelpers.MockTransport
 	var jobTransport *testhelpers.MockTransport
 	var gcsTransport *testhelpers.MockTransport
 	var onJobLaunch func(*http.Request)
 	ctx := context.Background()
 
-	newRouter := func(enabled ...string) *RoutingQueueClient {
+	newRouter := func(enabled ...string) *CloudTasksClient {
 		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: ctTransport}))
 		Expect(err).NotTo(HaveOccurred())
-		return NewRoutingQueueClient(redisQueue, svc, CloudTasksConfig{
-			EnabledTypes:             enabled,
-			PrepareAnalysisQueuePath: testPrepareAnalysisQueueName,
-			CoordinateQueuePath:      testPrepareCoordQueueName,
-			ChunkAnalysisQueuePath:   testPrepareAIQueueName,
-			TargetURL:                "https://worker.run.app/tasks",
-			ServiceAccount:           "run-sa@test.iam.gserviceaccount.com",
+		return NewCloudTasksClient(svc, CloudTasksConfig{
+			EnabledTypes: enabled,
+			QueuePaths: map[string]string{
+				TypePrepareAnalysisVideo:     testPrepareAnalysisQueueName,
+				TypeCoordinateRecordingMedia: testPrepareCoordQueueName,
+				TypeChunkAnalysisWithSession: testPrepareAIQueueName,
+			},
+			TargetURL:      "https://worker.run.app/tasks",
+			ServiceAccount: "run-sa@test.iam.gserviceaccount.com",
 		})
 	}
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
-		redisQueue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(redisQueue.Close)
-		DeferCleanup(inspector.Close)
 		ctTransport = testhelpers.NewMockTransport()
 		jobTransport = testhelpers.NewMockTransport()
 		gcsTransport = testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClient("test-bucket", gcsTransport)
 		Expect(err).NotTo(HaveOccurred())
 		w = NewWorker(conn, storage, "test-bucket", nil, nil, zap.NewNop())
-		w.QueueInspector = inspector
 		w.MergeJobName = testMergeJobName
 		w.PrepareAnalysisJobName = testPrepareAnalysisJobName
 		w.MergeJobClient = newMergeJobService(roundTripInspector{
@@ -80,13 +72,10 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
 		ctTransport.Reset()
 		jobTransport.Reset()
 		gcsTransport.Reset()
 		onJobLaunch = nil
-		w.MergeJobEnabled = false
-		w.PrepareAnalysisJobEnabled = false
 		w.QueueClient = newRouter(TypePrepareAnalysisVideo)
 	})
 
@@ -150,13 +139,6 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Expect(DispatchRecordingMedia(ctx, conn, w.QueueClient, run.ID)).To(Succeed())
 		Expect(ctTransport.Verify()).To(Succeed())
 
-		// Confirm enqueue did not use Redis.
-		pending, err := inspector.ListPendingTasks(RecordingSessionQueueName)
-		if !errors.Is(err, asynq.ErrQueueNotFound) {
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
-		}
-
 		// Simulate producer rollback: receiver still drains pinned cloud_tasks work
 		// and wakes the Cloud coordinator immediately via DispatchRecordingMedia.
 		w.QueueClient = newRouter()
@@ -164,7 +146,7 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		coordTaskID := sanitizeCloudTaskID(recordingCoordinateTaskID(run.ID, run.DispatchVersion, 1))
 		ctTransport.New("https://cloudtasks.googleapis.com").Post("/v2/" + testPrepareCoordQueueName + "/tasks").
 			MatchBodyContains(coordTaskID).Reply(http.StatusOK).JSON(cloudtasks.Task{Name: testPrepareCoordQueueName + "/tasks/" + coordTaskID})
-		Expect(w.handleCloudPrepareAnalysisVideo(ctx, asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(p)))).To(Succeed())
+		Expect(w.handleCloudPrepareAnalysisVideo(ctx, NewTask(TypePrepareAnalysisVideo, recordingJSON(p)))).To(Succeed())
 		Expect(ctTransport.Verify()).To(Succeed())
 
 		Expect(conn.First(&prep, prep.ID).Error).To(Succeed())
@@ -189,7 +171,7 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 			CloudTaskCheckAt: ptr(time.Now().UTC().Add(time.Minute)),
 		})
 		op := recordingMediaTask{RunID: oversized.ID, PreparationID: overPrep.ID, DispatchVersion: 0}
-		Expect(w.handleCloudPrepareAnalysisVideo(ctx, asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(op)))).To(Succeed())
+		Expect(w.handleCloudPrepareAnalysisVideo(ctx, NewTask(TypePrepareAnalysisVideo, recordingJSON(op)))).To(Succeed())
 		Expect(conn.First(&overPrep, overPrep.ID).Error).To(Succeed())
 		Expect(overPrep.State).To(Equal("FAILED"))
 		Expect(conn.First(&oversized, oversized.ID).Error).To(Succeed())
@@ -259,7 +241,9 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		p := recordingMediaTask{RunID: run.ID, PreparationID: prep.ID, DispatchVersion: prep.DispatchVersion}
 		taskID := sanitizeCloudTaskID(recordingMediaTaskID(TypePrepareAnalysisVideo, p))
 		svc := stalledCloudTaskLookup(testPrepareAnalysisQueuePath + "/" + taskID)
-		w.QueueClient = NewRoutingQueueClient(redisQueue, svc, CloudTasksConfig{PrepareAnalysisQueuePath: testPrepareAnalysisQueueName})
+		w.QueueClient = NewCloudTasksClient(svc, CloudTasksConfig{
+			QueuePaths: map[string]string{TypePrepareAnalysisVideo: testPrepareAnalysisQueueName},
+		})
 
 		Expect(w.recoverCloudPrepareAnalysis(ctx)).To(Succeed())
 
@@ -338,7 +322,7 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Expect(prep.NextAttemptAt).To(HaveValue(BeTemporally(">", time.Now())))
 	})
 
-	DescribeTable("publishes an unsent chunk retry while a Job waits for a shared slot", func(stage string, redisOffline bool) {
+	DescribeTable("publishes an unsent chunk retry while a Job waits for a shared slot", func(stage string) {
 		for slot := 1; slot <= maxMergeJobSlots; slot++ {
 			merging := createPendingMerge(conn)
 			Expect(conn.Model(&merging).Updates(map[string]any{
@@ -362,15 +346,11 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 			"ai_dispatched": false, "ai_type": TypeChunkAnalysisWithSession,
 			"ai_dispatch_version": 2, "ai_attempts": 1, "ai_next_attempt_at": time.Now().Add(-time.Second),
 		}).Error).To(Succeed())
-		router := newRouter(TypePrepareAnalysisVideo, TypeChunkAnalysisWithSession)
-		if redisOffline {
-			router.fallback = nil
-		}
-		w.QueueClient = router
+		w.QueueClient = newRouter(TypePrepareAnalysisVideo, TypeChunkAnalysisWithSession)
 		ctTransport.New("https://cloudtasks.googleapis.com").Post("/v2/" + testPrepareAIQueueName + "/tasks").
 			Reply(http.StatusOK).BodyString("{}")
-		w.recoverRecordingMedia(ctx)
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		var chunk db.RecordingChunk
 		Expect(conn.Where("run_id = ?", run.ID).First(&chunk).Error).To(Succeed())
 		Expect(chunk.AIDispatched).To(BeTrue())
@@ -379,13 +359,11 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Expect(ctTransport.Requests()).To(HaveLen(1))
 		Expect(jobTransport.Requests()).To(BeEmpty())
 	},
-		Entry("merge", "MERGING", false),
-		Entry("analysis preparation", "PREPARING_ANALYSIS", false),
-		Entry("Redis coordinator unavailable", "PREPARING_ANALYSIS", true),
+		Entry("merge", "MERGING"),
+		Entry("analysis preparation", "PREPARING_ANALYSIS"),
 	)
 
 	It("routes oversized files to Cloud Run Jobs, shares the 4-slot pool with merges, and wakes cloud coordinator", func() {
-		w.PrepareAnalysisJobEnabled = true
 		merging := createPendingMerge(conn)
 		Expect(conn.Model(&merging).Update("merge_job_slot", 1).Error).To(Succeed())
 
@@ -444,7 +422,7 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		Expect(ambig.MergeJobSlot).To(Equal(1))
 		Expect(conn.Model(&ambigPrep).Update("next_attempt_at", time.Now().Add(-time.Second)).Error).To(Succeed())
 		Expect(w.RunPrepareAnalysisJob(ctx, ambig.ID, ambigPrep.ID, 0)).To(Succeed())
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(conn.First(&ambig, ambig.ID).Error).To(Succeed())
 		Expect(ambig.State).To(Equal("FAILED"))
 		Expect(ambig.FailedStage).To(Equal("analysis_preparation"))
@@ -490,33 +468,15 @@ var _ = Describe("Phase 3C media:prepare_analysis routing", Ordered, ContinueOnF
 		})
 		p := recordingMediaTask{RunID: run.ID, PreparationID: prep.ID, DispatchVersion: 0}
 		// HTTP handler ignores legacy Redis row.
-		Expect(w.handleCloudPrepareAnalysisVideo(ctx, asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(p)))).To(Succeed())
+		Expect(w.handleCloudPrepareAnalysisVideo(ctx, NewTask(TypePrepareAnalysisVideo, recordingJSON(p)))).To(Succeed())
 		Expect(conn.First(&prep, prep.ID).Error).To(Succeed())
 		Expect(prep.State).To(Equal("PENDING"))
-		// Asynq handler executes legacy Redis row even while Cloud Tasks flag is enabled.
-		Expect(w.HandlePrepareAnalysisVideoTask(ctx, asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(p)))).To(Succeed())
+		Expect(w.RunPrepareAnalysisJob(ctx, run.ID, prep.ID, 0)).To(Succeed())
+		Expect(DispatchRecordingMedia(ctx, conn, w.QueueClient, run.ID)).To(Succeed())
+		Expect(ctTransport.Requests()).To(BeEmpty())
+		Expect(w.recoverRecordingRun(ctx, run)).To(Succeed())
 		Expect(conn.First(&prep, prep.ID).Error).To(Succeed())
-		Expect(prep.State).To(Equal("READY"))
-		Expect(prep.ExecutionBackend).To(Equal(db.MergeBackendRedis))
-		// Job rows are ignored by Redis handler.
-		jobRun, jobPrep := seedPreparingJobRun(false)
-		Expect(w.HandlePrepareAnalysisVideoTask(ctx, asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(recordingMediaTask{RunID: jobRun.ID, PreparationID: jobPrep.ID, DispatchVersion: 0})))).To(Succeed())
-		Expect(conn.First(&jobPrep, jobPrep.ID).Error).To(Succeed())
-		Expect(jobPrep.State).To(Equal("PENDING"))
-		// DispatchRecordingMedia enqueues only Redis rows to Asynq even when media:prepare_analysis is enabled.
-		redisRun := seedMergedRun(1024, false)
-		Expect(conn.Model(&redisRun).Update("state", "PREPARING_ANALYSIS").Error).To(Succeed())
-		redisPrep := testhelpers.CreateAnalysisVideoPreparation(conn, &db.AnalysisVideoPreparation{
-			RunID: redisRun.ID, Backend: db.MergeBackendRedis,
-			SourceObject: redisRun.MergedObject, SourceGeneration: redisRun.MergedGeneration,
-			PresetVersion: RecordingAnalysisPreset, State: "PENDING",
-		})
-		Expect(DispatchRecordingMedia(ctx, conn, w.QueueClient, redisRun.ID)).To(Succeed())
-		pending, err := inspector.ListPendingTasks(RecordingSessionQueueName)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-		var got recordingMediaTask
-		Expect(json.Unmarshal(pending[0].Payload, &got)).To(Succeed())
-		Expect(got.PreparationID).To(Equal(redisPrep.ID))
+		Expect(prep.State).To(Equal("FAILED"))
+		Expect(prep.ExecutionBackend).To(BeEmpty())
 	})
 })

@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
@@ -35,8 +33,8 @@ var _ = Describe("recognition review helpers", func() {
 	It("queues only an authoritative run ID", func() {
 		task, err := NewRecognitionReviewTask(42)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(task.Type()).To(Equal(TypeRecognitionReview))
-		Expect(string(task.Payload())).To(MatchJSON(`{"run_id":42}`))
+		Expect(task.Type).To(Equal(TypeRecognitionReview))
+		Expect(string(task.Payload)).To(MatchJSON(`{"run_id":42}`))
 		_, err = NewRecognitionReviewTask(0)
 		Expect(err).To(HaveOccurred())
 	})
@@ -256,8 +254,8 @@ var _ = Describe("HandleRecognitionReviewTask", Ordered, ContinueOnFailure, func
 	var profile db.Profile
 	var session db.Session
 	var original db.AnalysisResult
-	var queue *asynq.Client
-	var inspector *asynq.Inspector
+	var queue *CloudTasksClient
+	var taskTransport *testhelpers.MockTransport
 	var snapshot recognitionreview.Snapshot
 
 	BeforeAll(func() {
@@ -268,15 +266,14 @@ var _ = Describe("HandleRecognitionReviewTask", Ordered, ContinueOnFailure, func
 		Expect(err).NotTo(HaveOccurred())
 		client, err := gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{APIKey: "test-key", BaseURL: base, HTTPClient: &http.Client{Transport: geminiTransport}, PollInterval: time.Millisecond, Sleep: func(time.Duration) {}})
 		Expect(err).NotTo(HaveOccurred())
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(inspector.Close)
-		DeferCleanup(queue.Close)
+		taskTransport = testhelpers.NewTaskTransport()
+		queue = newTestTaskClient(taskTransport)
+
 		w = NewWorker(conn, storageClient, "test-bucket", client, queue, zap.NewNop())
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		geminiTransport.Reset()
 		storageTransport.Reset()
 		profile = testhelpers.CreateProfile(conn, &db.Profile{})
@@ -290,11 +287,8 @@ var _ = Describe("HandleRecognitionReviewTask", Ordered, ContinueOnFailure, func
 	AfterEach(func() {
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
-		pending, err := inspector.ListPendingTasks("default")
-		if !errors.Is(err, asynq.ErrQueueNotFound) {
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
-		}
+		pending := testhelpers.CloudTaskRequests(taskTransport)
+		Expect(pending).To(BeEmpty())
 	})
 	seedRun := func(batches []recognitionreview.Batch) db.RecognitionReviewRun {
 		snapshotRaw, _ := json.Marshal(snapshot)

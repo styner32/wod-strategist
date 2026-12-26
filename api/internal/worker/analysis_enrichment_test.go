@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"google.golang.org/api/cloudtasks/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/wod-strategist/api/internal/cost"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -23,7 +23,6 @@ import (
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
@@ -90,8 +89,8 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 	var w *Worker
 	var client *gemini.Client
 	var transport *testhelpers.MockTransport
-	var queue *asynq.Client
-	var inspector *asynq.Inspector
+	var queue *CloudTasksClient
+	var taskTransport *testhelpers.MockTransport
 	var a db.AnalysisResult
 	const base = "https://generativelanguage.googleapis.com"
 	const sid = "WOD-20260928-01JENRICHMENTTEST000000000"
@@ -102,7 +101,11 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 	}
 	task := func(run, phase string, index int) {
 		raw, _ := json.Marshal(enrichmentTask{SessionID: sid, RunID: run, Phase: phase, Index: index})
-		Expect(w.HandleAnalysisEnrichmentTask(context.Background(), asynq.NewTask(TypeAnalysisEnrichment, raw))).To(Succeed())
+		kind := TypeAnalysisEnrichment
+		if phase == "summary" {
+			kind = TypeAnalysisSummary
+		}
+		Expect(w.handleCloudEnrichmentTask(context.Background(), NewTask(kind, raw))).To(Succeed())
 	}
 	summary := func(text string) {
 		transport.New(base).Post("/v1beta/models/" + gemini.ModelHelium + ":generateContent").Reply(200).JSON(map[string]any{"usageMetadata": map[string]int{"promptTokenCount": 20, "candidatesTokenCount": 5, "thoughtsTokenCount": 10, "totalTokenCount": 35}, "candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]string{"text": text}}}}}})
@@ -120,10 +123,9 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
+		taskTransport = testhelpers.NewTaskTransport()
+		queue = newTestTaskClient(taskTransport)
+
 		transport = testhelpers.NewMockTransport()
 		var err error
 		client, err = gemini.NewClientWithOptions(context.Background(), zap.NewNop(), gemini.Options{
@@ -139,7 +141,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		transport.Reset()
 		DeferCleanup(transport.Verify)
 		w.QueueClient = queue
@@ -156,8 +158,12 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 	setRouting := func(types ...string) {
 		service, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(queue, service, CloudTasksConfig{
-			EnabledTypes: types, SummaryQueuePath: summaryPath, EnrichmentQueuePath: agenticPath,
+		w.QueueClient = NewCloudTasksClient(service, CloudTasksConfig{
+			EnabledTypes: types,
+			QueuePaths: map[string]string{
+				TypeAnalysisSummary:    summaryPath,
+				TypeAnalysisEnrichment: agenticPath,
+			},
 			TargetURL: "https://worker.run.app/tasks",
 		})
 	}
@@ -168,12 +174,12 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		ctx := context.Background()
 		BeforeEach(func() { setRouting(TypeAnalysisSummary) })
 
-		It("routes only the summary to HTTP, accepts one delivery after rollback and leaves highlights on Redis", func() {
+		It("accepts a reserved summary delivery after disabling new dispatches", func() {
 			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
-			_, err := w.scopedSessionWorker(ctx).ScheduleAnalysisEnrichment(ctx, sid, true, false)
+			_, err := w.scopedSessionWorker(ctx).ScheduleAnalysisEnrichment(ctx, sid, false, false)
 			Expect(err).NotTo(HaveOccurred())
-			w.recoverEnrichments(ctx)
-			s, b := load()
+			_ = w.recoverEnrichmentsOnce(ctx)
+			s, _ := load()
 			Expect(s.CloudTaskID).To(Equal("summary-" + s.RunID))
 			Expect(s.CloudTaskCheckAt).NotTo(BeNil())
 			Expect(transport.Requests()).To(HaveLen(1))
@@ -188,16 +194,8 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(env.Type).To(Equal(TypeAnalysisSummary))
 			Expect(env.MaxRetry).To(BeZero())
 			Expect(env.TimeoutSeconds).To(Equal(int64(720)))
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(1))
-			Expect(pending[0].Type).To(Equal(TypeAnalysisEnrichment))
-			var prepare enrichmentTask
-			Expect(json.Unmarshal(pending[0].Payload, &prepare)).To(Succeed())
-			Expect(prepare).To(Equal(enrichmentTask{SessionID: sid, RunID: b.RunID, Phase: "prepare"}))
 
 			setRouting()
-			task(s.RunID, "summary", 0)
 			s, _ = load()
 			Expect(s.Status).To(Equal("pending"))
 			summary(`{"overview":"completed via HTTP"}`)
@@ -249,24 +247,6 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(transport.Requests()).To(HaveLen(2))
 		})
 
-		It("keeps legacy Redis outbox entries on Redis when Cloud Tasks becomes enabled", func() {
-			setRouting()
-			w.PrepareEnrichmentOutbox(ctx, conn, sid)
-			setRouting(TypeAnalysisSummary, TypeAnalysisEnrichment)
-			w.recoverEnrichments(ctx)
-			s, _ := load()
-			Expect(s.CloudTaskID).To(BeEmpty())
-			Expect(transport.Requests()).To(BeEmpty())
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(2))
-			summary(`{"overview":"legacy"}`)
-			task(s.RunID, "summary", 0)
-			s, _ = load()
-			Expect(s.ExecutionBackend).To(Equal("redis"))
-			Expect(s.Status).To(Equal("completed"))
-		})
-
 		DescribeTable("checks uncertain dispatches without resubmitting or switching queues",
 			func(createStatus, lookupStatus int, expected string) {
 				transport.New(cloudAPI).Post(endpoint).Reply(createStatus).BodyString("{}")
@@ -280,15 +260,12 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 				setRouting()
 				transport.New(cloudAPI).Get(endpoint + "/" + sanitizeCloudTaskID(s.CloudTaskID)).
 					Reply(lookupStatus).BodyString("{}")
-				w.recoverEnrichments(ctx)
-				w.recoverEnrichments(ctx)
+				_ = w.recoverEnrichmentsOnce(ctx)
+				_ = w.recoverEnrichmentsOnce(ctx)
 				after, _ := load()
 				Expect(after.Status).To(Equal(expected))
 				Expect(after.RunID).To(Equal(s.RunID))
 				Expect(transport.Requests()).To(HaveLen(2))
-				pending, err := inspector.ListPendingTasks("default")
-				Expect(err).NotTo(HaveOccurred())
-				Expect(pending).To(BeEmpty())
 			},
 			Entry("task still queued", http.StatusConflict, http.StatusOK, "pending"),
 			Entry("lookup permission denied", http.StatusGatewayTimeout, http.StatusForbidden, "pending"),
@@ -302,15 +279,12 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			s, _ := load()
 			Expect(s.Status).To(Equal("failed"))
 			Expect(s.Error).NotTo(BeEmpty())
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
 			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
 			run, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, true)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(run).NotTo(Equal(oldID))
 			late := enrichmentTask{SessionID: sid, RunID: oldID, Phase: "summary"}
-			Expect(w.HandleAnalysisEnrichmentTask(ctx, asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(late)))).To(Succeed())
+			Expect(w.handleCloudEnrichmentTask(ctx, NewTask(TypeAnalysisSummary, enrichmentJSON(late)))).To(Succeed())
 			s, _ = load()
 			Expect(s.Status).To(Equal("pending"))
 			Expect(s.CloudTaskID).To(Equal("summary-" + run))
@@ -319,6 +293,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 
 		It("retains the failed base run when highlights finish and uses their results on manual regeneration", func() {
 			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusForbidden).BodyString("{}")
+			transport.New(cloudAPI).Post("/v2/" + agenticPath + "/tasks").Reply(http.StatusOK).BodyString("{}")
 			_, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, false)
 			Expect(err).NotTo(HaveOccurred())
 			failed, b := load()
@@ -327,11 +302,13 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 				b.Items[i].Status = "completed"
 			}
 			Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			s, _ := load()
 			Expect(s.Status).To(Equal("failed"))
 			Expect(s.RunID).To(Equal(failed.RunID))
-			Expect(transport.Requests()).To(HaveLen(1))
+			Expect(testhelpers.CloudTaskRequests(transport)).To(HaveExactElements(
+				HaveField("Type", TypeAnalysisSummary), HaveField("Type", TypeAnalysisEnrichment),
+			))
 
 			transport.New(cloudAPI).Post(endpoint).Reply(http.StatusOK).BodyString("{}")
 			run, err := w.ScheduleAnalysisEnrichment(ctx, sid, false, true)
@@ -349,7 +326,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			reservation, _ := load()
 			summary(`{"overview":"done"}`)
 			delivery := enrichmentTask{SessionID: sid, RunID: reservation.RunID, Phase: "summary"}
-			Expect(w.HandleAnalysisEnrichmentTask(ctx, asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(delivery)))).To(Succeed())
+			Expect(w.handleCloudEnrichmentTask(ctx, NewTask(TypeAnalysisSummary, enrichmentJSON(delivery)))).To(Succeed())
 
 			transport.New(cloudAPI).Get(endpoint + "/" + sanitizeCloudTaskID(reservation.CloudTaskID)).
 				Reply(http.StatusNotFound).BodyString("{}")
@@ -361,8 +338,8 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 
 		It("rejects non-summary phases on the HTTP route before running their handlers", func() {
 			payload := enrichmentTask{SessionID: sid, RunID: "old", Phase: "cleanup"}
-			err := w.HandleAnalysisEnrichmentTask(ctx, asynq.NewTask(TypeAnalysisSummary, enrichmentJSON(payload)))
-			Expect(err).To(MatchError(asynq.SkipRetry))
+			err := w.handleCloudEnrichmentTask(ctx, NewTask(TypeAnalysisSummary, enrichmentJSON(payload)))
+			Expect(err).To(MatchError(ErrSkipRetry))
 		})
 	})
 	Context("Cloud Tasks Agentic enrichment", func() {
@@ -393,16 +370,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(json.Unmarshal(req.Body, &create)).To(Succeed())
 			return create.Task
 		}
-		expectNoRedis := func() {
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
-			scheduled, err := inspector.ListScheduledTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(scheduled).To(BeEmpty())
-		}
 		It("retires a Redis run before a manual retry and transfers only owned upload cleanup to Cloud Tasks", func() {
-			w.QueueClient.(*RoutingQueueClient).fallback = nil
 			now := time.Now().UTC()
 			legacy := AgenticHighlights{
 				RunID: "redis-run", Status: "running", UpdatedAt: now, ExecutionBackend: "redis",
@@ -439,7 +407,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			s, b = load()
 			Expect(s.Status).To(Equal("failed"))
 			Expect(b.CloudDispatch.TaskID).To(Equal("enrichment-" + retry + "-prepare-0"))
-			expectNoRedis()
+
 		})
 		It("pins the run across rollback and delivers each reserved phase once before the final summary", func() {
 			create(http.StatusOK)
@@ -459,10 +427,9 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(env.TimeoutSeconds).To(Equal(int64(720)))
 
 			setRouting(TypeAnalysisSummary)
-			task(run, "prepare", 0)
 			deliver(TypeAnalysisEnrichment, run, "highlight", 0)
 			deliver(TypeAnalysisEnrichment, s.RunID, "summary", 0)
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			Expect(transport.Requests()).To(HaveLen(2))
 			summary(`{"overview":"base"}`)
 			deliver(TypeAnalysisSummary, s.RunID, "summary", 0)
@@ -496,7 +463,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			s, _ = load()
 			Expect(s.ExecutionBackend).To(Equal("cloud_tasks"))
 			Expect(s.Status).To(Equal("completed"))
-			expectNoRedis()
+
 		})
 		It("keeps two highlight tasks in flight and merges out-of-order results before the final summary", func() {
 			Expect(conn.Model(&a).UpdateColumn("highlight_segments", `[
@@ -537,7 +504,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 				defer close(done)
 				done <- first.handleAnalysisEnrichmentTask(ctx, enrichmentTask{
 					SessionID: sid, RunID: run, Phase: "highlight", Index: 0,
-				}, true)
+				})
 			}()
 			defer func() {
 				resume()
@@ -564,7 +531,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			transport.New(cloudAPI).Post("/v2/" + summaryPath + "/tasks").Reply(http.StatusOK).BodyString("{}")
 			resume()
 			Eventually(done, 5*time.Second).Should(Receive(BeNil()))
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			s, b = load()
 			Expect(b.Status).To(Equal("partial"))
 			Expect(b.Items[0].Result).NotTo(BeNil())
@@ -573,7 +540,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(s.Stage).To(Equal("agentic"))
 			Expect(s.Succeeded).To(Equal(2))
 			Expect(s.Failed).To(Equal(1))
-			expectNoRedis()
+
 		})
 		It("drains both readers of a superseded source before scheduling shared file cleanup", func() {
 			run, err := w.scheduleEnrichment(ctx, sid, true, false)
@@ -611,7 +578,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(last.Status).To(Equal("stale"))
 			Expect(last.CloudDispatch.TaskID).To(Equal("enrichment-" + run + "-cleanup-0"))
 		})
-		It("keeps disabled summaries on Redis and allows a manual rerun after prepare is rejected", func() {
+		It("allows a manual rerun after prepare is rejected", func() {
 			setRouting(TypeAnalysisEnrichment)
 			create(http.StatusForbidden)
 			run, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, false)
@@ -621,13 +588,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			for _, item := range b.Items {
 				Expect(item.Status).To(Equal("failed"))
 			}
-			pending, err := inspector.ListPendingTasks("default")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(HaveLen(1))
-			var payload enrichmentTask
-			Expect(json.Unmarshal(pending[0].Payload, &payload)).To(Succeed())
-			Expect(payload.Phase).To(Equal("summary"))
-			Expect(payload.RunID).To(Equal(s.RunID))
+			Expect(s.CloudTaskID).NotTo(BeEmpty())
 			create(http.StatusOK)
 			next, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, true)
 			Expect(err).NotTo(HaveOccurred())
@@ -641,17 +602,17 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 				create(http.StatusGatewayTimeout)
 				start()
 				_, b := load()
-				w.recoverEnrichments(ctx)
+				_ = w.recoverEnrichmentsOnce(ctx)
 				b.CloudDispatch.CheckAt = time.Now().Add(-time.Second)
 				Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
 				setRouting()
 				transport.New(cloudAPI).Get(endpoint + "/" + sanitizeCloudTaskID(b.CloudDispatch.TaskID)).Reply(code).BodyString("{}")
-				w.recoverEnrichments(ctx)
-				w.recoverEnrichments(ctx)
+				_ = w.recoverEnrichmentsOnce(ctx)
+				_ = w.recoverEnrichmentsOnce(ctx)
 				_, after := load()
 				Expect(after.Status).To(Equal(status))
 				Expect(transport.Requests()).To(HaveLen(3))
-				expectNoRedis()
+
 			},
 			Entry("still queued", http.StatusOK, "pending"),
 			Entry("lookup denied", http.StatusForbidden, "pending"),
@@ -669,10 +630,10 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			setRouting()
 			w.AgenticHighlightsEnabled = false
 			create(http.StatusForbidden)
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			create(http.StatusOK)
 			before := time.Now()
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			created := lastCreate()
 			scheduled, err := time.Parse(time.RFC3339Nano, created.ScheduleTime)
 			Expect(err).NotTo(HaveOccurred())
@@ -688,7 +649,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			Expect(b.CleanupPending).To(BeFalse())
 			Expect(b.CleanupFailed).To(BeFalse())
 			Expect(b.FileName).To(BeEmpty())
-			expectNoRedis()
+
 		})
 		It("reports a cleanup publication error and skips the claimed deletion on redelivery", func() {
 			p := enrichmentTask{SessionID: sid, RunID: "cleanup-run", Phase: "cleanup"}
@@ -749,13 +710,13 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			b.CleanupAttempts = maxEnrichmentCleanupAttempts
 			b.CleanupStartedAt = &now
 			Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			_, b = load()
 			Expect(b.CleanupPending).To(BeTrue())
 			earlier := now.Add(-3 * time.Minute)
 			b.CleanupStartedAt = &earlier
 			Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
-			w.recoverEnrichments(ctx)
+			_ = w.recoverEnrichmentsOnce(ctx)
 			_, b = load()
 			Expect(b.CleanupPending).To(BeFalse())
 			Expect(b.CleanupFailed).To(BeTrue())
@@ -763,7 +724,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 			next, err := w.ScheduleAnalysisEnrichment(ctx, sid, true, true)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(next).NotTo(Equal(run))
-			expectNoRedis()
+
 		})
 	})
 	DescribeTable("keeps in-flight Hydrogen highlights on Hydrogen across deployment", func(stored string) {
@@ -774,6 +735,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		b.FileURI, b.MIMEType, b.Duration = "https://example.test/shared", "video/mp4", 60
 		Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
 
+		Expect(w.reconcileEnrichment(context.Background(), sid)).To(Succeed())
 		stream(gemini.ModelHydrogen4, `{
 			"target_status":"confirmed","activity":"exercise","movement":"Snatch",
 			"direct_observation":"catch","continuity":"continuous",
@@ -999,10 +961,9 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		s, b = load()
 		Expect(s.Status).To(Equal("pending"))
 		Expect(b.Status).To(Equal("pending"))
-		w.recoverEnrichments(context.Background())
-		w.recoverEnrichments(context.Background()) // repeated passes must not duplicate queued work
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		_ = w.recoverEnrichmentsOnce(context.Background())
+		_ = w.recoverEnrichmentsOnce(context.Background()) // repeated passes must not duplicate queued work
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(2))
 	})
 	It("never rolls back the parent write when the optional outbox fails", func() {
@@ -1163,6 +1124,8 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		b.OwnedUpload = true
 		b.CleanupPending = true
 		Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
+		Expect(w.reconcileEnrichment(context.Background(), sid)).To(Succeed())
+		taskTransport.Reset()
 		denied := map[string]any{"error": map[string]any{"code": 400, "message": "bad", "status": "FAILED_PRECONDITION"}}
 		transport.New(base).Delete("/v1beta/files/owned").Reply(400).JSON(denied)
 		task(b.RunID, "cleanup", 0)
@@ -1170,11 +1133,12 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		_, b = load()
 		Expect(b.CleanupPending).To(BeTrue())
 		Expect(b.CleanupAttempts).To(Equal(1))
-		scheduled, err := inspector.ListScheduledTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		scheduled := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(scheduled).To(HaveLen(1))
+		Expect(scheduled[0].ScheduleTime).To(BeTemporally(">", time.Now()))
 		b.CleanupAttempts = maxEnrichmentCleanupAttempts - 1
 		Expect(conn.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error).To(Succeed())
+		Expect(w.reconcileEnrichment(context.Background(), sid)).To(Succeed())
 		transport.New(base).Delete("/v1beta/files/owned").Reply(400).JSON(denied)
 		task(b.RunID, "cleanup", maxEnrichmentCleanupAttempts-1)
 		_, b = load()
@@ -1184,7 +1148,7 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 	It("leaves stale state that cannot restart untouched during recovery", func() {
 		_, err := w.ScheduleAnalysisEnrichment(context.Background(), sid, true, false)
 		Expect(err).NotTo(HaveOccurred())
-		testhelpers.CleanupQueueWithInspector(inspector)
+		taskTransport.Reset()
 
 		s, b := load()
 		s.Status = "stale"
@@ -1192,14 +1156,13 @@ var _ = Describe("Analysis enrichment lifecycle", Ordered, ContinueOnFailure, fu
 		Expect(conn.Model(&a).UpdateColumns(map[string]any{"status": "FAILED", "analysis_summary": enrichmentJSON(s), "agentic_highlight_analysis": enrichmentJSON(b)}).Error).To(Succeed())
 		var before db.AnalysisResult
 		Expect(conn.First(&before, a.ID).Error).To(Succeed())
-		w.recoverEnrichments(context.Background())
+		_ = w.recoverEnrichmentsOnce(context.Background())
 		var after db.AnalysisResult
 		Expect(conn.First(&after, a.ID).Error).To(Succeed())
 		Expect(string(after.AnalysisSummary)).To(Equal(string(before.AnalysisSummary)))
 		Expect(string(after.AgenticHighlightAnalysis)).To(Equal(string(before.AgenticHighlightAnalysis)))
 		Expect(after.UpdatedAt).To(Equal(before.UpdatedAt))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty())
 	})
 	It("terminates pending Agentic work when disabled without generating", func() {

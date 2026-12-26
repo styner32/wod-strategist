@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -15,7 +14,6 @@ import (
 // Each window has a distinct delivery, even when several workers refill the
 // same wave. Reserve its name before CreateTask and release the DB connection.
 func (w *Worker) dispatchCloudSegments(ctx context.Context, run db.RecordingMediaRun, p VideoAnalysisPayload, plan *pass2BatchState, id string) error {
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	for _, index := range plan.segmentWave() {
 		if _, started := plan.StartedSegments[index]; started || !plan.SegmentCheckAt[index].IsZero() {
 			continue
@@ -30,9 +28,11 @@ func (w *Worker) dispatchCloudSegments(ctx context.Context, run db.RecordingMedi
 		}
 		p.Pass2WindowIndex = &index
 		taskID := segmentTaskID(id, index)
-		_, err = router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypeRecordingPass2Segment, recordingJSON(p)),
-			asynq.TaskID(taskID), asynq.Timeout(recordingSegmentTimeout), asynq.MaxRetry(0))
-		if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
+		_, err = w.QueueClient.enqueueReserved(ctx, &Task{
+			Type: TypeRecordingPass2Segment, Payload: recordingJSON(p),
+			ID: taskID, Timeout: recordingSegmentTimeout,
+		})
+		if cloudDispatchAcceptedOrUncertain(err) {
 			continue
 		}
 		w.logger.Warn("Pass 2 segment dispatch rejected", zap.String("task_id", taskID), zap.Error(err))
@@ -45,9 +45,8 @@ func (w *Worker) dispatchCloudSegments(ctx context.Context, run db.RecordingMedi
 }
 
 func (w *Worker) checkCloudSegment(ctx context.Context, run db.RecordingMediaRun, prepID uint, index int, checkAt time.Time, taskID string) error {
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	exists, err := router.CloudTaskExists(lookupCtx, TypeRecordingPass2Segment, taskID)
+	exists, err := w.QueueClient.CloudTaskExists(lookupCtx, TypeRecordingPass2Segment, taskID)
 	cancel()
 	if err != nil {
 		w.logger.Warn("Pass 2 segment lookup failed", zap.String("task_id", taskID), zap.Error(err))

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -37,7 +36,7 @@ type RecognitionReviewPayload struct {
 	RunID uint `json:"run_id"`
 }
 
-func NewRecognitionReviewTask(runID uint) (*asynq.Task, error) {
+func NewRecognitionReviewTask(runID uint) (*Task, error) {
 	if runID == 0 {
 		return nil, errors.New("run_id is required")
 	}
@@ -45,18 +44,18 @@ func NewRecognitionReviewTask(runID uint) (*asynq.Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	return asynq.NewTask(TypeRecognitionReview, payload), nil
+	return NewTask(TypeRecognitionReview, payload), nil
 }
 
 // HandleRecognitionReviewTask diagnoses a preserved confirmation/observation
 // mismatch. Its only writes are diagnostic runs, usage, and stage metrics.
-func (w *Worker) handleRecognitionReviewTask(ctx context.Context, task *asynq.Task) error {
+func (w *Worker) handleRecognitionReviewTask(ctx context.Context, task *Task) error {
 	var payload RecognitionReviewPayload
-	if task == nil || json.Unmarshal(task.Payload(), &payload) != nil || payload.RunID == 0 {
-		return fmt.Errorf("invalid recognition review payload: %w", asynq.SkipRetry)
+	if task == nil || json.Unmarshal(task.Payload, &payload) != nil || payload.RunID == 0 {
+		return fmt.Errorf("invalid recognition review payload: %w", ErrSkipRetry)
 	}
 	if w.DB == nil {
-		return fmt.Errorf("recognition review database unavailable: %w", asynq.SkipRetry)
+		return fmt.Errorf("recognition review database unavailable: %w", ErrSkipRetry)
 	}
 	// A session advisory lock survives commits, but releases on process death.
 	// This permits a redelivered RUNNING task to resume without overlapping the
@@ -96,7 +95,7 @@ func (w *Worker) handleRecognitionReview(ctx context.Context, runID uint) (retEr
 	var run db.RecognitionReviewRun
 	if err := w.DB.WithContext(ctx).First(&run, runID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("recognition review not found: %w", asynq.SkipRetry)
+			return fmt.Errorf("recognition review not found: %w", ErrSkipRetry)
 		}
 		return err
 	}

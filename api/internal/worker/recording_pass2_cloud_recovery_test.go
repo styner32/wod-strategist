@@ -33,23 +33,20 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:analysis, vid
 		transport = testhelpers.NewMockTransport()
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
 		Expect(err).NotTo(HaveOccurred())
-		redis := testhelpers.NewQueueClient()
-		DeferCleanup(redis.Close)
 		// Producer routing is disabled after rollback. Existing deliveries still belong to Cloud Tasks.
-		router := NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			VideoAnalysisQueuePath: analysisQueuePath,
-			Pass2PollQueuePath:     queuePath,
-			FinalizeQueuePath:      finalizeQueuePath,
-			TargetURL:              "https://worker.run.app/tasks",
+		router := NewCloudTasksClient(service, CloudTasksConfig{
+			QueuePaths: map[string]string{
+				TypeVideoAnalysis:      analysisQueuePath,
+				TypeRecordingPass2Poll: queuePath,
+				TypeRecordingFinalize:  finalizeQueuePath,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 		w = NewWorker(ensureWorkerTestDB(), nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
-		w.QueueInspector = testhelpers.NewQueueInspector()
-		DeferCleanup(w.QueueInspector.Close)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(w.DB)
-		testhelpers.FlushRedis()
 		transport.Reset()
 		profile := testhelpers.CreateProfile(w.DB, &db.Profile{})
 		const sid = "WOD-20261222-01JRECORDINGPASS2CLOUDPOLL0"
@@ -85,13 +82,6 @@ var _ = Describe("recoverRecordingVideoAnalysis (Cloud Tasks video:analysis, vid
 	AfterEach(func() {
 		Expect(transport.Verify()).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(len(transport.Expectations)))
-		queues, err := w.QueueInspector.Queues()
-		Expect(err).NotTo(HaveOccurred())
-		for _, name := range queues {
-			info, err := w.QueueInspector.GetQueueInfo(name)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(info.Size).To(BeZero(), "unexpected Redis delivery on %s", name)
-		}
 	})
 
 	mockLookup := func(queue string, status int) {

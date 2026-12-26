@@ -272,16 +272,36 @@ resource "google_cloud_tasks_queue" "injury_analysis" {
   depends_on = [google_project_service.apis]
 }
 
+resource "google_cloud_tasks_queue" "chunk_debug_reanalysis" {
+  name     = "${var.app_name}-chunk-debug-reanalysis-${var.environment}"
+  location = var.region
+
+  rate_limits {
+    max_dispatches_per_second = 2
+    max_concurrent_dispatches = 2
+  }
+
+  retry_config {
+    max_attempts  = 6
+    min_backoff   = "10s"
+    max_backoff   = "120s"
+    max_doublings = 3
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
 locals {
-  cloud_only_task_types = toset([
+  required_task_types = toset([
     "activity:review", "sensor:telemetry", "analysis:summary", "analysis:enrichment",
     "hardsub:generate", "injury:analysis", "media:prepare_chunk", "media:prepare_analysis",
     "video:pass2_poll", "video:pass2_segment", "video:finalize", "video:analysis",
     "chunk:analysis-with-session", "media:coordinate",
   ])
-  enabled_task_types = toset([for name in split(",", var.cloud_tasks_enabled_types) : trimspace(name) if trimspace(name) != ""])
+  task_types         = var.cloud_tasks_enabled_types == null ? join(",", local.required_task_types) : var.cloud_tasks_enabled_types
+  enabled_task_types = toset([for name in split(",", local.task_types) : lower(trimspace(name)) if trimspace(name) != ""])
   cloud_tasks_queue_env = [
-    { name = "CLOUD_TASKS_ENABLED_TYPES", value = var.cloud_tasks_enabled_types },
+    { name = "CLOUD_TASKS_ENABLED_TYPES", value = local.task_types },
     { name = "CLOUD_TASKS_QUEUE_PATH", value = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.activity_review.name}" },
     { name = "CLOUD_TASKS_SENSOR_QUEUE_PATH", value = google_cloud_tasks_queue.sensor_telemetry.id },
     { name = "CLOUD_TASKS_SUMMARY_QUEUE_PATH", value = google_cloud_tasks_queue.analysis_summary.id },
@@ -294,6 +314,7 @@ locals {
     { name = "CLOUD_TASKS_FINALIZE_QUEUE_PATH", value = google_cloud_tasks_queue.video_finalize.id },
     { name = "CLOUD_TASKS_VIDEO_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.video_analysis.id },
     { name = "CLOUD_TASKS_CHUNK_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_analysis.id },
+    { name = "CLOUD_TASKS_CHUNK_DEBUG_REANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.chunk_debug_reanalysis.id },
     { name = "CLOUD_TASKS_COORDINATE_QUEUE_PATH", value = google_cloud_tasks_queue.media_coordinate.id },
     { name = "CLOUD_TASKS_INJURY_ANALYSIS_QUEUE_PATH", value = google_cloud_tasks_queue.injury_analysis.id },
   ]
@@ -306,17 +327,18 @@ resource "google_cloud_run_v2_service" "worker_http" {
 
   lifecycle {
     precondition {
-      condition     = var.enable_redis_fallback || (var.merge_job_enabled && var.prepare_analysis_job_enabled && local.enabled_task_types == local.cloud_only_task_types)
-      error_message = "To disable Redis, enable both media Jobs and configure cloud_tasks_enabled_types with all 14 supported task types."
+      condition     = local.enabled_task_types == local.required_task_types || local.enabled_task_types == setunion(local.required_task_types, ["chunk:debug-reanalysis"])
+      error_message = "cloud_tasks_enabled_types requires all 14 core task types and optionally chunk:debug-reanalysis."
     }
     precondition {
-      condition     = !var.merge_job_enabled || local.merge_job_provisioned
-      error_message = "Set merge_job_image_tag to a published worker image tag before enabling merge_job_enabled."
+      condition     = var.merge_job_enabled && var.prepare_analysis_job_enabled && local.merge_job_provisioned
+      error_message = "The HTTP worker requires both media Jobs. Enable them and set merge_job_image_tag to a published worker image tag."
     }
-    precondition {
-      condition     = !var.prepare_analysis_job_enabled || local.merge_job_provisioned
-      error_message = "Set merge_job_image_tag to a published worker image tag before enabling prepare_analysis_job_enabled."
-    }
+    ignore_changes = [
+      client,
+      client_version,
+      scaling,
+    ]
   }
 
   template {
@@ -404,13 +426,6 @@ resource "google_cloud_run_v2_service" "worker_http" {
         name  = "DATABASE_URL"
         value = "postgres://appuser:${var.db_password}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.database.name}?sslmode=disable"
       }
-      dynamic "env" {
-        for_each = var.enable_redis_fallback ? [google_redis_instance.cache[0]] : []
-        content {
-          name  = "REDIS_URL"
-          value = "${env.value.host}:${env.value.port}"
-        }
-      }
       env {
         name  = "GEMINI_API_KEY"
         value = var.gemini_api_key
@@ -497,7 +512,6 @@ resource "google_cloud_run_v2_service" "worker_http" {
   depends_on = [
     google_project_service.apis,
     google_sql_database_instance.postgres,
-    google_redis_instance.cache,
     google_cloud_tasks_queue_iam_member.run_sa_task_lookup,
     google_cloud_run_v2_job_iam_member.merge_launcher,
     google_cloud_run_v2_job_iam_member.prepare_analysis_launcher,

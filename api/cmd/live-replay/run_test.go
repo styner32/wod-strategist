@@ -214,18 +214,9 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		Entry("extra Redis count", &ChunkPreparationProgress{Total: 2, NativeReady: 2, CloudTasksReady: 2, RedisReady: 1}, "expected all 2"),
 	)
 
-	It("accepts Redis preparations when explicitly selected", func() {
-		run.opts.ExpectedPrepareChunkBackend = "redis"
-		transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
-			"session_id":        runTestSessionID,
-			"chunk_preparation": map[string]int{"total": 2, "native_ready": 2, "redis_ready": 2},
-		})
-		Expect(run.checkChunkPreparation(context.Background())).To(Succeed())
-	})
-
-	DescribeTable("requires one AI claim per recording receipt on the selected backend",
-		func(expected string, cloud, redis int) {
-			run.opts.ExpectedChunkAnalysisBackend = expected
+	DescribeTable("requires one Cloud Tasks AI claim per recording receipt",
+		func(cloud, redis int) {
+			run.opts.ExpectedChunkAnalysisBackend = "cloud_tasks"
 			progress := &ChunkPreparationProgress{
 				Total: 3, NativeReady: 2, CloudTasksReady: 3,
 				AICloudTasks: cloud, AIRedis: redis,
@@ -236,22 +227,13 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 			Expect(run.checkChunkPreparation(context.Background())).To(MatchError(ContainSubstring("expected all 2 chunk analyses")))
 			Expect(run.report.ChunkPreparation).To(Equal(progress))
 		},
-		Entry("no execution evidence", "cloud_tasks", 0, 0),
-		Entry("incomplete claims", "cloud_tasks", 1, 0),
-		Entry("extra normalized copy counted", "cloud_tasks", 3, 0),
-		Entry("mixed backends", "cloud_tasks", 1, 1),
-		Entry("extra Redis claim", "cloud_tasks", 2, 1),
-		Entry("unexpected Cloud Tasks claim", "redis", 1, 2),
+		Entry("no execution evidence", 0, 0),
+		Entry("incomplete claims", 1, 0),
+		Entry("extra normalized copy counted", 3, 0),
+		Entry("mixed backends", 1, 1),
+		Entry("extra Redis claim", 2, 1),
+		Entry("only Redis claims", 0, 2),
 	)
-
-	It("accepts Redis AI claims independently of Cloud Tasks media preparations", func() {
-		run.opts.ExpectedChunkAnalysisBackend = "redis"
-		transport.New(runTestAPI).Get(path).Reply(200).JSON(map[string]any{
-			"session_id":        runTestSessionID,
-			"chunk_preparation": map[string]int{"total": 3, "native_ready": 2, "cloud_tasks_ready": 3, "ai_redis": 2},
-		})
-		Expect(run.checkChunkPreparation(context.Background())).To(Succeed())
-	})
 
 	DescribeTable("rejects missing or mismatched coordinate execution evidence even with valid chunk counts",
 		func(expected, actual string) {
@@ -267,7 +249,6 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		},
 		Entry("missing coordinate claim", "cloud_tasks", ""),
 		Entry("wrong coordinate backend", "cloud_tasks", "redis"),
-		Entry("unexpected cloud coordinate", "redis", "cloud_tasks"),
 	)
 
 	DescribeTable("rejects missing or mismatched merge execution evidence even with valid chunk counts",
@@ -284,7 +265,6 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		},
 		Entry("older API without the backend", "cloud_run_jobs", ""),
 		Entry("unexpected Redis merge", "cloud_run_jobs", "redis"),
-		Entry("unexpected Cloud Run Job", "redis", "cloud_run_jobs"),
 	)
 
 	DescribeTable("rejects missing or mismatched prepare analysis execution evidence even with valid chunk counts",
@@ -302,7 +282,7 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		Entry("missing prepare analysis claim", "cloud_tasks", ""),
 		Entry("unexpected Redis prepare analysis", "cloud_tasks", "redis"),
 		Entry("unexpected Cloud Tasks prepare analysis", "cloud_run_jobs", "cloud_tasks"),
-		Entry("unexpected Cloud Run Job prepare analysis", "redis", "cloud_run_jobs"),
+		Entry("unexpected Cloud Run Job prepare analysis", "cloud_tasks", "cloud_run_jobs"),
 	)
 
 	DescribeTable("checks initial video analysis independently of subsequent polling and finalization",
@@ -324,7 +304,6 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		},
 		Entry("older API without execution evidence", "cloud_tasks", ""),
 		Entry("unexpected Redis initial analysis", "cloud_tasks", "redis"),
-		Entry("unexpected Cloud Tasks initial analysis", "redis", "cloud_tasks"),
 	)
 
 	DescribeTable("requires actual Pass 2 polling evidence when requested",
@@ -341,7 +320,6 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		},
 		Entry("no poll was executed", "cloud_tasks", ""),
 		Entry("unexpected Redis poll", "cloud_tasks", "redis"),
-		Entry("unexpected Cloud Tasks poll", "redis", "cloud_tasks"),
 	)
 
 	DescribeTable("requires actual segment execution even when polling used the expected backend",
@@ -361,7 +339,6 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		},
 		Entry("all windows completed in the batch", "cloud_tasks", ""),
 		Entry("unexpected Redis segment", "cloud_tasks", "redis"),
-		Entry("unexpected Cloud Tasks segment", "redis", "cloud_tasks"),
 	)
 
 	DescribeTable("requires actual finalize execution even when polling used the expected backend",
@@ -381,7 +358,6 @@ var _ = Describe("checkChunkPreparation", Ordered, ContinueOnFailure, func() {
 		},
 		Entry("missing execution evidence", "cloud_tasks", ""),
 		Entry("unexpected Redis finalizer", "cloud_tasks", "redis"),
-		Entry("unexpected Cloud Tasks finalizer", "redis", "cloud_tasks"),
 	)
 })
 
@@ -422,7 +398,7 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 		Entry("missing identity", `{"status":"completed","result":{"overview":"done"}}`, "", "run_id"),
 		Entry("empty overview", `{"status":"completed","run_id":"a","result":{"overview":" "}}`, "", "result.overview"),
 		Entry("unexpected transport", `{"status":"completed","run_id":"a","execution_backend":"redis","result":{"overview":"done"}}`, "cloud_tasks", "expected \"cloud_tasks\""),
-		Entry("missing transport", `{"status":"completed","run_id":"a","result":{"overview":"done"}}`, "redis", "expected \"redis\""),
+		Entry("missing transport", `{"status":"completed","run_id":"a","result":{"overview":"done"}}`, "cloud_tasks", "expected \"cloud_tasks\""),
 		Entry("pending at deadline", `{"status":"pending","run_id":"a"}`, "", "analysis summary timed out"),
 	)
 
@@ -435,12 +411,12 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 	})
 
 	It("accepts the base summary for a completed batch with no highlights", func() {
-		run.opts.ExpectedSummaryBackend = "redis"
+		run.opts.ExpectedSummaryBackend = "cloud_tasks"
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
 			"enabled":true, "analysis":{"run_id":"empty","status":"completed","items":[]},
 			"summary":{
 				"status":"completed","run_id":"base","stage":"base","agentic_run_id":"empty",
-				"execution_backend":"redis","result":{"overview":"done"}
+				"execution_backend":"cloud_tasks","result":{"overview":"done"}
 			}
 		}`)
 		Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(Succeed())
@@ -461,7 +437,7 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 				"analysis": json.RawMessage(analysis),
 				"summary": map[string]any{
 					"status": "completed", "run_id": "summary", "stage": stage,
-					"agentic_run_id": runID, "execution_backend": "redis",
+					"agentic_run_id": runID, "execution_backend": "cloud_tasks",
 					"result": map[string]string{"overview": "done"},
 				},
 			})
@@ -541,7 +517,7 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 		)
 
 		It("waits for the matching summary and cleanup without retaining upload details", func() {
-			run.opts.ExpectedSummaryBackend = "redis"
+			run.opts.ExpectedSummaryBackend = "cloud_tasks"
 			const completed = `{
 				"status":"completed","run_id":"a","execution_backend":"cloud_tasks",
 				"items":[{"status":"completed","result":{"evidence":"private"}}],"file_name":"private"
@@ -563,9 +539,8 @@ var _ = Describe("waitAnalysisSummary", Ordered, ContinueOnFailure, func() {
 		})
 
 		It("requires the agentic stage even when a base summary references this batch", func() {
-			run.opts.ExpectedEnrichmentBackend = "redis"
 			reply(true, `{
-				"status":"completed","run_id":"a","execution_backend":"redis","items":[{"status":"completed"}]
+				"status":"completed","run_id":"a","execution_backend":"cloud_tasks","items":[{"status":"completed"}]
 			}`, "base", "a")
 			Expect(run.waitAnalysisSummary(context.Background(), time.Second)).To(MatchError(ContainSubstring("agentic observations")))
 		})
@@ -632,17 +607,16 @@ var _ = Describe("waitHardSub", Ordered, ContinueOnFailure, func() {
 		Entry("pending at the shared deadline", `{"status":"pending","run_id":"a"}`, "hardsub timed out"),
 	)
 
-	It("requests manual hardsub and waits for the Redis run", func() {
-		run.opts.ExpectedHardSubBackend = "redis"
+	It("requests manual hardsub and waits for the matching Cloud Tasks run", func() {
 		mockTrigger("a")
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"none"}`)
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{"status":"pending","run_id":"a"}`)
 		transport.New(runTestAPI).Get(path).Reply(200).BodyString(`{
-			"status":"completed","run_id":"a","execution_backend":"redis","available":true,"enable_tts":false
+			"status":"completed","run_id":"a","execution_backend":"cloud_tasks","available":true,"enable_tts":false
 		}`)
 		Expect(run.waitHardSub(context.Background(), 3*time.Second)).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
-		Expect(run.report.HardSub.ExecutionBackend).To(Equal("redis"))
+		Expect(run.report.HardSub.ExecutionBackend).To(Equal("cloud_tasks"))
 	})
 
 	It("rejects a replaced hardsub run", func() {
@@ -716,56 +690,34 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		transport.Reset()
 	})
 
-	It("rejects invalid chunk preparation routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedPrepareChunkBackend = "cloud"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PREPARE_CHUNK_BACKEND")))
-	})
-	It("rejects invalid chunk analysis routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedChunkAnalysisBackend = "cloud_run_jobs"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_CHUNK_ANALYSIS_BACKEND")))
-	})
-	It("rejects invalid coordinate routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedCoordinateBackend = "cloud_run_jobs"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_COORDINATE_BACKEND")))
-	})
-	It("rejects Cloud Tasks as a merge backend before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedMergeBackend = "cloud_tasks"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_MERGE_BACKEND")))
-	})
-	It("rejects invalid prepare analysis routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedPrepareAnalysisBackend = "cloud"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PREPARE_ANALYSIS_BACKEND")))
-	})
-	It("rejects invalid initial video analysis routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedVideoAnalysisBackend = "cloud_run_jobs"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_VIDEO_ANALYSIS_BACKEND")))
-	})
-	It("rejects invalid Pass 2 poll routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedPass2PollBackend = "cloud_run_jobs"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PASS2_POLL_BACKEND")))
-	})
-	It("rejects invalid Pass 2 segment routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedPass2SegmentBackend = "cloud_run_jobs"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_PASS2_SEGMENT_BACKEND")))
-	})
-	It("rejects invalid finalize routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedFinalizeBackend = "cloud_run_jobs"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_FINALIZE_BACKEND")))
-	})
-	It("rejects invalid summary routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedSummaryBackend = "cloud"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_SUMMARY_BACKEND")))
-	})
+	DescribeTable("rejects invalid backend expectations before creating a run",
+		func(name string, opts RunOptions) {
+			opts.APIBase = runTestAPI + "/api/v1"
+			opts.OutputDir = filepath.Join(GinkgoT().TempDir(), "runs")
+			opts.PollInterval, opts.SensorTimeout, opts.AnalysisTimeout = time.Second, time.Second, time.Second
+			err := runReplay(context.Background(), opts, &http.Client{Transport: transport}, io.Discard)
+			Expect(err).To(MatchError(HavePrefix("LIVE_TEST_" + name + "_BACKEND must be ")))
+			Expect(transport.Requests()).To(BeEmpty())
+			_, err = os.Stat(opts.OutputDir)
+			Expect(os.IsNotExist(err)).To(BeTrue())
+		},
+		Entry("legacy chunk preparation", "PREPARE_CHUNK", RunOptions{ExpectedPrepareChunkBackend: "redis"}),
+		Entry("legacy chunk analysis", "CHUNK_ANALYSIS", RunOptions{ExpectedChunkAnalysisBackend: "redis"}),
+		Entry("legacy coordination", "COORDINATE", RunOptions{ExpectedCoordinateBackend: "redis"}),
+		Entry("legacy merge", "MERGE", RunOptions{ExpectedMergeBackend: "redis"}),
+		Entry("legacy analysis preparation", "PREPARE_ANALYSIS", RunOptions{ExpectedPrepareAnalysisBackend: "redis"}),
+		Entry("legacy initial analysis", "VIDEO_ANALYSIS", RunOptions{ExpectedVideoAnalysisBackend: "redis"}),
+		Entry("legacy poll", "PASS2_POLL", RunOptions{ExpectedPass2PollBackend: "redis"}),
+		Entry("legacy segment", "PASS2_SEGMENT", RunOptions{ExpectedPass2SegmentBackend: "redis"}),
+		Entry("legacy finalization", "FINALIZE", RunOptions{ExpectedFinalizeBackend: "redis"}),
+		Entry("legacy summary", "SUMMARY", RunOptions{ExpectedSummaryBackend: "redis"}),
+		Entry("legacy enrichment", "ENRICHMENT", RunOptions{ExpectedEnrichmentBackend: "redis"}),
+		Entry("legacy hardsub", "HARDSUB", RunOptions{ExpectedHardSubBackend: "redis"}),
+		Entry("legacy injury", "INJURY", RunOptions{ExpectedInjuryBackend: "redis"}),
+		Entry("Cloud Tasks merge", "MERGE", RunOptions{ExpectedMergeBackend: "cloud_tasks"}),
+		Entry("Cloud Run Job chunk analysis", "CHUNK_ANALYSIS", RunOptions{ExpectedChunkAnalysisBackend: "cloud_run_jobs"}),
+		Entry("unknown analysis preparation backend", "PREPARE_ANALYSIS", RunOptions{ExpectedPrepareAnalysisBackend: "cloud"}),
+	)
 	DescribeTable("rejects a different light model before any paid work", func(model string) {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
 		opts.ExpectedLightModel = model
@@ -774,20 +726,8 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		Entry("misspelled model", "gemini-4-helium"),
 		Entry("former default", "gemini-4-hydrogen"),
 	)
-	It("rejects invalid enrichment routing expectations before starting a session", func() {
+	It("requires injuries when checking the injury backend", func() {
 		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedEnrichmentBackend = "cloud"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_ENRICHMENT_BACKEND")))
-	})
-	It("rejects invalid hardsub routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedHardSubBackend = "cloud"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_HARDSUB_BACKEND")))
-	})
-	It("rejects invalid or incomplete injury routing expectations before starting a session", func() {
-		opts := runTestOptions("", &runTestClock{now: time.Now()})
-		opts.ExpectedInjuryBackend = "cloud"
-		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_INJURY_BACKEND")))
 		opts.ExpectedInjuryBackend = "cloud_tasks"
 		Expect(runReplay(context.Background(), opts, nil, io.Discard)).To(MatchError(ContainSubstring("LIVE_TEST_INJURIES")))
 	})
@@ -960,7 +900,7 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 				VideoAnalysisExecutionBackend:       checks.videoAnalysis,
 				Pass2PollExecutionBackend:           checks.pass2Poll,
 				Pass2SegmentExecutionBackend:        checks.pass2Segment,
-				FinalizeExecutionBackend:             checks.finalize,
+				FinalizeExecutionBackend:            checks.finalize,
 			})))
 		}
 		if checks.hardSub == "" {
@@ -1049,15 +989,9 @@ var _ = Describe("runReplay", Ordered, ContinueOnFailure, func() {
 		Entry("checking Cloud Tasks prepare analysis independently", replayChecks{prepareAnalysis: "cloud_tasks"}),
 		Entry("checking Cloud Run Job prepare analysis independently", replayChecks{prepareAnalysis: "cloud_run_jobs"}),
 		Entry("checking Cloud Tasks initial video analysis independently", replayChecks{videoAnalysis: "cloud_tasks"}),
-		Entry("checking Redis initial analysis with Cloud Tasks polling", replayChecks{videoAnalysis: "redis", pass2Poll: "cloud_tasks"}),
 		Entry("checking Cloud Tasks polling independently", replayChecks{pass2Poll: "cloud_tasks"}),
 		Entry("checking Cloud Tasks segments without polling", replayChecks{pass2Segment: "cloud_tasks"}),
-		Entry("checking Redis segments after Cloud Tasks polling", replayChecks{pass2Poll: "cloud_tasks", pass2Segment: "redis"}),
 		Entry("checking Cloud Tasks finalization independently", replayChecks{finalize: "cloud_tasks"}),
-		Entry("checking a Redis finalizer after Cloud Tasks polling", replayChecks{pass2Poll: "cloud_tasks", finalize: "redis"}),
-		Entry("checking a Redis merge and poll after Cloud Tasks preparation", replayChecks{
-			prepareChunk: "cloud_tasks", merge: "redis", pass2Poll: "redis",
-		}),
 		Entry("checking Helium usage with all media routing options", replayChecks{
 			hardSub: "cloud_tasks", injury: "cloud_tasks", lightModel: "gemini-helium", prepareChunk: "cloud_tasks", chunkAnalysis: "cloud_tasks",
 			coordinate: "cloud_tasks", merge: "cloud_run_jobs", prepareAnalysis: "cloud_tasks", videoAnalysis: "cloud_tasks", pass2Poll: "cloud_tasks", pass2Segment: "cloud_tasks", finalize: "cloud_tasks",

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -35,7 +34,6 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 	)
 	ctx := context.Background()
 	var w *Worker
-	var redis *asynq.Client
 	var transport *testhelpers.MockTransport
 	var run db.RecordingMediaRun
 	var chunk db.RecordingChunk
@@ -45,34 +43,29 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		GinkgoHelper()
 		service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: rt}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(redis, service, CloudTasksConfig{
-			EnabledTypes:           types,
-			ChunkAnalysisQueuePath: queuePath,
-			TargetURL:              "https://worker.run.app/tasks",
+		w.QueueClient = NewCloudTasksClient(service, CloudTasksConfig{
+			EnabledTypes: types,
+			QueuePaths:   map[string]string{TypeChunkAnalysisWithSession: queuePath, TypeCoordinateRecordingMedia: "projects/test/locations/as/queues/media-coordinate"},
+			TargetURL:    "https://worker.run.app/tasks",
 		})
 	}
 
 	BeforeAll(func() {
-		redis = testhelpers.NewQueueClient()
 		transport = testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClient(bucket, transport)
 		Expect(err).NotTo(HaveOccurred())
 		w = &Worker{
-			DB:             ensureWorkerTestDB(),
-			QueueInspector: testhelpers.NewQueueInspector(),
-			StorageClient:  storage,
-			BucketName:     bucket,
-			GeminiClient:   newTestGeminiClient(transport),
-			MediaRunner:    media.NewRunner(true, zap.NewNop()),
-			logger:         zap.NewNop(),
+			DB:            ensureWorkerTestDB(),
+			StorageClient: storage,
+			BucketName:    bucket,
+			GeminiClient:  newTestGeminiClient(transport),
+			MediaRunner:   media.NewRunner(true, zap.NewNop()),
+			logger:        zap.NewNop(),
 		}
-		DeferCleanup(redis.Close)
-		DeferCleanup(w.QueueInspector.Close)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(w.DB)
-		testhelpers.FlushRedis()
 		transport.Reset()
 		route(transport, TypeChunkAnalysisWithSession)
 		run = testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
@@ -83,24 +76,16 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		})
 		object := fmt.Sprintf("videos/%d/%s/chunk_001.mp4", run.ProfileID, run.SessionID)
 		uri := "gs://" + bucket + "/" + object
-		task, err := NewChunkAnalysisWithSessionTask(run.SessionID, uri, run.ProfileID, 0, 10, 115, 0.8)
-		Expect(err).NotTo(HaveOccurred())
+		payload := VideoAnalysisWithSessionPayload{SessionID: run.SessionID, ProfileID: run.ProfileID, FilePath: uri, EndSecs: 10, HeartRateBPM: 115, WorkoutConfidence: 0.8}
 		chunk = testhelpers.CreateRecordingChunk(w.DB, &db.RecordingChunk{
 			RunID: run.ID, SourceURI: uri, SourceObject: object, SourceGeneration: 77,
-			AIUseCloudTasks: true, AIDispatchVersion: 3, AIType: task.Type(), AIPayload: db.JSONDocument(task.Payload()),
+			AIUseCloudTasks: true, AIDispatchVersion: 3, AIType: TypeChunkAnalysisWithSession, AIPayload: recordingJSON(payload),
 		})
 		downloadPath = fmt.Sprintf("/%s/%s?generation=%d", bucket, object, chunk.SourceGeneration)
 	})
 
 	AfterEach(func() {
 		Expect(transport.Verify()).To(Succeed())
-		if chunk.AIUseCloudTasks {
-			pending, err := w.QueueInspector.ListPendingTasks("default")
-			if !errors.Is(err, asynq.ErrQueueNotFound) {
-				Expect(err).NotTo(HaveOccurred())
-				Expect(pending).To(BeEmpty())
-			}
-		}
 	})
 
 	load := func() db.RecordingChunk {
@@ -319,7 +304,7 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Expect(w.DB.Model(&chunk).UpdateColumns(map[string]any{
 			"ai_dispatched": false, "ai_dispatch_version": chunk.AIDispatchVersion + 1,
 		}).Error).To(Succeed())
-		terminal, failed, err := w.recordingChunkAITerminal(ctx, run, VideoAnalysisPayload{MergeRequestedAt: time.Now().Add(-time.Hour)})
+		terminal, failed, err := w.recordingChunkAITerminal(ctx, run)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(terminal).To(BeFalse())
 		Expect(failed).To(BeFalse())
@@ -356,14 +341,6 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Expect(w.DB.Model(&chunk).UpdateColumn("ai_execution_backend", "cloud_tasks").Error).To(Succeed())
 		post(envelope, "1")
 		Expect(load().AICheckAt).To(Equal(expires))
-		Expect(results()).To(BeEmpty())
-		Expect(transport.Requests()).To(HaveLen(1))
-	})
-
-	It("ignores Redis deliveries for a Cloud Tasks reservation", func() {
-		envelope := dispatch()
-		Expect(w.HandleChunkAnalysisWithSessionTask(ctx, asynq.NewTask(envelope.Type, envelope.Payload))).To(Succeed())
-		Expect(load().AIExecutionBackend).To(BeEmpty())
 		Expect(results()).To(BeEmpty())
 		Expect(transport.Requests()).To(HaveLen(1))
 	})
@@ -422,7 +399,7 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Expect(after1.AIExecutionBackend).To(BeEmpty())
 		Expect(after1.AIDispatched).To(BeTrue())
 		Expect(after1.AICheckAt).NotTo(BeNil())
-		terminal, cloudFailed, err := w.recordingChunkAITerminal(ctx, run, VideoAnalysisPayload{MergeRequestedAt: time.Now().Add(-time.Hour)})
+		terminal, cloudFailed, err := w.recordingChunkAITerminal(ctx, run)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(terminal).To(BeFalse())
 		Expect(cloudFailed).To(BeFalse())
@@ -457,7 +434,7 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 	It("marks the chunk FAILED and wakes the coordinator after exhausting 3 transient attempts", func() {
 		env := dispatch()
 		// Transition after dispatch so the initial kick cannot pre-enqueue the coordinator.
-		Expect(w.DB.Model(&run).Update("state", "READY_FOR_ANALYSIS").Error).To(Succeed())
+		Expect(w.DB.Model(&run).Updates(map[string]any{"state": "READY_FOR_ANALYSIS", "coordinate_use_cloud_tasks": true}).Error).To(Succeed())
 		for attempt := 1; attempt <= 2; attempt++ {
 			nextVersion := chunk.AIDispatchVersion + int64(attempt)
 			mockGemini503()
@@ -466,11 +443,8 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 			env, _ = decodeRetry(nextVersion)
 		}
 		// Coordinator kicks only for the final terminal attempt.
-		pendingBefore, err := w.QueueInspector.ListPendingTasks("default")
-		if !errors.Is(err, asynq.ErrQueueNotFound) {
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pendingBefore).To(BeEmpty())
-		}
+		Expect(testhelpers.CloudTaskRequests(transport)).NotTo(ContainElement(HaveField("Type", TypeCoordinateRecordingMedia)))
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/projects/test/locations/as/queues/media-coordinate/tasks").Reply(http.StatusOK).BodyString("{}")
 
 		mockGemini503()
 		post(env, "0")
@@ -483,11 +457,9 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Expect(final.AIDispatchVersion).To(Equal(chunk.AIDispatchVersion + 2))
 		Expect(final.AICheckAt).To(BeNil())
 
-		tasks, err := w.QueueInspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(tasks).To(HaveLen(1))
-		Expect(tasks[0].Type).To(Equal(TypeCoordinateRecordingMedia))
-		Expect(w.QueueInspector.DeleteTask("default", tasks[0].ID)).To(Succeed())
+		tasks := testhelpers.CloudTaskRequests(transport)
+		Expect(tasks).To(HaveLen(4))
+		Expect(tasks[3].Type).To(Equal(TypeCoordinateRecordingMedia))
 	})
 
 	It("retries a transient observation lookup before calling the model", func() {
@@ -553,22 +525,21 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 	DescribeTable("kicks the recording coordinator immediately after a post-merge Cloud chunk finishes", func(succeed bool) {
 		envelope := dispatch()
 		// Transition after dispatch so the initial kick cannot pre-enqueue the coordinator.
-		Expect(w.DB.Model(&run).Update("state", "READY_FOR_ANALYSIS").Error).To(Succeed())
+		Expect(w.DB.Model(&run).Updates(map[string]any{"state": "READY_FOR_ANALYSIS", "coordinate_use_cloud_tasks": true}).Error).To(Succeed())
+		transport.New("https://cloudtasks.googleapis.com").Post("/v2/projects/test/locations/as/queues/media-coordinate/tasks").Reply(http.StatusOK).BodyString("{}")
 		if succeed {
 			mockAnalysis()
 		} else {
 			transport.New(testhelpers.GCSBaseURL).Get(downloadPath).Reply(http.StatusNotFound).BodyString("not found")
 		}
 		post(envelope, "0")
-		tasks, err := w.QueueInspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(tasks).To(HaveLen(1))
-		Expect(tasks[0].Type).To(Equal(TypeCoordinateRecordingMedia))
-		var coord recordingMediaTask
-		Expect(json.Unmarshal(tasks[0].Payload, &coord)).To(Succeed())
+		tasks := testhelpers.CloudTaskRequests(transport)
+		Expect(tasks).To(HaveLen(2))
+		Expect(tasks[1].Type).To(Equal(TypeCoordinateRecordingMedia))
+		var coord recordingCoordinateTask
+		Expect(json.Unmarshal(tasks[1].Payload, &coord)).To(Succeed())
 		Expect(coord.RunID).To(Equal(run.ID))
 		Expect(coord.DispatchVersion).To(Equal(run.DispatchVersion))
-		Expect(w.QueueInspector.DeleteTask("default", tasks[0].ID)).To(Succeed())
 		if !succeed {
 			Expect(loadSummary().Unassessed).To(ContainElement(HaveField("Reason", "analysis_incomplete")))
 		}
@@ -577,44 +548,15 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 		Entry("on failure", false),
 	)
 
-	It("rejects a Redis delivery that arrives after its parent retired", func() {
-		Expect(w.DB.Model(&chunk).Update("ai_use_cloud_tasks", false).Error).To(Succeed())
-		Expect(w.DB.Model(&db.RecordingMediaRun{}).Where("id = ?", chunk.RunID).
-			Updates(map[string]any{"state": "FAILED", "failed_stage": "redis"}).Error).To(Succeed())
-		payload, err := recordingChunkInput(chunk)
-		Expect(err).NotTo(HaveOccurred())
-		task := asynq.NewTask(TypeChunkAnalysisWithSession, recordingJSON(payload))
-		Expect(w.HandleChunkAnalysisWithSessionTask(ctx, task)).To(Succeed())
-		Expect(load().AIExecutionBackend).To(BeEmpty())
-		Expect(results()).To(BeEmpty())
-		Expect(transport.Requests()).To(BeEmpty())
-	})
-
-	It("keeps a Redis-owned chunk on Asynq after cloud routing is enabled", func() {
+	It("does not dispatch or accept an HTTP delivery for a Redis-owned chunk", func() {
 		chunk.AIUseCloudTasks = false
 		Expect(w.DB.Model(&chunk).Update("ai_use_cloud_tasks", false).Error).To(Succeed())
 		kick()
-		tasks, err := w.QueueInspector.ListPendingTasks("default")
+		payload, err := recordingChunkInput(chunk)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(tasks).To(HaveLen(1))
-		task := tasks[0]
-		Expect(task.Type).To(Equal(TypeChunkAnalysisWithSession))
-		Expect(w.QueueInspector.DeleteTask("default", task.ID)).To(Succeed())
-		var payload VideoAnalysisWithSessionPayload
-		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
-		payload.MediaDispatchVersion = chunk.AIDispatchVersion
-		post(CloudTasksTaskEnvelope{Type: task.Type, Payload: json.RawMessage(recordingJSON(payload))}, "0")
+		post(CloudTasksTaskEnvelope{Type: TypeChunkAnalysisWithSession, Payload: json.RawMessage(recordingJSON(payload))}, "0")
 		Expect(load().AIExecutionBackend).To(BeEmpty())
 		Expect(transport.Requests()).To(BeEmpty())
-		// Simulate rollback after Asynq accepted the task with its retained ID.
-		Expect(w.DB.Model(&chunk).UpdateColumn("ai_dispatched", false).Error).To(Succeed())
-		mockAnalysis()
-		Expect(w.HandleChunkAnalysisWithSessionTask(ctx, asynq.NewTask(task.Type, task.Payload))).To(Succeed())
-		Expect(load().AIDispatched).To(BeTrue())
-		Expect(load().AIExecutionBackend).To(Equal("redis"))
-		rows := results()
-		Expect(rows).To(HaveLen(1))
-		Expect(rows[0].Status).To(Equal("COMPLETED"))
 	})
 
 	It("retries blank Gemini output and completes on the second attempt", func() {
@@ -866,13 +808,9 @@ var _ = Describe("recording chunk AI Cloud Tasks", Ordered, ContinueOnFailure, f
 			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: 21, PresetVersion: RecordingAnalysisPreset, State: "FAILED",
 		})
 
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		kick()
-		pending, err := w.QueueInspector.ListPendingTasks("default")
-		if !errors.Is(err, asynq.ErrQueueNotFound) {
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
-		}
+		Expect(testhelpers.CloudTaskRequests(transport)).To(BeEmpty())
 
 		// Once analysis preparation becomes READY, coordinator surfaces failed_stage=chunk_analysis.
 		Expect(w.DB.Model(&run).Updates(map[string]any{"state": "READY_FOR_ANALYSIS", "failed_stage": ""}).Error).To(Succeed())

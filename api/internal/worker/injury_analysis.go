@@ -4,16 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/hibiken/asynq"
-	"github.com/wod-strategist/api/internal/db"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
 	"go.uber.org/zap"
-	"gorm.io/gorm"
 )
 
 const InjuryAnalysisPrompt = `
@@ -48,83 +44,6 @@ type InjuryAnalysisPayload struct {
 	GeminiFileURI  string `json:"gemini_file_uri,omitempty"`
 	GeminiFileName string `json:"gemini_file_name,omitempty"`
 	GeminiMIMEType string `json:"gemini_mime_type,omitempty"`
-}
-
-func NewInjuryAnalysisTask(sessionID, filePath string, injuries []string, profileID uint, focusTimestamps string) (*asynq.Task, error) {
-	payload := InjuryAnalysisPayload{
-		SessionID:       sessionID,
-		FilePath:        filePath,
-		Injuries:        injuries,
-		ProfileID:       profileID,
-		FocusTimestamps: focusTimestamps,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return asynq.NewTask(TypeInjuryAnalysis, data), nil
-}
-
-func (w *Worker) handleInjuryAnalysisTask(ctx context.Context, t *asynq.Task) error {
-	var p InjuryAnalysisPayload
-	if err := json.Unmarshal(t.Payload(), &p); err != nil {
-		return fmt.Errorf("json.Unmarshal failed: %v: %w", err, asynq.SkipRetry)
-	}
-
-	retryCount := getRetryCount(ctx)
-
-	w.logger.Info("Processing injury analysis",
-		zap.String("session_id", p.SessionID),
-		zap.String("file_path", p.FilePath),
-		zap.Strings("injuries", p.Injuries),
-		zap.String("focus_timestamps", p.FocusTimestamps),
-		zap.Int("retry_count", int(retryCount)))
-
-	if retryCount > injuryRedisMaxRetry {
-		w.logger.Error("Max retries reached. Skipping injury analysis.")
-		return asynq.SkipRetry
-	}
-
-	if !strings.HasPrefix(p.FilePath, "gs://") {
-		w.logger.Error("Invalid file path: must be a GCS URI", zap.String("file_path", p.FilePath))
-		return fmt.Errorf("invalid file path: %w", asynq.SkipRetry)
-	}
-
-	// Upload to Gemini Files API when no file URI was passed from Pass 1/2.
-	if p.GeminiFileURI == "" {
-		localFilePath, err := createTempFile("injury", ".mp4")
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if remErr := os.Remove(localFilePath); remErr != nil {
-				w.logger.Error("Failed to remove temp file", zap.Error(remErr))
-			}
-		}()
-
-		w.logger.Info("Downloading file from GCS for injury analysis", zap.String("uri", p.FilePath), zap.String("dest", localFilePath))
-		if err := w.StorageClient.DownloadFile(ctx, p.FilePath, localFilePath); err != nil {
-			return fmt.Errorf("failed to download file from GCS: %w", err)
-		}
-
-		upload, upErr := w.GeminiClient.UploadVideo(ctx, localFilePath)
-		if upload != nil && upload.FileName != "" {
-			defer func(fileName string) {
-				if delErr := w.GeminiClient.DeleteFile(context.WithoutCancel(ctx), fileName); delErr != nil {
-					w.logger.Error("Failed to delete file from Gemini", zap.Error(delErr))
-				}
-			}(upload.FileName)
-		}
-		if upErr != nil {
-			return fmt.Errorf("failed to upload video for injury analysis: %w", upErr)
-		}
-		p.GeminiFileURI = upload.FileURI
-		p.GeminiFileName = upload.FileName
-		p.GeminiMIMEType = upload.MIMEType
-	}
-
-	return w.handleInjuryAnalysisWithFile(ctx, p)
 }
 
 // generateInjuryOutput analyzes merged/capped focus timestamp segments using AnalyzeSegment.
@@ -162,56 +81,6 @@ func (w *Worker) generateInjuryOutput(ctx context.Context, p InjuryAnalysisPaylo
 	}
 
 	return w.runInjuryVariant(ctx, p, prompt, "optimized", optIntervals, skippedCalls)
-}
-
-// handleInjuryAnalysisWithFile analyzes merged/capped focus timestamp segments using AnalyzeSegment.
-func (w *Worker) handleInjuryAnalysisWithFile(ctx context.Context, p InjuryAnalysisPayload) error {
-	mainOutput := w.generateInjuryOutput(ctx, p)
-	if mainOutput == "" {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		w.logger.Warn("Injury analysis returned empty. Retrying...")
-		return fmt.Errorf("injury analysis failed")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// Persist — append to existing result if present
-	var existing db.AnalysisResult
-	if findErr := w.DB.Where("session_id = ? AND analysis_type = ?", p.SessionID, db.AnalysisTypeWOD).First(&existing).Error; findErr == nil {
-		newInjuryOutput := mainOutput
-		if existing.InjuryOutput != "" {
-			// Prevent duplicate appends if this is a retry/redelivery
-			if !strings.Contains(existing.InjuryOutput, mainOutput) {
-				newInjuryOutput = existing.InjuryOutput + "\n\n---\n\n" + mainOutput
-			} else {
-				newInjuryOutput = existing.InjuryOutput
-			}
-		}
-		if err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error {
-			return tx.Model(&existing).Updates(map[string]any{"injury_output": newInjuryOutput}).Error
-		}); err != nil {
-			return fmt.Errorf("failed to update existing injury result: %w", err)
-		}
-	} else {
-		result := &db.AnalysisResult{
-			SessionID:    p.SessionID,
-			AnalysisType: db.AnalysisTypeInjurySupplement,
-			Status:       "COMPLETED",
-			Output:       mainOutput,
-		}
-		result.ProfileID = p.ProfileID
-		if err := w.withSessionPublication(ctx, p.ProfileID, p.SessionID, func(tx *gorm.DB) error { return tx.Create(result).Error }); err != nil {
-			return fmt.Errorf("failed to create standalone injury result: %w", err)
-		}
-	}
-
-	w.logger.Info("Injury analysis with file completed",
-		zap.String("session_id", p.SessionID),
-		zap.String("file_name", p.GeminiFileName))
-	return nil
 }
 
 // runInjuryVariant analyzes the given intervals and returns concatenated output.

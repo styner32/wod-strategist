@@ -12,8 +12,8 @@
 - Migration `000061` adds `analysis_results.automatic_processing_cancelled_at` and `profiles.workout_history_revision` and extends relevant status constraints with `CANCELLED`. The profile revision is read-only in GORM structs: use a table-level update so profile-edit `Save` cannot overwrite it.
 - Archive locks **profile before analysis**, rejects the request with `409 Conflict` (`error_code: "SESSION_PROCESSING_ACTIVE"`) when any original, sensor (`PENDING`/`RUNNING`), chunk, highlight, manual reanalysis/review, activity-review (`queued`/`running`), or enrichment (`pending`/`preparing`/`running`) work for that session is still active, and otherwise sets `archived_at` plus the durable `automatic_processing_cancelled_at` stop marker (retiring idle `UPLOADING` sensor slots, `stale` enrichments, and `provisional` activity review states). Completed outputs are retained. Restore clears only `archived_at`; it never clears the stop marker or schedules analysis. Repeated mutations are idempotent.
 - All original worker entry points and API ingestion/fan-out check the stop marker synchronously without background worker polling goroutines. `db.WithSessionAutomaticWork` locks profile then parent before publishing results or enqueueing; late saves, retries and recovery must use the same fence, including `WithoutCancel` writes.
-- Upload completion, chunk completion and merge requests persist movement/WOD/appearance metadata inside that same processing fence and transaction as task enqueue. A rejected or failed enqueue must leave source metadata unchanged. Original workers acquire the same fence before reading source data, so an early Redis delivery waits for the ingress transaction to commit.
-- Metadata-bearing acceptance checks request cancellation before entry, then uses a detached context bounded by `sessionUploadAcceptanceTimeout` (15 seconds), including metadata helpers and SQL commit. A caller disconnect after Redis accepts the task cannot cancel that commit. Redis acceptance and SQL commit are still separate systems: a DB commit failure or acceptance timeout after successful enqueue requires reconciliation; this is not an outbox or a distributed atomicity guarantee.
+- Recording v1 chunk and merge requests commit metadata and durable work reservations under the session fence. Dispatch to Cloud Tasks follows the commit. The scheduled recovery sweep reconciles pending reservations if dispatch fails.
+- Acceptance checks request cancellation before entering the transaction. A detached context bounds the database work to 15 seconds. Legacy upload requests receive a paused response.
 - New explicit manual runs after restore use their own run IDs; canceled old IDs are terminal. Session candidate apply uses `PrepareManualEnrichmentOutbox`, while original completion uses `PrepareEnrichmentOutbox`. Recovery must not create another run from `interrupted` state. Provider cleanup and billed usage still run after cancellation.
 - Migration also retires old archived work, so its first restore cannot resurrect pre-feature manual or enrichment tasks. Unknown legacy personal calibrations on profiles with archived records are conservatively invalidated; frozen session snapshots survive.
 
@@ -45,7 +45,7 @@ The development-only video comparison query also excludes archived source analys
 
 ## Validation and release
 
-- Run DB/Redis suites serially against an isolated test database (suffix `_test`) and Redis DB 15. Relevant specs include `history/:id/archive`, `history/:id/unarchive`, `sessions/archive-states`, `Archived session processing fence`, `archive calibration`, and `automatic processing publication fence`.
+- Run DB suites serially against an isolated PostgreSQL database with the `_test` suffix. Relevant specs include `history/:id/archive`, `history/:id/unarchive`, `sessions/archive-states`, `Archived session processing fence`, `archive calibration`, and `automatic processing publication fence`.
 - Apply migration before new API/workers, fully replace old workers before enabling clients. Do not run a mixed old/new worker fleet while relying on cancellation guarantees. Web archive stops server processing; it does not remotely stop the phone camera. Already accepted provider requests may still incur usage, but late results cannot publish.
 
 ### Validation record (2026-10-29)
@@ -58,7 +58,7 @@ The development-only video comparison query also excludes archived source analys
 - Review follow-up: 99 controller and 131 worker specs passed against isolated PostgreSQL/Redis, including 12 ingress acceptance/race/error regressions and two worker entry-fence regressions. Mobile: 15 suites / 205 tests passed, covering failed/accepted original capture provenance, OCR invalidation and stale responses, and storage-size units; TypeScript checking passed. These checks do not establish distributed Redis/SQL atomicity or physical-device camera behavior.
 - Empty-workout launch follow-up (2026-10-30): 15 mobile suites / 217 tests, TypeScript checking and `git diff --check` passed. Recorder tests run the real `validateRecordingSetup` for empty/string/array and movement-only launches, with malformed/foreign/archived sources still blocked. Applying the previous HEAD validator in a temporary test overlay reproduced zero native start calls for an empty draft; the current validator reaches camera start. No production data, archive state, queue work, migrations or deployment were changed during this validation; physical-device acceptance remains unverified.
 
-Commands from the repository root (DB/Redis environment must target isolated test services):
+Commands from the repository root (use an isolated PostgreSQL test database):
 
 ```sh
 cd api

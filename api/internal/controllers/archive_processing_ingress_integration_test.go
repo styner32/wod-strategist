@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,10 +15,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/redis/go-redis/v9"
 	"github.com/wod-strategist/api/internal/controllers"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/testhelpers"
@@ -37,12 +34,12 @@ type archiveIngressFixture struct {
 	owner     db.User
 	analysis  db.AnalysisResult
 	transport *testhelpers.MockTransport
+	tasks     *testhelpers.MockTransport
 }
 
 func newArchiveIngressFixture() archiveIngressFixture {
 	ensureTestDB()
 	testhelpers.CleanupDB(dbConn)
-	testhelpers.FlushRedis()
 	profile := testhelpers.CreateProfile(dbConn, &db.Profile{})
 	var owner db.User
 	Expect(dbConn.First(&owner, profile.UserID).Error).To(Succeed())
@@ -57,13 +54,13 @@ func newArchiveIngressFixture() archiveIngressFixture {
 	})
 	_, progress := progressFixture("archive-ingress-progress")
 	analysis := testhelpers.CreateAnalysisResult(dbConn, &db.AnalysisResult{SessionID: archiveIngressSessionID, ProfileID: profile.ID, Status: "COMPLETED", Output: "preserved original analysis", WorkoutProgress: progress, SensorVersion: 1, SensorState: db.SensorStateUploading, SensorProcessing: db.JSONDocument(processing)})
-	queue := testhelpers.NewQueueClient()
-	DeferCleanup(queue.Close)
+	tasks := testhelpers.NewTaskTransport()
+	queue := newControllerQueue(tasks)
 	transport := testhelpers.NewMockTransport()
 	storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 	Expect(err).NotTo(HaveOccurred())
 	router := newTestRouterWithAuthService(controllers.Config{QueueClient: queue, StorageClient: storage, BucketName: "test-bucket", EnableChunkReanalysis: true, EnableSessionReanalysis: true, EnableAgenticHighlights: true})
-	return archiveIngressFixture{router: router, profile: profile, owner: owner, analysis: analysis, transport: transport}
+	return archiveIngressFixture{router: router, profile: profile, owner: owner, analysis: analysis, transport: transport, tasks: tasks}
 }
 
 func (f archiveIngressFixture) post(path string, body any) *httptest.ResponseRecorder {
@@ -90,13 +87,7 @@ func (f archiveIngressFixture) originalBody() map[string]any {
 }
 func (f archiveIngressFixture) expectNoWork() {
 	Expect(f.transport.Requests()).To(BeEmpty())
-	queues, err := inspector.Queues()
-	Expect(err).NotTo(HaveOccurred())
-	for _, name := range queues {
-		info, err := inspector.GetQueueInfo(name)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(info.Pending+info.Active+info.Scheduled+info.Retry).To(BeZero(), name)
-	}
+	Expect(f.tasks.Requests()).To(BeEmpty())
 	var current db.AnalysisResult
 	Expect(dbConn.First(&current, f.analysis.ID).Error).To(Succeed())
 	Expect(current.Output).To(Equal("preserved original analysis"))
@@ -109,144 +100,9 @@ func (f archiveIngressFixture) expectNoWork() {
 	Expect(appearances).To(BeZero())
 }
 
-func expectArchiveWinningMetadataRace(route string) {
-	f := newArchiveIngressFixture()
-	entered, release := make(chan struct{}), make(chan struct{})
-	var paused atomic.Bool
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	defer unblock()
-	// Pause after the non-locking ingress check has observed the active row.
-	// Archive can then win before this request acquires the publication fence.
-	const callbackName = "test:archive_ingress_state_read"
-	Expect(dbConn.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
-		if _, ok := tx.Statement.Dest.(*db.AnalysisResult); ok && strings.Contains(tx.Statement.SQL.String(), "automatic_processing_cancelled_at") && paused.CompareAndSwap(false, true) {
-			close(entered)
-			<-release
-		}
-	})).To(Succeed())
-	defer dbConn.Callback().Query().Remove(callbackName)
-	body, err := json.Marshal(f.originalBody())
-	Expect(err).NotTo(HaveOccurred())
-	response := httptest.NewRecorder()
-	request := newAuthorizedJSONRequest(http.MethodPost, route, string(body), &f.owner)
-	done := make(chan struct{})
-	go func() {
-		defer GinkgoRecover()
-		defer close(done)
-		f.router.ServeHTTP(response, request)
-	}()
-	DeferCleanup(func() { unblock(); Eventually(done, 5*time.Second).Should(BeClosed()) })
-	Eventually(entered, 5*time.Second).Should(BeClosed())
-	f.archive()
-	unblock()
-	Eventually(done, 5*time.Second).Should(BeClosed())
-	Expect(response.Code).To(Equal(http.StatusConflict), response.Body.String())
-	Expect(decodeMapBody(response)["error_code"]).To(Equal("SESSION_PROCESSING_CANCELLED"))
-	f.expectNoWork()
-}
-
-func expectIngressMetadataRollbackOnQueueFailure(route string) {
-	f := newArchiveIngressFixture()
-	queue := newBrokenQueueClient()
-	DeferCleanup(queue.Close)
-	f.router = newTestRouter(controllers.Config{QueueClient: queue})
-	response := f.post(route, f.originalBody())
-	Expect(response.Code).To(Equal(http.StatusInternalServerError), response.Body.String())
-	f.expectNoWork()
-}
-
-func expectAcceptedIngressMetadataAndTask(route, taskType string) {
-	f := newArchiveIngressFixture()
-	body := f.originalBody()
-	// Redis retains uniqueness keys longer than SQL fixtures; keep independent
-	// acceptance examples distinct even when this suite is rerun immediately.
-	plan := "accepted plan " + uuid.NewString()
-	body["wod_description"] = plan
-	response := f.post(route, body)
-	expectIngressMetadataAndTask(f, response, taskType, plan)
-}
-
-// Observe the real Redis transport so cancellation occurs after acceptance and
-// before the controller's SQL transaction can commit.
-type archiveIngressCancelHook struct {
-	cancel context.CancelFunc
-	fired  atomic.Bool
-}
-
-func (h *archiveIngressCancelHook) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (h *archiveIngressCancelHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
-}
-func (h *archiveIngressCancelHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
-	return func(ctx context.Context, command redis.Cmder) error {
-		err := next(ctx, command)
-		if err == nil && (command.Name() == "eval" || command.Name() == "evalsha") && h.fired.CompareAndSwap(false, true) {
-			h.cancel()
-		}
-		return err
-	}
-}
-
-func expectIngressMetadataCommitAfterDisconnect(route, taskType string) {
-	f := newArchiveIngressFixture()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	hook := &archiveIngressCancelHook{cancel: cancel}
-	address := os.Getenv("TEST_REDIS_URL")
-	if address == "" {
-		address = os.Getenv("REDIS_URL")
-	}
-	if address == "" {
-		port := os.Getenv("REDIS_PORT")
-		if port == "" {
-			port = "6379"
-		}
-		address = "localhost:" + port
-	}
-	redisClient := redis.NewClient(&redis.Options{Addr: address, DB: 15})
-	DeferCleanup(redisClient.Close)
-	redisClient.AddHook(hook)
-	f.router = newTestRouter(controllers.Config{QueueClient: asynq.NewClientFromRedisClient(redisClient)})
-	payload := f.originalBody()
-	plan := "accepted plan " + uuid.NewString()
-	payload["wod_description"] = plan
-	body, err := json.Marshal(payload)
-	Expect(err).NotTo(HaveOccurred())
-	request := newAuthorizedJSONRequest(http.MethodPost, route, string(body), &f.owner).WithContext(ctx)
-	response := httptest.NewRecorder()
-	f.router.ServeHTTP(response, request)
-	Expect(hook.fired.Load()).To(BeTrue())
-	Expect(ctx.Err()).To(MatchError(context.Canceled))
-	expectIngressMetadataAndTask(f, response, taskType, plan)
-}
-
-func expectIngressMetadataAndTask(f archiveIngressFixture, response *httptest.ResponseRecorder, taskType, plan string) {
-	Expect(response.Code).To(Equal(http.StatusAccepted), response.Body.String())
-	var session db.Session
-	Expect(dbConn.Where("session_id = ?", archiveIngressSessionID).First(&session).Error).To(Succeed())
-	Expect(session.WODDescription).To(Equal(plan))
-	Expect(string(session.MovementHints)).To(MatchJSON(`["Air Squat"]`))
-	var appearance db.SessionAppearanceHint
-	Expect(dbConn.Where("session_id = ?", archiveIngressSessionID).First(&appearance).Error).To(Succeed())
-	Expect(string(appearance.Hints)).To(MatchJSON(`{"appearance":"must not replace session appearance"}`))
-	tasks, err := inspector.ListPendingTasks("default")
-	Expect(err).NotTo(HaveOccurred())
-	Expect(tasks).To(HaveLen(1))
-	Expect(tasks[0].Type).To(Equal(taskType))
-	var payload worker.VideoAnalysisPayload
-	Expect(json.Unmarshal(tasks[0].Payload, &payload)).To(Succeed())
-	Expect(payload.SessionID).To(Equal(archiveIngressSessionID))
-	Expect(payload.ProfileID).To(Equal(f.profile.ID))
-	Expect(payload.Movements).To(Equal([]string{"Air Squat"}))
-	Expect(payload.WODDescription).To(Equal(session.WODDescription))
-	Expect(f.transport.Requests()).To(BeEmpty())
-}
-
 func newFreshRecordingIngressFixture() archiveIngressFixture {
 	ensureTestDB()
 	testhelpers.CleanupDB(dbConn)
-	testhelpers.FlushRedis()
 	profile := testhelpers.CreateProfile(dbConn, &db.Profile{})
 	var owner db.User
 	Expect(dbConn.First(&owner, profile.UserID).Error).To(Succeed())
@@ -257,8 +113,8 @@ func newFreshRecordingIngressFixture() archiveIngressFixture {
 		WorkoutType:    "wod",
 		WODDescription: "preserved original plan",
 	})
-	queue := testhelpers.NewQueueClient()
-	DeferCleanup(queue.Close)
+	tasks := testhelpers.NewTaskTransport()
+	queue := newControllerQueue(tasks)
 	transport := testhelpers.NewMockTransport()
 	storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 	Expect(err).NotTo(HaveOccurred())
@@ -270,7 +126,7 @@ func newFreshRecordingIngressFixture() archiveIngressFixture {
 		EnableSessionReanalysis: true,
 		EnableAgenticHighlights: true,
 	})
-	return archiveIngressFixture{router: router, profile: profile, owner: owner, transport: transport}
+	return archiveIngressFixture{router: router, profile: profile, owner: owner, transport: transport, tasks: tasks}
 }
 
 func mockFreshRecordingChunkUpload(f archiveIngressFixture) string {
@@ -293,19 +149,15 @@ func expectRecordingChunkMetadataAndTasks(f archiveIngressFixture, response *htt
 	Expect(dbConn.Where("session_id = ?", archiveIngressSessionID).First(&appearance).Error).To(Succeed())
 	Expect(string(appearance.Hints)).To(MatchJSON(`{"appearance":"must not replace session appearance"}`))
 
-	defaultTasks, err := inspector.ListPendingTasks("default")
-	Expect(err).NotTo(HaveOccurred())
-	Expect(defaultTasks).To(HaveLen(1))
-	Expect(defaultTasks[0].Type).To(Equal(worker.TypeChunkAnalysisWithSession))
+	tasks := testhelpers.CloudTaskRequests(f.tasks)
+	Expect(tasks).To(HaveLen(2))
+	Expect(tasks[0].Type).To(Equal(worker.TypeChunkAnalysisWithSession))
+	Expect(tasks[1].Type).To(Equal(worker.TypePrepareRecordingChunk))
 	var payload worker.VideoAnalysisWithSessionPayload
-	Expect(json.Unmarshal(defaultTasks[0].Payload, &payload)).To(Succeed())
+	Expect(json.Unmarshal(tasks[0].Payload, &payload)).To(Succeed())
 	Expect(payload.SessionID).To(Equal(archiveIngressSessionID))
 	Expect(payload.ProfileID).To(Equal(f.profile.ID))
 
-	prepTasks, err := inspector.ListPendingTasks(worker.RecordingChunkQueueName)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(prepTasks).To(HaveLen(1))
-	Expect(prepTasks[0].Type).To(Equal(worker.TypePrepareRecordingChunk))
 	Expect(f.transport.Verify()).To(Succeed())
 }
 
@@ -351,8 +203,7 @@ func expectRecordingMergeMetadataAndTask(f archiveIngressFixture, response *http
 	Expect(dbConn.Where("session_id = ?", archiveIngressSessionID).First(&appearance).Error).To(Succeed())
 	Expect(string(appearance.Hints)).To(MatchJSON(`{"appearance":"must not replace session appearance"}`))
 
-	tasks, err := inspector.ListPendingTasks("default")
-	Expect(err).NotTo(HaveOccurred())
+	tasks := testhelpers.CloudTaskRequests(f.tasks)
 	Expect(tasks).To(HaveLen(1))
 	Expect(tasks[0].Type).To(Equal(worker.TypeCoordinateRecordingMedia))
 	var payload struct {
@@ -396,11 +247,12 @@ func expectOriginalArchiveIngressBlocked(route string) {
 
 var _ = Describe("POST /api/v1/upload-complete", func() {
 	It("fences archived and restored original processing without outbound requests or queue tasks", func() { expectOriginalArchiveIngressBlocked("/api/v1/upload-complete") })
-	It("preserves source metadata when archive wins after the first state check", func() { expectArchiveWinningMetadataRace("/api/v1/upload-complete") })
-	It("rolls back source metadata when the queue rejects processing", func() { expectIngressMetadataRollbackOnQueueFailure("/api/v1/upload-complete") })
-	It("commits source metadata with accepted processing", func() { expectAcceptedIngressMetadataAndTask("/api/v1/upload-complete", worker.TypeVideoAnalysis) })
-	It("commits accepted source metadata when the caller disconnects before SQL commit", func() {
-		expectIngressMetadataCommitAfterDisconnect("/api/v1/upload-complete", worker.TypeVideoAnalysis)
+	It("keeps source metadata intact while direct upload is paused", func() {
+		f := newArchiveIngressFixture()
+		response := f.post("/api/v1/upload-complete", f.originalBody())
+		Expect(response.Code).To(Equal(http.StatusConflict), response.Body.String())
+		Expect(decodeMapBody(response)["error_code"]).To(Equal("FEATURE_PAUSED"))
+		f.expectNoWork()
 	})
 })
 

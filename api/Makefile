@@ -7,10 +7,8 @@ endif
 endif
 
 POSTGRES_PORT ?= 5432
-REDIS_PORT ?= 6379
 DATABASE_URL ?= postgresql://sunjinlee@localhost:$(POSTGRES_PORT)/wod_dev?sslmode=disable
 TEST_DATABASE_URL ?= postgresql://sunjinlee@localhost:$(POSTGRES_PORT)/wod_test?sslmode=disable
-TEST_REDIS_URL ?= localhost:$(REDIS_PORT)
 MIGRATIONS_DIR ?= internal/db/migrations
 IMAGE_REPO ?= $(REGION)-docker.pkg.dev/$(PROJECT_ID)/$(REPO_NAME)
 CMD_DIR ?= cmd
@@ -67,7 +65,7 @@ deploy-api: ## Deploy API to Cloud Run
 	gcloud run deploy $(API_SERVICE_NAME) --image $(IMAGE_REPO)/api:latest --max-instances=2 --concurrency=20 --memory=512Mi --region $(REGION) --project $(PROJECT_ID)
 
 deploy-worker: ## [RETIRED] Fails closed; use deploy-worker-http instead
-	$(error deploy-worker is retired under Zero-Redis. Do NOT run gcloud beta run worker-pools deploy (it recreates an unconfigured crash-looping Worker Pool). Use `make -C api deploy-worker-http` and update media Cloud Run Jobs when needed)
+	$(error deploy-worker is retired. Do NOT run gcloud beta run worker-pools deploy (it recreates an unconfigured crash-looping Worker Pool). Use `make -C api deploy-worker-http` and update media Cloud Run Jobs when needed)
 
 deploy-worker-http: ## Deploy HTTP Worker (Cloud Tasks) to Cloud Run
 ifndef WORKER_HTTP_SERVICE_NAME

@@ -4,14 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
-	"google.golang.org/api/googleapi"
 	"google.golang.org/api/run/v2"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -22,24 +19,11 @@ const (
 	prepareAnalysisCheckDelay   = 2 * time.Minute
 )
 
-func SelectPrepareAnalysisBackend(mergedBytes int64, queue QueueClient, jobEnabled bool) string {
+func SelectPrepareAnalysisBackend(mergedBytes int64) string {
 	if mergedBytes > maxAnalysisVideoSizeBytes {
-		if jobEnabled {
-			return db.MergeBackendCloudRunJobs
-		}
-		return db.MergeBackendRedis
+		return db.MergeBackendCloudRunJobs
 	}
-	if router, _ := recordingBaseQueue(queue).(*RoutingQueueClient); router.RoutesToCloudTasks(TypePrepareAnalysisVideo) {
-		return "cloud_tasks"
-	}
-	return db.MergeBackendRedis
-}
-
-func normalizePrepareAnalysisBackend(backend string) string {
-	if backend == "" {
-		return db.MergeBackendRedis
-	}
-	return backend
+	return "cloud_tasks"
 }
 
 func pendingCloudPrepareAnalysis(conn *gorm.DB, p recordingMediaTask) *gorm.DB {
@@ -48,7 +32,7 @@ func pendingCloudPrepareAnalysis(conn *gorm.DB, p recordingMediaTask) *gorm.DB {
 		Where("backend = 'cloud_tasks' AND state = 'PENDING' AND lease_token = ''")
 }
 
-func dispatchCloudPrepareAnalysis(ctx context.Context, database *gorm.DB, queue QueueClient, p recordingMediaTask) error {
+func dispatchCloudPrepareAnalysis(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, p recordingMediaTask) error {
 	now := time.Now().UTC()
 	checkAt := now.Add(prepareAnalysisCheckDelay).Truncate(time.Microsecond)
 	result := pendingCloudPrepareAnalysis(database.WithContext(ctx), p).
@@ -59,11 +43,11 @@ func dispatchCloudPrepareAnalysis(ctx context.Context, database *gorm.DB, queue 
 		return result.Error
 	}
 
-	router, _ := queue.(*RoutingQueueClient)
-	_, err := router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypePrepareAnalysisVideo, recordingJSON(p)),
-		asynq.TaskID(recordingMediaTaskID(TypePrepareAnalysisVideo, p)),
-		asynq.Timeout(prepareAnalysisCloudTimeout), asynq.MaxRetry(0))
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
+	_, err := queue.enqueueReserved(ctx, &Task{
+		Type: TypePrepareAnalysisVideo, Payload: recordingJSON(p),
+		ID: recordingMediaTaskID(TypePrepareAnalysisVideo, p), Timeout: prepareAnalysisCloudTimeout,
+	})
+	if cloudDispatchAcceptedOrUncertain(err) {
 		return nil
 	}
 
@@ -153,7 +137,6 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var errs []error
 	for _, prep := range due {
 		if err := parentCtx.Err(); err != nil {
@@ -182,7 +165,7 @@ func (w *Worker) recoverCloudPrepareAnalysis(ctx context.Context) error {
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareAnalysisVideo, p)
 		lookupCtx, cancel := cloudLookupRPCContext(parentCtx, loopCtx)
-		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypePrepareAnalysisVideo, id)
+		exists, lookupErr := w.QueueClient.CloudTaskExists(lookupCtx, TypePrepareAnalysisVideo, id)
 		cancel()
 		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
 			break
@@ -244,17 +227,8 @@ func (w *Worker) dispatchPrepareAnalysisJob(ctx context.Context, recording db.Re
 
 	var reserved bool
 	err := w.withSessionPublication(ctx, recording.ProfileID, recording.SessionID, func(tx *gorm.DB) error {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('media:merge:slots', 0))").Error; err != nil {
-			return err
-		}
-		var slot int
-		if err := tx.Raw(`
-			SELECT candidate FROM generate_series(1, ?) AS candidate
-			WHERE NOT EXISTS (
-				SELECT 1 FROM recording_media_runs
-				WHERE state IN ('MERGING', 'PREPARING_ANALYSIS') AND merge_job_slot = candidate
-			)
-			ORDER BY candidate LIMIT 1`, maxMergeJobSlots).Scan(&slot).Error; err != nil || slot == 0 {
+		slot, err := availableMediaJobSlot(tx)
+		if err != nil || slot == 0 {
 			return err
 		}
 		now := time.Now().UTC()
@@ -287,37 +261,20 @@ func (w *Worker) dispatchPrepareAnalysisJob(ctx context.Context, recording db.Re
 		return err
 	}
 
-	request := &run.GoogleCloudRunV2RunJobRequest{
-		Overrides: &run.GoogleCloudRunV2Overrides{
-			ContainerOverrides: []*run.GoogleCloudRunV2ContainerOverride{{
-				Name: "prepare-analysis",
-				Env: []*run.GoogleCloudRunV2EnvVar{
-					{Name: "PREPARE_ANALYSIS_RUN_ID", Value: strconv.FormatUint(uint64(recording.ID), 10)},
-					{Name: "PREPARE_ANALYSIS_PREP_ID", Value: strconv.FormatUint(uint64(prep.ID), 10)},
-					{Name: "PREPARE_ANALYSIS_DISPATCH_VERSION", Value: strconv.FormatInt(prep.DispatchVersion, 10)},
-				},
-			}},
+	override := &run.GoogleCloudRunV2ContainerOverride{
+		Name: "prepare-analysis",
+		Env: []*run.GoogleCloudRunV2EnvVar{
+			{Name: "PREPARE_ANALYSIS_RUN_ID", Value: strconv.FormatUint(uint64(recording.ID), 10)},
+			{Name: "PREPARE_ANALYSIS_PREP_ID", Value: strconv.FormatUint(uint64(prep.ID), 10)},
+			{Name: "PREPARE_ANALYSIS_DISPATCH_VERSION", Value: strconv.FormatInt(prep.DispatchVersion, 10)},
 		},
 	}
-	launchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	op, err := w.MergeJobClient.Projects.Locations.Jobs.Run(w.PrepareAnalysisJobName, request).Context(launchCtx).Do()
 	log := w.logger.With(zap.Uint("run_id", recording.ID), zap.String("session_id", recording.SessionID),
 		zap.Uint("preparation_id", prep.ID), zap.Int64("dispatch_version", prep.DispatchVersion), zap.Int("merge_job_slot", recording.MergeJobSlot))
-	if err != nil {
-		var apiErr *googleapi.Error
-		if !errors.As(err, &apiErr) || apiErr.Code >= 500 || apiErr.Code == http.StatusRequestTimeout {
-			log.Warn("Recording analysis preparation launch uncertain, awaiting claim", zap.Error(err))
-			return nil
-		}
-	} else if op.Error != nil {
-		err = fmt.Errorf("prepare analysis job operation failed with code %d: %s", op.Error.Code, op.Error.Message)
-	} else {
-		log.Info("Recording analysis preparation job dispatched", zap.String("operation", op.Name))
-		return nil
+	if err := w.launchMediaJob(ctx, w.PrepareAnalysisJobName, override, log); err != nil {
+		return w.failPendingPrepareAnalysisJob(ctx, recording, prep, "분석 영상 준비 작업을 시작하지 못했습니다.")
 	}
-	log.Error("Recording analysis preparation job rejected", zap.Error(err))
-	return w.failPendingPrepareAnalysisJob(ctx, recording, prep, "분석 영상 준비 작업을 시작하지 못했습니다.")
+	return nil
 }
 
 func pendingPrepareAnalysisJob(tx *gorm.DB, recording db.RecordingMediaRun, prep db.AnalysisVideoPreparation) *gorm.DB {

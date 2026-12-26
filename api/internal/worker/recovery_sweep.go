@@ -68,11 +68,12 @@ func (w *Worker) RunRecoverySweep(ctx context.Context) RecoverySweepResult {
 		name string
 		run  func(context.Context) error
 	}{
-		{name: "sensor", run: NewSensorRecoveryManager(w.DB, w.QueueClient, log).runRecovery},
+		{name: "sensor", run: NewSensorRecoveryManager(w.DB, w.QueueClient, log).RunRecovery},
 		{name: "recording_media", run: w.recoverRecordingMediaOnce},
 		{name: "enrichment", run: w.recoverEnrichmentsOnce},
 		{name: "hardsub", run: w.recoverHardSubs},
 		{name: "injury", run: w.recoverInjuryAnalyses},
+		{name: "chunk_debug_reanalysis", run: w.recoverChunkDebugReanalyses},
 		{name: "legacy_redis", run: w.retireRedisOnlyRuns},
 	}
 	ctx, stop := context.WithTimeout(ctx, recoverySweepTimeout)

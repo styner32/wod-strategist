@@ -7,44 +7,37 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
 
 var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, ContinueOnFailure, func() {
 	var (
-		conn      *gorm.DB
-		transport *testhelpers.MockTransport
-		inspector *asynq.Inspector
-		w         *Worker
-		run       db.RecordingMediaRun
-		prep      db.AnalysisVideoPreparation
-		plan      pass2BatchState
-		payload   VideoAnalysisPayload
+		conn          *gorm.DB
+		transport     *testhelpers.MockTransport
+		taskTransport *testhelpers.MockTransport
+		w             *Worker
+		run           db.RecordingMediaRun
+		prep          db.AnalysisVideoPreparation
+		plan          pass2BatchState
+		payload       VideoAnalysisPayload
 	)
 	ctx := context.Background()
 
 	BeforeAll(func() {
 		conn = ensureWorkerTestDB()
 		transport = testhelpers.NewMockTransport()
-		queue := testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
-		w = NewWorker(conn, nil, "test-bucket", newTestGeminiClient(transport), queue, zap.NewNop())
-		w.QueueInspector = inspector
+		taskTransport = testhelpers.NewTaskTransport()
+		w = NewWorker(conn, nil, "test-bucket", newTestGeminiClient(transport), newTestTaskClient(taskTransport), zap.NewNop())
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
+		taskTransport.Reset()
 		transport.Reset()
 		profile := testhelpers.CreateProfile(conn, &db.Profile{})
 		const sid = "WARMUP-20261222-01JRECORDINGPASS2SEGMENTS0"
@@ -52,7 +45,7 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		prefix := fmt.Sprintf("videos/%d/%s/", profile.ID, sid)
 		run = testhelpers.CreateRecordingMediaRun(conn, &db.RecordingMediaRun{
 			ProfileID: profile.ID, SessionID: sid, Version: db.RecordingMediaVersion,
-			State: recordingSegmentsState, DispatchVersion: 3, Payload: recordingJSON(payload),
+			State: recordingCloudSegmentsState, DispatchVersion: 3, Payload: recordingJSON(payload),
 			AnalysisDispatched: true, AnalysisAttempts: 1,
 			MergedObject: prefix + "merged.mp4", MergedGeneration: 51, MergedBytes: 1024,
 		})
@@ -94,17 +87,15 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		const endpoint = "https://cloudtasks.googleapis.com"
 		const tasks = "/v2/" + queuePath + "/tasks"
 		BeforeEach(func() {
-			service, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
-			Expect(err).NotTo(HaveOccurred())
+			service := testhelpers.NewCloudTasksService(transport)
 			original := w
 			DeferCleanup(func() { w = original })
-			// Existing cloud plans must drain with routing disabled and no Redis inspector.
-			router := NewRoutingQueueClient(w.QueueClient, service, CloudTasksConfig{
-				Pass2SegmentQueuePath: queuePath, TargetURL: "https://worker.run.app/tasks",
+			// Existing cloud plans drain after producer routing is disabled.
+			router := NewCloudTasksClient(service, CloudTasksConfig{
+				QueuePaths: map[string]string{TypeRecordingPass2Segment: queuePath},
+				TargetURL:  "https://worker.run.app/tasks",
 			})
 			w = NewWorker(conn, nil, "test-bucket", newTestGeminiClient(transport), router, zap.NewNop())
-			run.State = recordingCloudSegmentsState
-			Expect(conn.Model(&run).Update("state", run.State).Error).To(Succeed())
 		})
 		taskName := func(index int) string {
 			return sanitizeCloudTaskID(segmentTaskID(recordingAnalysisTaskID(run.ID, prep.ID, run.DispatchVersion), index))
@@ -198,7 +189,7 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 			recoverPlan()
 			Expect(loadPlan().StopSegments).To(BeTrue())
 			payload.Pass2WindowIndex = ptr(0)
-			Expect(w.handleCloudRecordingAnalysis(ctx, asynq.NewTask(TypeRecordingPass2Segment, recordingJSON(payload)))).To(Succeed())
+			Expect(w.handleCloudRecordingAnalysis(ctx, NewTask(TypeRecordingPass2Segment, recordingJSON(payload)))).To(Succeed())
 			payload.Pass2WindowIndex = ptr(1)
 			Expect(w.completeRecordingSegment(ctx, payload, gemini.BatchSegmentResult{Analysis: "kept"}, nil)).To(Succeed())
 			var failed db.RecordingMediaRun
@@ -215,7 +206,7 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		It("rejects an unreserved window and stops after a definitive dispatch error", func() {
 			Expect(conn.Model(&prep).Update("pass2_batch", recordingJSON(plan)).Error).To(Succeed())
 			payload.Pass2WindowIndex = ptr(0)
-			Expect(w.handleCloudRecordingAnalysis(ctx, asynq.NewTask(TypeRecordingPass2Segment, recordingJSON(payload)))).To(Succeed())
+			Expect(w.handleCloudRecordingAnalysis(ctx, NewTask(TypeRecordingPass2Segment, recordingJSON(payload)))).To(Succeed())
 			Expect(loadPlan().StartedSegments).To(BeEmpty())
 			transport.New(endpoint).Post(tasks).MatchBodyContains(taskName(0)).Reply(http.StatusForbidden).BodyString("{}")
 			Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
@@ -226,16 +217,15 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		})
 	})
 
-	It("recovers lost deliveries and queues one finalizer after out-of-order and duplicate results", func() {
+	It("reserves pending deliveries and queues one finalizer after out-of-order and duplicate results", func() {
 		recoverPlan()
 		Expect(w.recoverRecordingVideoAnalysis(ctx, run)).To(Succeed())
-		pending, err := inspector.ListPendingTasks(RecordingPass2QueueName)
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(2))
-		tasks := make(map[int]*asynq.TaskInfo)
+		tasks := make(map[int]testhelpers.TaskRequest)
 		for _, info := range pending {
 			Expect(info.Type).To(Equal(TypeRecordingPass2Segment))
-			Expect(info.Timeout).To(Equal(10 * time.Minute))
+			Expect(info.TimeoutSeconds).To(Equal(int64(600)))
 			var payload VideoAnalysisPayload
 			Expect(json.Unmarshal(info.Payload, &payload)).To(Succeed())
 			Expect(payload.Pass2WindowIndex).NotTo(BeNil())
@@ -243,22 +233,21 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		}
 		deliverTwice := func(index int, text string) {
 			GinkgoHelper()
-			info := tasks[index]
-			Expect(info).NotTo(BeNil())
-			Expect(inspector.DeleteTask(RecordingPass2QueueName, info.ID)).To(Succeed())
+			info, ok := tasks[index]
+			Expect(ok).To(BeTrue())
 			mockGeminiTextSuccess(transport, text)
 			for range 2 {
-				Expect(w.HandleVideoAnalysisTask(ctx, asynq.NewTask(info.Type, info.Payload))).To(Succeed())
+				Expect(w.handleCloudRecordingAnalysis(ctx, NewTask(info.Type, info.Payload))).To(Succeed())
 			}
 		}
 		deliverTwice(1, "second")
 		var current db.RecordingMediaRun
 		Expect(conn.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal(recordingSegmentsState))
+		Expect(current.State).To(Equal(recordingCloudSegmentsState))
 		deliverTwice(0, "first")
 
 		Expect(conn.First(&current, run.ID).Error).To(Succeed())
-		Expect(current.State).To(Equal(recordingFinalizeState))
+		Expect(current.State).To(Equal(recordingCloudFinalizeState))
 		Expect(current.AnalysisAttempts).To(Equal(1))
 		var saved db.AnalysisVideoPreparation
 		Expect(conn.First(&saved, prep.ID).Error).To(Succeed())
@@ -269,11 +258,10 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		Expect(json.Unmarshal(saved.Pass2Batch, &remaining)).To(Succeed())
 		Expect(remaining.Sync).To(BeEmpty())
 		Expect(remaining.StartedSegments).To(BeEmpty())
-		pending, err = inspector.ListPendingTasks(RecordingPass2QueueName)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-		Expect(pending[0].Type).To(Equal(TypeRecordingFinalize))
-		Expect(pending[0].Timeout).To(Equal(15 * time.Minute))
+		pending = testhelpers.CloudTaskRequests(taskTransport)
+		Expect(pending).To(HaveLen(3))
+		Expect(pending[2].Type).To(Equal(TypeRecordingFinalize))
+		Expect(pending[2].TimeoutSeconds).To(Equal(int64(900)))
 	})
 
 	It("waits for an active sibling and saves its result before enabling manual recovery", func() {
@@ -318,8 +306,7 @@ var _ = Describe("recoverRecordingVideoAnalysis (Pass 2 segments)", Ordered, Con
 		texts, err := pass2CheckpointTexts(saved.Pass2Checkpoint)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(texts).To(Equal(map[string]string{plan.Keys[0]: "window 0", plan.Keys[1]: "window 1"}))
-		pending, err := inspector.ListPendingTasks(RecordingPass2QueueName)
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(HaveLen(1))
 		Expect(pending[0].Type).To(Equal(TypeRecordingFinalize))
 	})

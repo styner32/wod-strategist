@@ -10,12 +10,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
 	"github.com/wod-strategist/api/internal/modules/history"
-	"github.com/wod-strategist/api/internal/worker"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -578,58 +576,6 @@ func (ctl *Controller) requireSessionProcessing(c *gin.Context, sessionID string
 	return true
 }
 
-func (ctl *Controller) enqueueSessionAutomaticTask(c *gin.Context, sessionID string, profileID uint, task *asynq.Task) (*asynq.TaskInfo, error) {
-	return ctl.enqueueSessionAutomaticTaskWithMetadata(c, sessionID, profileID, task, nil)
-}
-
-type sessionUploadMetadata struct {
-	Movements       []string
-	WODDescription  string
-	AppearanceHints string
-}
-
-const sessionUploadAcceptanceTimeout = 15 * time.Second
-
-func (ctl *Controller) enqueueSessionAutomaticTaskWithMetadata(c *gin.Context, sessionID string, profileID uint, task *asynq.Task, metadata *sessionUploadMetadata) (*asynq.TaskInfo, error) {
-	ctx := c.Request.Context()
-	if metadata != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		// Once acceptance starts, a caller disconnect must not roll back source
-		// metadata after Redis has accepted the task. Bound the detached work.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), sessionUploadAcceptanceTimeout)
-		defer cancel()
-	}
-	var info *asynq.TaskInfo
-	err := db.WithSessionAutomaticWork(ctx, ctl.db, profileID, sessionID, func(tx *gorm.DB) error {
-		switch task.Type() {
-		case worker.TypeChunkAnalysisWithSession, worker.TypeVideoAnalysis:
-			if err := markLegacyRecordingMediaTx(tx, profileID, sessionID); err != nil {
-				return err
-			}
-		}
-		// Metadata is source evidence too: serialize it with archive and roll it
-		// back when this request cannot enqueue its processing task.
-		if metadata != nil {
-			if err := persistSessionMovementHints(ctx, tx, sessionID, profileID, metadata.Movements); err != nil {
-				return err
-			}
-			if err := persistSessionWODDescription(ctx, tx, sessionID, profileID, metadata.WODDescription); err != nil {
-				return err
-			}
-			if err := persistSessionAppearanceHints(ctx, tx, sessionID, profileID, &AppearanceInput{Appearance: metadata.AppearanceHints}); err != nil {
-				return err
-			}
-		}
-		var err error
-		info, err = ctl.queueClient.Enqueue(task)
-		return err
-	})
-	return info, err
-}
-
 func writeSessionProcessingConflict(c *gin.Context, err error) bool {
 	if errors.Is(err, errRecordingMediaConflict) {
 		c.JSON(http.StatusConflict, gin.H{"error": "recording media pipeline cannot change", "error_code": "RECORDING_MEDIA_CONFLICT"})
@@ -642,19 +588,25 @@ func writeSessionProcessingConflict(c *gin.Context, err error) bool {
 	return true
 }
 
-// requireRedisQueue rejects legacy Redis-only creation endpoints with a
-// non-retryable 409 FEATURE_PAUSED when the API runs without Redis fallback.
-// Call only after auth, ownership, and session archive/cancellation checks,
-// and before creating DB run rows or issuing storage/queue requests.
-func (ctl *Controller) requireRedisQueue(c *gin.Context, message string) bool {
-	if worker.RedisQueueDisabled(ctl.queueClient) {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":      message,
-			"error_code": "FEATURE_PAUSED",
-		})
+func (ctl *Controller) canEnqueueTaskType(taskType string) bool {
+	return ctl.queueClient.Enabled(taskType) && ctl.queueClient.HasCloudTasksQueue(taskType)
+}
+
+// Check optional features after ownership and archive guards, before creating runs.
+func (ctl *Controller) requireTaskQueue(c *gin.Context, taskType, pausedMsg string) bool {
+	if !ctl.queueClient.Enabled(taskType) {
+		featurePaused(c, pausedMsg)
+		return false
+	}
+	if !ctl.queueClient.HasCloudTasksQueue(taskType) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task queue unavailable"})
 		return false
 	}
 	return true
+}
+
+func featurePaused(c *gin.Context, message string) {
+	c.JSON(http.StatusConflict, gin.H{"error": message, "error_code": "FEATURE_PAUSED"})
 }
 
 func lockActiveSession(tx *gorm.DB, sessionID string, profileID uint) error {

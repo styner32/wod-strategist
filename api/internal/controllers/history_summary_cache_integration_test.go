@@ -28,7 +28,6 @@ var _ = Describe("GET /api/v1/history", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 	})
 
 	It("reuses backfilled session summaries for 20 sessions (2,500 chunks) with zero chunk queries, matches uncached JSON byte-for-byte, and rebuilds only trigger-invalidated sessions", func() {
@@ -36,8 +35,8 @@ var _ = Describe("GET /api/v1/history", func() {
 		var user db.User
 		Expect(dbConn.First(&user, profile.UserID).Error).NotTo(HaveOccurred())
 
-		queueClient := testhelpers.NewQueueClient()
-		DeferCleanup(queueClient.Close)
+		tasks := testhelpers.NewTaskTransport()
+		queueClient := newControllerQueue(tasks)
 
 		const (
 			sessionCount    = 20
@@ -317,9 +316,7 @@ var _ = Describe("GET /api/v1/history", func() {
 		Expect(hitFields["chunk_rows_loaded"]).To(Equal(int64(0)))
 
 		// GET /api/v1/history must NEVER enqueue background analysis tasks.
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
+		Expect(tasks.Requests()).To(BeEmpty())
 
 		// Step 4: Mutate 1 chunk in DB -> 000064 trigger invalidates ONLY that 1 session -> 19 cache hits, 1 rebuild (125 chunks), identical JSON!
 		updatedObs, err := json.Marshal(activity.Observations{

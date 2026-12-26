@@ -31,7 +31,6 @@ var _ = Describe("GET /api/v1/related-wods", func() {
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		router = newTestRouterWithAuthService(controllers.Config{})
 
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})

@@ -263,17 +263,6 @@ func (ctl *Controller) GetSubtitles(c *gin.Context) {
 	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(srt))
 }
 
-// @Summary      Generate Highlight
-// @Description  Triggers short-form highlight video generation from WOD analysis for a session
-// @Tags         highlight
-// @Accept       json
-// @Produce      json
-// @Param        request body GenerateHighlightRequest true "Session ID and options"
-// @Success      202 {object} map[string]string
-// @Failure      400 {object} ErrorResponse
-// @Failure      500 {object} ErrorResponse
-// @Router       /generate-highlight [post]
-
 // @Summary      Get Highlight
 // @Description  Returns highlight generation results for a given session
 // @Tags         highlight
@@ -383,29 +372,6 @@ func extractGCSObjectName(gcsURI string) string {
 	// u.Path starts with "/" so trim it
 	return strings.TrimPrefix(u.Path, "/")
 }
-
-// @Summary      Verify Highlights
-// @Description  Triggers verification of highlight segments to detect hallucinated movements
-// @Tags         highlight
-// @Accept       json
-// @Produce      json
-// @Param        request body VerifyHighlightsRequest true "Session ID"
-// @Success      202 {object} map[string]string
-// @Failure      400 {object} ErrorResponse
-// @Failure      500 {object} ErrorResponse
-// @Router       /verify-highlights [post]
-
-// @Summary      Retry Analysis
-// @Description  Re-enqueues a video analysis task for a failed session using existing GCS files
-// @Tags         analysis
-// @Accept       json
-// @Produce      json
-// @Param        request body RetryAnalysisRequest true "Session and profile"
-// @Success      202 {object} RetryAnalysisResponse
-// @Failure      400 {object} ErrorResponse
-// @Failure      404 {object} ErrorResponse
-// @Failure      500 {object} ErrorResponse
-// @Router       /retry-analysis [post]
 
 // @Summary      Generate Hardsubbed Video
 // @Description  Creates a hardsubbed version of the video with burned-in subtitles

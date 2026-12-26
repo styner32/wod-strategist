@@ -32,8 +32,14 @@ func recordingNeedsRedis(tx *gorm.DB, run db.RecordingMediaRun) (bool, error) {
 		if run.AnalysisDispatched || !freshRecordingAnalysis(run) {
 			return true, nil
 		}
-	} else if delivery := recordingDelivery(run.State); delivery.kind != "" {
-		return delivery.queue != "", nil
+	}
+	switch run.State {
+	case "ANALYZING", recordingLegacyBatchState, recordingSubmitState, recordingCloudSubmitState,
+		recordingPass2State, recordingSegmentsState, recordingFinalizeState:
+		return true, nil
+	}
+	if recordingDelivery(run.State).kind != "" {
+		return false, nil
 	}
 	if run.State != "RECORDING" && !run.CoordinateUseCloudTasks {
 		return true, nil

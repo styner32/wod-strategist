@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -78,7 +77,7 @@ func markPostMergeCloudCoordinateDirtyTx(tx *gorm.DB, runID uint) error {
 // dispatchCloudRecordingCoordinate reserves one monotonic sequence number outside
 // the profile lock before sending a named Cloud Task. A definite rejection clears
 // only this unclaimed reservation while leaving coordinate_dirty=true for retry.
-func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, queue QueueClient, runID uint) error {
+func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, runID uint) error {
 	now := time.Now().UTC()
 	checkAt := now.Add(recordingCloudCheckDelay).Truncate(time.Microsecond)
 	var reserved struct {
@@ -121,12 +120,11 @@ func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, qu
 		CoordinateSeq:   reserved.CoordinateSeq,
 	}
 	taskID := recordingCoordinateTaskID(runID, reserved.DispatchVersion, reserved.CoordinateSeq)
-	router, _ := queue.(*RoutingQueueClient)
-	_, err = router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypeCoordinateRecordingMedia, recordingJSON(payload)),
-		asynq.TaskID(taskID),
-		asynq.Timeout(recordingCoordinateTimeout),
-		asynq.MaxRetry(0))
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
+	_, err = queue.enqueueReserved(ctx, &Task{
+		Type: TypeCoordinateRecordingMedia, Payload: recordingJSON(payload),
+		ID: taskID, Timeout: recordingCoordinateTimeout,
+	})
+	if cloudDispatchAcceptedOrUncertain(err) {
 		return nil
 	}
 
@@ -139,15 +137,15 @@ func dispatchCloudRecordingCoordinate(ctx context.Context, database *gorm.DB, qu
 	return errors.Join(err, releaseErr)
 }
 
-func (w *Worker) handleCloudCoordinateRecordingMedia(ctx context.Context, task *asynq.Task) error {
+func (w *Worker) handleCloudCoordinateRecordingMedia(ctx context.Context, task *Task) error {
 	var p recordingCoordinateTask
-	if task == nil || json.Unmarshal(task.Payload(), &p) != nil || p.RunID == 0 || p.DispatchVersion < 0 || p.CoordinateSeq < 1 {
-		return asynq.SkipRetry
+	if task == nil || json.Unmarshal(task.Payload, &p) != nil || p.RunID == 0 || p.DispatchVersion < 0 || p.CoordinateSeq < 1 {
+		return ErrSkipRetry
 	}
 
 	var run db.RecordingMediaRun
 	var token string
-	err := w.withTaskClaim(ctx, true, func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		var meta db.RecordingMediaRun
 		if err := owner.DB.WithContext(ctx).
 			Select("id, profile_id, session_id").
@@ -275,7 +273,6 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var errs []error
 	for _, run := range due {
 		if err := parentCtx.Err(); err != nil {
@@ -309,7 +306,7 @@ func (w *Worker) recoverCloudRecordingCoordinate(ctx context.Context) error {
 		}
 		taskID := recordingCoordinateTaskID(run.ID, run.DispatchVersion, run.CoordinateSeq)
 		lookupCtx, stop := cloudLookupRPCContext(parentCtx, loopCtx)
-		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeCoordinateRecordingMedia, taskID)
+		exists, lookupErr := w.QueueClient.CloudTaskExists(lookupCtx, TypeCoordinateRecordingMedia, taskID)
 		stop()
 		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
 			break

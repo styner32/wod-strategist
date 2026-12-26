@@ -19,7 +19,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
@@ -200,7 +199,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		recordedLogs     *observer.ObservedLogs
 		profile          db.Profile
 		session          db.Session
-		queue            *asynq.Client
+		queue            *CloudTasksClient
 		observedBackoffs []time.Duration
 		backoffMu        sync.Mutex
 	)
@@ -245,12 +244,12 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		})
 		transport = testhelpers.NewMockTransport()
 		storageTransport = testhelpers.NewMockTransport()
-		queue = testhelpers.NewQueueClient()
+		queue = newTestTaskClient(testhelpers.NewTaskTransport())
 		w = newTestWorker(transport)
 	})
 
 	AfterEach(func() {
-		Expect(queue.Close()).To(Succeed())
+
 	})
 
 	seedTwoWindowSession := func() ([]db.ChunkAnalysisResult, string, string) {
@@ -471,7 +470,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		Expect(w.HandleActivityReviewTask(ctx, asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(w.handleActivityReviewTask(ctx, NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(retrySlotHeldDuringAI.Load()).To(BeZero(), "media CPU slot must be released before Gemini generateContent HTTP round-trip")
@@ -591,7 +590,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 			Object:        mergedObject, Generation: 1,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(observedBackoffs).To(Equal([]time.Duration{5 * time.Second}))
@@ -630,7 +629,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 			Generation:    1,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		task := asynq.NewTask(TypeActivityReview, payload)
+		task := NewTask(TypeActivityReview, payload)
 
 		// Run 1: Window 1 succeeds; Window 2 reserves attempt 1, gets 503, and worker aborts during backoff (simulated restart).
 		testhelpers.MockGCSDownloadWithBody(storageTransport, "gs://test-bucket/"+mergedObject, mp4Bytes)
@@ -653,7 +652,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		w.activityReviewSleep = func(context.Context, time.Duration) error {
 			return context.Canceled
 		}
-		Expect(w.HandleActivityReviewTask(context.Background(), task)).To(MatchError(context.Canceled))
+		Expect(w.handleActivityReviewTask(context.Background(), task)).To(MatchError(context.Canceled))
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 
@@ -684,7 +683,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 				JSON(map[string]any{"error": map[string]any{"code": 503, "message": fmt.Sprintf("transient outage %d", attempt)}})
 		}
 
-		Expect(w2.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+		Expect(w2.handleActivityReviewTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 
@@ -715,7 +714,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		transport = testhelpers.NewMockTransport()
 		storageTransport = testhelpers.NewMockTransport()
 		w3 := newTestWorker(transport)
-		Expect(w3.HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+		Expect(w3.handleActivityReviewTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 	})
@@ -757,7 +756,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 		})
 		Expect(err).NotTo(HaveOccurred())
 		// Active external lease: returns nil with zero GCS or Gemini requests.
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 
@@ -771,7 +770,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 			AutomaticProcessingCancelledAt: &now,
 		})
 		Expect(conn.Model(&session).Update("activity_review_attempts", nil).Error).To(Succeed())
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -925,7 +924,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 			Generation:    1,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 
@@ -1043,7 +1042,7 @@ var _ = Describe("Activity review per-window retry and media CPU slots", Ordered
 			Generation:    1,
 		})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payload))).To(Succeed())
+		Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payload))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(2))

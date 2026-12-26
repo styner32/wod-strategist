@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
@@ -21,18 +20,8 @@ import (
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"github.com/wod-strategist/api/internal/worker"
 	"google.golang.org/api/cloudtasks/v2"
-	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
-
-type fakeResumeQueueClient struct {
-	Tasks []*asynq.Task
-}
-
-func (f *fakeResumeQueueClient) Enqueue(task *asynq.Task, _ ...asynq.Option) (*asynq.TaskInfo, error) {
-	f.Tasks = append(f.Tasks, task)
-	return &asynq.TaskInfo{ID: "redis-fallback"}, nil
-}
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -41,16 +30,11 @@ func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func newTestCloudTasksService(handler http.HandlerFunc) *cloudtasks.Service {
-	httpClient := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			handler(rec, r)
-			return rec.Result(), nil
-		}),
-	}
-	svc, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(httpClient))
-	Expect(err).NotTo(HaveOccurred())
-	return svc
+	return testhelpers.NewCloudTasksService(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		return rec.Result(), nil
+	}))
 }
 
 var _ = Describe("GET /api/v1/sessions/:session_id/activity-summary", func() {
@@ -242,7 +226,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 		user             db.User
 		session          db.Session
 		srcVer           string
-		redisQueue       *fakeResumeQueueClient
 		storageTransport *testhelpers.MockTransport
 	)
 
@@ -252,10 +235,9 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 	)
 
 	makeResumeRouter := func(ctService *cloudtasks.Service) *gin.Engine {
-		redisQueue = &fakeResumeQueueClient{}
-		routing := worker.NewRoutingQueueClient(redisQueue, ctService, worker.CloudTasksConfig{
+		routing := worker.NewCloudTasksClient(ctService, worker.CloudTasksConfig{
 			EnabledTypes:   []string{worker.TypeActivityReview},
-			QueuePath:      testQueuePath,
+			QueuePaths:     map[string]string{worker.TypeActivityReview: testQueuePath},
 			TargetURL:      testTargetURL,
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 		})
@@ -271,7 +253,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 	BeforeEach(func() {
 		ensureTestDB()
 		testhelpers.CleanupDB(dbConn)
-		testhelpers.FlushRedis()
 		profile = testhelpers.CreateProfile(dbConn, &db.Profile{})
 		Expect(dbConn.First(&user, profile.UserID).Error).To(Succeed())
 		session = testhelpers.CreateSession(dbConn, &db.Session{SessionID: "WOD-20261202-01JRESUMETEST000000000", ProfileID: profile.ID})
@@ -390,7 +371,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 				ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
 				Expect(ok).To(BeTrue())
 				Expect(ledger.RunSeq).To(Equal(1 + wantCreates))
-				Expect(redisQueue.Tasks).To(BeEmpty())
 			},
 			Entry("an initial task waiting behind another review", "queued", 0, http.StatusOK, http.StatusConflict),
 			Entry("an initial task still executing", "running", 0, http.StatusOK, http.StatusConflict),
@@ -448,32 +428,21 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 			Expect(post.Code).To(Equal(http.StatusOK), post.Body.String())
 		}, Entry("an unsequenced legacy review", 0, false), Entry("a missing ledger", 1, true))
 
-		It("checks outstanding reviews after new dispatches switch back to Redis", func() {
+		It("checks outstanding reviews when new dispatches are disabled", func() {
 			saveStaleReview("queued", 1, 0)
 			service := newTestCloudTasksService(func(w http.ResponseWriter, r *http.Request) {
 				Expect(r.Method).To(Equal(http.MethodGet))
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{}`))
 			})
-			routing := worker.NewRoutingQueueClient(nil, service, worker.CloudTasksConfig{QueuePath: testQueuePath})
+			routing := worker.NewCloudTasksClient(service, worker.CloudTasksConfig{
+				QueuePaths: map[string]string{worker.TypeActivityReview: testQueuePath},
+			})
 			router := newTestRouterWithAuthService(controllers.Config{QueueClient: routing})
 			post := request(router, http.MethodPost, "activity-review/resume")
 			Expect(post.Code).To(Equal(http.StatusConflict), post.Body.String())
 		})
 
-		It("keeps manual resume available for stale Redis reviews", func() {
-			saveStaleReview("queued", 1, 0)
-			queue := testhelpers.NewQueueClient()
-			defer queue.Close()
-			router := newTestRouterWithAuthService(controllers.Config{QueueClient: queue})
-			post := request(router, http.MethodPost, "activity-review/resume")
-			Expect(post.Code).To(Equal(http.StatusOK), post.Body.String())
-			inspector := testhelpers.NewQueueInspector()
-			defer inspector.Close()
-			task, err := inspector.GetTaskInfo("default", worker.ActivityReviewTaskID(profile.ID, session.SessionID, srcVer, 17, 2))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(task.State).To(Equal(asynq.TaskStatePending))
-		})
 	})
 
 	It("enforces ownership, archive fence, and 409 non-resumable conflicts", func() {
@@ -514,7 +483,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 		resp = httptest.NewRecorder()
 		router.ServeHTTP(resp, newAuthorizedJSONRequest(http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/activity-review/resume?profile_id=%d", session.SessionID, profile.ID), "", &user))
 		Expect(resp.Code).To(Equal(http.StatusConflict))
-		Expect(redisQueue.Tasks).To(BeEmpty())
 	})
 
 	It("rejects a provisional review with no dispatch history even if the merged video exists", func() {
@@ -569,7 +537,7 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 		Expect(storageTransport.Verify()).To(Succeed())
 	})
 
-	It("serializes concurrent resume clicks so only one RunSeq and one Cloud Task are issued with zero Redis fallback", func() {
+	It("serializes concurrent resume clicks so only one RunSeq and one Cloud Task are issued", func() {
 		// A freshly arrived chunk changed the source after the cached summary
 		// was written. Only the current ledger identifies the resumable review.
 		Expect(dbConn.Model(&session).Update("activity_summary", db.NullableJSONDocument(
@@ -619,7 +587,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 
 		Expect(codes[0]).To(Equal(http.StatusOK), responses[0])
 		Expect(createCalls.Load()).To(Equal(int32(1)))
-		Expect(redisQueue.Tasks).To(BeEmpty())
 
 		var sum activity.Summary
 		Expect(json.Unmarshal([]byte(responses[0]), &sum)).To(Succeed())
@@ -651,7 +618,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/activity-review/resume", fun
 			&user,
 		))
 		Expect(rec.Code).To(Equal(http.StatusBadGateway))
-		Expect(redisQueue.Tasks).To(BeEmpty())
 
 		var payload struct {
 			Error           string           `json:"error"`

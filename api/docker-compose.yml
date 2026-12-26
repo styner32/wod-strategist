@@ -14,15 +14,6 @@ services:
     networks:
       - wod-local-network
 
-  redis:
-    image: redis/redis-stack-server:7.4.0-v8
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
-    volumes:
-      - redis-data:/data
-    networks:
-      - wod-local-network
-
   worker:
     build:
       context: .
@@ -30,6 +21,7 @@ services:
     env_file:
       - .env.docker
     environment:
+      - WORKER_MODE=http
       - GOOGLE_APPLICATION_CREDENTIALS=/app/gcp-key.json
     volumes:
       - ./tmp:/app/tmp
@@ -38,7 +30,6 @@ services:
       - wod-local-network
     depends_on:
       - db
-      - redis
 
   api:
     build:
@@ -57,7 +48,6 @@ services:
       - wod-local-network
     depends_on:
       - db
-      - redis
 
 networks:
   wod-local-network:
@@ -67,5 +57,3 @@ networks:
 volumes:
   db-volume:
     name: api_db-volume # Old volume name
-  redis-data:
-    name: api_redis-data # Old volume name

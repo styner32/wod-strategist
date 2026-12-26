@@ -5,14 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -49,7 +47,6 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 
 	ctx := context.Background()
 	var w *Worker
-	var redis *asynq.Client
 	var transport *testhelpers.MockTransport
 	var onCoordCreate func(*http.Request)
 	var onMergeLaunch func(*http.Request)
@@ -64,44 +61,40 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 			}},
 		}))
 		Expect(err).NotTo(HaveOccurred())
-		w.QueueClient = NewRoutingQueueClient(redis, ctSvc, CloudTasksConfig{
-			EnabledTypes:           types,
-			CoordinateQueuePath:    coordQueue,
-			VideoAnalysisQueuePath: analysisQueue,
-			ChunkAnalysisQueuePath: chunkAIQueue,
-			TargetURL:              "https://worker.run.app/tasks",
+		w.QueueClient = NewCloudTasksClient(ctSvc, CloudTasksConfig{
+			EnabledTypes: types,
+			QueuePaths: map[string]string{
+				TypeCoordinateRecordingMedia: coordQueue,
+				TypeVideoAnalysis:            analysisQueue,
+				TypeChunkAnalysisWithSession: chunkAIQueue,
+			},
+			TargetURL: "https://worker.run.app/tasks",
 		})
 	}
 
 	BeforeAll(func() {
-		redis = testhelpers.NewQueueClient()
 		transport = testhelpers.NewMockTransport()
 		storage, err := testhelpers.NewStorageClient(bucket, transport)
 		Expect(err).NotTo(HaveOccurred())
 		w = &Worker{
-			DB:             ensureWorkerTestDB(),
-			QueueInspector: testhelpers.NewQueueInspector(),
-			StorageClient:  storage,
-			BucketName:     bucket,
-			MergeJobName:   mergeJobName,
-			logger:         zap.NewNop(),
+			DB:            ensureWorkerTestDB(),
+			StorageClient: storage,
+			BucketName:    bucket,
+			MergeJobName:  mergeJobName,
+			logger:        zap.NewNop(),
 		}
 		w.MergeJobClient = newMergeJobService(roundTripInspector{base: transport, onRequest: func(req *http.Request) {
 			if onMergeLaunch != nil {
 				onMergeLaunch(req)
 			}
 		}})
-		DeferCleanup(redis.Close)
-		DeferCleanup(w.QueueInspector.Close)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(w.DB)
-		testhelpers.FlushRedis()
 		transport.Reset()
 		onCoordCreate = nil
 		onMergeLaunch = nil
-		w.MergeJobEnabled = true
 		route(TypeCoordinateRecordingMedia)
 	})
 
@@ -178,16 +171,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 	}
 
 	It("fails a missing Redis observation once without repeatedly waking the Cloud coordinator", func() {
-		svc, err := cloudtasks.NewService(ctx, option.WithHTTPClient(&http.Client{Transport: transport}))
-		Expect(err).NotTo(HaveOccurred())
-		oldQueue, oldInspector := w.QueueClient, w.QueueInspector
-		DeferCleanup(func() { w.QueueClient, w.QueueInspector = oldQueue, oldInspector })
-		w.QueueInspector = nil
-		w.QueueClient = NewRoutingQueueClient(nil, svc, CloudTasksConfig{
-			EnabledTypes:        []string{TypeCoordinateRecordingMedia, TypeVideoAnalysis, TypeChunkAnalysisWithSession},
-			CoordinateQueuePath: coordQueue, VideoAnalysisQueuePath: analysisQueue, ChunkAnalysisQueuePath: chunkAIQueue,
-			TargetURL: "https://worker.run.app/tasks",
-		})
+		route(TypeCoordinateRecordingMedia, TypeVideoAnalysis, TypeChunkAnalysisWithSession)
 		run, chunk, _ := newSealedRun("READY_FOR_ANALYSIS", true)
 		Expect(w.DB.Model(&run).Updates(map[string]any{
 			"coordinate_dirty": false, "merged_generation": 15, "merged_object": "merged.mp4",
@@ -217,7 +201,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 	})
 
 	It("closes a lost Redis delivery during capture without sealing the run", func() {
-		w.QueueClient = NewRoutingQueueClient(nil, nil, CloudTasksConfig{})
+		w.QueueClient = NewCloudTasksClient(nil, CloudTasksConfig{})
 		run := testhelpers.CreateRecordingMediaRun(w.DB, &db.RecordingMediaRun{
 			Version: db.RecordingMediaVersion, State: "RECORDING",
 		})
@@ -252,7 +236,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		// Simulate a lost wakeup after preparation finished.
 		Expect(w.DB.Model(&run).Update("state", "READY_FOR_ANALYSIS").Error).To(Succeed())
 		expectCoordCreate(run.ID, 0, 1, http.StatusOK)
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(1))
 		Expect(post(decodeCoordEnvelope(transport.Requests()[0])).Code).To(Equal(http.StatusOK))
 		failed := loadRun(run.ID)
@@ -313,12 +297,6 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(after.CoordinateDirty).To(BeFalse())
 		Expect(after.DispatchVersion).To(Equal(int64(1)))
 		Expect(transport.Requests()).To(HaveLen(2))
-		// No Asynq coordinator task was enqueued.
-		pending, err := w.QueueInspector.ListPendingTasks("default")
-		if !errors.Is(err, asynq.ErrQueueNotFound) {
-			Expect(err).NotTo(HaveOccurred())
-			Expect(pending).To(BeEmpty())
-		}
 	})
 
 	It("separates execution epochs from coordinate sequences, ignores stale deliveries, and preserves mid-claim dirty wakeups", func() {
@@ -347,7 +325,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(after1.State).To(Equal("WAITING_PREPARATION"))
 		Expect(after1.CoordinateDirty).To(BeFalse())
 		Expect(after1.CoordinateCheckAt).To(BeNil())
-		// Only s1 was created plus Redis media:prepare_chunk; no s2 loop.
+		// Only s1 was created.
 		Expect(transport.Requests()).To(HaveLen(1))
 
 		// Verify a completion arriving while the coordinator holds its lease preserves
@@ -428,7 +406,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(w.DB.Model(&run2).Update("state", "CANCELLED").Error).To(Succeed())
 		reqCountBefore := len(transport.Requests())
 		expectCoordCreate(run3.ID, after3.DispatchVersion, 2, http.StatusOK)
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(transport.Requests()).To(HaveLen(reqCountBefore + 1))
 		run3AfterRecovery := loadRun(run3.ID)
 		Expect(run3AfterRecovery.CoordinateSeq).To(Equal(int64(2)))
@@ -464,6 +442,7 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 			chunk.AIUseCloudTasks, chunk.AIDispatched, chunk.AIExecutionBackend, chunk.AICheckAt = true, true, "cloud_tasks", &expires
 			prep := testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
 				RunID: run.ID, SourceObject: mergedObject, SourceGeneration: 17, PresetVersion: RecordingAnalysisPreset, State: "PENDING",
+				Backend: "cloud_tasks", CloudTaskCheckAt: &expires,
 			})
 
 			finishPrep := func(expectSeq int64) {
@@ -549,28 +528,15 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 		Expect(loadRun(run2.ID).CoordinateExecutionBackend).To(BeEmpty())
 	})
 
-	It("keeps Redis-owned runs on Asynq and drains Cloud-owned runs after producer rollback", func() {
+	It("skips legacy coordinators and drains Cloud-owned runs after producer rollback", func() {
 		redisRun, _, _ := newSealedRun("WAITING_PREPARATION", false)
 		Expect(DispatchRecordingMedia(ctx, w.DB, w.QueueClient, redisRun.ID)).To(Succeed())
-		tasks, err := w.QueueInspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(tasks).To(HaveLen(1))
-		Expect(tasks[0].Type).To(Equal(TypeCoordinateRecordingMedia))
-		transport.New("https://run.googleapis.com").Post(mergeJobPath).Reply(http.StatusOK).JSON(map[string]string{"name": "operations/merge-redis"})
-		Expect(w.HandleCoordinateRecordingMediaTask(ctx, asynq.NewTask(tasks[0].Type, tasks[0].Payload))).To(Succeed())
-		Expect(loadRun(redisRun.ID).State).To(Equal("MERGING"))
-		Expect(loadRun(redisRun.ID).CoordinateExecutionBackend).To(Equal("redis"))
-		Expect(w.QueueInspector.DeleteTask("default", tasks[0].ID)).To(Succeed())
-		Expect(transport.Verify()).To(Succeed())
-		transport.Reset()
-
-		// Disable producer routing; sealed Cloud run continues draining on Cloud Tasks and ignores Redis deliveries.
+		Expect(transport.Requests()).To(BeEmpty())
 		route()
 		cloudRun, _, _ := newSealedRun("WAITING_PREPARATION", true)
 		expectCoordCreate(cloudRun.ID, 0, 1, http.StatusOK)
 		Expect(DispatchRecordingMedia(ctx, w.DB, w.QueueClient, cloudRun.ID)).To(Succeed())
 		env := decodeCoordEnvelope(transport.Requests()[0])
-		Expect(w.HandleCoordinateRecordingMediaTask(ctx, asynq.NewTask(TypeCoordinateRecordingMedia, recordingJSON(recordingMediaTask{RunID: cloudRun.ID})))).To(Succeed())
 		Expect(loadRun(cloudRun.ID).CoordinateExecutionBackend).To(BeEmpty())
 		transport.New("https://run.googleapis.com").Post(mergeJobPath).Reply(http.StatusOK).JSON(map[string]string{"name": "operations/merge-drain"})
 		Expect(post(env).Code).To(Equal(http.StatusOK))
@@ -580,13 +546,16 @@ var _ = Describe("recording coordinate Cloud Tasks", Ordered, ContinueOnFailure,
 
 	stallCoordinatorLookup := func() uint {
 		GinkgoHelper()
-		run, _, _ := newSealedRun("WAITING_PREPARATION", true)
+		run, chunk, _ := newSealedRun("WAITING_PREPARATION", true)
+		Expect(w.DB.Model(&chunk).Update("ai_use_cloud_tasks", true).Error).To(Succeed())
 		expectCoordCreate(run.ID, 0, 1, http.StatusGatewayTimeout)
 		Expect(DispatchRecordingMedia(ctx, w.DB, w.QueueClient, run.ID)).To(Succeed())
 		Expect(w.DB.Model(&run).UpdateColumn("coordinate_check_at", time.Now().UTC().Add(-time.Second)).Error).To(Succeed())
 		taskID := sanitizeCloudTaskID(recordingCoordinateTaskID(run.ID, 0, 1))
 		svc := stalledCloudTaskLookup("/v2/" + coordQueue + "/tasks/" + taskID)
-		w.QueueClient = NewRoutingQueueClient(redis, svc, CloudTasksConfig{CoordinateQueuePath: coordQueue})
+		w.QueueClient = NewCloudTasksClient(svc, CloudTasksConfig{
+			QueuePaths: map[string]string{TypeCoordinateRecordingMedia: coordQueue},
+		})
 		return run.ID
 	}
 

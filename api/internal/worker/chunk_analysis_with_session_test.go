@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -21,6 +21,24 @@ import (
 	"github.com/wod-strategist/api/internal/modules/video_analysis"
 	"github.com/wod-strategist/api/internal/testhelpers"
 )
+
+func NewChunkAnalysisWithSessionTask(sessionID, filePath string, profileID uint, startSecs, endSecs float64, heartRateBPM int, workoutConfidence float64) (*Task, error) {
+	payload := VideoAnalysisWithSessionPayload{
+		SessionID:         sessionID,
+		FilePath:          filePath,
+		ProfileID:         profileID,
+		StartSecs:         startSecs,
+		EndSecs:           endSecs,
+		HeartRateBPM:      heartRateBPM,
+		WorkoutConfidence: workoutConfidence,
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return NewTask(TypeChunkAnalysisWithSession, data), nil
+}
 
 var _ = Describe("NewChunkAnalysisWithSessionTask", func() {
 	It("includes timing fields in the payload", func() {
@@ -36,7 +54,7 @@ var _ = Describe("NewChunkAnalysisWithSessionTask", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		var payload VideoAnalysisWithSessionPayload
-		Expect(json.Unmarshal(task.Payload(), &payload)).To(Succeed())
+		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
 		Expect(payload.SessionID).To(Equal("session-1"))
 		Expect(payload.FilePath).To(Equal("gs://bucket/chunk.mp4"))
 		Expect(payload.StartSecs).To(Equal(10.5))
@@ -58,7 +76,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 	var (
 		dbConn           *gorm.DB
 		storageTransport *testhelpers.MockTransport
-		queueClient      *asynq.Client
+		queueClient      *CloudTasksClient
 		w                *Worker
 
 		profile   db.Profile
@@ -86,7 +104,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		storageClient, sErr := testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(sErr).NotTo(HaveOccurred())
 
-		queueClient = testhelpers.NewQueueClient()
+		queueClient = newTestTaskClient(testhelpers.NewTaskTransport())
 
 		w = &Worker{
 			DB:            dbConn,
@@ -193,7 +211,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 		err = w.HandleChunkAnalysisWithSessionTask(context.Background(), task)
 		Expect(err).To(MatchError(ContainSubstring("invalid file path")))
-		Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+		Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 	})
 
 	It("marks chunk as FAILED and returns SkipRetry when retry count reaches 3", func() {
@@ -209,7 +227,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 		ctx := WithRetryCount(context.Background(), 3)
 		err = w.HandleChunkAnalysisWithSessionTask(ctx, task)
-		Expect(err).To(Equal(asynq.SkipRetry))
+		Expect(err).To(Equal(ErrSkipRetry))
 
 		var result db.ChunkAnalysisResult
 		Expect(dbConn.Where("session_id = ? AND file_path = ?", sessionID, "gs://test-bucket/chunks/sess-chunk-retry-002/chunk_001.mp4").First(&result).Error).
@@ -221,7 +239,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		Expect(*result.StartSecs).To(Equal(2.0))
 		Expect(result.EndSecs).NotTo(BeNil())
 		Expect(*result.EndSecs).To(Equal(12.0))
-		Expect(w.HandleChunkAnalysisWithSessionTask(ctx, task)).To(Equal(asynq.SkipRetry))
+		Expect(w.HandleChunkAnalysisWithSessionTask(ctx, task)).To(Equal(ErrSkipRetry))
 		var count int64
 		Expect(dbConn.Model(&db.ChunkAnalysisResult{}).Where("session_id = ? AND file_path = ?", result.SessionID, result.FilePath).Count(&count).Error).To(Succeed())
 		Expect(count).To(Equal(int64(1)))
@@ -250,7 +268,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 		err = w.HandleChunkAnalysisWithSessionTask(context.Background(), task)
 		Expect(err).To(MatchError(ContainSubstring("another profile")))
-		Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+		Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 
 		var count int64
@@ -260,19 +278,15 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 	DescribeTable("rejects invalid session IDs with SkipRetry before storage access",
 		func(invalidSID string) {
-			task, err := NewChunkAnalysisWithSessionTask(
-				invalidSID,
-				"gs://test-bucket/chunks/invalid/chunk_001.mp4",
-				profile.ID,
-				0.0, 10.0,
-				110,
-				0.3,
-			)
-			Expect(err).NotTo(HaveOccurred())
-
-			err = w.HandleChunkAnalysisWithSessionTask(context.Background(), task)
+			payload := VideoAnalysisWithSessionPayload{
+				SessionID: invalidSID, ProfileID: profile.ID,
+				FilePath:   "gs://test-bucket/chunks/invalid/chunk_001.mp4",
+				MediaRunID: 1, RecordingChunkID: 1, MediaDispatchVersion: 1, SourceGeneration: 1,
+			}
+			task := NewTask(TypeChunkAnalysisWithSession, recordingJSON(payload))
+			err := w.handleCloudChunkAnalysis(context.Background(), task)
 			Expect(err).To(MatchError(ContainSubstring("invalid session ID")))
-			Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+			Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 			Expect(storageTransport.Requests()).To(BeEmpty())
 		},
 		Entry("empty session ID", ""),
@@ -325,7 +339,9 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		canceledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		err = w.handleChunkAnalysisWithSessionTask(canceledCtx, task)
+		var payload VideoAnalysisWithSessionPayload
+		Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
+		err = w.processChunkAnalysis(canceledCtx, payload, time.Time{})
 		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 
@@ -356,8 +372,8 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		err = w.HandleChunkAnalysisWithSessionTask(WithRetryCount(context.Background(), 3), asynq.NewTask(TypeChunkAnalysisWithSession, raw))
-		Expect(err).To(Equal(asynq.SkipRetry))
+		err = w.HandleChunkAnalysisWithSessionTask(WithRetryCount(context.Background(), 3), NewTask(TypeChunkAnalysisWithSession, raw))
+		Expect(err).To(Equal(ErrSkipRetry))
 
 		var result db.ChunkAnalysisResult
 		Expect(dbConn.Where("session_id = ? AND profile_id = ?", warmupSessionID, profile.ID).First(&result).Error).To(Succeed())
@@ -389,7 +405,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, raw))).To(Succeed())
+		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), NewTask(TypeChunkAnalysisWithSession, raw))).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())
 	})
@@ -416,7 +432,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), asynq.NewTask(TypeChunkAnalysisWithSession, raw))).To(Succeed())
+		Expect(w.HandleChunkAnalysisWithSessionTask(context.Background(), NewTask(TypeChunkAnalysisWithSession, raw))).To(Succeed())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 
 		var reloaded db.Session
@@ -446,7 +462,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		err = w.HandleChunkAnalysisWithSessionTask(WithRetryCount(context.Background(), 3), task)
-		Expect(errors.Is(err, asynq.SkipRetry)).To(BeTrue())
+		Expect(errors.Is(err, ErrSkipRetry)).To(BeTrue())
 		Expect(err).To(MatchError(ContainSubstring("another profile")))
 		Expect(storageTransport.Requests()).To(BeEmpty())
 
@@ -497,7 +513,7 @@ var _ = Describe("HandleChunkAnalysisWithSessionTask", func() {
 
 		err = w.HandleChunkAnalysisWithSessionTask(context.Background(), task)
 		Expect(err).To(HaveOccurred())
-		Expect(errors.Is(err, asynq.SkipRetry)).To(BeFalse())
+		Expect(errors.Is(err, ErrSkipRetry)).To(BeFalse())
 		Expect(errors.Is(err, video_analysis.ErrMalformedStructuredChunkResponse)).To(BeTrue())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(transport.Verify()).To(Succeed())

@@ -16,7 +16,6 @@ import (
 
 	gcs "cloud.google.com/go/storage"
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/db"
@@ -27,6 +26,8 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+const sessionUploadAcceptanceTimeout = 15 * time.Second
 
 var (
 	errRecordingMediaConflict = errors.New("recording media protocol conflict")
@@ -48,28 +49,6 @@ type RecordingMediaChunkReceipt struct {
 	ChunkID          string `json:"chunk_id"`
 	SourceGeneration string `json:"source_generation"` // google cloud storage generation
 	GCSURI           string `json:"gcs_uri"`
-}
-
-// Legacy admission is latched in the same transaction as the original queue
-// acceptance, including before an AI worker has produced its first result.
-func markLegacyRecordingMediaTx(tx *gorm.DB, profileID uint, sessionID string) error {
-	var run db.RecordingMediaRun
-	err := tx.Where("session_id = ?", sessionID).First(&run).Error
-	if err == nil {
-		if run.Version != 0 || run.ProfileID != profileID {
-			return errRecordingMediaConflict
-		}
-		return nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return err
-	}
-	err = tx.Create(&db.RecordingMediaRun{ProfileID: profileID, SessionID: sessionID, Version: 0, State: "LEGACY", Manifest: db.JSONDocument(`[]`), Intervals: db.JSONDocument(`[]`)}).Error
-	var pgError *pgconn.PgError
-	if errors.As(err, &pgError) && pgError.Code == "23505" {
-		return errRecordingMediaConflict
-	}
-	return err
 }
 
 func (ctl *Controller) recordingMediaError(c *gin.Context, err error) {
@@ -242,13 +221,12 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 		return nil, nil, fmt.Errorf("%w: a physical upload cannot represent multiple chunks", errRecordingMediaConflict)
 	}
 
-	router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
 	chunk = db.RecordingChunk{
 		RunID: run.ID, ProfileID: req.ProfileID, SessionID: req.SessionID,
 		ClientChunkID: req.ClientChunkID, CaptureOrder: req.CaptureOrder,
 		SourceURI: req.GCSURI, SourceObject: object, SourceGeneration: attrs.Generation, SourceBytes: attrs.Size,
 		CaptureStartSecs: req.StartSecs, CaptureEndSecs: req.EndSecs,
-		AIUseCloudTasks:   router.RoutesToCloudTasks(worker.TypeChunkAnalysisWithSession),
+		AIUseCloudTasks:   true,
 		AIDispatchVersion: 1,
 	}
 	if err := tx.Create(&chunk).Error; err != nil {
@@ -259,31 +237,27 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 	if err := tx.Model(&db.Session{}).Where("profile_id = ? AND session_id = ?", req.ProfileID, req.SessionID).Count(&sessions).Error; err != nil {
 		return nil, nil, err
 	}
-	var task *asynq.Task
-
 	if sessions == 0 {
 		return nil, nil, fmt.Errorf("%w: session not found", errRecordingMediaConflict)
 	}
 
-	task, err = worker.NewChunkAnalysisWithSessionTask(req.SessionID, chunk.SourceURI, req.ProfileID, req.StartSecs, req.EndSecs, req.HeartRateBPM, req.WorkoutConfidence)
+	encoded, err := json.Marshal(worker.VideoAnalysisWithSessionPayload{
+		SessionID:         chunk.SessionID,
+		ProfileID:         chunk.ProfileID,
+		FilePath:          chunk.SourceURI,
+		StartSecs:         chunk.CaptureStartSecs,
+		EndSecs:           chunk.CaptureEndSecs,
+		HeartRateBPM:      req.HeartRateBPM,
+		WorkoutConfidence: req.WorkoutConfidence,
+		MediaRunID:        chunk.RunID,
+		RecordingChunkID:  chunk.ID,
+		SourceGeneration:  chunk.SourceGeneration,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	var payload map[string]any
-	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
-		return nil, nil, err
-	}
-
-	payload["recording_chunk_id"] = chunk.ID
-	payload["source_generation"] = chunk.SourceGeneration
-	payload["media_run_id"] = run.ID
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	chunk.AIType, chunk.AIPayload = task.Type(), db.JSONDocument(encoded)
+	chunk.AIType, chunk.AIPayload = worker.TypeChunkAnalysisWithSession, db.JSONDocument(encoded)
 	if err := tx.Model(&chunk).Updates(map[string]any{"ai_type": chunk.AIType, "ai_payload": chunk.AIPayload}).Error; err != nil {
 		return nil, nil, err
 	}
@@ -291,7 +265,7 @@ func (ctl *Controller) admitRecordingMediaChunkTx(
 	prep := db.ChunkMediaPreparation{
 		RunID: run.ID, ChunkID: chunk.ID, SourceGeneration: chunk.SourceGeneration,
 		RecipeVersion: "concat-v1", ProfileKey: "native", State: "PENDING", NextAttemptAt: &now,
-		UseCloudTasks: router.RoutesToCloudTasks(worker.TypePrepareRecordingChunk),
+		UseCloudTasks: true,
 	}
 	if err := tx.Create(&prep).Error; err != nil {
 		return nil, nil, err
@@ -602,14 +576,12 @@ func (ctl *Controller) handleRecordingMediaMerge(c *gin.Context, req MergeChunks
 			return err
 		}
 		now := time.Now().UTC()
-		router, _ := ctl.queueClient.(*worker.RoutingQueueClient)
-		coordinateCloud := router.RoutesToCloudTasks(worker.TypeCoordinateRecordingMedia)
 		run.Manifest, run.ManifestHash, run.Payload, run.State, run.NextAttemptAt = db.JSONDocument(raw), hex.EncodeToString(digest[:]), db.JSONDocument(encoded), "WAITING_PREPARATION", &now
-		run.CoordinateUseCloudTasks, run.CoordinateDirty = coordinateCloud, coordinateCloud
+		run.CoordinateUseCloudTasks, run.CoordinateDirty = true, true
 		if err := tx.Model(&run).Updates(map[string]any{
 			"manifest": run.Manifest, "manifest_hash": run.ManifestHash, "payload": run.Payload,
 			"state": run.State, "next_attempt_at": now,
-			"coordinate_use_cloud_tasks": coordinateCloud, "coordinate_dirty": coordinateCloud,
+			"coordinate_use_cloud_tasks": true, "coordinate_dirty": true,
 		}).Error; err != nil {
 			return err
 		}
@@ -638,7 +610,7 @@ func (ctl *Controller) handleRecordingMediaRetry(c *gin.Context, sessionID strin
 	return true
 }
 
-func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetry bool, queue QueueClient) error {
+func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetry bool, queue *worker.CloudTasksClient) error {
 	if run.State != "FAILED" {
 		return nil
 	}
@@ -649,25 +621,12 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		}
 		return nil
 	}
-	cloudOnly := worker.RedisQueueDisabled(queue)
-	retired := run.FailedStage == "redis"
-	cloudMerge := run.FailedStage == "merge" && (cloudOnly || run.MergeBackend == db.MergeBackendCloudRunJobs)
-	// A duplicate merge may omit the manifest. Only /retry-analysis authorizes
-	// another paid attempt or a manual retry of Cloud-owned media work.
+	// Duplicate merge requests may omit the manifest. Only an explicit
+	// /retry-analysis request can restart failed work.
 	if !manualRetry {
-		if cloudOnly || retired || cloudMerge || run.FailedStage == "analysis" || run.FailedStage == "chunk_analysis" || run.FailedStage == "analysis_preparation" {
-			return nil
-		}
-		if run.FailedStage == "chunk_preparation" {
-			var failedCloudChunk bool
-			if err := tx.Raw(`SELECT EXISTS (
-				SELECT 1 FROM chunk_media_preparations
-				WHERE run_id = ? AND use_cloud_tasks AND state = 'FAILED'
-			)`, run.ID).Scan(&failedCloudChunk).Error; err != nil || failedCloudChunk {
-				return err
-			}
-		}
+		return nil
 	}
+	retired := run.FailedStage == "redis"
 	if retired {
 		var eligible bool
 		if err := tx.Raw(`SELECT EXISTS (
@@ -703,10 +662,8 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		}
 	}
 	now := time.Now().UTC()
-	if cloudOnly || retired {
-		if err := resumeRecordingOnCloudTx(tx, run, queue, now); err != nil {
-			return err
-		}
+	if err := resumeRecordingOnCloudTx(tx, run, queue, now); err != nil {
+		return err
 	}
 	if chunkAnalysis {
 		return rearmCloudChunkAnalysisTx(tx, run, now)
@@ -735,7 +692,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		Updates(reset).Error; err != nil {
 		return err
 	}
-	if run.FailedStage == "chunk_preparation" || run.FailedStage == "analysis_preparation" || run.FailedStage == "analysis" || cloudMerge || retired {
+	if run.FailedStage == "chunk_preparation" || run.FailedStage == "analysis_preparation" || run.FailedStage == "analysis" || run.FailedStage == "merge" || retired {
 		if err := tx.Model(&db.AnalysisResult{}).
 			Where("session_id = ? AND profile_id = ? AND status = 'FAILED'", run.SessionID, run.ProfileID).
 			Updates(map[string]any{"status": "PENDING", "output": ""}).Error; err != nil {
@@ -745,7 +702,7 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 	run.State = "WAITING_PREPARATION"
 	// A merge Job was reserved only after all inputs were ready. Resume that
 	// same backend even if it failed to start and produced no staging object.
-	if run.MergedGeneration == 0 && (run.MergedStagingGeneration > 0 || cloudMerge) {
+	if run.MergedGeneration == 0 && (run.MergedStagingGeneration > 0 || run.FailedStage == "merge") {
 		run.State = "MERGING"
 	}
 	if run.MergedGeneration > 0 {
@@ -764,16 +721,17 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		}
 	}
 	run.Attempts, run.NextAttemptAt = 0, &now
-	hasPendingAnalysisJob := false
-	if run.CoordinateUseCloudTasks && run.State == "PREPARING_ANALYSIS" {
+	// The preparation task schedules coordination on completion. A pending
+	// Cloud Run job needs the coordinator itself to launch it.
+	coordinateDirty := run.State != "PREPARING_ANALYSIS"
+	if !coordinateDirty {
 		if err := tx.Raw(`SELECT EXISTS (
 			SELECT 1 FROM analysis_video_preparations
 			WHERE run_id = ? AND backend = ? AND state = 'PENDING' AND lease_token = ''
-		)`, run.ID, db.MergeBackendCloudRunJobs).Scan(&hasPendingAnalysisJob).Error; err != nil {
+		)`, run.ID, db.MergeBackendCloudRunJobs).Scan(&coordinateDirty).Error; err != nil {
 			return err
 		}
 	}
-	coordinateDirty := run.CoordinateUseCloudTasks && ((run.State == "MERGING" && run.MergeBackend == db.MergeBackendCloudRunJobs) || run.State == "MERGED" || run.State == "READY_FOR_ANALYSIS" || run.State == "WAITING_PREPARATION" || hasPendingAnalysisJob)
 	updates := map[string]any{
 		"state": run.State, "failed_stage": "", "attempts": 0,
 		"dispatch_version": gorm.Expr("dispatch_version + 1"),
@@ -785,10 +743,6 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 		updates["merge_job_slot"] = 0
 	}
 	if run.FailedStage == "merge" {
-		if run.MergeBackend == "" {
-			// Failed before merge routing was introduced.
-			updates["merge_backend"] = db.MergeBackendRedis
-		}
 		updates["merge_execution_backend"] = ""
 	}
 	if run.FailedStage == "analysis" || retired {
@@ -810,9 +764,8 @@ func rearmRecordingMediaRunTx(tx *gorm.DB, run *db.RecordingMediaRun, manualRetr
 // Only an explicit retry may change a sealed recording's pinned owners.
 // Preserve successful observations and artifact generations. New delivery
 // versions fence off queued Redis work and any earlier Cloud reservation.
-func resumeRecordingOnCloudTx(tx *gorm.DB, run *db.RecordingMediaRun, queue QueueClient, now time.Time) error {
-	router, _ := queue.(*worker.RoutingQueueClient)
-	if !router.RoutesToCloudTasks(worker.TypeCoordinateRecordingMedia) {
+func resumeRecordingOnCloudTx(tx *gorm.DB, run *db.RecordingMediaRun, queue *worker.CloudTasksClient, now time.Time) error {
+	if !queue.HasCloudTasksQueue(worker.TypeCoordinateRecordingMedia) {
 		return fmt.Errorf("%w: recording coordinator is unavailable", errRecordingMediaConflict)
 	}
 	updates := map[string]any{"coordinate_use_cloud_tasks": true}
@@ -830,7 +783,7 @@ func resumeRecordingOnCloudTx(tx *gorm.DB, run *db.RecordingMediaRun, queue Queu
 	}
 	if err := tx.Model(&db.AnalysisVideoPreparation{}).
 		Where("run_id = ? AND backend IN ('','redis') AND state IN ('FAILED','PENDING','RUNNING')", run.ID).
-		Updates(map[string]any{"backend": worker.SelectPrepareAnalysisBackend(run.MergedBytes, queue, true), "state": "FAILED"}).Error; err != nil {
+		Updates(map[string]any{"backend": worker.SelectPrepareAnalysisBackend(run.MergedBytes), "state": "FAILED"}).Error; err != nil {
 		return err
 	}
 	return tx.Exec(`UPDATE recording_chunks AS c

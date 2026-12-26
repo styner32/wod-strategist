@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/activity"
@@ -42,6 +41,7 @@ var _ = Describe("prepareRecordingAnalysisVideo", Ordered, ContinueOnFailure, fu
 		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
 		Expect(w.DB.Model(&run).Update("merged_object", run.MergedObject).Error).To(Succeed())
 		prep = testhelpers.CreateAnalysisVideoPreparation(w.DB, &db.AnalysisVideoPreparation{
+			Backend: "cloud_tasks", CloudTaskCheckAt: ptr(time.Now().Add(time.Minute)),
 			RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset,
 		})
 		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, prep.DispatchVersion, "PENDING")
@@ -64,7 +64,11 @@ var _ = Describe("prepareRecordingAnalysisVideo", Ordered, ContinueOnFailure, fu
 		Expect(run.State).To(Equal("PREPARING_ANALYSIS"))
 		Expect(w.failRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, prep.LeaseToken,
 			"analysis_preparation", errors.New("interrupted before publication"))).To(Succeed())
-		Expect(w.DB.Model(&prep).Update("next_attempt_at", nil).Error).To(Succeed())
+		Expect(w.DB.First(&prep, prep.ID).Error).To(Succeed())
+		Expect(prep.State).To(Equal("FAILED"))
+		// A manual retry reserves another delivery for the verified output.
+		Expect(w.DB.Model(&run).Update("state", "PREPARING_ANALYSIS").Error).To(Succeed())
+		Expect(w.DB.Model(&prep).Updates(map[string]any{"state": "PENDING", "cloud_task_check_at": time.Now().Add(time.Minute)}).Error).To(Succeed())
 		var retry db.AnalysisVideoPreparation
 		Expect(w.DB.First(&retry, prep.ID).Error).To(Succeed())
 		Expect(retry.State).To(Equal("PENDING"))
@@ -99,28 +103,23 @@ var _ = Describe("prepareRecordingAnalysisVideo", Ordered, ContinueOnFailure, fu
 
 var _ = Describe("Recording media durable orchestration", Ordered, func() {
 	var database *gorm.DB
-	var queue *asynq.Client
-	var inspector *asynq.Inspector
+	var tasks *testhelpers.MockTransport
 	var w *Worker
 	ctx := context.Background()
 
 	BeforeAll(func() {
 		database = ensureWorkerTestDB()
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
 	})
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)
-		testhelpers.FlushRedis()
-		w = &Worker{DB: database, QueueClient: queue, QueueInspector: inspector, BucketName: "test-bucket", logger: zap.NewNop()}
+		tasks = testhelpers.NewTaskTransport()
+		w = &Worker{DB: database, QueueClient: newTestTaskClient(tasks), BucketName: "test-bucket", logger: zap.NewNop(), MergeJobName: testMergeJobName, MergeJobClient: newMergeJobService(tasks)}
 	})
 	newRun := func(state string) db.RecordingMediaRun {
 		return testhelpers.CreateRecordingMediaRun(database, &db.RecordingMediaRun{Version: db.RecordingMediaVersion, State: state, Payload: recordingJSON(VideoAnalysisPayload{WorkoutType: WorkoutTypeWOD})})
 	}
 	newChunk := func(run db.RecordingMediaRun, order int, profile chunkStreamProfile, target recordingConcatProfile) (db.RecordingChunk, db.ChunkMediaPreparation) {
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, CaptureOrder: order, ProbeReady: true, SourceProfile: recordingJSON(profile), AIDispatched: true})
+		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, CaptureOrder: order, ProbeReady: true, SourceProfile: recordingJSON(profile), AIUseCloudTasks: true, AIDispatched: true})
 		prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{RunID: run.ID, ChunkID: chunk.ID, State: "READY", ResolvedProfile: recordingJSON(target)})
 		return chunk, prep
 	}
@@ -135,23 +134,22 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 	It("dispatches independent chunk AI and bounded media preparation once", func() {
 		run := newRun("RECORDING")
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIPayload: recordingJSON(VideoAnalysisPayload{SessionID: run.SessionID, ProfileID: run.ProfileID, FilePath: "gs://test-bucket/source.mp4"})})
-		prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID})
-		Expect(DispatchRecordingMedia(ctx, database, queue, run.ID)).To(Succeed())
-		Expect(DispatchRecordingMedia(ctx, database, queue, run.ID)).To(Succeed())
-		media, err := inspector.ListPendingTasks(RecordingChunkQueueName)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(media).To(HaveLen(1))
-		Expect(media[0].Timeout).To(Equal(5 * time.Minute))
-		Expect(media[0].MaxRetry).To(BeZero())
+		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIUseCloudTasks: true, AIType: TypeChunkAnalysisWithSession, AIPayload: recordingJSON(VideoAnalysisPayload{SessionID: run.SessionID, ProfileID: run.ProfileID, FilePath: "gs://test-bucket/source.mp4"})})
+		prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID, UseCloudTasks: true})
+		Expect(DispatchRecordingMedia(ctx, database, w.QueueClient, run.ID)).To(Succeed())
+		Expect(DispatchRecordingMedia(ctx, database, w.QueueClient, run.ID)).To(Succeed())
+		deliveries := testhelpers.CloudTaskRequests(tasks)
+		Expect(deliveries).To(HaveLen(2))
+		ai, media := deliveries[0], deliveries[1]
+		Expect(media.Type).To(Equal(TypePrepareRecordingChunk))
+		Expect(media.TimeoutSeconds).To(Equal(int64(prepareChunkTimeout.Seconds())))
+		Expect(media.MaxRetry).To(BeZero())
 		var body recordingMediaTask
-		Expect(json.Unmarshal(media[0].Payload, &body)).To(Succeed())
+		Expect(json.Unmarshal(media.Payload, &body)).To(Succeed())
 		Expect(body.PreparationID).To(Equal(prep.ID))
-		ai, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(ai).To(HaveLen(1))
+		Expect(ai.Type).To(Equal(TypeChunkAnalysisWithSession))
 		var payload VideoAnalysisPayload
-		Expect(json.Unmarshal(ai[0].Payload, &payload)).To(Succeed())
+		Expect(json.Unmarshal(ai.Payload, &payload)).To(Succeed())
 		Expect(payload.MediaRunID).To(Equal(run.ID))
 		Expect(payload.RecordingChunkID).To(Equal(chunk.ID))
 		Expect(payload.SourceGeneration).To(Equal(chunk.SourceGeneration))
@@ -159,7 +157,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 	It("skips profile FOR UPDATE locks during RECORDING when no chunk AI or media preparation is pending", func() {
 		run := newRun("RECORDING")
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIUseCloudTasks: true, AIDispatched: true})
 		testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{RunID: run.ID, ChunkID: chunk.ID, State: "RUNNING"})
 
 		tx := database.Begin()
@@ -170,7 +168,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 		shortCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		Expect(DispatchRecordingMedia(shortCtx, database, queue, run.ID)).To(Succeed())
+		Expect(DispatchRecordingMedia(shortCtx, database, w.QueueClient, run.ID)).To(Succeed())
 	})
 
 	It("reuses native canonical chunks without changing homogeneous resolution", func() {
@@ -178,6 +176,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		profile := chunkStreamProfile{Width: 2160, Height: 3840, DisplayWidth: 2160, DisplayHeight: 3840, VideoCodec: "hevc", PixFmt: "yuv420p", VideoTimeBase: "1/600", VideoTimescale: 600}
 		chunk, _ := newChunk(run, 1, profile, recordingConcatProfile{2160, 3840, false})
 		seal(&run, chunk)
+		tasks.New("https://run.googleapis.com").Post(testMergeJobPath).Reply(http.StatusOK).JSON(map[string]string{"name": "operations/merge"})
 		Expect(w.coordinateRecordingPreparation(ctx, run)).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("MERGING"))
@@ -216,6 +215,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 	It("allows one claim and preserves verified staging when its lease expires", func() {
 		run := newRun("MERGING")
+		Expect(database.Model(&run).Updates(map[string]any{"merge_backend": db.MergeBackendCloudRunJobs, "merge_job_slot": 1, "next_attempt_at": time.Now().Add(time.Minute)}).Error).To(Succeed())
 		Expect(database.Model(&run).Updates(map[string]any{"merged_staging_object": "videos/staging.mp4", "merged_staging_generation": int64(17)}).Error).To(Succeed())
 		token, err := w.claimRecordingMedia(ctx, run, "recording_media_runs", run.ID, 0, "MERGING")
 		Expect(err).NotTo(HaveOccurred())
@@ -223,7 +223,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		Expect(err).To(MatchError(errRecordingMediaStale))
 		Expect(w.failRecordingMedia(ctx, run, "recording_media_runs", run.ID, token, "merge", errors.New("lease expired"))).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
-		Expect(run.State).To(Equal("MERGING"))
+		Expect(run.State).To(Equal("FAILED"))
 		Expect(run.LeaseToken).To(BeEmpty())
 		Expect(run.DispatchVersion).To(Equal(int64(1)))
 		Expect(run.MergedStagingGeneration).To(Equal(int64(17)))
@@ -234,27 +234,10 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		Expect(fresh.DispatchVersion).To(Equal(run.DispatchVersion))
 	})
 
-	It("repairs a retained archived delivery that failed before claiming", func() {
-		run := newRun("RECORDING")
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
-		prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: chunk.ID})
-		Expect(DispatchRecordingMedia(ctx, database, queue, run.ID)).To(Succeed())
-		id := recordingMediaTaskID(TypePrepareRecordingChunk, recordingMediaTask{run.ID, prep.ID, 0})
-		Expect(inspector.ArchiveTask(RecordingChunkQueueName, id)).To(Succeed())
-		w.recoverRecordingPendingDeliveries(ctx, run)
-		Expect(database.First(&prep, prep.ID).Error).To(Succeed())
-		Expect(prep.DispatchVersion).To(Equal(int64(1)))
-		Expect(DispatchRecordingMedia(ctx, database, queue, run.ID)).To(Succeed())
-		pending, err := inspector.ListPendingTasks(RecordingChunkQueueName)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-		Expect(pending[0].ID).NotTo(Equal(id))
-	})
-
 	It("keeps capture admission open after an early preparation failure and reports it after sealing", func() {
 		run := newRun("RECORDING")
 		profile := chunkStreamProfile{Width: 64, Height: 64, DisplayWidth: 64, DisplayHeight: 64, VideoCodec: "h264", VideoTimeBase: "1/30000", VideoTimescale: 30000}
-		first := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, ProbeReady: true, SourceProfile: recordingJSON(profile), AIDispatched: true})
+		first := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, ProbeReady: true, SourceProfile: recordingJSON(profile), AIUseCloudTasks: true, AIDispatched: true})
 		prep := testhelpers.CreateChunkMediaPreparation(database, &db.ChunkMediaPreparation{ChunkID: first.ID, State: "RUNNING", Attempts: recordingMediaMaxAttempts, LeaseToken: "failed-native"})
 		Expect(w.failRecordingMedia(ctx, run, "chunk_media_preparations", prep.ID, prep.LeaseToken, "chunk_preparation", errors.New("broken chunk"))).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
@@ -268,7 +251,9 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		seal(&run, first, second)
 		Expect(database.Model(&run).Update("state", "WAITING_PREPARATION").Error).To(Succeed())
 		run.State = "WAITING_PREPARATION"
-		Expect(w.HandleCoordinateRecordingMediaTask(ctx, asynq.NewTask(TypeCoordinateRecordingMedia, recordingJSON(recordingMediaTask{RunID: run.ID})))).To(Succeed())
+		Expect(database.Model(&run).Updates(map[string]any{"coordinate_use_cloud_tasks": true, "coordinate_dirty": true}).Error).To(Succeed())
+		Expect(DispatchRecordingMedia(ctx, database, w.QueueClient, run.ID)).To(Succeed())
+		Expect(w.handleCloudCoordinateRecordingMedia(ctx, lastRecordingTask(tasks, TypeCoordinateRecordingMedia))).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("FAILED"))
 		Expect(run.FailedStage).To(Equal("chunk_preparation"))
@@ -279,7 +264,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 	It("publishes sealed preparation failure in history while retaining verified playback", func() {
 		run := newRun("PREPARING_ANALYSIS")
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIUseCloudTasks: true, AIDispatched: true})
 		seal(&run, chunk)
 		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
 		run.MergedGeneration = 13
@@ -300,7 +285,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 	It("fences overlong analysis immediately but finalizes partial activity only after terminal chunks", func() {
 		run := newRun("MERGED")
 		session := testhelpers.CreateSession(database, &db.Session{ProfileID: run.ProfileID, SessionID: run.SessionID, WorkoutType: WorkoutTypeWOD})
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIUseCloudTasks: true, AIDispatched: true})
 		seal(&run, chunk)
 		run.MergedObject = fmt.Sprintf("videos/%d/%s/merged.mp4", run.ProfileID, run.SessionID)
 		run.MergedGeneration = 19
@@ -311,10 +296,6 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		w.StorageClient = storage
-		ai, err := NewChunkAnalysisWithSessionTask(run.SessionID, chunk.SourceURI, run.ProfileID, 0, 10, 0, 0)
-		Expect(err).NotTo(HaveOccurred())
-		_, err = queue.Enqueue(ai)
-		Expect(err).NotTo(HaveOccurred())
 		Expect(w.coordinateRecordingAnalysis(ctx, run)).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("FAILED"))
@@ -348,9 +329,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		Expect(saved.MediaEndSecs).NotTo(BeNil())
 		Expect(*saved.MediaEndSecs).To(Equal(5460.0))
 		Expect(transport.Verify()).To(Succeed())
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		for _, task := range pending {
+		for _, task := range testhelpers.CloudTaskRequests(tasks) {
 			Expect(task.Type).NotTo(Equal(TypeActivityReview))
 			Expect(task.Type).NotTo(Equal(TypeVideoAnalysis))
 		}
@@ -365,7 +344,7 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 		run.MergedGeneration = 23
 		run.MergedBytes = maxAnalysisVideoSizeBytes
 		Expect(database.Model(&run).Updates(map[string]any{"merged_object": run.MergedObject, "merged_generation": run.MergedGeneration, "merged_bytes": run.MergedBytes}).Error).To(Succeed())
-		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset})
+		prep := testhelpers.CreateAnalysisVideoPreparation(database, &db.AnalysisVideoPreparation{RunID: run.ID, SourceObject: run.MergedObject, SourceGeneration: run.MergedGeneration, PresetVersion: RecordingAnalysisPreset, Backend: "cloud_tasks", CloudTaskCheckAt: ptr(time.Now().Add(time.Minute))})
 		token, err := w.claimRecordingMedia(ctx, run, "analysis_video_preparations", prep.ID, 0, "PENDING")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(w.prepareRecordingAnalysisVideo(ctx, run, prep, token)).To(Succeed())
@@ -380,17 +359,13 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 	It("starts analysis preparation while chunk AI is still pending", func() {
 		run := newRun("MERGED")
-		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIDispatched: true})
+		chunk := testhelpers.CreateRecordingChunk(database, &db.RecordingChunk{RunID: run.ID, AIUseCloudTasks: true, AIDispatched: true})
 		seal(&run, chunk)
 		run.MergedObject = "videos/1/recording/merged.mp4"
 		run.MergedGeneration = 31
 		run.MergedBytes = 1024
 		run.Intervals = recordingJSON([]concatMediaInterval{{FilePath: chunk.SourceURI, Start: 0, End: 10}})
 		Expect(database.Model(&run).Updates(map[string]any{"merged_object": run.MergedObject, "merged_generation": run.MergedGeneration, "merged_bytes": run.MergedBytes, "intervals": run.Intervals}).Error).To(Succeed())
-		ai, err := NewChunkAnalysisWithSessionTask(run.SessionID, chunk.SourceURI, run.ProfileID, 0, 10, 0, 0)
-		Expect(err).NotTo(HaveOccurred())
-		_, err = queue.Enqueue(ai)
-		Expect(err).NotTo(HaveOccurred())
 		Expect(w.coordinateRecordingAnalysis(ctx, run)).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("PREPARING_ANALYSIS"))
@@ -403,11 +378,21 @@ var _ = Describe("Recording media durable orchestration", Ordered, func() {
 
 	It("does not promote legacy markers during recovery", func() {
 		run := testhelpers.CreateRecordingMediaRun(database, &db.RecordingMediaRun{Version: 0, State: "LEGACY"})
-		w.recoverRecordingMedia(ctx)
+		Expect(w.recoverRecordingMediaOnce(ctx)).To(Succeed())
 		Expect(database.First(&run, run.ID).Error).To(Succeed())
 		Expect(run.State).To(Equal("LEGACY"))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
+		Expect(testhelpers.CloudTaskRequests(tasks)).To(BeEmpty())
 	})
 })
+
+func lastRecordingTask(transport *testhelpers.MockTransport, kind string) *Task {
+	GinkgoHelper()
+	tasks := testhelpers.CloudTaskRequests(transport)
+	for i := len(tasks) - 1; i >= 0; i-- {
+		if tasks[i].Type == kind {
+			return NewTask(kind, tasks[i].Payload)
+		}
+	}
+	Fail("missing recording task: " + kind)
+	return nil
+}

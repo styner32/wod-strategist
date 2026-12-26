@@ -16,11 +16,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/auth"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/controllers"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/logger"
@@ -34,7 +34,6 @@ import (
 
 var (
 	dbConn          *gorm.DB
-	inspector       *asynq.Inspector
 	authService     *auth.Service
 	defaultTestUser db.User
 	dbOnce          sync.Once
@@ -45,7 +44,6 @@ func ensureTestDB() {
 		var err error
 		dbConn, err = testhelpers.InitDB()
 		Expect(err).NotTo(HaveOccurred())
-		inspector = testhelpers.NewQueueInspector()
 
 		testJWTSecret := []byte(os.Getenv("JWT_SIGNING_SECRET"))
 		authService = auth.NewService(dbConn, []byte(testJWTSecret))
@@ -57,9 +55,6 @@ var _ = BeforeSuite(func() {
 })
 
 var _ = AfterSuite(func() {
-	if inspector != nil {
-		_ = inspector.Close()
-	}
 	if dbConn != nil {
 		sqlDB, err := dbConn.DB()
 		Expect(err).NotTo(HaveOccurred())
@@ -72,7 +67,6 @@ func resetControllerTestState() uint {
 
 	ensureTestDB()
 	testhelpers.CleanupDB(dbConn)
-	testhelpers.FlushRedis()
 
 	p := testhelpers.CreateProfile(dbConn, &db.Profile{})
 	Expect(dbConn.First(&defaultTestUser, p.UserID).Error).NotTo(HaveOccurred())
@@ -140,10 +134,22 @@ func decodeMapBody(w *httptest.ResponseRecorder) map[string]any {
 	return body
 }
 
-// newBrokenQueueClient returns an asynq.Client that will fail on Enqueue
-// because it points at an unreachable Redis address.
-func newBrokenQueueClient() *asynq.Client {
-	return asynq.NewClient(asynq.RedisClientOpt{Addr: "localhost:1"})
+// Core tasks are active by default. Tests of optional and paused features
+// opt in explicitly to exercise their validation and idempotency rules.
+func newControllerQueue(transport *testhelpers.MockTransport, extraTypes ...string) *worker.CloudTasksClient {
+	cfg := worker.CloudTasksConfig{QueuePaths: make(map[string]string), TargetURL: "https://worker.test/tasks"}
+	for _, queue := range config.CloudTaskQueues() {
+		if queue.TaskType == worker.TypeChunkDebugReanalysis {
+			continue
+		}
+		cfg.EnabledTypes = append(cfg.EnabledTypes, queue.TaskType)
+	}
+	cfg.EnabledTypes = append(cfg.EnabledTypes, extraTypes...)
+	names := strings.NewReplacer(":", "-", "_", "-")
+	for _, kind := range cfg.EnabledTypes {
+		cfg.QueuePaths[kind] = "projects/test/locations/test/queues/" + names.Replace(kind)
+	}
+	return worker.NewCloudTasksClient(testhelpers.NewCloudTasksService(transport), cfg)
 }
 
 // gcsUploadURL builds the exact URL path the GCS Go client sends for a
@@ -287,24 +293,20 @@ var _ = Describe("POST /api/v1/upload-url", func() {
 
 var _ = Describe("POST /api/v1/upload-complete", func() {
 	var (
-		queueClient *asynq.Client
-		router      *gin.Engine
-		profileID   uint
+		router    *gin.Engine
+		profileID uint
 	)
 
 	BeforeEach(func() {
 		profileID = resetControllerTestState()
-		queueClient = testhelpers.NewQueueClient()
-		DeferCleanup(queueClient.Close)
 
 		transport := testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClientWithSigning("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		router = newTestRouter(controllers.Config{
-			QueueClient:          queueClient,
-			StorageClient:        storageClient,
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
+			QueueClient:   newControllerQueue(testhelpers.NewTaskTransport()),
+			StorageClient: storageClient,
+			BucketName:    "test-bucket",
 		})
 	})
 
@@ -330,64 +332,7 @@ var _ = Describe("POST /api/v1/upload-complete", func() {
 		Entry("too many injuries", `{"session_id":"session-1","gcs_uri":"gs://test-bucket-name/videos/1/session-1/video.mp4","movements":[],"injuries":`+repeatedJSONString("Left Knee", 100)+`,"profile_id":1}`, http.StatusBadRequest, "too many injuries"),
 	)
 
-	It("returns internal error when enqueue fails", func() {
-		failRouter := newTestRouter(controllers.Config{
-			QueueClient:          newBrokenQueueClient(),
-			StorageClient:        nil,
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
-		})
-
-		req := newAuthorizedJSONRequest(
-			http.MethodPost,
-			"/api/v1/upload-complete",
-			`{"session_id":"session-1","gcs_uri":"gs://test-bucket-name/videos/1/session-1/video.mp4","movements":["Burpee"],"injuries":["Left Knee"],"workout_type":"wod","profile_id":1}`,
-		)
-		w := httptest.NewRecorder()
-		failRouter.ServeHTTP(w, req)
-
-		Expect(w.Code).To(Equal(http.StatusInternalServerError))
-		Expect(decodeMapBody(w)["error"]).To(Equal("failed to enqueue task"))
-	})
-
-	It("accepts empty movements and normalizes the default workout type", func() {
-		req := newAuthorizedJSONRequest(
-			http.MethodPost,
-			"/api/v1/upload-complete",
-			`{"session_id":"session-1","gcs_uri":"gs://test-bucket-name/videos/1/session-1/video.mp4","movements":[],"profile_id":1}`,
-		)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-
-		Expect(w.Code).To(Equal(http.StatusAccepted))
-
-		body := decodeMapBody(w)
-		Expect(body["message"]).To(Equal("Analysis started"))
-		Expect(body["task_id"]).NotTo(BeEmpty())
-		Expect(body["session_id"]).To(Equal("session-1"))
-
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-
-		var matched []asynq.TaskInfo
-		for _, t := range pending {
-			if t.Type != worker.TypeVideoAnalysis {
-				continue
-			}
-			var p worker.VideoAnalysisPayload
-			if json.Unmarshal(t.Payload, &p) == nil && p.SessionID == "session-1" {
-				matched = append(matched, *t)
-			}
-		}
-		Expect(matched).To(HaveLen(1))
-
-		var payload worker.VideoAnalysisPayload
-		Expect(json.Unmarshal(matched[0].Payload, &payload)).To(Succeed())
-		Expect(payload.WorkoutType).To(Equal(worker.WorkoutTypeWOD))
-		Expect(payload.Movements).To(BeEmpty())
-	})
-
-	It("updates movement hints for an existing matching session", func() {
+	It("preserves movement hints while direct upload is paused for an existing matching session", func() {
 		testhelpers.CreateSession(dbConn, &db.Session{
 			SessionID:     "session-hints",
 			ProfileID:     profileID,
@@ -402,65 +347,32 @@ var _ = Describe("POST /api/v1/upload-complete", func() {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
-		Expect(w.Code).To(Equal(http.StatusAccepted), w.Body.String())
+		Expect(w.Code).To(Equal(http.StatusConflict), w.Body.String())
+		Expect(decodeMapBody(w)["error_code"]).To(Equal("FEATURE_PAUSED"))
 		var session db.Session
 		Expect(dbConn.Where("session_id = ?", "session-hints").First(&session).Error).NotTo(HaveOccurred())
-		Expect(string(session.MovementHints)).To(MatchJSON(`["Pull-up","Sandbag Over Shoulder"]`))
+		Expect(string(session.MovementHints)).To(MatchJSON(`["Old hint"]`))
 	})
 
-	It("clears uniqueness lock keys on FlushRedis so identical payloads can be re-enqueued", func() {
-		reqBody := fmt.Sprintf(
-			`{"session_id":"session-1","gcs_uri":"gs://test-bucket-name/videos/%d/session-1/video.mp4","movements":[],"profile_id":%d}`,
-			profileID, profileID,
-		)
-
-		first := httptest.NewRecorder()
-		router.ServeHTTP(first, newAuthorizedJSONRequest(http.MethodPost, "/api/v1/upload-complete", reqBody))
-		Expect(first.Code).To(Equal(http.StatusAccepted))
-		Expect(decodeMapBody(first)["message"]).To(Equal("Analysis started"))
-
-		// Without flushing, the 1h asynq.Unique lock returns "Analysis already queued".
-		dup := httptest.NewRecorder()
-		router.ServeHTTP(dup, newAuthorizedJSONRequest(http.MethodPost, "/api/v1/upload-complete", reqBody))
-		Expect(dup.Code).To(Equal(http.StatusAccepted))
-		Expect(decodeMapBody(dup)["message"]).To(Equal("Analysis already queued"))
-
-		// FlushRedis must wipe uniqueness lock keys while keeping "default" inspectable.
-		testhelpers.FlushRedis()
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
-
-		second := httptest.NewRecorder()
-		router.ServeHTTP(second, newAuthorizedJSONRequest(http.MethodPost, "/api/v1/upload-complete", reqBody))
-		Expect(second.Code).To(Equal(http.StatusAccepted))
-		secondBody := decodeMapBody(second)
-		Expect(secondBody["message"]).To(Equal("Analysis started"))
-		Expect(secondBody["task_id"]).NotTo(BeEmpty())
-	})
 })
 
 var _ = Describe("POST /api/v1/upload", func() {
 	var (
-		queueClient *asynq.Client
-		transport   *testhelpers.MockTransport
-		router      *gin.Engine
-		profileID   uint
+		transport *testhelpers.MockTransport
+		router    *gin.Engine
+		profileID uint
 	)
 
 	BeforeEach(func() {
 		profileID = resetControllerTestState()
-		queueClient = testhelpers.NewQueueClient()
-		DeferCleanup(queueClient.Close)
 
 		transport = testhelpers.NewMockTransport()
 		storageClient, err := testhelpers.NewStorageClientWithSigning("test-bucket", transport)
 		Expect(err).NotTo(HaveOccurred())
 		router = newTestRouter(controllers.Config{
-			QueueClient:          queueClient,
-			StorageClient:        storageClient,
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
+			QueueClient:   newControllerQueue(testhelpers.NewTaskTransport()),
+			StorageClient: storageClient,
+			BucketName:    "test-bucket",
 		})
 		testhelpers.CreateSession(dbConn, &db.Session{
 			SessionID: "session-1",
@@ -513,12 +425,7 @@ var _ = Describe("POST /api/v1/upload", func() {
 		Expect(transport.Requests()).To(BeEmpty())
 	})
 
-	It("returns internal error when upload fails", func() {
-		transport.New("https://storage.googleapis.com").
-			Post(gcsUploadURL("test-bucket", "videos/0/session-1/video.mp4")).
-			Reply(http.StatusInternalServerError).
-			JSON(map[string]any{"error": map[string]any{"message": "boom"}})
-
+	It("rejects direct uploads before writing a file", func() {
 		body, contentType := multipartRequestBody("session-1", "../../video.mp4", "dummy content")
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/upload", body)
 		req.Header.Set("Content-Type", contentType)
@@ -526,72 +433,9 @@ var _ = Describe("POST /api/v1/upload", func() {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
-		Expect(w.Code).To(Equal(http.StatusInternalServerError))
-		Expect(decodeMapBody(w)["error"]).To(Equal("failed to upload file"))
-	})
-
-	It("returns internal error when enqueue fails", func() {
-		failRouter := newTestRouter(controllers.Config{
-			QueueClient: newBrokenQueueClient(),
-			StorageClient: func() controllers.ObjectStorage {
-				t := testhelpers.NewMockTransport()
-				t.New("https://storage.googleapis.com").
-					Post(gcsUploadURL("test-bucket", "videos/0/session-1/video.mp4")).
-					Reply(http.StatusOK).
-					JSON(map[string]any{"name": "videos/0/session-1/video.mp4"})
-				c, err := testhelpers.NewStorageClientWithSigning("test-bucket", t)
-				Expect(err).NotTo(HaveOccurred())
-				return c
-			}(),
-			BucketName:           "test-bucket",
-			NewVideoAnalysisTask: worker.NewVideoAnalysisTask,
-		})
-
-		body, contentType := multipartRequestBody("session-1", "video.mp4", "dummy content")
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/upload", body)
-		req.Header.Set("Content-Type", contentType)
-		authorizeRequest(req)
-		w := httptest.NewRecorder()
-		failRouter.ServeHTTP(w, req)
-
-		Expect(w.Code).To(Equal(http.StatusInternalServerError))
-		Expect(decodeMapBody(w)["error"]).To(Equal("failed to enqueue task"))
-	})
-
-	It("uploads the file and sanitizes the object name", func() {
-		transport.New("https://storage.googleapis.com").
-			Post(gcsUploadURL("test-bucket", "videos/0/session-1/video.mp4")).
-			Reply(http.StatusOK).
-			JSON(map[string]any{"name": "videos/0/session-1/video.mp4"})
-
-		body, contentType := multipartRequestBody("session-1", "..\\\\folder\\\\video.mp4", "dummy content")
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/upload", body)
-		req.Header.Set("Content-Type", contentType)
-		authorizeRequest(req)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-
-		Expect(w.Code).To(Equal(http.StatusAccepted))
-
-		Expect(transport.Verify()).To(Succeed())
-		reqs := transport.Requests()
-		Expect(reqs).To(HaveLen(1))
-		Expect(reqs[0].URL).To(ContainSubstring("session-1%2Fvideo.mp4"))
-
-		bodyMap := decodeMapBody(w)
-		Expect(bodyMap["message"]).To(Equal("File uploaded and analysis started"))
-		Expect(bodyMap["task_id"]).NotTo(BeEmpty())
-		Expect(bodyMap["file_url"]).To(Equal("gs://test-bucket/videos/0/session-1/video.mp4"))
-
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-
-		var payload worker.VideoAnalysisPayload
-		Expect(json.Unmarshal(pending[0].Payload, &payload)).To(Succeed())
-		Expect(payload.SessionID).To(Equal("session-1"))
-		Expect(payload.FilePath).To(Equal("gs://test-bucket/videos/0/session-1/video.mp4"))
-		Expect(payload.ProfileID).To(Equal(profileID))
+		Expect(w.Code).To(Equal(http.StatusConflict), w.Body.String())
+		Expect(decodeMapBody(w)["error_code"]).To(Equal("FEATURE_PAUSED"))
+		Expect(transport.Requests()).To(BeEmpty())
 	})
 
 	It("rejects legacy upload when sessionID is invalid", func() {
@@ -607,14 +451,8 @@ var _ = Describe("POST /api/v1/upload", func() {
 		Expect(transport.Requests()).To(BeEmpty())
 	})
 
-	It("resolves the profile from an old-format session ID", func() {
+	It("honors the pause for a resolved old-format session ID", func() {
 		sessionID := fmt.Sprintf("P%d-WOD-2026-07-15-18-21", profileID)
-		objectName := "videos/0/" + sessionID + "/video.mp4"
-		transport.New("https://storage.googleapis.com").
-			Post(gcsUploadURL("test-bucket", objectName)).
-			Reply(http.StatusOK).
-			JSON(map[string]any{"name": objectName})
-
 		body, contentType := multipartRequestBody(sessionID, "video.mp4", "dummy content")
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/upload", body)
 		req.Header.Set("Content-Type", contentType)
@@ -622,14 +460,9 @@ var _ = Describe("POST /api/v1/upload", func() {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
-		Expect(w.Code).To(Equal(http.StatusAccepted))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-
-		var payload worker.VideoAnalysisPayload
-		Expect(json.Unmarshal(pending[0].Payload, &payload)).To(Succeed())
-		Expect(payload.ProfileID).To(Equal(profileID))
+		Expect(w.Code).To(Equal(http.StatusConflict), w.Body.String())
+		Expect(decodeMapBody(w)["error_code"]).To(Equal("FEATURE_PAUSED"))
+		Expect(transport.Requests()).To(BeEmpty())
 	})
 })
 

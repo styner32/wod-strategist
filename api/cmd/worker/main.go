@@ -11,7 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
@@ -93,25 +92,6 @@ func runWorker(cfg config.Worker) error {
 		return w.RunPrepareAnalysisJob(ctx, cfg.PrepareAnalysisRunID, cfg.PrepareAnalysisPrepID, cfg.PrepareAnalysisDispatchVersion)
 	}
 
-	// Initialize optional Redis Connection for Asynq (omitted in zero-Redis HTTP mode).
-	// Keep fallbackQueue untyped-nil when disabled so RoutingQueueClient never holds a typed nil.
-	var redisOpt asynq.RedisClientOpt
-	var fallbackQueue worker.QueueClient
-	var queueClient worker.QueueClient
-	var queueInspector *asynq.Inspector
-	if cfg.RedisURL != "" {
-		redisOpt = asynq.RedisClientOpt{Addr: cfg.RedisURL, DB: 5} // Use DB 5 for Asynq tasks
-		logger.Log.Info("Redis connection established", zap.String("redis_addr", cfg.RedisURL))
-		redisQueueClient := asynq.NewClient(redisOpt)
-		defer redisQueueClient.Close()
-		fallbackQueue = redisQueueClient
-		queueClient = redisQueueClient
-		queueInspector = asynq.NewInspector(redisOpt)
-		defer queueInspector.Close()
-	} else {
-		logger.Log.Info("Starting HTTP worker without Redis (Cloud Tasks only)")
-	}
-
 	geminiClient, err := gemini.NewClientWithOptions(context.Background(), logger.Log, gemini.Options{
 		APIKey:             cfg.GeminiAPIKey,
 		Model:              cfg.GeminiModel,
@@ -124,10 +104,7 @@ func runWorker(cfg config.Worker) error {
 		logger.Log.Fatal("Failed to create gemini client", zap.Error(err))
 	}
 
-	// The worker also reconciles sensor and hardsub deliveries after rollback.
-	if cfg.RequiresCloudTasksDispatch() || cfg.CloudTasksSensorQueuePath != "" || cfg.CloudTasksHardSubQueuePath != "" {
-		queueClient = worker.NewCloudTasksRouter(clientCtx, fallbackQueue, cfg.Common, logger.Log)
-	}
+	queueClient := worker.NewCloudTasksRouter(clientCtx, cfg.Common, logger.Log)
 
 	if dbConn == nil {
 		logger.Log.Fatal("Database connection is required")
@@ -137,9 +114,6 @@ func runWorker(cfg config.Worker) error {
 	}
 	if geminiClient == nil {
 		logger.Log.Fatal("Gemini client is required")
-	}
-	if queueClient == nil {
-		logger.Log.Fatal("Queue client is required")
 	}
 
 	w := worker.NewWorker(dbConn, storageClient, cfg.GCSBucketName, geminiClient, queueClient, logger.Log)
@@ -167,7 +141,6 @@ func runWorker(cfg config.Worker) error {
 	if err := w.Validate(); err != nil {
 		logger.Log.Fatal("Worker validation failed", zap.Error(err))
 	}
-	w.QueueInspector = queueInspector
 	w.MediaRunner = media.NewRunner(true, logger.Log)
 	w.AgenticHighlightsEnabled = cfg.AgenticHighlightsEnabled
 	w.ChunkFPS = cfg.GeminiChunkFPS
@@ -186,25 +159,14 @@ func runWorker(cfg config.Worker) error {
 	w.OpenAIFrameGridModel = cfg.OpenAIFrameGridModel
 	w.OpenAIFrameGridReasoningEffort = cfg.OpenAIFrameGridReasoningEffort
 
-	// Previously routed media Jobs still need the Job client after producer rollback.
-	if cfg.MergeJobName != "" || cfg.PrepareAnalysisJobName != "" {
-		w.MergeJobClient, err = run.NewService(clientCtx)
-		if err != nil {
-			return fmt.Errorf("create Cloud Run Jobs client: %w", err)
-		}
-		w.MergeJobName = cfg.MergeJobName
-		w.MergeJobEnabled = cfg.MergeJobEnabled
-		w.PrepareAnalysisJobName = cfg.PrepareAnalysisJobName
-		w.PrepareAnalysisJobEnabled = cfg.PrepareAnalysisJobEnabled
+	w.MergeJobClient, err = run.NewService(clientCtx)
+	if err != nil {
+		return fmt.Errorf("create Cloud Run Jobs client: %w", err)
 	}
+	w.MergeJobName = cfg.MergeJobName
+	w.PrepareAnalysisJobName = cfg.PrepareAnalysisJobName
 
-	if cfg.WorkerMode == config.WorkerModeHTTP {
-		runHTTPWorker(cfg, w, ctx.Done())
-		logger.Log.Info("Worker exiting")
-		return nil
-	}
-
-	runAsynqWorker(cfg, redisOpt, w, queueClient, ctx.Done())
+	runHTTPWorker(cfg, w, ctx.Done())
 	logger.Log.Info("Worker exiting")
 	return nil
 }
@@ -227,10 +189,6 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan struct{}) {
 		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
 		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
 		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
-		zap.Bool("merge_job_enabled", cfg.MergeJobEnabled),
-		zap.Bool("has_merge_job_name", cfg.MergeJobName != ""),
-		zap.Bool("prepare_analysis_job_enabled", cfg.PrepareAnalysisJobEnabled),
-		zap.Bool("has_prepare_analysis_job_name", cfg.PrepareAnalysisJobName != ""),
 	)
 
 	go func() {
@@ -247,118 +205,4 @@ func runHTTPWorker(cfg config.Worker, w *worker.Worker, quit <-chan struct{}) {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		logger.Log.Warn("HTTP worker shutdown error", zap.Error(err))
 	}
-}
-
-func runAsynqWorker(cfg config.Worker, redisOpt asynq.RedisClientOpt, w *worker.Worker, queueClient worker.QueueClient, quit <-chan struct{}) {
-	srv := asynq.NewServer(
-		redisOpt,
-		asynq.Config{
-			Concurrency: cfg.Concurrency,
-			// Drain pre-split polls while keeping new stages off older workers.
-			Queues: map[string]int{
-				"default":                            1,
-				worker.LegacyRecordingPass2QueueName: 1,
-				worker.RecordingPass2QueueName:       1,
-			},
-		},
-	)
-	sensorSrv := asynq.NewServer(
-		redisOpt,
-		asynq.Config{
-			Concurrency: 1,
-			Queues: map[string]int{
-				worker.SensorQueueName: 1,
-			},
-		},
-	)
-	chunkMediaSrv := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Queues:      map[string]int{worker.RecordingChunkQueueName: 1},
-	})
-	sessionMediaSrv := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Queues:      map[string]int{worker.RecordingSessionQueueName: 1},
-	})
-
-	mux := asynq.NewServeMux()
-	mux.HandleFunc(worker.TypeAnalysisEnrichment, w.HandleAnalysisEnrichmentTask)
-	mux.HandleFunc(worker.TypeVideoAnalysis, w.HandleVideoAnalysisTask)
-	mux.HandleFunc(worker.TypeRecordingPass2Poll, w.HandleVideoAnalysisTask)
-	mux.HandleFunc(worker.TypeRecordingPass2Segment, w.HandleVideoAnalysisTask)
-	mux.HandleFunc(worker.TypeRecordingFinalize, w.HandleVideoAnalysisTask)
-	mux.HandleFunc(worker.TypeChunkAnalysisWithSession, w.HandleChunkAnalysisWithSessionTask)
-	mux.HandleFunc(worker.TypeActivityReview, w.HandleActivityReviewTask)
-	mux.HandleFunc(worker.TypeInjuryAnalysis, w.HandleInjuryAnalysisTask)
-	mux.HandleFunc(worker.TypeGenerateHighlight, w.HandleGenerateHighlightTask)
-	mux.HandleFunc(worker.TypeVerifyHighlights, w.HandleVerifyHighlightsTask)
-	mux.HandleFunc(worker.TypeGenerateHardSub, w.HandleGenerateHardSubTask)
-	mux.HandleFunc(worker.TypeChunkDebugReanalysis, w.HandleChunkDebugReanalysisTask)
-	mux.HandleFunc(worker.TypeSessionDebugReanalysis, w.HandleSessionDebugReanalysisTask)
-	mux.HandleFunc(worker.TypeRecognitionReview, w.HandleRecognitionReviewTask)
-	mux.HandleFunc(worker.TypeCoordinateRecordingMedia, w.HandleCoordinateRecordingMediaTask)
-
-	chunkMediaMux := asynq.NewServeMux()
-	chunkMediaMux.HandleFunc(worker.TypePrepareRecordingChunk, w.HandlePrepareRecordingChunkTask)
-	sessionMediaMux := asynq.NewServeMux()
-	sessionMediaMux.HandleFunc(worker.TypeMergeRecordingMedia, w.HandleMergeRecordingMediaTask)
-	sessionMediaMux.HandleFunc(worker.TypePrepareAnalysisVideo, w.HandlePrepareAnalysisVideoTask)
-
-	sensorMux := asynq.NewServeMux()
-	sensorMux.HandleFunc(worker.TypeSensorTelemetry, w.HandleSensorTelemetryTask)
-
-	recoveryCtx, cancelRecovery := context.WithCancel(context.Background())
-	defer cancelRecovery()
-	recoveryMgr := worker.NewSensorRecoveryManager(w.DB, queueClient, logger.Log)
-	go recoveryMgr.Start(recoveryCtx, 10*time.Second)
-	go w.RunEnrichmentRecovery(recoveryCtx)
-	go w.RunHardSubRecovery(recoveryCtx)
-	go w.RunInjuryRecovery(recoveryCtx)
-	go w.RunRecordingMediaRecovery(recoveryCtx)
-
-	logger.Log.Info("Starting worker server",
-		zap.String("worker_mode", cfg.WorkerMode),
-		zap.Int("concurrency", cfg.Concurrency),
-		zap.Int("db_max_open_conns", cfg.DBMaxOpenConns),
-		zap.String("gemini_thinking_activity_review", cfg.GeminiThinkingActivityReview),
-		zap.Bool("gemini_batch_enabled", cfg.GeminiBatchEnabled),
-		zap.Strings("gemini_batch_enabled_tasks", cfg.GeminiBatchEnabledTasks),
-		zap.Duration("gemini_batch_timeout", cfg.GeminiBatchTimeout),
-		zap.Strings("openai_frame_grid_tasks", cfg.OpenAIFrameGridTasks),
-		zap.String("openai_frame_grid_model", cfg.OpenAIFrameGridModel),
-		zap.String("openai_frame_grid_reasoning_effort", cfg.OpenAIFrameGridReasoningEffort),
-		zap.Bool("merge_job_enabled", cfg.MergeJobEnabled),
-		zap.Bool("has_merge_job_name", cfg.MergeJobName != ""),
-		zap.Bool("prepare_analysis_job_enabled", cfg.PrepareAnalysisJobEnabled),
-		zap.Bool("has_prepare_analysis_job_name", cfg.PrepareAnalysisJobName != ""),
-	)
-
-	go func() {
-		if err := srv.Run(mux); err != nil {
-			logger.Log.Fatal("could not run asynq video server", zap.Error(err))
-		}
-	}()
-	go func() {
-		if err := sensorSrv.Run(sensorMux); err != nil {
-			logger.Log.Fatal("could not run asynq sensor server", zap.Error(err))
-		}
-	}()
-	go func() {
-		if err := chunkMediaSrv.Run(chunkMediaMux); err != nil {
-			logger.Log.Fatal("could not run recording chunk media server", zap.Error(err))
-		}
-	}()
-	go func() {
-		if err := sessionMediaSrv.Run(sessionMediaMux); err != nil {
-			logger.Log.Fatal("could not run recording session media server", zap.Error(err))
-		}
-	}()
-
-	<-quit
-	logger.Log.Info("Shutting down worker...")
-
-	cancelRecovery()
-	chunkMediaSrv.Shutdown()
-	sessionMediaSrv.Shutdown()
-	sensorSrv.Shutdown()
-	srv.Shutdown()
 }

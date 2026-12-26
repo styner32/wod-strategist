@@ -136,7 +136,7 @@ resource "google_monitoring_alert_policy" "cloud_run_crash_loop" {
 }
 
 resource "google_monitoring_alert_policy" "retired_worker_pool_activity" {
-  count        = local.alerts_enabled && !var.enable_redis_fallback ? 1 : 0
+  count        = local.alerts_enabled ? 1 : 0
   display_name = "[${var.app_name}-${var.environment}] Retired Cloud Run Worker Pool created or updated"
   combiner     = "OR"
   severity     = "CRITICAL"
@@ -172,7 +172,7 @@ resource "google_monitoring_alert_policy" "retired_worker_pool_activity" {
   documentation {
     mime_type = "text/markdown"
     content   = <<-EOT
-      A Cloud Run Worker Pool was created or updated while Zero-Redis (`enable_redis_fallback = false`) is active.
+      A Cloud Run Worker Pool was created or updated after retirement.
       The legacy `wod-strategist-worker-dev` pool is retired; recreating it with empty env vars causes a 2-second crash loop and runaway instance-based billing.
 
       Check and remove immediately:

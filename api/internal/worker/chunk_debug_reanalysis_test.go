@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/wod-strategist/api/internal/db"
@@ -23,10 +22,10 @@ var _ = Describe("chunk debug re-analysis helpers", func() {
 		It("serializes only the authoritative run ID", func() {
 			task, err := NewChunkDebugReanalysisTask(42)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(task.Type()).To(Equal(TypeChunkDebugReanalysis))
+			Expect(task.Type).To(Equal(TypeChunkDebugReanalysis))
 
 			var payload map[string]any
-			Expect(json.Unmarshal(task.Payload(), &payload)).To(Succeed())
+			Expect(json.Unmarshal(task.Payload, &payload)).To(Succeed())
 			Expect(payload).To(Equal(map[string]any{"run_id": float64(42)}))
 		})
 
@@ -221,7 +220,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 		dbConn           *gorm.DB
 		storageTransport *testhelpers.MockTransport
 		geminiTransport  *testhelpers.MockTransport
-		inspector        *asynq.Inspector
+		taskTransport    *testhelpers.MockTransport
 		w                *Worker
 		profile          db.Profile
 		session          db.Session
@@ -274,7 +273,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 			ProfileID:             profile.ID,
 			ChunkAnalysisResultID: chunk.ID,
 			ClientRequestID:       clientRequestID,
-			Status:                db.ChunkReanalysisStatusQueued,
+			Status:                db.ChunkReanalysisStatusQueued, QueueBackend: "cloud_tasks",
 		})
 		return chunk, run
 	}
@@ -287,9 +286,9 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 		storageClient, storageErr := testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(storageErr).NotTo(HaveOccurred())
 		geminiTransport = testhelpers.NewMockTransport()
-		queueClient := testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		testhelpers.FlushRedis()
+		taskTransport = testhelpers.NewTaskTransport()
+		queueClient := newTestTaskClient(taskTransport)
+		taskTransport.Reset()
 
 		w = NewWorker(dbConn, storageClient, "test-bucket", nil, queueClient, zap.NewNop())
 		newGeminiClient()
@@ -304,8 +303,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 	})
 
 	AfterEach(func() {
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
+		pending := testhelpers.CloudTaskRequests(taskTransport)
 		Expect(pending).To(BeEmpty(), "debug re-analysis must not enqueue derived work")
 	})
 
@@ -351,7 +349,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
@@ -441,7 +439,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
@@ -530,14 +528,14 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		firstTask, err := NewChunkDebugReanalysisTask(firstRun.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), firstTask)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), firstTask)).To(Succeed())
 
 		secondRun := testhelpers.CreateChunkReanalysisRun(dbConn, &db.ChunkReanalysisRun{
 			SessionID:             session.SessionID,
 			ProfileID:             profile.ID,
 			ChunkAnalysisResultID: chunk.ID,
 			ClientRequestID:       "upload-fallback-2",
-			Status:                db.ChunkReanalysisStatusQueued,
+			Status:                db.ChunkReanalysisStatusQueued, QueueBackend: "cloud_tasks",
 		})
 		geminiTransport.New(geminiBaseURL).
 			Get("/v1beta/files/uploaded-session").
@@ -548,7 +546,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		secondTask, err := NewChunkDebugReanalysisTask(secondRun.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), secondTask)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), secondTask)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
@@ -611,7 +609,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
@@ -643,7 +641,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Requests()).To(BeEmpty())
 
@@ -663,7 +661,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 		Expect(geminiTransport.Requests()).To(BeEmpty())
 
@@ -706,7 +704,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		firstTask, err := NewChunkDebugReanalysisTask(firstRun.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), firstTask)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), firstTask)).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
 		testhelpers.MockGCSListObjects(storageTransport, "test-bucket", "videos/1/"+session.SessionID+"/", []string{
@@ -717,13 +715,13 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 			ProfileID:             profile.ID,
 			ChunkAnalysisResultID: chunk.ID,
 			ClientRequestID:       "reuse-candidate-2",
-			Status:                db.ChunkReanalysisStatusQueued,
+			Status:                db.ChunkReanalysisStatusQueued, QueueBackend: "cloud_tasks",
 			SourceContextSnapshot: db.JSONDocument(`{"reuse_previous":true}`),
 		})
 		secondTask, err := NewChunkDebugReanalysisTask(secondRun.ID)
 		Expect(err).NotTo(HaveOccurred())
 		requestsBefore := len(geminiTransport.Requests())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), secondTask)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), secondTask)).To(Succeed())
 		Expect(len(geminiTransport.Requests())).To(Equal(requestsBefore), "must not call Gemini when reusing previous completed candidate")
 
 		var completed db.ChunkReanalysisRun
@@ -796,7 +794,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
@@ -849,7 +847,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 
@@ -931,7 +929,7 @@ var _ = Describe("HandleChunkDebugReanalysisTask", func() {
 
 		task, err := NewChunkDebugReanalysisTask(run.ID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
+		Expect(w.handleCloudChunkDebugReanalysisTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())
 		Expect(geminiTransport.Verify()).To(Succeed())
 

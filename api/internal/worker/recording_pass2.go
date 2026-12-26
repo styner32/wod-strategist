@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/wodeval"
@@ -116,7 +115,7 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 		}
 		w.planRecordingPass2(p, plan, items, completed)
 		if len(plan.Windows) == 0 {
-			return fmt.Errorf("no Pass 2 windows: %w", asynq.SkipRetry)
+			return fmt.Errorf("no Pass 2 windows: %w", ErrSkipRetry)
 		}
 	}
 
@@ -132,7 +131,7 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 		}
 		for _, index := range indices {
 			if items[index].checkpointKey != plan.Keys[index] {
-				return fmt.Errorf("Pass 2 window %d inputs changed: %w", index, asynq.SkipRetry)
+				return fmt.Errorf("Pass 2 window %d inputs changed: %w", index, ErrSkipRetry)
 			}
 		}
 		return nil
@@ -145,7 +144,7 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 		var status *gemini.BatchJobStatus
 		if job.Name == "" {
 			if !job.Deadline.IsZero() {
-				return fmt.Errorf("Pass 2 submission outcome unknown: %w", asynq.SkipRetry)
+				return fmt.Errorf("Pass 2 submission outcome unknown: %w", ErrSkipRetry)
 			}
 			if poll {
 				break
@@ -161,7 +160,7 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 						return err
 					}
 				}
-				return &pass2Handoff{state: recordingSubmitState}
+				return &pass2Handoff{state: recordingCloudSubmitCloudPollState}
 			}
 			status, err = w.submitPass2Job(ctx, p, prep, plan, job, items)
 		} else if poll {
@@ -200,7 +199,7 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 	if len(plan.Jobs) > 0 {
 		for _, job := range plan.Jobs[:min(len(plan.Jobs), maxConcurrentPass2Batches)] {
 			if job.Name == "" {
-				return &pass2Handoff{state: recordingSubmitState}
+				return &pass2Handoff{state: recordingCloudSubmitCloudPollState}
 			}
 		}
 		pollCount := int(p.MediaDispatchVersion - plan.FirstDispatchVersion)
@@ -210,9 +209,8 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 				next = job.Deadline
 			}
 		}
-		// Asynq stores scheduled times with second precision.
 		at := next.Truncate(time.Second).Add(time.Second)
-		return &pass2Handoff{state: recordingPass2State, at: &at}
+		return &pass2Handoff{state: recordingCloudPollState, at: &at}
 	}
 
 	// Legacy plans may have already checkpointed part of their sync list.
@@ -228,25 +226,25 @@ func (w *Worker) continueRecordingPass2(ctx context.Context, p VideoAnalysisPayl
 		}
 	}
 	if len(plan.Sync) > 0 {
-		return &pass2Handoff{state: recordingSegmentsState}
+		return &pass2Handoff{state: recordingCloudSegmentsState}
 	}
-	return &pass2Handoff{state: recordingFinalizeState}
+	return &pass2Handoff{state: recordingCloudFinalizeState}
 }
 
 func loadRecordingPass2(prep db.AnalysisVideoPreparation) (*pass2BatchState, error) {
 	var plan pass2BatchState
 	if err := json.Unmarshal(prep.Pass2Batch, &plan); err != nil {
-		return nil, fmt.Errorf("decode Pass 2 batch: %v: %w", err, asynq.SkipRetry)
+		return nil, fmt.Errorf("decode Pass 2 batch: %v: %w", err, ErrSkipRetry)
 	}
 	if err := plan.restore(); err != nil {
-		return nil, fmt.Errorf("invalid Pass 2 batch: %v: %w", err, asynq.SkipRetry)
+		return nil, fmt.Errorf("invalid Pass 2 batch: %v: %w", err, ErrSkipRetry)
 	}
 	return &plan, nil
 }
 
 func (w *Worker) finalizeRecordingPass2(ctx context.Context, p VideoAnalysisPayload, prep db.AnalysisVideoPreparation, plan *pass2BatchState) error {
 	if len(plan.Jobs) != 0 || len(plan.Sync) != 0 || len(plan.StartedSegments) != 0 {
-		return fmt.Errorf("outstanding Pass 2 work: %w", asynq.SkipRetry)
+		return fmt.Errorf("outstanding Pass 2 work: %w", ErrSkipRetry)
 	}
 	completed, err := pass2CheckpointTexts(prep.Pass2Checkpoint)
 	if err != nil {
@@ -301,10 +299,9 @@ func (w *Worker) savePass2Batch(ctx context.Context, p VideoAnalysisPayload, pre
 		if len(prep.Pass2Batch) == 0 {
 			// Fence older handlers and recovery sweeps before the first paid POST,
 			// including a crash between Create and the next scheduled delivery.
-			poll := w.recordingPollStage("ANALYZING")
 			claim := tx.Model(&db.RecordingMediaRun{}).
-				Where("id = ? AND state IN ? AND dispatch_version = ?", p.MediaRunID, []string{"ANALYZING", recordingCloudAnalysisState}, p.MediaDispatchVersion).
-				Updates(map[string]any{"state": poll, "video_analysis_check_at": nil})
+				Where("id = ? AND state = ? AND dispatch_version = ?", p.MediaRunID, recordingCloudAnalysisState, p.MediaDispatchVersion).
+				Updates(map[string]any{"state": recordingCloudPollState, "video_analysis_check_at": nil})
 			if claim.Error != nil {
 				return claim.Error
 			}
@@ -359,7 +356,7 @@ func (w *Worker) submitPass2Job(ctx context.Context, p VideoAnalysisPayload, pre
 		}
 		// A lost Create response may hide an accepted paid batch. Stop for
 		// manual recovery rather than automatically creating a second one.
-		return nil, fmt.Errorf("Pass 2 submission outcome unknown (%v): %w", err, asynq.SkipRetry)
+		return nil, fmt.Errorf("Pass 2 submission outcome unknown (%v): %w", err, ErrSkipRetry)
 	}
 	job.Name = status.JobName
 	if err := w.savePass2Batch(ctx, p, prep, plan, nil); err != nil {
@@ -394,7 +391,7 @@ func (w *Worker) pollPass2Job(ctx context.Context, p VideoAnalysisPayload, job *
 	}
 	if job.CancelChecks >= maxPass2CancelChecks {
 		// Detach the job for cleanup. Manual retry is gated until it stops.
-		return nil, fmt.Errorf("Pass 2 cancellation unconfirmed for %s: %w", job.Name, asynq.SkipRetry)
+		return nil, fmt.Errorf("Pass 2 cancellation unconfirmed for %s: %w", job.Name, ErrSkipRetry)
 	}
 	if !job.CancelAccepted {
 		job.CancelAccepted = w.cancelPass2Job(ctx, job.Name)

@@ -492,7 +492,7 @@ export function SessionDetailPage() {
   });
 
   const handleReanalysisError = (error: Error) => {
-    if (isFeaturePaused(error)) legacyProcessing.markPaused();
+    if (isFeaturePaused(error)) legacyProcessing.markChunkReanalysisPaused();
   };
   const reanalysisMutation = useMutation({
     mutationFn: (chunk: ChunkAnalysisResult) =>
@@ -515,7 +515,7 @@ export function SessionDetailPage() {
       requestChunkReanalyses(sessionId!, selectedChunks.map(chunk => chunk.id)),
     onError: handleReanalysisError,
     onSuccess: async (result) => {
-      if (result.paused) legacyProcessing.markPaused();
+      if (result.paused) legacyProcessing.markChunkReanalysisPaused();
       resetHistoryPolling(queryClient, ["chunk-reanalyses", sessionId]);
       await Promise.all(
         result.requestedChunkIds.map((chunkId) =>
@@ -729,7 +729,7 @@ export function SessionDetailPage() {
   };
 
   const requestReanalysis = (chunk: ChunkAnalysisResult) => {
-    if (!legacyProcessing.enabled) return;
+    if (!legacyProcessing.chunkReanalysisEnabled) return;
     showInspector(chunk);
     const confirmed = window.confirm(
       "Re-analyze this exact video interval with the current AI analyzer? This incurs an AI call and will not change the original result.",
@@ -769,7 +769,7 @@ export function SessionDetailPage() {
   };
 
   const requestBulkReanalysis = () => {
-    if (!legacyProcessing.enabled || selectedChunksForReanalysis.length === 0) return;
+    if (!legacyProcessing.chunkReanalysisEnabled || selectedChunksForReanalysis.length === 0) return;
     const count = selectedChunksForReanalysis.length;
     const confirmed = window.confirm(
       `Queue exact-interval re-analysis for ${count} selected ${count === 1 ? "chunk" : "chunks"}? ` +
@@ -1191,7 +1191,7 @@ export function SessionDetailPage() {
       </div>
 
       {isArchived && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">보관한 기록입니다. 피로도·훈련 부하·운동 비교에서 제외되며, 분석과 수정은 복원 후 사용할 수 있습니다. 영상과 저장된 결과, 스트레칭은 보존됩니다.</p>}
-      {!isArchived && analysis?.automatic_processing_cancelled_at && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">자동 분석이 중단된 기록입니다. 복원으로 분석이 자동 재개되지는 않습니다.{legacyProcessing.enabled && " 필요한 경우 새 재분석을 직접 실행할 수 있습니다."}</p>}
+      {!isArchived && analysis?.automatic_processing_cancelled_at && <p role="status" className="mb-5 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">자동 분석이 중단된 기록입니다. 복원으로 분석이 자동 재개되지는 않습니다.{(legacyProcessing.enabled || legacyProcessing.chunkReanalysisEnabled) && " 필요한 경우 새 재분석을 직접 실행할 수 있습니다."}</p>}
 
       {failedSession && preparation?.retry_pending && (
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-bg-secondary p-4 text-sm text-text-secondary">
@@ -1899,7 +1899,7 @@ export function SessionDetailPage() {
             group: "tools",
             badge: chunks.length > 0 ? String(chunks.length) : undefined,
             content: <>
-            {legacyProcessing.paused && <p role="status" className="text-sm text-warning">구간 재분석 요청이 일시 중지되었습니다.</p>}
+            {legacyProcessing.chunkReanalysisPaused && <p role="status" className="text-sm text-warning">구간 재분석 요청이 일시 중지되었습니다.</p>}
             <GuidanceTimeline
               chunks={chunks}
               currentTime={currentTime}
@@ -1908,7 +1908,7 @@ export function SessionDetailPage() {
               selectedReanalysisChunkIds={selectedReanalysisChunkIds}
               bulkRunStatusByChunk={bulkRunStatusByChunk}
               reanalysisBusy={
-                !legacyProcessing.enabled || bulkReanalysisMutation.isPending || reanalysisMutation.isPending
+                !legacyProcessing.chunkReanalysisEnabled || bulkReanalysisMutation.isPending || reanalysisMutation.isPending
               }
               reanalysisSelectionLimitReached={
                 selectedReanalysisChunkIds.size >= BULK_REANALYSIS_LIMIT
@@ -1922,7 +1922,7 @@ export function SessionDetailPage() {
               onToggleReanalysisSelection={toggleReanalysisSelection}
             />
 
-            {legacyProcessing.enabled && <details className="rounded-xl border border-border bg-bg-elevated p-4">
+            {legacyProcessing.chunkReanalysisEnabled && <details className="rounded-xl border border-border bg-bg-elevated p-4">
               <summary className="min-h-10 flex cursor-pointer items-center justify-between gap-3">
                 <span
                   id="bulk-reanalysis-heading"
@@ -2048,7 +2048,7 @@ export function SessionDetailPage() {
                       ? feedbackError(reanalysisMutation.error)
                       : undefined
                   }
-                  onCreateRun={legacyProcessing.enabled ? () => requestReanalysis(selectedChunk) : undefined}
+                  onCreateRun={legacyProcessing.chunkReanalysisEnabled ? () => requestReanalysis(selectedChunk) : undefined}
                   onCorrect={() => openCorrection(selectedChunk)}
                   onUndoCorrection={
                     feedbackByChunk.has(selectedChunk.id)

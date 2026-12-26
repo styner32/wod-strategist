@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/gemini"
 	promptpkg "github.com/wod-strategist/api/internal/modules/prompt"
@@ -27,8 +27,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const TypeAnalysisEnrichment = "analysis:enrichment"
-const TypeAnalysisSummary = "analysis:summary"
+const TypeAnalysisEnrichment = config.CloudTasksTaskAnalysisEnrichment
+const TypeAnalysisSummary = config.CloudTasksTaskAnalysisSummary
 const enrichmentTaskTimeout = 12 * time.Minute
 const enrichmentPromptVersion = "highlight-observation-v4"
 const maxEnrichmentCleanupAttempts = 5
@@ -167,7 +167,7 @@ func decodeEnrichment(a db.AnalysisResult) (AnalysisSummary, AgenticHighlights) 
 // Redis-owned generation cannot be resumed safely on another transport. Only
 // deletion of an owned upload can move to Cloud Tasks without an explicit retry.
 func (w *Worker) retireRedisEnrichment(s *AnalysisSummary, b *AgenticHighlights, now time.Time) {
-	if !RedisQueueDisabled(recordingBaseQueue(w.QueueClient)) {
+	if w.QueueClient == nil {
 		return
 	}
 	if s.CloudTaskID == "" && (activeEnrichment(s.Status) || s.Status == "stale") {
@@ -291,10 +291,7 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 					Resolution:       "LOW",
 					PromptVersion:    enrichmentPromptVersion,
 				}
-				router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
-				if router.RoutesToCloudTasks(TypeAnalysisEnrichment) {
-					b.CloudDispatch = &agenticCloudDispatch{}
-				}
+				b.CloudDispatch = &agenticCloudDispatch{}
 				for _, h := range highlights {
 					start, e1 := parseTimestampToSeconds(h.Start)
 					end, e2 := parseTimestampToSeconds(h.End)
@@ -333,83 +330,8 @@ func (w *Worker) scheduleEnrichment(ctx context.Context, sessionID string, agent
 	return id, err
 }
 
-// enqueueRedisEnrichment deduplicates by payload for longer than the task timeout, so
-// recovery passes never pile up copies of queued work. An archived task (crash,
-// timeout) releases its lock when the TTL expires.
-func (w *Worker) enqueueRedisEnrichment(ctx context.Context, p enrichmentTask) error {
-	if w.QueueClient == nil || w.DB == nil {
-		return nil
-	}
-	queue := recordingBaseQueue(w.QueueClient)
-	if RedisQueueDisabled(queue) {
-		return nil
-	}
-	ctx, done := context.WithTimeout(ctx, 5*time.Second)
-	defer done()
-	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var a db.AnalysisResult
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", p.SessionID).First(&a).Error; err != nil {
-			return err
-		}
-		s, b := decodeEnrichment(a)
-		if p.Phase != "cleanup" && a.ArchivedAt != nil {
-			return db.ErrSessionWorkCancelled
-		}
-		if p.Phase == "summary" {
-			if s.RunID != p.RunID || s.Status != "pending" || s.CloudTaskID != "" {
-				return nil
-			}
-		} else if b.CloudDispatch != nil || !p.matchesAgentic(b) {
-			return nil
-		}
-		raw, _ := json.Marshal(p)
-		unique := 15 * time.Minute
-		opts := []asynq.Option{asynq.MaxRetry(0), asynq.Timeout(enrichmentTaskTimeout)}
-		if delay := p.cleanupDelay(); delay > 0 {
-			unique += delay
-			opts = append(opts, asynq.ProcessIn(delay))
-		}
-		opts = append(opts, asynq.Unique(unique))
-		task := asynq.NewTask(TypeAnalysisEnrichment, raw)
-		// Legacy runs and Redis summaries share this task type even if new
-		// Agentic runs are now routed to Cloud Tasks.
-		if router, ok := queue.(*RoutingQueueClient); ok {
-			_, err := router.enqueueFallback(task, opts...)
-			return err
-		}
-		_, err := queue.Enqueue(task, opts...)
-		return err
-	})
-	if errors.Is(err, asynq.ErrDuplicateTask) || errors.Is(err, db.ErrSessionWorkCancelled) {
-		return nil
-	}
-	if err != nil && w.logger != nil {
-		w.logger.Warn("enrichment scheduling deferred", zap.Error(err))
-	}
-	return err
-}
-
 // Reconciliation only visits rows with an existing outbox; it never backfills
 // old sessions. A crashed generation is terminal, never automatically replayed.
-func (w *Worker) RunEnrichmentRecovery(ctx context.Context) {
-	tick := time.NewTicker(30 * time.Second)
-	defer tick.Stop()
-	for {
-		w.recoverEnrichments(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
-}
-
-func (w *Worker) recoverEnrichments(ctx context.Context) {
-	if err := w.recoverEnrichmentsOnce(ctx); err != nil && ctx.Err() == nil && w.logger != nil {
-		w.logger.Warn("Enrichment recovery failed", zap.Error(err))
-	}
-}
-
 func (w *Worker) recoverEnrichmentsOnce(ctx context.Context) error {
 	type candidate struct {
 		ID        uint
@@ -462,7 +384,6 @@ func (w *Worker) PublishEnrichmentOutbox(ctx context.Context, sessionID string) 
 }
 
 func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) (bool, error) {
-	var redisTasks []enrichmentTask
 	var cloudAgentic *enrichmentTask
 	var cloudSummary AnalysisSummary
 	restart := false
@@ -477,11 +398,7 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		w.retireRedisEnrichment(&s, &b, now)
 		scheduleAgentic := func(phase string, index int) {
 			p := enrichmentTask{SessionID: sessionID, RunID: b.RunID, Phase: phase, Index: index}
-			if b.CloudDispatch == nil {
-				redisTasks = append(redisTasks, p)
-				return
-			}
-			if b.CloudDispatch.due(p, now) {
+			if b.CloudDispatch != nil && b.CloudDispatch.due(p, now) {
 				cloudAgentic = &p
 			}
 		}
@@ -617,10 +534,8 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 		if b.cleanupReady(now) {
 			scheduleAgentic("cleanup", b.CleanupAttempts)
 		}
-		if s.Status == "pending" {
-			if s.CloudTaskID == "" {
-				redisTasks = append(redisTasks, enrichmentTask{SessionID: sessionID, RunID: s.RunID, Phase: "summary"})
-			} else if s.CloudTaskCheckAt == nil || !now.Before(*s.CloudTaskCheckAt) {
+		if s.Status == "pending" && s.CloudTaskID != "" {
+			if s.CloudTaskCheckAt == nil || !now.Before(*s.CloudTaskCheckAt) {
 				// Reserve the initial create or the next lookup before releasing the lock.
 				cloudSummary = s
 				nextCheck := now.Add(2 * time.Minute)
@@ -641,13 +556,10 @@ func (w *Worker) reconcileEnrichmentOnce(ctx context.Context, sessionID string) 
 	if cloudAgentic != nil {
 		err = errors.Join(err, w.dispatchCloudAgentic(ctx, *cloudAgentic))
 	}
-	for _, task := range redisTasks {
-		err = errors.Join(err, w.enqueueRedisEnrichment(ctx, task))
-	}
 	return restart, err
 }
 
-func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentTask, cloudDelivery bool) error {
+func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentTask) error {
 	var a db.AnalysisResult
 	var s AnalysisSummary
 	var b AgenticHighlights
@@ -665,7 +577,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 			if s.RunID != p.RunID || s.Status != "pending" {
 				return nil
 			}
-			if cloudDelivery != (s.CloudTaskID != "") || (cloudDelivery && s.CloudTaskCheckAt == nil) {
+			if s.CloudTaskID == "" || s.CloudTaskCheckAt == nil {
 				return nil
 			}
 			_, sfp, err := summarySource(tx, a)
@@ -677,23 +589,15 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 			}
 			s.Status = "running"
 			s.CloudTaskCheckAt = nil
-			s.ExecutionBackend = "redis"
-			if cloudDelivery {
-				s.ExecutionBackend = "cloud_tasks"
-			}
+			s.ExecutionBackend = "cloud_tasks"
 			s.UpdatedAt = now
 			claimed = true
 			return tx.Model(&a).UpdateColumn("analysis_summary", enrichmentJSON(s)).Error
 		}
-		if !p.matchesAgentic(b) || cloudDelivery != (b.CloudDispatch != nil) {
+		if !p.matchesAgentic(b) || b.CloudDispatch == nil || b.CloudDispatch.TaskID != p.cloudTaskID() {
 			return nil
 		}
-		if cloudDelivery {
-			if b.CloudDispatch.TaskID != p.cloudTaskID() {
-				return nil
-			}
-			b.CloudDispatch.clearReservation()
-		}
+		b.CloudDispatch.clearReservation()
 		if p.Phase == "cleanup" {
 			// Index is the attempt number, so each attempt is claimed once.
 			b.CleanupAttempts++
@@ -707,16 +611,13 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		switch p.Phase {
 		case "prepare":
 			b.Status = "preparing"
-			b.ExecutionBackend = "redis"
-			if cloudDelivery {
-				b.ExecutionBackend = "cloud_tasks"
-				b.CloudDispatch.ItemScoped = true
-			}
+			b.ExecutionBackend = "cloud_tasks"
+			b.CloudDispatch.ItemScoped = true
 		case "highlight":
 			b.Items[p.Index].Status = "running"
 			b.Items[p.Index].StartedAt = &now
 			if b.ExecutionBackend == "" {
-				b.ExecutionBackend = "redis" // Legacy run prepared before backend tracking.
+				b.ExecutionBackend = "cloud_tasks"
 			}
 		default:
 			return nil
@@ -731,7 +632,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 		claimed = true
 		return tx.Model(&a).UpdateColumn("agentic_highlight_analysis", enrichmentJSON(b)).Error
 	}
-	err := w.withTaskClaim(ctx, cloudDelivery, func(owner *Worker) error {
+	err := w.withTaskClaim(ctx, func(owner *Worker) error {
 		return owner.DB.WithContext(ctx).Transaction(claim)
 	})
 	if err != nil || !claimed {
@@ -743,7 +644,7 @@ func (w *Worker) handleAnalysisEnrichmentTask(ctx context.Context, p enrichmentT
 	}
 	// Fill the second slot after releasing the claim connection. Each item
 	// keeps its own Cloud Task, deadline and recovery record.
-	if cloudDelivery && p.Phase == "highlight" {
+	if p.Phase == "highlight" {
 		if next, _ := b.nextHighlight(); next >= 0 {
 			sibling := p
 			sibling.Index = next

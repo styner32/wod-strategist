@@ -39,7 +39,7 @@ Implementation baseline: 2026-09-10. Automated regression coverage does not esta
 
 - Sensor tests cover unsafe duration, sparse long gaps, footer clipping, reconnects, timestamp reversals, and temporary-file cleanup.
 - Controller/worker tests use the real test PostgreSQL and transport-backed GCS client. `CreateAnalysisResult` must copy `SensorTimeline`; otherwise endpoint fixtures silently lose their timeline.
-- Run DB-dependent packages serially with `go test -p 1` and isolated `TEST_DATABASE_URL` / `TEST_REDIS_URL`. Web tests cover discontinuities, dense nulls, exact-time selection, capture domain, and mapping refresh; mobile HR tests guard the existing feedback paths.
+- Run DB-dependent packages serially with `go test -p 1` and isolated `TEST_DATABASE_URL`. Web tests cover discontinuities, dense nulls, exact-time selection, capture domain, and mapping refresh; mobile HR tests guard the existing feedback paths.
 
 Verified locally on 2026-09-10:
 

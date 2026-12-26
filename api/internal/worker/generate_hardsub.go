@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/modules/media"
 	"github.com/wod-strategist/api/internal/subtitle"
@@ -43,20 +41,6 @@ type HardSubPayload struct {
 	SessionID string `json:"session_id"`
 	ProfileID uint   `json:"profile_id"`
 	EnableTTS bool   `json:"enable_tts,omitempty"` // generate TTS narration audio
-}
-
-// NewGenerateHardSubTask creates a new hardsub generation task.
-func NewGenerateHardSubTask(sessionID string, profileID uint, enableTTS bool) (*asynq.Task, error) {
-	payload := HardSubPayload{
-		SessionID: sessionID,
-		ProfileID: profileID,
-		EnableTTS: enableTTS,
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return asynq.NewTask(TypeGenerateHardSub, data), nil
 }
 
 var errHardSubSourceChanged = errors.New("final analysis changed during hardsub generation")
@@ -124,7 +108,7 @@ func (w *Worker) handleGenerateHardSubTask(ctx context.Context, p HardSubPayload
 	if srt == "" {
 		w.logger.Info("No subtitle content from either source, skipping hardsub",
 			zap.String("session_id", p.SessionID))
-		return asynq.SkipRetry
+		return ErrSkipRetry
 	}
 
 	w.logger.Info("Generated mixed SRT",

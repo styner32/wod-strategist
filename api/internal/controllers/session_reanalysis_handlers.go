@@ -25,11 +25,9 @@ import (
 )
 
 const (
-	sessionReanalysisDailyQuota  = int64(20)
-	sessionReanalysisWindow      = 24 * time.Hour
-	sessionReanalysisRunLimit    = 20
-	sessionReanalysisTaskMaxTry  = 2
-	sessionReanalysisTaskTimeout = 60 * time.Minute
+	sessionReanalysisDailyQuota = int64(20)
+	sessionReanalysisWindow     = 24 * time.Hour
+	sessionReanalysisRunLimit   = 20
 )
 
 // sessionReanalysisQuota is validated at startup (SESSION_REANALYSIS_DAILY_QUOTA);
@@ -67,7 +65,7 @@ func (ctl *Controller) CreateSessionReanalysis(c *gin.Context) {
 	if !ctl.requireSessionProcessing(c, sessionID, profileID, false) {
 		return
 	}
-	if !ctl.requireRedisQueue(c, "session re-analysis is temporarily paused") {
+	if !ctl.requireTaskQueue(c, worker.TypeSessionDebugReanalysis, "session re-analysis is temporarily paused") {
 		return
 	}
 
@@ -595,7 +593,7 @@ func (ctl *Controller) loadSessionReanalysisReadiness(ctx context.Context, sessi
 	}
 
 	switch {
-	case worker.RedisQueueDisabled(ctl.queueClient):
+	case !ctl.canEnqueueTaskType(worker.TypeSessionDebugReanalysis):
 		readiness.BlockedReason = "whole-workout re-analysis is temporarily paused"
 	case readiness.ActiveSessionRunID != nil:
 		readiness.BlockedReason = "a whole-workout re-analysis is already active"
@@ -738,7 +736,7 @@ func findSessionReanalysisRun(
 // ensureSessionReanalysisTask makes a queued run recoverable through the
 // endpoint's idempotency key. The stable task ID is persisted before enqueue;
 // retrying the request either restores a missing task or observes the exact
-// task already present in Asynq.
+// task already present in the queue.
 func (ctl *Controller) ensureSessionReanalysisTask(ctx context.Context, run *db.SessionReanalysisRun) error {
 	return ctl.ensureQueuedReanalysisTask(
 		ctx,
@@ -748,8 +746,6 @@ func (ctl *Controller) ensureSessionReanalysisTask(ctx context.Context, run *db.
 		&run.TaskID,
 		db.SessionReanalysisStatusQueued,
 		worker.NewSessionDebugReanalysisTask,
-		sessionReanalysisTaskMaxTry,
-		sessionReanalysisTaskTimeout,
 	)
 }
 

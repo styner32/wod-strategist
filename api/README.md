@@ -4,7 +4,7 @@ All commands below run from `api/` unless stated otherwise.
 
 ## Get started
 
-Configure the variables below, start PostgreSQL and Redis, and provide GCS credentials. Install `ffmpeg`/`ffprobe` for worker media processing. Apply pending local migrations with `make migrate-up`. In separate terminals run:
+Configure `.env` from [`.env.example`](.env.example), start PostgreSQL and provide credentials for GCS, Cloud Tasks and Cloud Run. Install `ffmpeg`/`ffprobe` for worker media processing. Apply pending local migrations with `make migrate-up`. In separate terminals run:
 
 ```bash
 PORT=8088 make run
@@ -18,8 +18,10 @@ make run-worker
 
 The API and worker load `.env` via `internal/config` during startup and fail fast if required environment variables are missing.
 
-- `cmd/server` requires `DATABASE_URL`, `REDIS_URL`, `GCS_BUCKET_NAME`, and `JWT_SIGNING_SECRET`. `PORT` is optional and defaults to `8080`.
-- `cmd/worker` requires `DATABASE_URL`, `REDIS_URL`, `GCS_BUCKET_NAME`, and `GEMINI_API_KEY`.
+- Both processes require `DATABASE_URL`, `GCS_BUCKET_NAME`, `CLOUD_TASKS_SERVICE_ACCOUNT`, all 14 core types in `CLOUD_TASKS_ENABLED_TYPES` and a distinct queue path for each enabled type. `chunk:debug-reanalysis` is optional.
+- `cmd/server` also requires `JWT_SIGNING_SECRET` and `CLOUD_TASKS_TARGET_URL` pointing to the HTTP worker's `/tasks` endpoint.
+- `cmd/worker` defaults to `WORKER_MODE=http`. Set `GEMINI_API_KEY`, `MERGE_JOB_ENABLED=true` and `PREPARE_ANALYSIS_JOB_ENABLED=true`. Supply full Cloud Run Job resource paths in `MERGE_JOB_NAME` and `PREPARE_ANALYSIS_JOB_NAME`. The worker can derive its task URL from incoming requests.
+- Both HTTP processes default to `PORT=8080`. The local example runs the API on port 8088.
 - Runtime packages under `internal/` should return `error` values to the caller instead of calling `panic` or exiting the process. Startup failure handling belongs in `cmd/server` and `cmd/worker`.
 - Application auth is JWT-only. There is no `API_SECRET` / `X-API-Key` gate. Gemini credentials (`GEMINI_API_KEY`) are separate.
 
@@ -70,7 +72,7 @@ swag init -g cmd/server/main.go
 
 ## Upload and live replay QA
 
-Use the [web app](../web/README.md) for authenticated saved-video upload and the mobile app for recording/chunk-finalization QA. Both use real configured GCS storage; no local storage emulator flow is provided.
+Use the mobile app for recording and chunk-finalization QA against the configured GCS bucket. Direct saved-video uploads are paused. Check processing capabilities at `GET /api/v1/processing-capabilities`.
 
 For retained benchmark video/H10 replays through authenticated APIs, use [`cmd/live-replay`](cmd/live-replay) via `make live-test-prepare`, `make live-test-list`, and `make live-test` (`WOD=<name>` or interactive selection) from the repository root. Live analysis incurs model costs and retains the resulting profile 10 session. See the [live replay guide](../docs/agent-memory/live-replay.md) for fixture setup, credentials, and result checks.
 

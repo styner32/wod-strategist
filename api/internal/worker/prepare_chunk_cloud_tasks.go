@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -52,7 +51,7 @@ func pendingCloudChunk(conn *gorm.DB, p recordingMediaTask) *gorm.DB {
 		Where("use_cloud_tasks AND state = 'PENDING' AND lease_token = ''")
 }
 
-func dispatchCloudChunk(ctx context.Context, database *gorm.DB, queue QueueClient, p recordingMediaTask) error {
+func dispatchCloudChunk(ctx context.Context, database *gorm.DB, queue *CloudTasksClient, p recordingMediaTask) error {
 	// Reserve one CreateTask even when admission, completion and recovery all
 	// observe the same pending row. A crash after reservation goes to lookup.
 	now := time.Now().UTC()
@@ -64,11 +63,11 @@ func dispatchCloudChunk(ctx context.Context, database *gorm.DB, queue QueueClien
 		return result.Error
 	}
 
-	router, _ := queue.(*RoutingQueueClient)
-	_, err := router.enqueueCloudTaskContext(ctx, asynq.NewTask(TypePrepareRecordingChunk, recordingJSON(p)),
-		asynq.TaskID(recordingMediaTaskID(TypePrepareRecordingChunk, p)),
-		asynq.Timeout(prepareChunkTimeout), asynq.MaxRetry(0))
-	if err == nil || errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, context.Canceled) || IsUncertainEnqueueError(err) {
+	_, err := queue.enqueueReserved(ctx, &Task{
+		Type: TypePrepareRecordingChunk, Payload: recordingJSON(p),
+		ID: recordingMediaTaskID(TypePrepareRecordingChunk, p), Timeout: prepareChunkTimeout,
+	})
+	if cloudDispatchAcceptedOrUncertain(err) {
 		return nil
 	}
 
@@ -112,7 +111,6 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	router, _ := recordingBaseQueue(w.QueueClient).(*RoutingQueueClient)
 	var lookupFailures []error
 	for _, prep := range due {
 		if err := parentCtx.Err(); err != nil {
@@ -124,7 +122,7 @@ func (w *Worker) recoverCloudChunks(ctx context.Context) error {
 		p := recordingMediaTask{prep.RunID, prep.ID, prep.DispatchVersion}
 		id := recordingMediaTaskID(TypePrepareRecordingChunk, p)
 		lookupCtx, cancel := cloudLookupRPCContext(parentCtx, loopCtx)
-		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypePrepareRecordingChunk, id)
+		exists, lookupErr := w.QueueClient.CloudTaskExists(lookupCtx, TypePrepareRecordingChunk, id)
 		cancel()
 		if lookupErr != nil && loopCtx.Err() != nil && parentCtx.Err() == nil {
 			break

@@ -15,6 +15,7 @@ import (
 	"github.com/wod-strategist/api/internal/db"
 	"github.com/wod-strategist/api/internal/recognitionreview"
 	"github.com/wod-strategist/api/internal/testhelpers"
+	"github.com/wod-strategist/api/internal/worker"
 	"github.com/wod-strategist/api/internal/workoutprogress"
 )
 
@@ -26,6 +27,7 @@ type recognitionFixtureData struct {
 	progress  workoutprogress.Progress
 	record    db.PerformanceRecord
 	transport *testhelpers.MockTransport
+	tasks     *testhelpers.MockTransport
 }
 
 func newRecognitionFixture() recognitionFixtureData {
@@ -37,8 +39,9 @@ func newRecognitionFixture() recognitionFixtureData {
 	transport := testhelpers.NewMockTransport()
 	storage, err := testhelpers.NewStorageClient("test-bucket", transport)
 	Expect(err).NotTo(HaveOccurred())
-	router := newTestRouterWithAuthService(controllers.Config{StorageClient: storage, BucketName: "test-bucket", QueueClient: testhelpers.NewQueueClient()})
-	return recognitionFixtureData{router: router, profile: profile, user: user, session: session, progress: p, record: record, transport: transport}
+	tasks := testhelpers.NewTaskTransport()
+	router := newTestRouterWithAuthService(controllers.Config{StorageClient: storage, BucketName: "test-bucket", QueueClient: newControllerQueue(tasks, worker.TypeRecognitionReview)})
+	return recognitionFixtureData{router: router, tasks: tasks, profile: profile, user: user, session: session, progress: p, record: record, transport: transport}
 }
 
 func (f recognitionFixtureData) path(suffix string) string {
@@ -74,10 +77,6 @@ func (f recognitionFixtureData) mockCurrentSource(generation string) {
 }
 
 var _ = Describe("GET /api/v1/sessions/:session_id/recognition-evaluation", func() {
-	BeforeEach(func() {
-		testhelpers.FlushRedis()
-	})
-
 	It("compares current raw observations without calling storage or AI and ignores corrected candidates", func() {
 		f := newRecognitionFixture()
 		e := f.getEvaluation()
@@ -104,10 +103,6 @@ var _ = Describe("GET /api/v1/sessions/:session_id/recognition-evaluation", func
 })
 
 var _ = Describe("POST /api/v1/sessions/:session_id/recognition-reviews", func() {
-	BeforeEach(func() {
-		testhelpers.FlushRedis()
-	})
-
 	It("snapshots source generation and confirmations, queues once, and preserves production data", func() {
 		f := newRecognitionFixture()
 		req := f.request("create-review")
@@ -128,10 +123,10 @@ var _ = Describe("POST /api/v1/sessions/:session_id/recognition-reviews", func()
 		var repeated controllers.CreateRecognitionReviewResponse
 		Expect(json.Unmarshal(w.Body.Bytes(), &repeated)).To(Succeed())
 		Expect(repeated.RunID).To(Equal(out.RunID))
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(HaveLen(1))
-		Expect(pending[0].Type).To(Equal("recognition:review"))
+		pending := testhelpers.CloudTaskRequests(f.tasks)
+		Expect(pending).To(HaveLen(2))
+		Expect(pending[1].Name).To(Equal(pending[0].Name))
+		Expect(pending[0].Type).To(Equal(worker.TypeRecognitionReview))
 		var analysis db.AnalysisResult
 		Expect(dbConn.Where("session_id = ?", f.session.SessionID).First(&analysis).Error).To(Succeed())
 		Expect(analysis.Output).To(Equal("original output"))
@@ -195,10 +190,6 @@ var _ = Describe("POST /api/v1/sessions/:session_id/recognition-reviews", func()
 })
 
 var _ = Describe("GET /api/v1/sessions/:session_id/recognition-reviews", func() {
-	BeforeEach(func() {
-		testhelpers.FlushRedis()
-	})
-
 	It("lists metadata and flags changed media without exposing snapshots or provider file names", func() {
 		f := newRecognitionFixture()
 		req := f.request("history-review")
@@ -225,10 +216,6 @@ var _ = Describe("GET /api/v1/sessions/:session_id/recognition-reviews", func() 
 })
 
 var _ = Describe("GET /api/v1/sessions/:session_id/recognition-reviews/:run_id", func() {
-	BeforeEach(func() {
-		testhelpers.FlushRedis()
-	})
-
 	It("returns the historical comparison and flags subsequent confirmation edits", func() {
 		f := newRecognitionFixture()
 		req := f.request("detail-review")

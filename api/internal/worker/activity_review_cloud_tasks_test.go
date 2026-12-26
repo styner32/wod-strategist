@@ -6,12 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"google.golang.org/api/cloudtasks/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -20,7 +20,6 @@ import (
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
-	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 	"gorm.io/gorm"
 )
@@ -28,8 +27,6 @@ import (
 var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycle", Ordered, ContinueOnFailure, func() {
 	var (
 		conn             *gorm.DB
-		queue            *asynq.Client
-		inspector        *asynq.Inspector
 		transport        *testhelpers.MockTransport
 		storageTransport *testhelpers.MockTransport
 		profile          db.Profile
@@ -46,15 +43,10 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		conn = ensureWorkerTestDB()
 		transport = testhelpers.NewMockTransport()
 		storageTransport = testhelpers.NewMockTransport()
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(conn)
-		testhelpers.FlushRedis()
 		profile = testhelpers.CreateProfile(conn, &db.Profile{})
 		sessionID := "WOD-20261202-" + ulid.Make().String()
 		session = testhelpers.CreateSession(conn, &db.Session{
@@ -78,9 +70,9 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		storage, err := testhelpers.NewStorageClient("test-bucket", storageTransport)
 		Expect(err).NotTo(HaveOccurred())
 
-		routing := NewRoutingQueueClient(queue, ctService, CloudTasksConfig{
+		routing := NewCloudTasksClient(ctService, CloudTasksConfig{
 			EnabledTypes:   []string{TypeActivityReview},
-			QueuePath:      testQueuePath,
+			QueuePaths:     map[string]string{TypeActivityReview: testQueuePath},
 			TargetURL:      testTargetURL,
 			ServiceAccount: "run-sa@my-proj.iam.gserviceaccount.com",
 			Logger:         zap.NewNop(),
@@ -287,10 +279,6 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		close(ctRelease)
 		Eventually(enqueueDone, 3*time.Second).Should(Receive(BeNil()))
 
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty(), "Cloud Tasks-enabled review must not enqueue to Redis")
-
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
 		Expect(ok).To(BeTrue())
@@ -366,10 +354,6 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		close(ctRelease)
 		Eventually(pollDone, 3*time.Second).Should(Receive(BeNil()))
 
-		scheduled, err := inspector.ListScheduledTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(scheduled).To(BeEmpty())
-
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		ledger, ok := activity.ParseReviewLedger(session.ActivityReviewAttempts)
 		Expect(ok).To(BeTrue())
@@ -406,9 +390,9 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		ctService, err := cloudtasks.NewService(context.Background(), option.WithHTTPClient(&http.Client{Transport: ctTransport}))
 		Expect(err).NotTo(HaveOccurred())
 		w := makeWorker(ctService)
-		task, err := NewActivityReviewTask(payload, 0)
+		task, err := NewActivityReviewTask(payload)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(w.HandleActivityReviewTask(WithMaxRetry(context.Background(), 0), task)).To(Succeed())
+		Expect(w.handleActivityReviewTask(WithMaxRetry(context.Background(), 0), task)).To(Succeed())
 		Expect(ctTransport.Verify()).To(Succeed())
 
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -466,10 +450,6 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		Expect(run.ActivityDispatched).To(BeTrue())
 		Expect(run.State).To(Equal("PREPARING_ANALYSIS"))
 
-		pending, err := inspector.ListPendingTasks("default")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
-
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary
 		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
@@ -479,7 +459,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		Expect(reason).To(Equal(activity.ResumeReasonEnqueueFailed))
 	})
 
-	It("marks ambiguous CreateTask timeouts as uncertain queued without Redis fallback and allows resume after stale threshold", func() {
+	It("marks ambiguous CreateTask timeouts as uncertain queued and allows resume after stale threshold", func() {
 		createChunkRow(0, 10)
 		object := fmt.Sprintf("videos/%d/%s/merged.mp4", profile.ID, session.SessionID)
 		storageTransport.New(testhelpers.GCSBaseURL).
@@ -502,10 +482,6 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 			"gs://test-bucket/"+object,
 		)
 		Expect(err).To(MatchError(errActivityReviewEnqueueFailed))
-
-		pending, listErr := inspector.ListPendingTasks("default")
-		Expect(listErr).NotTo(HaveOccurred())
-		Expect(pending).To(BeEmpty())
 
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary
@@ -553,14 +529,14 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 			Generation:    1,
 			RunSeq:        taskSeq,
 		}
-		task, err := NewActivityReviewTask(payload, 0)
+		task, err := NewActivityReviewTask(payload)
 		Expect(err).NotTo(HaveOccurred())
 		if taskSeq == 0 {
-			Expect(string(task.Payload())).NotTo(ContainSubstring("run_seq"))
+			Expect(string(task.Payload)).NotTo(ContainSubstring("run_seq"))
 		}
 
 		ctx := context.Background()
-		Expect(w.HandleActivityReviewTask(ctx, task)).To(Succeed())
+		Expect(w.handleActivityReviewTask(ctx, task)).To(Succeed())
 		// An already-running delivery must also lose its write rights once
 		// manual resume reserves a new sequence.
 		Expect(w.saveActivityReview(ctx, payload, &activity.Summary{ReviewState: "failed"})).To(MatchError(errActivitySourceSuperseded))
@@ -609,9 +585,9 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 			"activity_summary": db.JSONDocument(rawSummary), "activity_review_attempts": db.NullableJSONDocument(rawLedger),
 		}).Error).To(Succeed())
 
-		task, err := NewActivityReviewTask(payload, 0)
+		task, err := NewActivityReviewTask(payload)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(makeWorker(nil).HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+		Expect(makeWorker(nil).handleActivityReviewTask(context.Background(), task)).To(Succeed())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
 		var summary activity.Summary
 		Expect(json.Unmarshal(session.ActivitySummary, &summary)).To(Succeed())
@@ -681,9 +657,9 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 			"activity_summary": db.JSONDocument(rawSummary), "activity_review_attempts": db.NullableJSONDocument(rawLedger),
 		}).Error).To(Succeed())
 
-		task, err := NewActivityReviewTask(p, 0)
+		task, err := NewActivityReviewTask(p)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(makeWorker(nil).HandleActivityReviewTask(context.Background(), task)).To(Succeed())
+		Expect(makeWorker(nil).handleActivityReviewTask(context.Background(), task)).To(Succeed())
 		Expect(storageTransport.Requests()).To(BeEmpty())
 		Expect(transport.Requests()).To(BeEmpty())
 		Expect(conn.First(&session, session.ID).Error).To(Succeed())
@@ -818,7 +794,7 @@ var _ = Describe("Activity review Cloud Tasks lock isolation and RunSeq lifecycl
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(w.HandleActivityReviewTask(context.Background(), asynq.NewTask(TypeActivityReview, payloadBytes))).To(Succeed())
+		Expect(w.handleActivityReviewTask(context.Background(), NewTask(TypeActivityReview, payloadBytes))).To(Succeed())
 		Expect(generateCalls.Load()).To(Equal(int32(1)))
 		Expect(transport.Verify()).To(Succeed())
 		Expect(storageTransport.Verify()).To(Succeed())

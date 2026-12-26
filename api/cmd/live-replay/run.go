@@ -67,19 +67,19 @@ type ChunkProgress struct {
 }
 
 type ChunkPreparationProgress struct {
-	Total                         int    `json:"total"`
-	NativeReady                   int    `json:"native_ready"`
-	CloudTasksReady               int    `json:"cloud_tasks_ready"`
-	RedisReady                    int    `json:"redis_ready"`
-	AICloudTasks                  int    `json:"ai_cloud_tasks"`
-	AIRedis                       int    `json:"ai_redis"`
+	Total                               int    `json:"total"`
+	NativeReady                         int    `json:"native_ready"`
+	CloudTasksReady                     int    `json:"cloud_tasks_ready"`
+	RedisReady                          int    `json:"redis_ready"`
+	AICloudTasks                        int    `json:"ai_cloud_tasks"`
+	AIRedis                             int    `json:"ai_redis"`
 	CoordinateExecutionBackend          string `json:"coordinate_execution_backend,omitempty"`
 	MergeExecutionBackend               string `json:"merge_execution_backend,omitempty"`
 	AnalysisPreparationExecutionBackend string `json:"analysis_preparation_execution_backend,omitempty"`
 	VideoAnalysisExecutionBackend       string `json:"video_analysis_execution_backend,omitempty"`
-	Pass2PollExecutionBackend     string `json:"pass2_poll_execution_backend,omitempty"`
-	Pass2SegmentExecutionBackend  string `json:"pass2_segment_execution_backend,omitempty"`
-	FinalizeExecutionBackend      string `json:"finalize_execution_backend,omitempty"`
+	Pass2PollExecutionBackend           string `json:"pass2_poll_execution_backend,omitempty"`
+	Pass2SegmentExecutionBackend        string `json:"pass2_segment_execution_backend,omitempty"`
+	FinalizeExecutionBackend            string `json:"finalize_execution_backend,omitempty"`
 }
 
 type SensorUploadIdentity struct {
@@ -202,6 +202,36 @@ func waitContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+func (opts RunOptions) validateExpectedBackends() error {
+	for _, check := range []struct{ name, backend string }{
+		{"PREPARE_CHUNK", opts.ExpectedPrepareChunkBackend},
+		{"CHUNK_ANALYSIS", opts.ExpectedChunkAnalysisBackend},
+		{"COORDINATE", opts.ExpectedCoordinateBackend},
+		{"VIDEO_ANALYSIS", opts.ExpectedVideoAnalysisBackend},
+		{"PASS2_POLL", opts.ExpectedPass2PollBackend},
+		{"PASS2_SEGMENT", opts.ExpectedPass2SegmentBackend},
+		{"FINALIZE", opts.ExpectedFinalizeBackend},
+		{"SUMMARY", opts.ExpectedSummaryBackend},
+		{"ENRICHMENT", opts.ExpectedEnrichmentBackend},
+		{"HARDSUB", opts.ExpectedHardSubBackend},
+		{"INJURY", opts.ExpectedInjuryBackend},
+	} {
+		if check.backend != "" && check.backend != "cloud_tasks" {
+			return fmt.Errorf("LIVE_TEST_%s_BACKEND must be cloud_tasks when set", check.name)
+		}
+	}
+	if want := opts.ExpectedMergeBackend; want != "" && want != "cloud_run_jobs" {
+		return fmt.Errorf("LIVE_TEST_MERGE_BACKEND must be cloud_run_jobs when set")
+	}
+	if want := opts.ExpectedPrepareAnalysisBackend; want != "" && want != "cloud_tasks" && want != "cloud_run_jobs" {
+		return fmt.Errorf("LIVE_TEST_PREPARE_ANALYSIS_BACKEND must be cloud_tasks or cloud_run_jobs when set")
+	}
+	if opts.ExpectedInjuryBackend != "" && len(opts.Injuries) == 0 {
+		return fmt.Errorf("LIVE_TEST_INJURIES is required when LIVE_TEST_INJURY_BACKEND is set")
+	}
+	return nil
+}
+
 func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io.Writer) (runErr error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -215,47 +245,8 @@ func runReplay(ctx context.Context, opts RunOptions, client *http.Client, out io
 	if want := opts.ExpectedLightModel; want != "" && want != gemini.DefaultLightModel {
 		return fmt.Errorf("LIVE_TEST_LIGHT_MODEL must match the compiled lightweight model %s when set", gemini.DefaultLightModel)
 	}
-	if want := opts.ExpectedPrepareChunkBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_PREPARE_CHUNK_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedChunkAnalysisBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_CHUNK_ANALYSIS_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedCoordinateBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_COORDINATE_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedMergeBackend; want != "" && want != "cloud_run_jobs" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_MERGE_BACKEND must be cloud_run_jobs or redis when set")
-	}
-	if want := opts.ExpectedPrepareAnalysisBackend; want != "" && want != "cloud_tasks" && want != "cloud_run_jobs" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_PREPARE_ANALYSIS_BACKEND must be cloud_tasks, cloud_run_jobs, or redis when set")
-	}
-	if want := opts.ExpectedVideoAnalysisBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_VIDEO_ANALYSIS_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedPass2PollBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_PASS2_POLL_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedPass2SegmentBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_PASS2_SEGMENT_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedFinalizeBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_FINALIZE_BACKEND must be cloud_tasks or redis when set")
-	}
-	if opts.ExpectedSummaryBackend != "" && opts.ExpectedSummaryBackend != "cloud_tasks" && opts.ExpectedSummaryBackend != "redis" {
-		return fmt.Errorf("LIVE_TEST_SUMMARY_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedEnrichmentBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_ENRICHMENT_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedHardSubBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_HARDSUB_BACKEND must be cloud_tasks or redis when set")
-	}
-	if want := opts.ExpectedInjuryBackend; want != "" && want != "cloud_tasks" && want != "redis" {
-		return fmt.Errorf("LIVE_TEST_INJURY_BACKEND must be cloud_tasks or redis when set")
-	}
-	if opts.ExpectedInjuryBackend != "" && len(opts.Injuries) == 0 {
-		return fmt.Errorf("LIVE_TEST_INJURIES is required when LIVE_TEST_INJURY_BACKEND is set")
+	if err := opts.validateExpectedBackends(); err != nil {
+		return err
 	}
 	api, err := newReplayClient(opts.APIBase, opts.Token, client)
 	if err != nil {
@@ -776,57 +767,28 @@ func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
 	}
 	r.report.ChunkPreparation = progress
 	if want := r.opts.ExpectedChunkAnalysisBackend; want != "" {
-		claimed, other := progress.AICloudTasks, progress.AIRedis
-		if want == "redis" {
-			claimed, other = progress.AIRedis, progress.AICloudTasks
-		}
-		if claimed == 0 || claimed != len(r.receipts) || other != 0 {
+		if progress.AICloudTasks == 0 || progress.AICloudTasks != len(r.receipts) || progress.AIRedis != 0 {
 			return fmt.Errorf("expected all %d chunk analyses claimed on %q, got cloud_tasks=%d redis=%d",
 				len(r.receipts), want, progress.AICloudTasks, progress.AIRedis)
 		}
-		fmt.Fprintf(r.out, "[chunk:analysis-with-session] claimed=%d execution_backend=%q\n", claimed, want)
+		fmt.Fprintf(r.out, "[chunk:analysis-with-session] claimed=%d execution_backend=%q\n", progress.AICloudTasks, want)
 	}
-	if want := r.opts.ExpectedCoordinateBackend; want != "" {
-		if progress.CoordinateExecutionBackend != want {
-			return fmt.Errorf("expected coordinate execution backend %q, got %q", want, progress.CoordinateExecutionBackend)
+	for _, check := range []struct{ stage, label, want, actual string }{
+		{"media:coordinate", "coordinate", r.opts.ExpectedCoordinateBackend, progress.CoordinateExecutionBackend},
+		{"merge", "merge", r.opts.ExpectedMergeBackend, progress.MergeExecutionBackend},
+		{"media:prepare_analysis", "prepare analysis", r.opts.ExpectedPrepareAnalysisBackend, progress.AnalysisPreparationExecutionBackend},
+		{"video:analysis", "video analysis", r.opts.ExpectedVideoAnalysisBackend, progress.VideoAnalysisExecutionBackend},
+		{"video:pass2_poll", "Pass 2 poll", r.opts.ExpectedPass2PollBackend, progress.Pass2PollExecutionBackend},
+		{"video:pass2_segment", "Pass 2 segment", r.opts.ExpectedPass2SegmentBackend, progress.Pass2SegmentExecutionBackend},
+		{"video:finalize", "finalize", r.opts.ExpectedFinalizeBackend, progress.FinalizeExecutionBackend},
+	} {
+		if check.want == "" {
+			continue
 		}
-		fmt.Fprintf(r.out, "[media:coordinate] execution_backend=%q\n", progress.CoordinateExecutionBackend)
-	}
-	if want := r.opts.ExpectedMergeBackend; want != "" {
-		if progress.MergeExecutionBackend != want {
-			return fmt.Errorf("expected merge execution backend %q, got %q", want, progress.MergeExecutionBackend)
+		if check.actual != check.want {
+			return fmt.Errorf("expected %s execution backend %q, got %q", check.label, check.want, check.actual)
 		}
-		fmt.Fprintf(r.out, "[merge] execution_backend=%q\n", progress.MergeExecutionBackend)
-	}
-	if want := r.opts.ExpectedPrepareAnalysisBackend; want != "" {
-		if progress.AnalysisPreparationExecutionBackend != want {
-			return fmt.Errorf("expected prepare analysis execution backend %q, got %q", want, progress.AnalysisPreparationExecutionBackend)
-		}
-		fmt.Fprintf(r.out, "[media:prepare_analysis] execution_backend=%q\n", progress.AnalysisPreparationExecutionBackend)
-	}
-	if want := r.opts.ExpectedVideoAnalysisBackend; want != "" {
-		if progress.VideoAnalysisExecutionBackend != want {
-			return fmt.Errorf("expected video analysis execution backend %q, got %q", want, progress.VideoAnalysisExecutionBackend)
-		}
-		fmt.Fprintf(r.out, "[video:analysis] execution_backend=%q\n", progress.VideoAnalysisExecutionBackend)
-	}
-	if want := r.opts.ExpectedPass2PollBackend; want != "" {
-		if progress.Pass2PollExecutionBackend != want {
-			return fmt.Errorf("expected Pass 2 poll execution backend %q, got %q", want, progress.Pass2PollExecutionBackend)
-		}
-		fmt.Fprintf(r.out, "[video:pass2_poll] execution_backend=%q\n", progress.Pass2PollExecutionBackend)
-	}
-	if want := r.opts.ExpectedPass2SegmentBackend; want != "" {
-		if progress.Pass2SegmentExecutionBackend != want {
-			return fmt.Errorf("expected Pass 2 segment execution backend %q, got %q", want, progress.Pass2SegmentExecutionBackend)
-		}
-		fmt.Fprintf(r.out, "[video:pass2_segment] execution_backend=%q\n", progress.Pass2SegmentExecutionBackend)
-	}
-	if want := r.opts.ExpectedFinalizeBackend; want != "" {
-		if progress.FinalizeExecutionBackend != want {
-			return fmt.Errorf("expected finalize execution backend %q, got %q", want, progress.FinalizeExecutionBackend)
-		}
-		fmt.Fprintf(r.out, "[video:finalize] execution_backend=%q\n", progress.FinalizeExecutionBackend)
+		fmt.Fprintf(r.out, "[%s] execution_backend=%q\n", check.stage, check.actual)
 	}
 	want := r.opts.ExpectedPrepareChunkBackend
 	if want == "" {
@@ -836,11 +798,7 @@ func (r *replayRun) checkChunkPreparation(ctx context.Context) error {
 	if progress.NativeReady <= 0 || progress.NativeReady != len(r.receipts) || progress.Total < progress.NativeReady {
 		return fmt.Errorf("chunk preparation has %d native ready for %d receipts, %d total", progress.NativeReady, len(r.receipts), progress.Total)
 	}
-	ready, other := progress.CloudTasksReady, progress.RedisReady
-	if want == "redis" {
-		ready, other = progress.RedisReady, progress.CloudTasksReady
-	}
-	if ready != progress.Total || other != 0 {
+	if progress.CloudTasksReady != progress.Total || progress.RedisReady != 0 {
 		return fmt.Errorf("expected all %d chunk preparations ready on %q, got cloud_tasks=%d redis=%d",
 			progress.Total, want, progress.CloudTasksReady, progress.RedisReady)
 	}

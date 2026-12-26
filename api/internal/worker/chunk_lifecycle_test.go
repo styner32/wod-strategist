@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
-	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/oklog/ulid/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -21,29 +19,19 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 	var database *gorm.DB
 	var w *Worker
 	var profile db.Profile
-	var queue *asynq.Client
-	var inspector *asynq.Inspector
-	var transport *testhelpers.MockTransport
 	var sid string
 	var uri string
 
 	BeforeAll(func() {
 		database = ensureWorkerTestDB()
-		queue = testhelpers.NewQueueClient()
-		inspector = testhelpers.NewQueueInspector()
-		DeferCleanup(queue.Close)
-		DeferCleanup(inspector.Close)
 	})
 
 	BeforeEach(func() {
 		testhelpers.CleanupDB(database)
-		testhelpers.FlushRedis()
 		profile = testhelpers.CreateProfile(database, &db.Profile{})
-		transport = testhelpers.NewMockTransport()
-		storageClient, err := testhelpers.NewStorageClient("test-bucket", transport)
+		storageClient, err := testhelpers.NewStorageClient("test-bucket", testhelpers.NewMockTransport())
 		Expect(err).NotTo(HaveOccurred())
-		w = &Worker{DB: database, QueueClient: queue, QueueInspector: inspector,
-			StorageClient: storageClient, BucketName: "test-bucket", logger: zap.NewNop()}
+		w = &Worker{DB: database, StorageClient: storageClient, BucketName: "test-bucket", logger: zap.NewNop()}
 
 		sid = "WOD-20260916-" + ulid.Make().String()
 		testhelpers.CreateSession(database, &db.Session{SessionID: sid, ProfileID: profile.ID})
@@ -99,12 +87,10 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 			p := VideoAnalysisPayload{SessionID: sessionID, ProfileID: profile.ID, FilePath: uri, StartSecs: 0, EndSecs: 10}
 			body, err := json.Marshal(p)
 			Expect(err).NotTo(HaveOccurred())
-			task := asynq.NewTask(kind, body)
+			task := NewTask(kind, body)
 			handler := w.HandleChunkAnalysisWithSessionTask
 			testhelpers.CreateSession(database, &db.Session{SessionID: sessionID, ProfileID: profile.ID})
-			if kind == TypeChunkAnalysisWithSession {
-				handler = w.HandleChunkAnalysisWithSessionTask
-			} else if kind == TypeVideoAnalysis {
+			if kind == TypeVideoAnalysis {
 				handler = w.HandleVideoAnalysisTask
 			}
 			tx := database.Begin()
@@ -115,50 +101,12 @@ var _ = Describe("Chunk lifecycle recovery", Ordered, func() {
 			ctx := WithRetryCount(context.Background(), 3)
 			err = handler(ctx, task)
 			Expect(err).To(HaveOccurred())
-			Expect(errors.Is(err, asynq.SkipRetry)).To(BeFalse())
+			Expect(errors.Is(err, ErrSkipRetry)).To(BeFalse())
 			Expect(tx.Rollback().Error).To(Succeed())
 			w.DB = database
-			Expect(handler(ctx, task)).To(Equal(asynq.SkipRetry))
+			Expect(handler(ctx, task)).To(Equal(ErrSkipRetry))
 		},
 		Entry("chunk with session", TypeChunkAnalysisWithSession),
 		Entry("full video", TypeVideoAnalysis),
 	)
-
-	It("waits for a scheduled chunk even after the orphan grace and many merge retries", func() {
-		chunk, err := NewChunkAnalysisWithSessionTask(sid, uri, profile.ID, 0, 10, 0, 0)
-		Expect(err).NotTo(HaveOccurred())
-		_, err = queue.Enqueue(chunk, asynq.ProcessIn(time.Hour))
-		Expect(err).NotTo(HaveOccurred())
-		err = w.resolvePendingChunks(context.Background(), VideoAnalysisPayload{
-			SessionID:        sid,
-			ProfileID:        profile.ID,
-			MergeRequestedAt: time.Now().Add(-2 * orphanChunkGrace),
-		}, []string{uri})
-		Expect(err).To(MatchError(ContainSubstring("scheduled")))
-		var count int64
-		Expect(database.Model(&db.ChunkAnalysisResult{}).Count(&count).Error).To(Succeed())
-		Expect(count).To(BeZero())
-	})
-
-	It("recovers capture times from archived tasks before merging native filenames", func() {
-		malformed, err := queue.Enqueue(asynq.NewTask(TypeChunkAnalysisWithSession, []byte("{")), asynq.ProcessIn(time.Hour))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(inspector.ArchiveTask("default", malformed.ID)).To(Succeed())
-		chunkURI := "gs://test-bucket/videos/" + sid + "/native-camera-uuid.mov"
-		chunk, err := NewChunkAnalysisWithSessionTask(sid, chunkURI, profile.ID, 10, 20, 120, 0.8)
-		Expect(err).NotTo(HaveOccurred())
-		info, err := queue.Enqueue(chunk, asynq.ProcessIn(time.Hour))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(inspector.ArchiveTask("default", info.ID)).To(Succeed())
-		Expect(w.resolvePendingChunks(context.Background(), VideoAnalysisPayload{
-			SessionID: sid,
-			ProfileID: profile.ID,
-		}, []string{chunkURI})).To(Succeed())
-		var result db.ChunkAnalysisResult
-		Expect(database.Where("file_path = ?", chunkURI).First(&result).Error).To(Succeed())
-		Expect(result.Status).To(Equal("FAILED"))
-		Expect(*result.StartSecs).To(Equal(10.0))
-		Expect(*result.EndSecs).To(Equal(20.0))
-		Expect(result.HeartRateBPM).To(Equal(120))
-	})
 })

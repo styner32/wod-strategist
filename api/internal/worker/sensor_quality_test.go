@@ -18,10 +18,23 @@ import (
 	"gorm.io/gorm"
 )
 
-var _ = Describe("Sensor quality worker", func() {
-	var conn *gorm.DB
-	BeforeAll(func() { conn = worker.EnsureWorkerTestDB() })
-	BeforeEach(func() { testhelpers.CleanupDB(conn) })
+var _ = Describe("Sensor quality worker", Ordered, ContinueOnFailure, func() {
+	var (
+		conn      *gorm.DB
+		transport *testhelpers.MockTransport
+		w         *worker.Worker
+	)
+	BeforeAll(func() {
+		conn = worker.EnsureWorkerTestDB()
+		transport = testhelpers.NewMockTransport()
+		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
+		Expect(err).NotTo(HaveOccurred())
+		w = worker.NewWorker(conn, storage, "test-bucket", nil, nil, zap.NewNop())
+	})
+	BeforeEach(func() {
+		testhelpers.CleanupDB(conn)
+		transport.Reset()
+	})
 	It("completes trailing HR files using the sensor footer even when video chunks are incomplete", func() {
 		profile := testhelpers.CreateProfile(conn, &db.Profile{})
 		sid := "WOD-20260915-sensor-footer"
@@ -39,7 +52,10 @@ var _ = Describe("Sensor quality worker", func() {
 		})
 		object := fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_r.ndjson", profile.ID, sid)
 		digest := sha256.Sum256([]byte(content))
-		proc := worker.SensorProcessingRecord{RequestID: "r", ObjectName: object, TargetGeneration: "100", SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:])}
+		proc := worker.SensorProcessingRecord{
+			RequestID: "r", CloudTaskID: sid, ObjectName: object, TargetGeneration: "100",
+			SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:]),
+		}
 		proc.CalculationInputs.CalculationVersion = 2
 		raw, err := json.Marshal(proc)
 		Expect(err).NotTo(HaveOccurred())
@@ -47,13 +63,8 @@ var _ = Describe("Sensor quality worker", func() {
 			SessionID: sid, ProfileID: profile.ID, Status: "PENDING", SensorState: db.SensorStatePending,
 			SensorVersion: 1, SensorProcessing: db.JSONDocument(raw),
 		})
-		transport := testhelpers.NewMockTransport()
 		testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+object, []byte(content))
-		storage, err := testhelpers.NewStorageClient("test-bucket", transport)
-		Expect(err).NotTo(HaveOccurred())
-		w := worker.NewWorker(conn, storage, "test-bucket", nil, nil, zap.NewNop())
-		task, err := worker.NewSensorTelemetryTask(row.ID, profile.ID, "r", 1)
-		Expect(err).NotTo(HaveOccurred())
+		task := sensorTask(row, proc.RequestID, proc.CloudTaskID, row.SensorVersion)
 		Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
 
 		var updated db.AnalysisResult
@@ -99,18 +110,17 @@ var _ = Describe("Sensor quality worker", func() {
 `, sid, profile.ID, tc.endMs)
 			object := fmt.Sprintf("videos/%d/%s/sensor_telemetry_v1_r.ndjson", profile.ID, sid)
 			digest := sha256.Sum256([]byte(content))
-			proc := worker.SensorProcessingRecord{RequestID: "r", ObjectName: object, TargetGeneration: "100", SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:])}
+			proc := worker.SensorProcessingRecord{
+				RequestID: "r", CloudTaskID: sid, ObjectName: object, TargetGeneration: "100",
+				SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:]),
+			}
 			proc.CalculationInputs.CalculationVersion = version
 			raw, err := json.Marshal(proc)
 			Expect(err).NotTo(HaveOccurred())
 			row := testhelpers.CreateAnalysisResult(conn, &db.AnalysisResult{SessionID: sid, ProfileID: profile.ID, Status: "PENDING", SensorState: db.SensorStatePending, SensorVersion: 1, SensorProcessing: db.JSONDocument(raw)})
-			transport := testhelpers.NewMockTransport()
+			transport.Reset()
 			testhelpers.MockGCSDownloadWithBody(transport, "gs://test-bucket/"+object, []byte(content))
-			storage, err := testhelpers.NewStorageClient("test-bucket", transport)
-			Expect(err).NotTo(HaveOccurred())
-			w := worker.NewWorker(conn, storage, "test-bucket", nil, nil, zap.NewNop())
-			task, err := worker.NewSensorTelemetryTask(row.ID, profile.ID, "r", 1)
-			Expect(err).NotTo(HaveOccurred())
+			task := sensorTask(row, proc.RequestID, proc.CloudTaskID, row.SensorVersion)
 			Expect(w.HandleSensorTelemetryTask(context.Background(), task)).To(Succeed())
 			var updated db.AnalysisResult
 			Expect(conn.First(&updated, row.ID).Error).To(Succeed())
@@ -157,4 +167,4 @@ var _ = Describe("Sensor quality worker", func() {
 			}
 		}
 	})
-}, Ordered)
+})

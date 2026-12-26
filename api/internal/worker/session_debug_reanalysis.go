@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/activity"
 	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/db"
@@ -79,7 +78,7 @@ type sessionDebugCorrection struct {
 	MediaEndSecs   *float64 `json:"media_end_secs,omitempty"`
 }
 
-func NewSessionDebugReanalysisTask(runID uint) (*asynq.Task, error) {
+func NewSessionDebugReanalysisTask(runID uint) (*Task, error) {
 	if runID == 0 {
 		return nil, errors.New("run_id is required")
 	}
@@ -87,27 +86,27 @@ func NewSessionDebugReanalysisTask(runID uint) (*asynq.Task, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal session debug re-analysis payload: %w", err)
 	}
-	return asynq.NewTask(TypeSessionDebugReanalysis, payload), nil
+	return NewTask(TypeSessionDebugReanalysis, payload), nil
 }
 
 // HandleSessionDebugReanalysisTask creates a whole-workout debug candidate.
 // It never writes analysis_results or enqueues highlights, hardsubs, injury,
 // subtitle, or TTS work.
-func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *asynq.Task) error {
+func (w *Worker) handleSessionDebugReanalysisTask(ctx context.Context, task *Task) error {
 	started := time.Now()
 	var payload SessionDebugReanalysisPayload
-	if err := json.Unmarshal(task.Payload(), &payload); err != nil || payload.RunID == 0 {
-		return fmt.Errorf("invalid session debug re-analysis payload: %w", asynq.SkipRetry)
+	if err := json.Unmarshal(task.Payload, &payload); err != nil || payload.RunID == 0 {
+		return fmt.Errorf("invalid session debug re-analysis payload: %w", ErrSkipRetry)
 	}
 	if w.DB == nil {
-		return fmt.Errorf("session debug re-analysis database is not configured: %w", asynq.SkipRetry)
+		return fmt.Errorf("session debug re-analysis database is not configured: %w", ErrSkipRetry)
 	}
 
-	retryCount, _ := asynq.GetRetryCount(ctx)
+	retryCount := getRetryCount(ctx)
 	var run db.SessionReanalysisRun
 	if err := w.DB.WithContext(ctx).First(&run, payload.RunID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("session debug re-analysis run not found: %w", asynq.SkipRetry)
+			return fmt.Errorf("session debug re-analysis run not found: %w", ErrSkipRetry)
 		}
 		return fmt.Errorf("load session debug re-analysis run: %w", err)
 	}
@@ -1173,7 +1172,7 @@ func (w *Worker) failSessionDebugRun(ctx context.Context, runID uint, retryCount
 	if err := w.completeSessionDebugRun(ctx, runID, db.SessionReanalysisStatusFailed, started, map[string]any{"safe_error": safeError}); err != nil {
 		return err
 	}
-	return fmt.Errorf("session debug re-analysis failed: %v: %w", cause, asynq.SkipRetry)
+	return fmt.Errorf("session debug re-analysis failed: %v: %w", cause, ErrSkipRetry)
 }
 
 func (w *Worker) finishSessionDebugUnavailable(ctx context.Context, runID uint, status string, started time.Time, safeError string) error {

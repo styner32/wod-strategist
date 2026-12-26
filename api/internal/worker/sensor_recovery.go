@@ -2,11 +2,9 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
-	"github.com/hibiken/asynq"
 	"github.com/wod-strategist/api/internal/db"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -15,46 +13,22 @@ import (
 
 type SensorRecoveryManager struct {
 	db          *gorm.DB
-	queueClient QueueClient
+	queueClient *CloudTasksClient
 	logger      *zap.Logger
 }
 
-func NewSensorRecoveryManager(db *gorm.DB, queueClient QueueClient, logger *zap.Logger) *SensorRecoveryManager {
+func NewSensorRecoveryManager(db *gorm.DB, queueClient *CloudTasksClient, logger *zap.Logger) *SensorRecoveryManager {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	return &SensorRecoveryManager{
 		db:          db,
-		queueClient: recordingBaseQueue(queueClient),
+		queueClient: queueClient,
 		logger:      logger,
 	}
 }
 
-// Start runs the recovery loop every interval (e.g. 10s), running once immediately on start.
-func (m *SensorRecoveryManager) Start(ctx context.Context, interval time.Duration) {
-	m.RunRecovery(ctx)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			m.RunRecovery(ctx)
-		}
-	}
-}
-
-// RunRecovery executes one pass of scanning and recovering pending/running/expired sensor tasks.
-func (m *SensorRecoveryManager) RunRecovery(ctx context.Context) {
-	if err := m.runRecovery(ctx); err != nil && ctx.Err() == nil {
-		m.logger.Warn("Sensor recovery failed", zap.Error(err))
-	}
-}
-
-func (m *SensorRecoveryManager) runRecovery(ctx context.Context) error {
+func (m *SensorRecoveryManager) RunRecovery(ctx context.Context) error {
 	// 1. Expire overdue UPLOADING rows
 	err1 := m.expireOverdueUploads(ctx)
 	if ctx.Err() != nil {
@@ -63,7 +37,7 @@ func (m *SensorRecoveryManager) runRecovery(ctx context.Context) error {
 
 	// Keep Redis retirement separate from the Cloud lookup budget and batch.
 	var retireErr error
-	if RedisQueueDisabled(m.queueClient) {
+	if m.queueClient != nil {
 		retireErr = m.failRedisTasks(ctx)
 	}
 	return errors.Join(err1, retireErr, m.requeueOverdueTasks(ctx))
@@ -148,9 +122,6 @@ type overdueSensorTask struct {
 
 func (m *SensorRecoveryManager) requeueOverdueTasks(ctx context.Context) error {
 	now := time.Now().UTC()
-	// Exclude undeliverable legacy rows before they consume the entire batch.
-	includeRedis := m.queueClient != nil && !RedisQueueDisabled(m.queueClient)
-
 	var overdue []overdueSensorTask
 	// Find candidate IDs (PENDING overdue, or RUNNING expired)
 	// Respect retry_not_before: if retry_not_before exists, it must be <= now.
@@ -159,7 +130,7 @@ func (m *SensorRecoveryManager) requeueOverdueTasks(ctx context.Context) error {
 		       COALESCE(sensor_processing->>'cloud_task_id', '') AS cloud_task_id
 		FROM analysis_results
 		WHERE archived_at IS NULL AND automatic_processing_cancelled_at IS NULL
-		  AND (? OR COALESCE(sensor_processing->>'cloud_task_id', '') <> '')
+		  AND COALESCE(sensor_processing->>'cloud_task_id', '') <> ''
 		  AND (
 		    (sensor_state = 'PENDING'
 		     AND sensor_next_attempt_at IS NOT NULL
@@ -173,7 +144,7 @@ func (m *SensorRecoveryManager) requeueOverdueTasks(ctx context.Context) error {
 		  )
 		ORDER BY sensor_next_attempt_at, id
 		LIMIT 100
-	`, includeRedis, now, now, now).Scan(&overdue).Error
+	`, now, now, now).Scan(&overdue).Error
 
 	if err != nil {
 		m.logger.Error("failed to query candidate recovery tasks", zap.Error(err))
@@ -185,11 +156,7 @@ func (m *SensorRecoveryManager) requeueOverdueTasks(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return errors.Join(append(errs, ctx.Err())...)
 		}
-		if candidate.CloudTaskID != "" {
-			err = m.reconcileCloudSensorTask(ctx, candidate)
-		} else {
-			err = m.recoverSingleTask(ctx, candidate.ID)
-		}
+		err = m.reconcileCloudSensorTask(ctx, candidate)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -208,9 +175,9 @@ func (m *SensorRecoveryManager) reconcileCloudSensorTask(ctx context.Context, ca
 
 	errCode := "CLOUD_TASK_LEASE_EXPIRED"
 	if candidate.SensorState == db.SensorStatePending {
-		router, _ := m.queueClient.(*RoutingQueueClient)
+
 		lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		exists, lookupErr := router.CloudTaskExists(lookupCtx, TypeSensorTelemetry, candidate.CloudTaskID)
+		exists, lookupErr := m.queueClient.CloudTaskExists(lookupCtx, TypeSensorTelemetry, candidate.CloudTaskID)
 		cancel()
 		if exists || lookupErr != nil {
 			if lookupErr != nil {
@@ -232,82 +199,5 @@ func (m *SensorRecoveryManager) reconcileCloudSensorTask(ctx context.Context, ca
 		m.logger.Error("could not mark overdue sensor Cloud Task failed", zap.Uint("id", candidate.ID), zap.Error(err))
 		return err
 	}
-	return nil
-}
-
-func (m *SensorRecoveryManager) recoverSingleTask(ctx context.Context, id uint) error {
-	now := time.Now().UTC()
-	tx := m.db.WithContext(ctx).Begin()
-	defer tx.Rollback()
-
-	var row db.AnalysisResult
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-		Where("id = ? AND archived_at IS NULL AND automatic_processing_cancelled_at IS NULL", id).
-		First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil // locked by another worker or not found
-	}
-	if err != nil {
-		return err
-	}
-
-	if row.SensorNextAttemptAt == nil || row.SensorNextAttemptAt.After(now) || (row.SensorState != db.SensorStatePending && row.SensorState != db.SensorStateRunning) {
-		return nil
-	}
-
-	var proc SensorProcessingRecord
-	if err := json.Unmarshal([]byte(row.SensorProcessing), &proc); err != nil {
-		m.logger.Error("corrupt processing record during recovery", zap.Uint("id", row.ID), zap.Error(err))
-		return err
-	}
-
-	if proc.CloudTaskID != "" || (proc.RetryNotBefore != nil && now.Before(*proc.RetryNotBefore)) {
-		return nil
-	}
-
-	// Invalidate any stale lease token
-	proc.LeaseToken = nil
-	nextAttempt := now.Add(60 * time.Second)
-
-	if err := tx.Model(&row).Updates(map[string]any{
-		"sensor_state":           db.SensorStatePending,
-		"sensor_processing":      gorm.Expr("sensor_processing || ?::jsonb", proc.executionJSON()),
-		"sensor_next_attempt_at": &nextAttempt,
-		"updated_at":             now,
-	}).Error; err != nil {
-		return err
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		return err
-	}
-
-	// Enqueue to asynq sensor queue
-	task, err := NewSensorTelemetryTask(row.ID, row.ProfileID, proc.RequestID, row.SensorVersion)
-	if err != nil {
-		m.logger.Error("failed to create sensor task during recovery", zap.Error(err))
-		return err
-	}
-
-	if err := db.WithSessionAutomaticWork(ctx, m.db, row.ProfileID, row.SessionID, func(tx *gorm.DB) error {
-		enqueue := m.queueClient.Enqueue
-		if router, ok := m.queueClient.(*RoutingQueueClient); ok {
-			// This dispatch was admitted before sensor routing switched to Cloud Tasks.
-			enqueue = router.enqueueFallback
-		}
-		_, err := enqueue(task, asynq.Queue(SensorQueueName), asynq.MaxRetry(0))
-		return err
-	}); err != nil {
-		if errors.Is(err, db.ErrSessionWorkCancelled) {
-			return nil
-		}
-		m.logger.Warn("failed to enqueue sensor task during recovery (will be retried on next scan)", zap.Error(err))
-		return err
-	}
-
-	m.logger.Info("recovered and reenqueued sensor task",
-		zap.Uint("id", row.ID),
-		zap.String("session_id", row.SessionID),
-		zap.Int64("version", row.SensorVersion))
 	return nil
 }

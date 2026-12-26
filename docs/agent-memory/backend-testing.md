@@ -14,10 +14,10 @@
 
 ## Test tiers (what goes where)
 - **Pure functions** (validators, sanitizers, parsers): table-driven
-  Ginkgo/Gomega unit tests using `DescribeTable` + `Entry`, no DB/Redis/transport. See `handlers_test.go`. Mock-free unit
+  Ginkgo/Gomega unit tests using `DescribeTable` + `Entry`, no DB or transport. See `handlers_test.go`. Mock-free unit
   tests of pure logic are encouraged — the "no mocks" rule bans *layer
   isolation via fakes*, not fast tests of pure code.
-- **Running specs without a database**: Pure unit specs can be run directly without PostgreSQL or Redis by focusing on the spec:
+- **Running specs without a database**: Pure unit specs can be run directly without PostgreSQL by focusing on the spec:
   ```bash
   TEST_DATABASE_URL='postgres://x:x@127.0.0.1:1/nope_test?sslmode=disable&connect_timeout=2' go test ./internal/controllers -count=1 -ginkgo.focus='validation helpers'
   ```
@@ -27,9 +27,7 @@
 
 ## Local test dependencies & setup
 - PostgreSQL default: `localhost:5432/wod_test`
-- Redis default: `localhost:6379`, DB 15
-- Overrides: `TEST_DATABASE_URL`, `TEST_REDIS_URL`
-- `testhelpers.LoadTestEnv()` resolves `api/.env.test` relative to its source file via `runtime.Caller(0)`, so `go test` picks up `TEST_DATABASE_URL` and `TEST_REDIS_URL` from any package depth without manual `POSTGRES_PORT` or `REDIS_PORT` env overrides.
+- Override with `TEST_DATABASE_URL`. `testhelpers.LoadTestEnv()` resolves `api/.env.test` relative to the helper source so tests can load it from any package depth.
 
 Run from `api/`:
 - `make migrate-test-up` — applies all pending migrations (also bootstraps a fresh test database).
@@ -39,7 +37,7 @@ See also: [migrations.md](migrations.md).
 
 ## Parallelism & isolation (load-bearing!)
 - `make test` uses `go test -p 1` because ALL packages share one
-  `wod_test` DB and Redis DB 15, and `CleanupDB` truncates every table.
+  `wod_test` DB, and `CleanupDB` truncates every table.
 - Never run two test invocations concurrently (IDE runners, second
   worktree) — they will corrupt each other's state.
 - DB connections are **suite-scoped**: opened lazily on first integration test and closed in `AfterSuite` (`ensureWorkerTestDB()` / `EnsureWorkerTestDB()` in `api/internal/worker/worker_suite_test.go`, `ensureTestDB()` in `api/internal/controllers/`), cleaned with `CleanupDB` in `BeforeEach`. Do not call `testhelpers.InitDB()` directly or close the shared `sqlDB` pool inside individual test files — each `InitDB()` call opens a new GORM pool, and closing the shared pool breaks subsequent specs in the suite.
@@ -52,7 +50,7 @@ See also: [migrations.md](migrations.md).
 - **One behavior per `It`:**
   - Do not bundle multiple independent cases (`Case 1`, `Case 2`, ...) inside a single `It`. Split each case into its own `It` (or `DescribeTable` + `Entry` for tabular pure cases).
 - **Sharing `*Worker` and `MockTransport` across `It` specs:**
-  - When multiple `It` blocks share a DB connection and Gemini client, put `Ordered, ContinueOnFailure` on the outer `Describe`, grab `conn = ensureWorkerTestDB()`, `transport := testhelpers.NewMockTransport()`, `newTestGeminiClient(transport)`, and `w := &Worker{...}` (or `NewWorker(...)`) once in `BeforeAll`, close only per-container clients such as `queueClient`/`inspector` in `AfterAll` (never `conn`), and wipe state in `BeforeEach`:
+  - When multiple `It` blocks share a DB connection and Gemini client, put `Ordered, ContinueOnFailure` on the outer `Describe`, grab `conn = ensureWorkerTestDB()`, `transport := testhelpers.NewMockTransport()`, `newTestGeminiClient(transport)`, and `w := &Worker{...}` (or `NewWorker(...)`) once in `BeforeAll`, and wipe state in `BeforeEach`. The suite owns the database connection.
     ```go
     var _ = Describe("Feature group", Ordered, ContinueOnFailure, func() {
         var (
@@ -107,7 +105,7 @@ Worker handler tests in `internal/worker/*_test.go` follow a **4-layer real-clie
 1. **Database** — real PostgreSQL test DB
 2. **Gemini API** — real client + `MockTransport`
 3. **GCS storage** — real client + `MockTransport`
-4. **Queue** — real asynq client (Redis DB 15) + `QueueInspector`
+4. **Queue** — Cloud Tasks SDK + `MockTransport`
 
 Do not introduce:
 - SQL mocking
@@ -182,40 +180,19 @@ Helpers:
 - `MockGCSListObjects` — list-objects response
 - `MockGCSUpload` — upload response
 
-## Layer 4 — Queue (asynq / Redis)
-Uses Redis **DB 15** (app uses DB 5) so tests don't collide with the running
-local app. Concurrent test runs still collide — see
-[Parallelism & isolation](#parallelism--isolation-load-bearing).
+## Layer 4 — Cloud Tasks
 
-- `testhelpers.FlushRedis()` runs
-  `FLUSHDB` on Redis **DB 15** and re-registers `"asynq:queues"` (`"default"` plus
-  any previously published queues). Full flush is required because
-  `inspector.DeleteAllPendingTasks` in `hibiken/asynq` does **not** remove
-  `asynq.Unique` lock keys (`asynq:{<queue>}:unique:*`), which would otherwise
-  survive across specs/runs with a 1-hour TTL and return `asynq.ErrDuplicateTask`.
+Use `testhelpers.NewTaskTransport()` with `newTestTaskClient(transport)` in worker tests. It accepts task creation and returns 404 on lookup by default. Register specific HTTP expectations for errors and existing deliveries. `transport.Reset()` clears expectations and requests between specs.
+
+Exercise the producer and decode the captured request into the consumer's payload type. For handler tests, deliver the captured envelope to `NewHTTPTaskHandler()` at `POST /tasks`. Verify the persisted result as well as the HTTP response. See [injury dispatch](../../api/internal/worker/injury_dispatch_test.go) and [hardsub dispatch](../../api/internal/worker/hardsub_dispatch_test.go).
 
 ```go
-BeforeEach(func() {
-    queueClient = testhelpers.NewQueueClient()
-    inspector   = testhelpers.NewQueueInspector()
-    testhelpers.FlushRedis()
-    w.QueueClient = queueClient
-})
-
-It("enqueues an injury follow-up task", func() {
-    Expect(w.HandleVideoAnalysisTask(ctx, task)).To(Succeed())
-
-    pending, err := inspector.ListPendingTasks("default")
-    Expect(err).NotTo(HaveOccurred())
-    Expect(pending).To(HaveLen(1))
-    Expect(pending[0].Type).To(Equal(TypeInjuryAnalysis))
-
-    // Always unmarshal with the CONSUMER's payload struct — a type-only
-    // assertion misses producer/consumer contract breaks.
-    var injPayload InjuryAnalysisPayload
-    Expect(json.Unmarshal(pending[0].Payload, &injPayload)).To(Succeed())
-    Expect(injPayload.SessionID).To(Equal("sess-injury-001"))
-})
+tasks := testhelpers.CloudTaskRequests(transport)
+Expect(tasks).To(HaveLen(1))
+Expect(tasks[0].Type).To(Equal(TypeInjuryAnalysis))
+var payload InjuryAnalysisPayload
+Expect(json.Unmarshal(tasks[0].Payload, &payload)).To(Succeed())
+Expect(payload.RunID).To(Equal(runID))
 ```
 
 ## Assertions on outbound HTTP
@@ -240,7 +217,7 @@ Shared worker test utilities live in `worker_test_helpers_test.go` (plus suite D
 | `mockGeminiFileUpload(t, fileName, dur)` | Registers 3-step resumable upload + `ACTIVE` status stubs and returns the file URI |
 | `mockGeminiFileDelete(t, fileName)` | Registers `DELETE /v1beta/<fileName>` -> `200 {}` |
 | `mockGeminiGenerateContent(t, model, text)` | Stubs a `POST /v1beta/models/<model>:generateContent` single-text candidate reply (chainable) |
-| `makeVideoAnalysisTask(p)` | Marshals a payload into `*asynq.Task` |
+| `makeVideoAnalysisTask(p)` | Marshals a payload into `*Task` |
 | `ptr[T](v)` | Returns a pointer to literal/value `v` (`worker_test_helpers_test.go`) |
 | `mockGeminiTextSuccess(t, text)` | Stubs a `gemini-helium` `:generateContent` text reply on `MockTransport` (`preferred_client_test.go`) |
 | `hasFfmpeg()` | Returns true if `ffmpeg` is in `PATH` |
@@ -272,6 +249,5 @@ specs. Once a CI pipeline exists, `Fail` instead of `Skip` when `CI` is set.
   built): nightly live smoke test against the real Gemini API.
 - Transport-level failures (timeouts, resets) are untestable until
   `MockTransport` grows `ReplyError` — retry paths are NOT covered.
-- Queue tests cover the producer + direct handler calls; asynq server
-  wiring (mux registration, retry config) is not exercised.
+- Queue tests cover SDK requests and worker HTTP routing. Verify deployed OIDC, queue retries and dispatch limits with live replay.
 - GCS sentinel bodies skip content-handling code outside ffmpeg tests.

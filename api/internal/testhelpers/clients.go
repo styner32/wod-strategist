@@ -5,15 +5,16 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net/http"
-	"os"
-	"sync"
+	"strings"
+	"time"
 
-	"github.com/hibiken/asynq"
 	g "github.com/onsi/gomega"
-	"github.com/redis/go-redis/v9"
+	"google.golang.org/api/cloudtasks/v2"
 	"google.golang.org/api/option"
 
 	"github.com/wod-strategist/api/internal/storage"
@@ -56,112 +57,52 @@ func NewStorageClientWithSigning(bucketName string, transport http.RoundTripper)
 	return client, nil
 }
 
-// ---------------------------------------------------------------------------
-// Queue (asynq / Redis)
-// ---------------------------------------------------------------------------
-
-const (
-	// testRedisDB is the Redis DB index used exclusively for tests.
-	// Using a dedicated DB avoids interfering with the application's DB 5.
-	testRedisDB = 15
-
-	asynqAllQueuesKey    = "asynq:queues"
-	asynqDefaultQueueKey = "default"
-)
-
-var (
-	redisMu             sync.Mutex
-	testRedisClient     *redis.Client
-	testRedisClientAddr string
-)
-
-func testRedisAddr() string {
-	loadTestEnv()
-
-	if addr := os.Getenv("TEST_REDIS_URL"); addr != "" {
-		return addr
-	}
-	if addr := os.Getenv("REDIS_URL"); addr != "" {
-		return addr
-	}
-	if port := os.Getenv("REDIS_PORT"); port != "" {
-		return "localhost:" + port
-	}
-	return "localhost:6379"
+// NewCloudTasksService runs the Google client against the supplied transport.
+func NewCloudTasksService(transport http.RoundTripper) *cloudtasks.Service {
+	service, err := cloudtasks.NewService(context.Background(),
+		option.WithHTTPClient(&http.Client{Transport: transport}), option.WithoutAuthentication())
+	g.Expect(err).NotTo(g.HaveOccurred())
+	return service
 }
 
-func testRedisClientOpt() asynq.RedisClientOpt {
-	return asynq.RedisClientOpt{
-		Addr: testRedisAddr(),
-		DB:   testRedisDB,
-	}
+// NewTaskTransport accepts task creation and reports no pending deliveries.
+// Explicit expectations on the transport override these defaults.
+func NewTaskTransport() *MockTransport {
+	t := NewMockTransport()
+	t.taskDefaults = true
+	return t
 }
 
-func getTestRedisClient() *redis.Client {
-	opt := testRedisClientOpt()
-	redisMu.Lock()
-	defer redisMu.Unlock()
+type TaskRequest struct {
+	Type           string
+	Payload        json.RawMessage
+	Name           string
+	ScheduleTime   time.Time
+	MaxRetry       int   `json:"max_retry"`
+	TimeoutSeconds int64 `json:"timeout_seconds"`
+}
 
-	if testRedisClient == nil || testRedisClientAddr != opt.Addr {
-		if testRedisClient != nil {
-			_ = testRedisClient.Close()
+// CloudTaskRequests decodes only CreateTask requests, preserving dispatch order.
+func CloudTaskRequests(transport *MockTransport) []TaskRequest {
+	var tasks []TaskRequest
+	for _, request := range transport.Requests() {
+		if request.Method != http.MethodPost || !strings.HasPrefix(request.URL, "https://cloudtasks.googleapis.com/") {
+			continue
 		}
-		client, ok := opt.MakeRedisClient().(*redis.Client)
-		g.Expect(ok).To(g.BeTrue(), "FlushRedis: expected *redis.Client from asynq.RedisClientOpt")
-		testRedisClient = client
-		testRedisClientAddr = opt.Addr
-	}
-	return testRedisClient
-}
-
-// NewQueueClient returns a real asynq.Client connected to the local test Redis.
-// The environment variable TEST_REDIS_URL can override the default address.
-func NewQueueClient() *asynq.Client {
-	return asynq.NewClient(testRedisClientOpt())
-}
-
-// NewQueueInspector returns an asynq.Inspector for the same test Redis DB,
-// allowing tests to inspect what was enqueued.
-func NewQueueInspector() *asynq.Inspector {
-	return asynq.NewInspector(testRedisClientOpt())
-}
-
-// FlushRedis flushes all keys (queues, tasks, asynq.Unique locks, and any other
-// locks/state) from the dedicated test Redis DB (DB 15).
-// It restores registered queue names in "asynq:queues" (including "default")
-// so reused asynq.Client instances (which cache published queue names in memory)
-// and inspector.ListPendingTasks("default") continue to work on empty queues.
-func FlushRedis() {
-	ctx := context.Background()
-	client := getTestRedisClient()
-	g.Expect(client.Options().DB).To(g.Equal(testRedisDB), "FlushRedis: refusing to flush non-test Redis DB")
-
-	existingQueues, err := client.SMembers(ctx, asynqAllQueuesKey).Result()
-	g.Expect(err).NotTo(g.HaveOccurred(), "FlushRedis: failed to read asynq queues")
-
-	err = client.FlushDB(ctx).Err()
-	g.Expect(err).NotTo(g.HaveOccurred(), "FlushRedis: failed to flush test Redis DB")
-
-	queuesToRestore := make([]any, 0, len(existingQueues)+1)
-	queuesToRestore = append(queuesToRestore, asynqDefaultQueueKey)
-	for _, q := range existingQueues {
-		if q != asynqDefaultQueueKey {
-			queuesToRestore = append(queuesToRestore, q)
+		var create cloudtasks.CreateTaskRequest
+		g.Expect(json.Unmarshal(request.Body, &create)).To(g.Succeed())
+		g.Expect(create.Task).NotTo(g.BeNil())
+		g.Expect(create.Task.HttpRequest).NotTo(g.BeNil())
+		raw, err := base64.StdEncoding.DecodeString(create.Task.HttpRequest.Body)
+		g.Expect(err).NotTo(g.HaveOccurred())
+		var task TaskRequest
+		g.Expect(json.Unmarshal(raw, &task)).To(g.Succeed())
+		task.Name = create.Task.Name
+		if create.Task.ScheduleTime != "" {
+			task.ScheduleTime, err = time.Parse(time.RFC3339Nano, create.Task.ScheduleTime)
+			g.Expect(err).NotTo(g.HaveOccurred())
 		}
+		tasks = append(tasks, task)
 	}
-	err = client.SAdd(ctx, asynqAllQueuesKey, queuesToRestore...).Err()
-	g.Expect(err).NotTo(g.HaveOccurred(), "FlushRedis: failed to restore asynq queue registry")
-}
-
-func CleanupQueueWithInspector(inspector *asynq.Inspector) {
-	queues, err := inspector.Queues()
-	g.Expect(err).NotTo(g.HaveOccurred(), "CleanupQueue: failed to list queues")
-	for _, q := range queues {
-		// DeleteAllPendingTasks, DeleteAllScheduledTasks, etc.
-		_, _ = inspector.DeleteAllPendingTasks(q)
-		_, _ = inspector.DeleteAllScheduledTasks(q)
-		_, _ = inspector.DeleteAllRetryTasks(q)
-		_, _ = inspector.DeleteAllArchivedTasks(q)
-		_, _ = inspector.DeleteAllCompletedTasks(q)
-	}
+	return tasks
 }

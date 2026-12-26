@@ -4,7 +4,7 @@ package worker
 //
 // Migration status:
 //   - GeminiClient:  uses real gemini.Client + testhelpers.MockTransport ✓
-//   - QueueClient:   uses real asynq.Client + testhelpers.NewQueueClient (Redis) ✓
+//   - QueueClient:   uses the Cloud Tasks SDK with a mock HTTP transport
 //   - StorageClient: uses real storage.Client + testhelpers.MockTransport ✓
 //     Use testhelpers.MockGCSDownload/MockGCSListObjects/MockGCSUpload to
 //     register GCS HTTP expectations. Use testhelpers.NewStorageClient to
@@ -12,6 +12,7 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"os/exec"
@@ -19,11 +20,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hibiken/asynq"
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/wod-strategist/api/internal/config"
 	"github.com/wod-strategist/api/internal/gemini"
 	"github.com/wod-strategist/api/internal/testhelpers"
 	"go.uber.org/zap"
+	"google.golang.org/api/cloudtasks/v2"
 )
 
 const (
@@ -131,9 +134,9 @@ func mockGeminiGenerateContent(transport *testhelpers.MockTransport, model, text
 // Task payload helpers
 // ---------------------------------------------------------------------------
 
-func makeVideoAnalysisTask(p VideoAnalysisPayload) *asynq.Task {
+func makeVideoAnalysisTask(p VideoAnalysisPayload) *Task {
 	data, _ := json.Marshal(p)
-	return asynq.NewTask(TypeVideoAnalysis, data)
+	return NewTask(TypeVideoAnalysis, data)
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -169,4 +172,65 @@ func createTinyMP4(t interface {
 		t.Skip("ffmpeg could not create test mp4:", string(output))
 	}
 	return out
+}
+
+func newTestTaskClient(transport *testhelpers.MockTransport) *CloudTasksClient {
+	cfg := CloudTasksConfig{QueuePaths: make(map[string]string), TargetURL: "https://worker.test/tasks"}
+	names := strings.NewReplacer(":", "-", "_", "-")
+	for _, q := range config.CloudTaskQueues() {
+		cfg.EnabledTypes = append(cfg.EnabledTypes, q.TaskType)
+		cfg.QueuePaths[q.TaskType] = "projects/test/locations/test/queues/" + names.Replace(q.TaskType)
+	}
+	return NewCloudTasksClient(testhelpers.NewCloudTasksService(transport), cfg)
+}
+
+// Completing a WOD may also publish a summary. Locate a delivery by its reservation.
+func capturedTaskDelivery(transport *testhelpers.MockTransport, queuePath, id, deadline string) []byte {
+	GinkgoHelper()
+	name := queuePath + "/tasks/" + sanitizeCloudTaskID(id)
+	for _, request := range transport.Requests() {
+		if request.Method != http.MethodPost || !strings.HasPrefix(request.URL, "https://cloudtasks.googleapis.com/") {
+			continue
+		}
+		var create cloudtasks.CreateTaskRequest
+		Expect(json.Unmarshal(request.Body, &create)).To(Succeed())
+		Expect(create.Task).NotTo(BeNil())
+		if create.Task.Name != name {
+			continue
+		}
+		Expect(create.Task.DispatchDeadline).To(Equal(deadline))
+		Expect(create.Task.HttpRequest).NotTo(BeNil())
+		body, err := base64.StdEncoding.DecodeString(create.Task.HttpRequest.Body)
+		Expect(err).NotTo(HaveOccurred())
+		return body
+	}
+	Fail("missing Cloud Tasks delivery " + name)
+	return nil
+}
+
+// Exercise the analysis logic directly for inputs that predate recording runs.
+func (w *Worker) HandleVideoAnalysisTask(ctx context.Context, t *Task) error {
+	var p VideoAnalysisPayload
+	if t == nil || json.Unmarshal(t.Payload, &p) != nil || t.Type != TypeVideoAnalysis {
+		return ErrSkipRetry
+	}
+	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
+	if err != nil {
+		return sessionWorkResult(workCtx, err)
+	}
+	defer done()
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).handleVideoAnalysisTask(workCtx, p, nil))
+}
+
+func (w *Worker) HandleChunkAnalysisWithSessionTask(ctx context.Context, t *Task) error {
+	var p VideoAnalysisWithSessionPayload
+	if t == nil || json.Unmarshal(t.Payload, &p) != nil {
+		return ErrSkipRetry
+	}
+	workCtx, done, err := w.withSessionWorkContext(ctx, p.SessionID, p.ProfileID, false, nil)
+	if err != nil {
+		return sessionWorkResult(workCtx, err)
+	}
+	defer done()
+	return sessionWorkResult(workCtx, w.scopedSessionWorker(workCtx).processChunkAnalysis(workCtx, p, time.Time{}))
 }
